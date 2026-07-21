@@ -15,24 +15,24 @@ services:
     build: .
     image: dast-scanner-api:0.1.0
     ports:
-      - "127.0.0.1:48000:48000"
+      - "48000:48000"
     environment:
       DAST_AUDIT_LOG: /app/data/audit.jsonl
-      DAST_CORS_ORIGINS: "http://localhost:45173"
-      # Local-dev convenience: no API token required (everything is bound to
-      # 127.0.0.1). REMOVE this for any shared/remote deployment — then the control
-      # plane requires a bearer token (bootstrap token is printed once in the logs).
-      DAST_AUTH_DISABLED: "1"
-      # OOB callback URL the *target* must be able to reach (compose service name).
-      DAST_OAST_BASE_URL: "http://api:48000/oast"
+      # Public dashboard origin allowed to call this API (from .env).
+      DAST_CORS_ORIGINS: "http://${PUBLIC_HOST}:45173"
+      # Auth is ON (a bootstrap admin token is printed once in the api logs on
+      # first start with an empty DB). Paste it into the dashboard's token field.
+      # OOB callback URL the *target* must be able to reach — public so external
+      # scan targets can call back for out-of-band detection.
+      DAST_OAST_BASE_URL: "http://${PUBLIC_HOST}:48000/oast"
       DAST_DATABASE_URL: "postgresql+psycopg://dast:dast@postgres:5432/dast"
       DAST_REDIS_URL: "redis://redis:6379"
       # Inside a container, "localhost" is the container itself — so map the
       # operator's localhost/127.0.0.1 targets to the host gateway automatically.
       DAST_HOST_GATEWAY: "host.docker.internal"
-      # Shared key that encrypts stored login credentials. CHANGE THIS for a real
-      # deployment (any string); it must be identical on the API and worker.
-      DAST_SECRET_KEY: "dev-only-change-me-please"
+      # Shared key that encrypts stored login credentials (from .env); must be
+      # identical on the API and worker.
+      DAST_SECRET_KEY: "${DAST_SECRET_KEY:?set DAST_SECRET_KEY in .env}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -52,13 +52,13 @@ services:
     command: ["arq", "worker.main.WorkerSettings"]
     environment:
       DAST_AUDIT_LOG: /app/data/audit.jsonl
-      DAST_OAST_BASE_URL: "http://api:48000/oast"
+      DAST_OAST_BASE_URL: "http://${PUBLIC_HOST}:48000/oast"
       DAST_DATABASE_URL: "postgresql+psycopg://dast:dast@postgres:5432/dast"
       DAST_REDIS_URL: "redis://redis:6379"
       DAST_HOST_GATEWAY: "host.docker.internal"
-      # Shared key that encrypts stored login credentials. CHANGE THIS for a real
-      # deployment (any string); it must be identical on the API and worker.
-      DAST_SECRET_KEY: "dev-only-change-me-please"
+      # Shared key that encrypts stored login credentials (from .env); must be
+      # identical on the API and worker.
+      DAST_SECRET_KEY: "${DAST_SECRET_KEY:?set DAST_SECRET_KEY in .env}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -100,10 +100,10 @@ services:
     build:
       context: ./ui
       args:
-        VITE_API_BASE: http://localhost:48000
+        VITE_API_BASE: http://${PUBLIC_HOST}:48000
     image: dast-scanner-ui:0.1.0
     ports:
-      - "127.0.0.1:45173:80"
+      - "45173:80"
     depends_on:
       - api
     restart: unless-stopped
