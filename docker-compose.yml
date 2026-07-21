@@ -115,6 +115,16 @@ services:
       - "127.0.0.1:43000:3000"
     restart: unless-stopped
 
+  dvwa:
+    # Damn Vulnerable Web Application — intentionally-vulnerable scan target.
+    # Self-contained image (bundles its own MySQL). Reachable to the scanner on
+    # the internal network as http://dvwa/ . Host port is bound to localhost only
+    # (for the one-time DB setup via SSH tunnel); do NOT expose it publicly.
+    image: vulnerables/web-dvwa:latest
+    ports:
+      - "127.0.0.1:44280:80"
+    restart: unless-stopped
+
 volumes:
   audit-data:
   pg-data:
