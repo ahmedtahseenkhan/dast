@@ -1,0 +1,163 @@
+"""The dast-scan CLI: exit-code gate, report output, and the authorization guard.
+
+These are sync tests: ``main()`` runs its own event loop via ``asyncio.run``, so we
+must not already be inside one. respx patches httpx globally, so it still applies.
+"""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import respx
+
+from cli.main import main
+
+HTML = {"content-type": "text/html"}
+TARGET = "https://app.example.com/search?q=1"
+
+
+def _q(request: httpx.Request) -> str:
+    items = list(request.url.params.multi_items())
+    return items[-1][1] if items else ""
+
+
+def _vulnerable(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, text=f"<html>results for {_q(request)}</html>", headers=HTML)
+
+
+SECURE_HEADERS = {
+    "content-type": "text/html",
+    "content-security-policy": "default-src 'self'",
+    "strict-transport-security": "max-age=63072000",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "no-referrer",
+    "permissions-policy": "geolocation=()",
+    "x-xss-protection": "0",
+}
+
+
+def _safe(request: httpx.Request) -> httpx.Response:
+    import html
+
+    return httpx.Response(200, text=f"<html>results for {html.escape(_q(request))}</html>",
+                          headers=SECURE_HEADERS)
+
+
+def test_gate_trips_on_high_finding(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    out = tmp_path / "report.json"
+    sarif = tmp_path / "report.sarif"
+    with respx.mock:
+        respx.route(host="app.example.com").mock(side_effect=_vulnerable)
+        code = main([
+            TARGET, "--authorized-by", "tester@corp", "--fail-on", "high",
+            "--json", str(out), "--sarif", str(sarif), "--quiet",
+        ])
+    assert code == 1  # a High XSS finding trips the gate
+
+    report = json.loads(out.read_text())
+    assert report["summary"]["total"] >= 1
+    assert any(f["cwe"] == "CWE-79" for f in report["findings"])
+    assert json.loads(sarif.read_text())["version"] == "2.1.0"
+
+
+def test_gate_passes_on_clean_target(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    with respx.mock:
+        respx.route(host="app.example.com").mock(side_effect=_safe)
+        code = main([TARGET, "--authorized-by", "tester@corp", "--fail-on", "high", "--quiet"])
+    assert code == 0
+
+
+def test_no_fail_on_returns_zero_even_with_findings() -> None:
+    with respx.mock:
+        respx.route(host="app.example.com").mock(side_effect=_vulnerable)
+        code = main([TARGET, "--authorized-by", "tester@corp", "--quiet"])
+    assert code == 0  # findings exist, but no threshold was set
+
+
+def test_empty_authorization_is_rejected() -> None:
+    code = main([TARGET, "--authorized-by", "   ", "--quiet"])
+    assert code == 2  # authorization attestation required — nothing scanned
+
+
+def test_non_http_target_is_rejected() -> None:
+    code = main(["ftp://app.example.com/", "--authorized-by", "t", "--quiet"])
+    assert code == 2
+
+
+# ----------------------------------------------------------- login flag wiring
+from cli.main import _kv_pairs, _login_from_opts, build_parser  # noqa: E402
+
+
+def test_kv_pairs_parses_repeatable_flags() -> None:
+    assert _kv_pairs(["security=low", "Login=Login", "empty="]) == {
+        "security": "low",
+        "Login": "Login",
+        "empty": "",
+    }
+
+
+def test_login_from_opts_builds_config() -> None:
+    opts = build_parser().parse_args(
+        [
+            "https://app.example.com/",
+            "--authorized-by", "t",
+            "--login-url", "https://app.example.com/login.php",
+            "--username", "admin",
+            "--password", "password",
+            "--csrf-field", "user_token",
+            "--login-cookie", "security=low",
+            "--login-extra", "Login=Login",
+            "--verify-url", "https://app.example.com/index.php",
+        ]
+    )
+    cfg = _login_from_opts(opts)
+    assert cfg is not None
+    assert cfg.login_url == "https://app.example.com/login.php"
+    assert cfg.csrf_field == "user_token"
+    assert cfg.cookies == {"security": "low"}
+    assert cfg.extra_fields == {"Login": "Login"}
+
+
+def test_login_absent_returns_none() -> None:
+    opts = build_parser().parse_args(["https://app.example.com/", "--authorized-by", "t"])
+    assert _login_from_opts(opts) is None
+
+
+def test_login_url_requires_credentials() -> None:
+    opts = build_parser().parse_args(
+        ["https://app.example.com/", "--authorized-by", "t",
+         "--login-url", "https://app.example.com/login.php"]
+    )
+    try:
+        _login_from_opts(opts)
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+
+
+def test_secondary_login_derives_from_primary() -> None:
+    from cli.main import _login_from_opts, _secondary_login_from_opts
+    opts = build_parser().parse_args(
+        ["https://app.example.com/", "--authorized-by", "t",
+         "--login-url", "https://app.example.com/login", "--username", "alice",
+         "--password", "pw1", "--idor-username", "bob", "--idor-password", "pw2"]
+    )
+    primary = _login_from_opts(opts)
+    secondary = _secondary_login_from_opts(opts, primary)
+    assert secondary is not None
+    assert secondary.username == "bob" and secondary.password == "pw2"
+    assert secondary.login_url == primary.login_url  # same form, different creds
+
+
+def test_secondary_login_requires_primary() -> None:
+    from cli.main import _secondary_login_from_opts
+    opts = build_parser().parse_args(
+        ["https://app.example.com/", "--authorized-by", "t", "--idor-username", "bob"]
+    )
+    try:
+        _secondary_login_from_opts(opts, None)
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass

@@ -1,0 +1,95 @@
+"""Active check: LDAP injection (CWE-90) — error-based and filter-differential.
+
+Error-based: LDAP filter metacharacters surface a directory/JNDI error the baseline
+lacked. Differential: a broadening payload (``*``) and a narrowing/false clause must
+produce *different* result pages (and reproduce) — meaning our input reaches the LDAP
+filter. If both look the same, the input was escaped and nothing is reported.
+"""
+
+from __future__ import annotations
+
+from scanner.inputs import InjectableInput, InputLocation
+from scanner.transport import Prober, mutate
+
+from ..engine import Finding, Severity
+from ..payloads.injection_misc import (
+    LDAP_ERROR_SIGNATURES,
+    LDAP_ERROR_TRIGGER,
+    LDAP_FALSE,
+    LDAP_WILDCARD,
+)
+from ._diff import normalize, ratio
+from .base import ActiveCheck, finding_for_input
+
+_DIFFERENT = 0.90
+_REMEDIATION = (
+    "Escape LDAP filter metacharacters ( * ( ) \\ NUL ) per RFC 4515 before building "
+    "search filters, or use a parameterized directory API. Bind with least privilege."
+)
+
+
+def _has_error(text: str) -> str | None:
+    for sig in LDAP_ERROR_SIGNATURES:
+        m = sig.search(text)
+        if m:
+            return m.group(0)
+    return None
+
+
+class LdapInjectionCheck(ActiveCheck):
+    check_id = "ldap-injection"
+    name = "LDAP Injection"
+    cwe = "CWE-90"
+    owasp = "A03:2021 Injection"
+    severity = Severity.HIGH
+
+    def applies_to(self, inp: InjectableInput) -> bool:
+        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+
+    async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
+        base_value = inp.example_value or "a"
+        base = await prober.send(mutate(inp, base_value))
+        if not base.ok or base.transaction is None:
+            return []
+
+        if _has_error(base.transaction.text) is None:
+            trig = await prober.send(mutate(inp, base_value + LDAP_ERROR_TRIGGER))
+            if trig.ok and trig.transaction is not None:
+                sig = _has_error(trig.transaction.text)
+                if sig:
+                    return [self._finding(inp, "error-based", {
+                        "error_signature": sig, "payload": base_value + LDAP_ERROR_TRIGGER}, 0.8)]
+
+        evidence = await self._filter_differential(inp, prober, base_value)
+        if evidence:
+            return [self._finding(inp, "filter-differential", evidence, 0.7)]
+        return []
+
+    async def _filter_differential(self, inp, prober, base_value):  # type: ignore[no-untyped-def]
+        async def pair():  # type: ignore[no-untyped-def]
+            w = await prober.send(mutate(inp, base_value + LDAP_WILDCARD))
+            f = await prober.send(mutate(inp, base_value + LDAP_FALSE))
+            if not w.ok or w.transaction is None or not f.ok or f.transaction is None:
+                return None
+            wn = normalize(w.transaction.text, base_value + LDAP_WILDCARD)
+            fn = normalize(f.transaction.text, base_value + LDAP_FALSE)
+            sim = ratio(wn, fn)
+            if sim < _DIFFERENT and wn:  # broaden vs false diverge → input hit the filter
+                return {"wildcard_payload": base_value + LDAP_WILDCARD,
+                        "false_payload": base_value + LDAP_FALSE,
+                        "similarity_wildcard_vs_false": round(sim, 3)}
+            return None
+
+        first = await pair()
+        if first is None:
+            return None
+        return first if await pair() is not None else None
+
+    def _finding(self, inp, technique, evidence, confidence):  # type: ignore[no-untyped-def]
+        return finding_for_input(
+            self, inp,
+            title=f"LDAP injection ({technique})",
+            confidence=confidence,
+            evidence={"technique": technique, **evidence},
+            remediation=_REMEDIATION,
+        )

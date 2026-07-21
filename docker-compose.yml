@@ -1,0 +1,120 @@
+# One-command local run: control-plane API + React dashboard + a local,
+# intentionally vulnerable test application (OWASP Juice Shop) to scan against.
+#
+#   docker compose up --build
+#
+# Dashboard:  http://localhost:45173
+# API:        http://localhost:48000  (docs at /docs)
+# Juice Shop: http://localhost:43000
+#
+# NOTE: ports 45173/48000/43000 must be free. Juice Shop is INTENTIONALLY VULNERABLE,
+# bound to localhost only, and is solely a scan target. Do not expose it.
+
+services:
+  api:
+    build: .
+    image: dast-scanner-api:0.1.0
+    ports:
+      - "127.0.0.1:48000:48000"
+    environment:
+      DAST_AUDIT_LOG: /app/data/audit.jsonl
+      DAST_CORS_ORIGINS: "http://localhost:45173"
+      # Local-dev convenience: no API token required (everything is bound to
+      # 127.0.0.1). REMOVE this for any shared/remote deployment — then the control
+      # plane requires a bearer token (bootstrap token is printed once in the logs).
+      DAST_AUTH_DISABLED: "1"
+      # OOB callback URL the *target* must be able to reach (compose service name).
+      DAST_OAST_BASE_URL: "http://api:48000/oast"
+      DAST_DATABASE_URL: "postgresql+psycopg://dast:dast@postgres:5432/dast"
+      DAST_REDIS_URL: "redis://redis:6379"
+      # Inside a container, "localhost" is the container itself — so map the
+      # operator's localhost/127.0.0.1 targets to the host gateway automatically.
+      DAST_HOST_GATEWAY: "host.docker.internal"
+      # Shared key that encrypts stored login credentials. CHANGE THIS for a real
+      # deployment (any string); it must be identical on the API and worker.
+      DAST_SECRET_KEY: "dev-only-change-me-please"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - audit-data:/app/data
+    depends_on:
+      juice-shop:
+        condition: service_started
+      redis:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build: .
+    image: dast-scanner-api:0.1.0
+    command: ["arq", "worker.main.WorkerSettings"]
+    environment:
+      DAST_AUDIT_LOG: /app/data/audit.jsonl
+      DAST_OAST_BASE_URL: "http://api:48000/oast"
+      DAST_DATABASE_URL: "postgresql+psycopg://dast:dast@postgres:5432/dast"
+      DAST_REDIS_URL: "redis://redis:6379"
+      DAST_HOST_GATEWAY: "host.docker.internal"
+      # Shared key that encrypts stored login credentials. CHANGE THIS for a real
+      # deployment (any string); it must be identical on the API and worker.
+      DAST_SECRET_KEY: "dev-only-change-me-please"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - audit-data:/app/data
+    # The worker has no HTTP port (it's an arq queue consumer), so the image's
+    # HTTP healthcheck never passes. Check Redis connectivity instead.
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import os,socket,urllib.parse as u; d=u.urlparse(os.environ['DAST_REDIS_URL']); socket.create_connection((d.hostname, d.port or 6379), 2).close()\""]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    depends_on:
+      redis:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: dast
+      POSTGRES_PASSWORD: dast
+      POSTGRES_DB: dast
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dast"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  ui:
+    build:
+      context: ./ui
+      args:
+        VITE_API_BASE: http://localhost:48000
+    image: dast-scanner-ui:0.1.0
+    ports:
+      - "127.0.0.1:45173:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  juice-shop:
+    # Local intentionally-vulnerable target used by scans/tests only.
+    image: bkimminich/juice-shop:latest
+    ports:
+      - "127.0.0.1:43000:3000"
+    restart: unless-stopped
+
+volumes:
+  audit-data:
+  pg-data:

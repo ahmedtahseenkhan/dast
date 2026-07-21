@@ -1,0 +1,62 @@
+[project]
+name = "dast-scanner"
+version = "0.1.0"
+description = "Dynamic Application Security Testing platform — Phase 1 (scope manager + authorization gate)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "httpx>=0.27",
+    "pydantic>=2.6",
+    "beautifulsoup4>=4.12",
+    "lxml>=5.0",
+    "sqlalchemy>=2.0",
+    "arq>=0.26",
+    "alembic>=1.13",
+    "cryptography>=42.0",
+]
+
+[project.optional-dependencies]
+browser = [
+    "playwright>=1.40",
+]
+postgres = [
+    "psycopg[binary]>=3.1",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "respx>=0.21",
+    "ruff>=0.4",
+    "httpx>=0.27",
+]
+
+[project.scripts]
+dast-scan = "cli.main:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = [
+    "scanner*", "detection*", "api*", "reports*", "storage*", "oast*", "cli*",
+    "worker*", "integrations*", "scheduling*", "mobile*",
+]
+
+[tool.setuptools.package-data]
+# The intel feed ships a bundled seed CVE table read at runtime.
+"detection.intel" = ["data/*.json"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["migrations"]  # generated Alembic scripts
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

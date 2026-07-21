@@ -1,0 +1,1711 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DAST report — 127.0.0.1</title>
+<style>
+:root { --bg:#f8fafc; --card:#fff; --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--ink);
+  font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; }
+.wrap { max-width: 960px; margin: 0 auto; padding: 32px 20px 64px; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+.sub { color: var(--muted); font-size: 13px; }
+.panel { background:var(--card); border:1px solid var(--line); border-radius:12px;
+  padding:18px 20px; margin:18px 0; }
+.meta { display:grid; grid-template-columns: repeat(auto-fit,minmax(180px,1fr)); gap:10px 24px; }
+.meta div span { display:block; color:var(--muted); font-size:11px; text-transform:uppercase;
+  letter-spacing:.04em; }
+.summary { display:flex; flex-wrap:wrap; gap:10px; }
+.pill { border-radius:999px; padding:6px 14px; color:#fff; font-weight:600; font-size:13px; }
+.pill.zero { background:#cbd5e1 !important; color:#475569; }
+.finding { background:var(--card); border:1px solid var(--line); border-left-width:5px;
+  border-radius:10px; padding:16px 18px; margin:14px 0; }
+.finding h3 { margin:0 0 6px; font-size:16px; }
+.badge { display:inline-block; color:#fff; border-radius:6px; padding:2px 9px; font-size:12px;
+  font-weight:700; text-transform:uppercase; letter-spacing:.03em; vertical-align:middle; }
+.tags { color:var(--muted); font-size:13px; margin:6px 0 10px; }
+.tags code { background:#f1f5f9; padding:1px 6px; border-radius:4px; }
+.kv { margin:10px 0; }
+.kv table { width:100%; border-collapse:collapse; }
+.kv th { text-align:left; width:190px; color:var(--muted); font-weight:500; vertical-align:top;
+  padding:4px 10px 4px 0; font-size:13px; }
+.kv td { padding:4px 0; }
+pre { background:#0f172a; color:#e2e8f0; border-radius:8px; padding:10px 12px; margin:0;
+  overflow-x:auto; font-size:12.5px; white-space:pre-wrap; word-break:break-all; }
+.rem { background:#ecfdf5; border:1px solid #a7f3d0; border-radius:8px; padding:10px 12px;
+  font-size:13.5px; margin-top:10px; }
+.foot { color:var(--muted); font-size:12px; margin-top:28px; text-align:center; }
+.none { color:var(--muted); font-style:italic; }
+</style></head><body><div class="wrap">
+  <h1>DAST Scanner — Scan Report</h1>
+  <div class="sub">Target <strong>127.0.0.1</strong> ·
+    scan <code>afbb9b00a9db4384af17c992df83c89d</code> · status completed</div>
+
+  <div class="panel"><div class="meta">
+    <div><span>Seed URL</span>http://127.0.0.1:4280/index.php</div>
+    <div><span>Started</span>2026-07-11T12:15:29.113959+00:00</div>
+    <div><span>Finished</span>2026-07-11T12:17:47.244056+00:00</div>
+    <div><span>Generated</span>2026-07-11T12:18:24.957619+00:00</div>
+    <div><span>authenticated</span>True</div><div><span>pages crawled</span>48</div><div><span>injectable inputs</span>25</div><div><span>skipped out of scope</span>124</div>
+  </div></div>
+
+  <div class="panel">
+    <div class="sub" style="margin-bottom:10px">FINDINGS SUMMARY (49 total)</div>
+    <div class="summary"><span class="pill" style="background:#7f1d1d">critical: 1</span><span class="pill" style="background:#b91c1c">high: 7</span><span class="pill" style="background:#b45309">medium: 40</span><span class="pill" style="background:#1d4ed8">low: 1</span><span class="pill zero" style="background:#4b5563">info: 0</span></div>
+  </div>
+
+  
+    <div class="finding" style="border-left-color:#7f1d1d">
+      <h3><span class="badge" style="background:#7f1d1d">critical</span>
+        &nbsp;OS command injection — shell evaluated injected expression</h3>
+      <div class="tags">
+        <code>CWE-78</code>
+        &nbsp;·&nbsp;A03:2021 Injection
+        &nbsp;·&nbsp; confidence 0.95
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>POST http://127.0.0.1:4280/vulnerabilities/exec/</code></td></tr>
+        <tr><th>Parameter</th><td><code>ip</code>
+            (body)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>detection_payload</th><td><pre>;echo DASTb21d7a$((7*7))27e609END</pre></td></tr><tr><th>verification_payload</th><td><pre>;echo DASTf45630$((13*13))741a5bEND</pre></td></tr><tr><th>note</th><td><pre>Shell computed 7*7 and 13*13 inside unique markers (execution, not reflection).</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Never build shell commands from user input. Use APIs that avoid a shell (e.g. exec with an argument array), or strictly allow-list values. Drop shell metacharacters.</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b91c1c">
+      <h3><span class="badge" style="background:#b91c1c">high</span>
+        &nbsp;SQL injection (error-based)</h3>
+      <div class="tags">
+        <code>CWE-89</code>
+        &nbsp;·&nbsp;A03:2021 Injection
+        &nbsp;·&nbsp; confidence 0.95
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/brute/</code></td></tr>
+        <tr><th>Parameter</th><td><code>username</code>
+            (query)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>technique</th><td><pre>error-based</pre></td></tr><tr><th>quote_payload</th><td><pre>1&#x27;</pre></td></tr><tr><th>error_signature</th><td><pre>You have an error in your SQL syntax</pre></td></tr><tr><th>balanced_payload</th><td><pre>1&#x27;&#x27;</pre></td></tr><tr><th>note</th><td><pre>Quote produced a SQL error; balanced quote cleared it; error reproduced.</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Use parameterized queries / prepared statements (never string-concatenate user input into SQL). Apply least-privilege DB accounts and an allow-list for identifiers that cannot be parameterized.</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b91c1c">
+      <h3><span class="badge" style="background:#b91c1c">high</span>
+        &nbsp;SQL injection (error-based)</h3>
+      <div class="tags">
+        <code>CWE-89</code>
+        &nbsp;·&nbsp;A03:2021 Injection
+        &nbsp;·&nbsp; confidence 0.95
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/sqli/</code></td></tr>
+        <tr><th>Parameter</th><td><code>id</code>
+            (query)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>technique</th><td><pre>error-based</pre></td></tr><tr><th>quote_payload</th><td><pre>1&#x27;</pre></td></tr><tr><th>error_signature</th><td><pre>You have an error in your SQL syntax</pre></td></tr><tr><th>balanced_payload</th><td><pre>1&#x27;&#x27;</pre></td></tr><tr><th>note</th><td><pre>Quote produced a SQL error; balanced quote cleared it; error reproduced.</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Use parameterized queries / prepared statements (never string-concatenate user input into SQL). Apply least-privilege DB accounts and an allow-list for identifiers that cannot be parameterized.</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b91c1c">
+      <h3><span class="badge" style="background:#b91c1c">high</span>
+        &nbsp;Path traversal — system file (/etc/passwd) disclosed</h3>
+      <div class="tags">
+        <code>CWE-22</code>
+        &nbsp;·&nbsp;A01:2021 Broken Access Control
+        &nbsp;·&nbsp; confidence 0.90
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/fi/</code></td></tr>
+        <tr><th>Parameter</th><td><code>page</code>
+            (query)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>payloads</th><td><pre>[
+  &quot;../../../../../../etc/passwd&quot;,
+  &quot;/etc/passwd&quot;
+]</pre></td></tr><tr><th>signature</th><td><pre>root:*:0:0: (/etc/passwd)</pre></td></tr><tr><th>note</th><td><pre>Two independent traversal encodings leaked the file.</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Never pass user input to filesystem paths. Resolve the canonical path and verify it stays within an allow-listed base directory; prefer opaque IDs mapped server-side to files.</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b91c1c">
+      <h3><span class="badge" style="background:#b91c1c">high</span>
+        &nbsp;Reflected XSS — user input reflected unencoded in HTML context</h3>
+      <div class="tags">
+        <code>CWE-79</code>
+        &nbsp;·&nbsp;A03:2021 Injection
+        &nbsp;·&nbsp; confidence 0.90
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/xss_r/</code></td></tr>
+        <tr><th>Parameter</th><td><code>name</code>
+            (query)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>detection_payload</th><td><pre>&quot;&gt;&lt;svg onload=alert(1)&gt;dastx9916632195</pre></td></tr><tr><th>detection_reflection</th><td><pre>&gt;
+			&lt;/p&gt;
+
+		&lt;/form&gt;
+		&lt;pre&gt;Hello &quot;&gt;&lt;svg onload=alert(1)&gt;dastx9916632195&lt;/pre&gt;
+	&lt;/div&gt;
+
+	&lt;h2&gt;More Information&lt;/h2&gt;
+	&lt;ul&gt;
+		&lt;li&gt;</pre></td></tr><tr><th>verification_payload</th><td><pre>&lt;img src=x onerror=alert(1)&gt;dastx27a1872cc2</pre></td></tr><tr><th>verification_reflection</th><td><pre>	&lt;/p&gt;
+
+		&lt;/form&gt;
+		&lt;pre&gt;Hello &lt;img src=x onerror=alert(1)&gt;dastx27a1872cc2&lt;/pre&gt;
+	&lt;/div&gt;
+
+	&lt;h2&gt;More Information&lt;/h2&gt;
+	&lt;ul&gt;
+		&lt;li&gt;</pre></td></tr><tr><th>note</th><td><pre>Two independent payloads reflected unencoded; script execution not browser-confirmed (see Phase 7).</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Contextually encode all user-controlled output (HTML-entity-encode for HTML body/attribute contexts). Prefer a framework auto-escaping template engine and a strict Content-Security-Policy as defense in depth.</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b91c1c">
+      <h3><span class="badge" style="background:#b91c1c">high</span>
+        &nbsp;Reflected XSS — user input reflected unencoded in HTML context</h3>
+      <div class="tags">
+        <code>CWE-79</code>
+        &nbsp;·&nbsp;A03:2021 Injection
+        &nbsp;·&nbsp; confidence 0.90
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>POST http://127.0.0.1:4280/vulnerabilities/xss_s/</code></td></tr>
+        <tr><th>Parameter</th><td><code>txtName</code>
+            (body)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>detection_payload</th><td><pre>&quot;&gt;&lt;svg onload=alert(1)&gt;dastx816f7b2db8</pre></td></tr><tr><th>detection_reflection</th><td><pre>
+	&lt;div id=&quot;guestbook_comments&quot;&gt;Name: &quot;&gt;&lt;svg onload=alert(1)&gt;dastx816f7b2db8&lt;br /&gt;Message: &lt;br /&gt;&lt;/div&gt;
+
+	&lt;br /&gt;
+
+	&lt;h2&gt;More Informati</pre></td></tr><tr><th>verification_payload</th><td><pre>&lt;img src=x onerror=alert(1)&gt;dastx7f895ecf43</pre></td></tr><tr><th>verification_reflection</th><td><pre>v id=&quot;guestbook_comments&quot;&gt;Name: &lt;img src=x onerror=alert(1)&gt;dastx7f895ecf43&lt;br /&gt;Message: &lt;br /&gt;&lt;/div&gt;
+
+	&lt;br /&gt;
+
+	&lt;h2&gt;More Informati</pre></td></tr><tr><th>note</th><td><pre>Two independent payloads reflected unencoded; script execution not browser-confirmed (see Phase 7).</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Contextually encode all user-controlled output (HTML-entity-encode for HTML body/attribute contexts). Prefer a framework auto-escaping template engine and a strict Content-Security-Policy as defense in depth.</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b91c1c">
+      <h3><span class="badge" style="background:#b91c1c">high</span>
+        &nbsp;Reflected XSS — user input reflected unencoded in HTML context</h3>
+      <div class="tags">
+        <code>CWE-79</code>
+        &nbsp;·&nbsp;A03:2021 Injection
+        &nbsp;·&nbsp; confidence 0.90
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>POST http://127.0.0.1:4280/vulnerabilities/xss_s/</code></td></tr>
+        <tr><th>Parameter</th><td><code>mtxMessage</code>
+            (body)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>detection_payload</th><td><pre>&quot;&gt;&lt;svg onload=alert(1)&gt;dastx3da94fd2bd</pre></td></tr><tr><th>detection_reflection</th><td><pre>tbook_comments&quot;&gt;Name: &lt;br /&gt;Message: &quot;&gt;&lt;svg onload=alert(1)&gt;dastx3da94fd2bd&lt;br /&gt;&lt;/div&gt;
+
+	&lt;br /&gt;
+
+	&lt;h2&gt;More Information&lt;/h2&gt;
+	&lt;ul&gt;</pre></td></tr><tr><th>verification_payload</th><td><pre>&lt;img src=x onerror=alert(1)&gt;dastxdf79aeabab</pre></td></tr><tr><th>verification_reflection</th><td><pre>_comments&quot;&gt;Name: &lt;br /&gt;Message: &lt;img src=x onerror=alert(1)&gt;dastxdf79aeabab&lt;br /&gt;&lt;/div&gt;
+
+	&lt;br /&gt;
+
+	&lt;h2&gt;More Information&lt;/h2&gt;
+	&lt;ul&gt;</pre></td></tr><tr><th>note</th><td><pre>Two independent payloads reflected unencoded; script execution not browser-confirmed (see Phase 7).</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Contextually encode all user-controlled output (HTML-entity-encode for HTML body/attribute contexts). Prefer a framework auto-escaping template engine and a strict Content-Security-Policy as defense in depth.</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b91c1c">
+      <h3><span class="badge" style="background:#b91c1c">high</span>
+        &nbsp;Reflected XSS — user input reflected unencoded in HTML context</h3>
+      <div class="tags">
+        <code>CWE-79</code>
+        &nbsp;·&nbsp;A03:2021 Injection
+        &nbsp;·&nbsp; confidence 0.90
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>POST http://127.0.0.1:4280/vulnerabilities/csp/</code></td></tr>
+        <tr><th>Parameter</th><td><code>include</code>
+            (body)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>detection_payload</th><td><pre>&quot;&gt;&lt;svg onload=alert(1)&gt;dastx2ef39505c7</pre></td></tr><tr><th>detection_reflection</th><td><pre>vulnerable_code_area&quot;&gt;
+	&lt;script src=&#x27;&quot;&gt;&lt;svg onload=alert(1)&gt;dastx2ef39505c7&#x27;&gt;&lt;/script&gt;
+
+&lt;form name=&quot;csp&quot; method=&quot;POST&quot;&gt;
+	&lt;p&gt;You can inc</pre></td></tr><tr><th>verification_payload</th><td><pre>&lt;img src=x onerror=alert(1)&gt;dastxbb789ffa92</pre></td></tr><tr><th>verification_reflection</th><td><pre>rable_code_area&quot;&gt;
+	&lt;script src=&#x27;&lt;img src=x onerror=alert(1)&gt;dastxbb789ffa92&#x27;&gt;&lt;/script&gt;
+
+&lt;form name=&quot;csp&quot; method=&quot;POST&quot;&gt;
+	&lt;p&gt;You can inc</pre></td></tr><tr><th>note</th><td><pre>Two independent payloads reflected unencoded; script execution not browser-confirmed (see Phase 7).</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Contextually encode all user-controlled output (HTML-entity-encode for HTML body/attribute contexts). Prefer a framework auto-escaping template engine and a strict Content-Security-Policy as defense in depth.</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/index.php</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/instructions.php</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/brute/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/exec/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/csrf/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/fi/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/upload/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/captcha/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/sqli/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/sqli_blind/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/weak_id/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/xss_d/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/xss_r/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;,
+  &quot;x-xss-protection&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/xss_s/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/javascript/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/authbypass/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/open_redirect/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/cryptography/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/api/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/phpinfo.php</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/about.php</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/README.ar.md</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;accept-ranges&quot;,
+  &quot;connection&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;etag&quot;,
+  &quot;keep-alive&quot;,
+  &quot;last-modified&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/README.zh.md</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;accept-ranges&quot;,
+  &quot;connection&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;etag&quot;,
+  &quot;keep-alive&quot;,
+  &quot;last-modified&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/README.fr.md</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;accept-ranges&quot;,
+  &quot;connection&quot;,
+  &quot;content-language&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;etag&quot;,
+  &quot;keep-alive&quot;,
+  &quot;last-modified&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/README.ko.md</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;accept-ranges&quot;,
+  &quot;connection&quot;,
+  &quot;content-language&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;etag&quot;,
+  &quot;keep-alive&quot;,
+  &quot;last-modified&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/README.fa.md</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;accept-ranges&quot;,
+  &quot;connection&quot;,
+  &quot;content-language&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;etag&quot;,
+  &quot;keep-alive&quot;,
+  &quot;last-modified&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/README.pl.md</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;accept-ranges&quot;,
+  &quot;connection&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;etag&quot;,
+  &quot;keep-alive&quot;,
+  &quot;last-modified&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/README.pt.md</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;accept-ranges&quot;,
+  &quot;connection&quot;,
+  &quot;content-language&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;etag&quot;,
+  &quot;keep-alive&quot;,
+  &quot;last-modified&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/README.es.md</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;accept-ranges&quot;,
+  &quot;connection&quot;,
+  &quot;content-language&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;etag&quot;,
+  &quot;keep-alive&quot;,
+  &quot;last-modified&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/README.tr.md</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;accept-ranges&quot;,
+  &quot;connection&quot;,
+  &quot;content-language&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;etag&quot;,
+  &quot;keep-alive&quot;,
+  &quot;last-modified&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/README.id.md</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;accept-ranges&quot;,
+  &quot;connection&quot;,
+  &quot;content-language&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;etag&quot;,
+  &quot;keep-alive&quot;,
+  &quot;last-modified&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/README.vi.md</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;accept-ranges&quot;,
+  &quot;connection&quot;,
+  &quot;content-language&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;etag&quot;,
+  &quot;keep-alive&quot;,
+  &quot;last-modified&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/README.it.md</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;accept-ranges&quot;,
+  &quot;connection&quot;,
+  &quot;content-language&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;etag&quot;,
+  &quot;keep-alive&quot;,
+  &quot;last-modified&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/README.uk.md</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;accept-ranges&quot;,
+  &quot;connection&quot;,
+  &quot;content-language&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;etag&quot;,
+  &quot;keep-alive&quot;,
+  &quot;last-modified&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/README.ru.md</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;accept-ranges&quot;,
+  &quot;connection&quot;,
+  &quot;content-language&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;etag&quot;,
+  &quot;keep-alive&quot;,
+  &quot;last-modified&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/config/config.inc.php.dist</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;accept-ranges&quot;,
+  &quot;connection&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;etag&quot;,
+  &quot;keep-alive&quot;,
+  &quot;last-modified&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/compose.yml</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;connection&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;keep-alive&quot;,
+  &quot;server&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/open_redirect/source/low.php</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;Content-Security-Policy&quot;,
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;connection&quot;,
+  &quot;content-length&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;server&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#b45309">
+      <h3><span class="badge" style="background:#b45309">medium</span>
+        &nbsp;Open redirect — attacker-controlled Location header</h3>
+      <div class="tags">
+        <code>CWE-601</code>
+        &nbsp;·&nbsp;A01:2021 Broken Access Control
+        &nbsp;·&nbsp; confidence 0.90
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/open_redirect/source/low.php</code></td></tr>
+        <tr><th>Parameter</th><td><code>redirect</code>
+            (query)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>payload</th><td><pre>https://dast-open-redirect.example.net/</pre></td></tr><tr><th>redirect_host</th><td><pre>dast-open-redirect.example.net</pre></td></tr><tr><th>note</th><td><pre>3xx redirect to an arbitrary external host; reproduced.</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Do not redirect to user-supplied URLs. Allow-list permitted destinations, or use server-side keys that map to fixed internal paths.</div>
+    </div>
+    
+    <div class="finding" style="border-left-color:#1d4ed8">
+      <h3><span class="badge" style="background:#1d4ed8">low</span>
+        &nbsp;Missing or weak security headers</h3>
+      <div class="tags">
+        <code>CWE-693</code>
+        &nbsp;·&nbsp;A05:2021 Security Misconfiguration
+        &nbsp;·&nbsp; confidence 1.00
+        &nbsp;·&nbsp; verified
+      </div>
+      <div class="kv"><table>
+        <tr><th>Affected URL</th><td><code>GET http://127.0.0.1:4280/vulnerabilities/csp/</code></td></tr>
+        <tr><th>Parameter</th><td><code>—</code>
+            (header)</td></tr>
+      </table></div>
+      <div class="kv"><table><tr><th>missing</th><td><pre>[
+  &quot;X-Content-Type-Options: nosniff&quot;,
+  &quot;X-Frame-Options / CSP frame-ancestors&quot;,
+  &quot;Referrer-Policy&quot;,
+  &quot;Permissions-Policy&quot;
+]</pre></td></tr><tr><th>present_headers</th><td><pre>[
+  &quot;cache-control&quot;,
+  &quot;connection&quot;,
+  &quot;content-encoding&quot;,
+  &quot;content-length&quot;,
+  &quot;content-security-policy&quot;,
+  &quot;content-type&quot;,
+  &quot;date&quot;,
+  &quot;expires&quot;,
+  &quot;keep-alive&quot;,
+  &quot;pragma&quot;,
+  &quot;server&quot;,
+  &quot;vary&quot;,
+  &quot;x-powered-by&quot;
+]</pre></td></tr></table></div>
+      <div class="rem"><strong>Remediation.</strong> Set the missing response headers at the edge (reverse proxy / framework middleware). At minimum: Content-Security-Policy, Strict-Transport-Security (HTTPS), X-Content-Type-Options: nosniff, and a framing policy (X-Frame-Options or CSP frame-ancestors).</div>
+    </div>
+    
+
+  <div class="panel">
+    <div class="sub" style="margin-bottom:8px">AUTHORIZATION &amp; SCOPE (audit attestation)</div>
+    <div class="kv"><table><tr><th>nexusline.io</th><td>by Tahseen · 2026-07-11T11:51:06.118112+00:00</td></tr><tr><th>127.0.0.1</th><td>by Tahseen (local DVWA) · 2026-07-11T12:08:15.366611+00:00</td></tr></table></div>
+    <ul style="margin:8px 0 0; padding-left:18px"><li><code>http://127.0.0.1 (ports: 4280) excluding [&#x27;/logout&#x27;, &#x27;/setup&#x27;, &#x27;/security&#x27;]</code></li></ul>
+  </div>
+
+  <div class="foot">Generated by DAST Scanner v0.1.0.
+    Authorized security testing only.</div>
+</div></body></html>

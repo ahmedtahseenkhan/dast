@@ -1,0 +1,60 @@
+name: "DAST Scan"
+description: "Run the DAST scanner against a running target and gate the build on findings."
+author: "DAST"
+
+inputs:
+  target:
+    description: "Seed URL to scan (must be reachable from the runner)."
+    required: true
+  authorized-by:
+    description: "Authorization attestation (who is permitted to test the target)."
+    required: true
+  fail-on:
+    description: "Fail the job if any finding is at or above this severity (critical|high|medium|low)."
+    required: false
+    default: "high"
+  dynamic:
+    description: "Use the JS-rendering crawler (installs a headless browser)."
+    required: false
+    default: "false"
+  max-depth:
+    description: "Crawl depth."
+    required: false
+    default: "2"
+  sarif-file:
+    description: "Path to write the SARIF report."
+    required: false
+    default: "dast-results.sarif"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Install scanner
+      shell: bash
+      run: |
+        pip install "dast-scanner @ git+https://github.com/your-org/dast-scanner@main"
+        if [ "${{ inputs.dynamic }}" = "true" ]; then
+          pip install "dast-scanner[browser] @ git+https://github.com/your-org/dast-scanner@main"
+          python -m playwright install --with-deps chromium
+        fi
+
+    - name: Run scan
+      shell: bash
+      run: |
+        dast-scan "${{ inputs.target }}" \
+          --authorized-by "${{ inputs.authorized-by }}" \
+          --fail-on "${{ inputs.fail-on }}" \
+          --max-depth "${{ inputs.max-depth }}" \
+          ${{ inputs.dynamic == 'true' && '--dynamic' || '' }} \
+          --sarif "${{ inputs.sarif-file }}"
+
+    - name: Upload SARIF to code scanning
+      if: always()
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: "${{ inputs.sarif-file }}"

@@ -1,0 +1,853 @@
+"""Self-contained HTML report — charts, analysis, and a print-ready layout.
+
+SECURITY: findings carry live attack payloads (``"><svg onload=...>``, SQL, etc.).
+Every dynamic value is HTML-escaped before it enters the document — a security
+report that rendered its own payloads unescaped would be trivially self-XSS. There
+are no external resources; the CSS/JS/charts are inlined (charts are plain HTML/CSS
++ inline SVG, no libraries) so the file opens offline anywhere and prints to PDF.
+
+Visual design follows a professional pentest-report layout: an executive summary
+with a risk gauge + severity donut, distribution breakdowns (type / CWE / OWASP), a
+compliance pass/fail panel, then per-finding cards carrying the classification
+table (CWE, MITRE ATT&CK, CVSS), reproduction steps, HTTP evidence, and remediation.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import datetime
+from html import escape
+from urllib.parse import urlsplit
+
+from detection import Finding, Severity
+
+from .model import ScanReport
+
+_CRIT, _HIGH, _MED, _LOW, _INFO = (
+    Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW, Severity.INFO
+)
+_SEV_SEQ = (_CRIT, _HIGH, _MED, _LOW, _INFO)
+
+# Severity = status (good/warning/serious/critical), the reserved status palette.
+_SEV_COLOR = {
+    _CRIT: "#d03b3b",   # status: critical
+    _HIGH: "#ec835a",   # status: serious
+    _MED: "#fab219",    # status: warning
+    _LOW: "#4f9dd6",    # status: low (informational-actionable, distinct blue)
+    _INFO: "#898781",   # muted (informational)
+}
+_SEV_BADGE_INK = {_CRIT: "#ffffff", _HIGH: "#1a1a19", _MED: "#1a1a19",
+                  _LOW: "#ffffff", _INFO: "#ffffff"}
+
+# Representative CVSS v3.1 base score + vector by severity band. Automated scanners
+# assign a per-severity CVSS; this is derived from the finding's severity, not a
+# hand-calculated per-instance metric (noted in the report).
+_CVSS = {
+    _CRIT: ("9.8", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"),
+    _HIGH: ("7.5", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"),
+    _MED: ("5.3", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"),
+    _LOW: ("3.1", "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:L/I:N/A:N"),
+    _INFO: ("0.0", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"),
+}
+
+# MITRE ATT&CK® techniques by check family — how the weakness maps to attacker
+# behaviour. Keyed by a substring of the check_id; first match wins.
+_AK = {
+    "pub": ("T1190", "Exploit Public-Facing Application"),
+    "repo": ("T1213", "Data from Information Repositories"),
+    "local": ("T1005", "Data from Local System"),
+    "manip": ("T1565", "Data Manipulation"),
+    "csi": ("T1059", "Command and Scripting Interpreter"),
+    "drive": ("T1189", "Drive-by Compromise"),
+    "cookie": ("T1539", "Steal Web Session Cookie"),
+    "files": ("T1083", "File and Directory Discovery"),
+    "proxy": ("T1090", "Proxy"),
+    "share": ("T1135", "Network Share Discovery"),
+    "user": ("T1204", "User Execution"),
+    "phish": ("T1566", "Phishing"),
+    "host": ("T1592", "Gather Victim Host Information"),
+    "scan": ("T1595", "Active Scanning"),
+    "brute": ("T1110", "Brute Force"),
+    "cred": ("T1212", "Exploitation for Credential Access"),
+    "valid": ("T1078", "Valid Accounts"),
+    "elev": ("T1548", "Abuse Elevation Control Mechanism"),
+}
+_MITRE = {
+    "sqli": [_AK["pub"], _AK["repo"], _AK["local"], _AK["manip"]],
+    "sql": [_AK["pub"], _AK["repo"]],
+    "xss": [_AK["csi"], _AK["drive"], _AK["cookie"]],
+    "command": [_AK["csi"], _AK["pub"]],
+    "ssti": [_AK["csi"], _AK["pub"]],
+    "path": [_AK["files"], _AK["local"]],
+    "traversal": [_AK["files"], _AK["local"]],
+    "ssrf": [_AK["proxy"], _AK["share"]],
+    "redirect": [_AK["user"], _AK["phish"]],
+    "xxe": [_AK["local"], _AK["repo"]],
+    "cors": [_AK["cookie"], _AK["repo"]],
+    "cookie": [_AK["cookie"]],
+    "header": [_AK["host"]],
+    "sensitive-file": [_AK["files"], _AK["host"]],
+    "version": [_AK["host"], _AK["scan"]],
+    "auth": [_AK["brute"], _AK["cred"]],
+    "idor": [_AK["valid"], _AK["repo"]],
+    "access": [_AK["valid"], _AK["elev"]],
+}
+_MITRE_DEFAULT = [_AK["scan"], _AK["host"]]
+
+_CSS = """
+:root{
+  --plane:#f4f5f3; --surface:#ffffff; --surface-2:#f4f4f2;
+  --text-1:#0b0b0b; --text-2:#52514e; --muted:#898781;
+  --line:rgba(11,11,11,.10); --line-2:rgba(11,11,11,.06);
+  --series:#2a78d6; --track:#e9edf2;
+  --rem-bg:#eafaf0; --rem-line:#b7e6c6; --rem-ink:#0b3d1f;
+  --brand-1:#1b2a6b; --brand-2:#3b3f8f;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --plane:#0d0d0d; --surface:#1a1a19; --surface-2:#232320;
+    --text-1:#ffffff; --text-2:#c3c2b7; --muted:#8f8e88;
+    --line:rgba(255,255,255,.12); --line-2:rgba(255,255,255,.07);
+    --series:#3987e5; --track:#2c2c2a;
+    --rem-bg:#122a1c; --rem-line:#1f5236; --rem-ink:#b7e6c6;
+    --brand-1:#151f4d; --brand-2:#272b64;
+  }
+}
+*{box-sizing:border-box;}
+html{-webkit-print-color-adjust:exact; print-color-adjust:exact;}
+body{margin:0; background:var(--plane); color:var(--text-1);
+  font:15px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;}
+.wrap{max-width:1000px; margin:0 auto; padding:0 22px 72px;}
+a{color:var(--series);}
+h1{font-size:23px; margin:0 0 4px; letter-spacing:-.01em;}
+h2.sec{font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted);
+  margin:0 0 14px; font-weight:600;}
+.sub{color:var(--text-2); font-size:13px;}
+.muted{color:var(--muted);}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
+code{background:var(--surface-2); padding:1px 6px; border-radius:5px; font-size:12.5px;
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
+.panel{background:var(--surface); border:1px solid var(--line); border-radius:14px;
+  padding:20px 22px; margin:16px 0; box-shadow:0 1px 2px rgba(11,11,11,.04);}
+.meta{display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px 26px;}
+.meta div span{display:block; color:var(--muted); font-size:10.5px; text-transform:uppercase;
+  letter-spacing:.05em; margin-bottom:2px;}
+.meta div b{font-weight:600; font-size:13.5px; word-break:break-all;}
+
+/* Cover banner */
+.cover{background:linear-gradient(135deg,var(--brand-1),var(--brand-2)); color:#fff;
+  border-radius:0 0 18px 18px; padding:34px 30px 30px; margin:0 -22px 6px;}
+.cover .tag{display:inline-block; background:rgba(255,255,255,.14);
+  border:1px solid rgba(255,255,255,.25); border-radius:999px; font-size:10.5px;
+  letter-spacing:.08em; text-transform:uppercase; padding:4px 11px; font-weight:600;}
+.cover h1{color:#fff; font-size:27px; margin:14px 0 6px;}
+.cover .c-sub{color:rgba(255,255,255,.85); font-size:13px;}
+.cover .c-meta{margin-top:16px; display:flex; flex-wrap:wrap; gap:8px 26px; font-size:12.5px;
+  color:rgba(255,255,255,.9);}
+.cover .c-meta b{color:#fff;}
+
+/* Executive summary */
+.exec-head{display:flex; align-items:flex-start; gap:16px; flex-wrap:wrap;}
+.posture{border-radius:12px; padding:12px 16px; min-width:150px; color:#fff;}
+.posture .p-lab{font-size:10.5px; text-transform:uppercase; letter-spacing:.06em; opacity:.9;}
+.posture .p-val{font-size:24px; font-weight:700; line-height:1.15; margin-top:2px;}
+.exec-narr{flex:1; min-width:280px; font-size:14px; color:var(--text-2); line-height:1.6;}
+.exec-narr b{color:var(--text-1);}
+
+/* KPI stat tiles */
+.tiles{display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:12px;
+  margin-top:18px;}
+.tile{background:var(--surface-2); border:1px solid var(--line-2); border-radius:11px;
+  padding:12px 14px;}
+.tile .t-lab{font-size:10.5px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted);}
+.tile .t-val{font-size:26px; font-weight:700; line-height:1.1; margin-top:3px;}
+
+/* Risk gauge + donut */
+.riskgrid{display:grid; grid-template-columns:1.1fr .9fr; gap:22px; align-items:center;}
+@media (max-width:760px){ .riskgrid{grid-template-columns:1fr;} }
+.kpis{display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px;}
+.kpi{flex:1; min-width:74px; text-align:center; background:var(--surface-2);
+  border:1px solid var(--line-2); border-radius:11px; padding:10px 6px;}
+.kpi .k-val{font-size:26px; font-weight:800; line-height:1;}
+.kpi .k-lab{font-size:11px; color:var(--muted); margin-top:3px; text-transform:uppercase;
+  letter-spacing:.04em;}
+.meter{height:12px; border-radius:7px; position:relative; margin:8px 2px 6px;
+  background:linear-gradient(90deg,#4f9dd6 0%,#fab219 40%,#ec835a 70%,#d03b3b 100%);}
+.meter .mark{position:absolute; top:-5px; width:4px; height:22px; border-radius:3px;
+  background:var(--text-1); box-shadow:0 0 0 2px var(--surface);}
+.risk-word{text-align:center; font-size:13px; color:var(--text-2); margin-top:8px;}
+.risk-word b{color:var(--text-1);}
+.donut-wrap{display:flex; flex-direction:column; align-items:center; gap:8px;}
+.donut-legend{display:flex; flex-wrap:wrap; justify-content:center; gap:6px 14px;}
+.dl{display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--text-2);}
+.dl .d-dot{width:10px; height:10px; border-radius:3px;}
+
+/* Distribution strip + legend */
+.strip{display:flex; gap:2px; height:22px; border-radius:6px; overflow:hidden; margin:4px 0 14px;}
+.strip .seg{border-radius:3px;}
+.strip.empty{background:var(--track);}
+.legend{display:flex; flex-wrap:wrap; gap:8px 20px;}
+.lg-item{display:inline-flex; align-items:center; gap:7px; font-size:13px;}
+.lg-dot{width:11px; height:11px; border-radius:3px; flex:none;}
+.lg-lab{color:var(--text-2);}
+.lg-val{color:var(--text-1); font-weight:700; font-variant-numeric:tabular-nums;}
+
+/* Horizontal bar charts */
+.hbars{display:flex; flex-direction:column; gap:9px;}
+.hbar-row{display:grid; grid-template-columns:minmax(84px,42%) 1fr 32px;
+  align-items:center; gap:10px;}
+.hbar-lab{font-size:12.5px; color:var(--text-2); white-space:nowrap; overflow:hidden;
+  text-overflow:ellipsis;}
+.hbar-track{height:10px; background:var(--track); border-radius:5px;}
+.hbar-fill{height:100%; background:var(--series); border-radius:5px; min-width:4px;}
+.hbar-val{font-size:12.5px; font-weight:600; color:var(--text-1); text-align:right;
+  font-variant-numeric:tabular-nums;}
+.hbar-more{font-size:12px; color:var(--muted); margin-top:2px;}
+.chart-head{margin-bottom:12px; font-weight:600; color:var(--text-1); font-size:13px;}
+.auth-th{text-align:left; color:var(--muted); font-weight:500; padding:5px 12px 5px 0;}
+.grid3{display:grid; grid-template-columns:1fr 1fr 1fr; gap:20px;}
+@media (max-width:820px){ .grid3{grid-template-columns:1fr;} }
+
+/* Compliance */
+.comp{display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px;}
+.comp-item{border:1px solid var(--line); border-radius:11px; padding:14px 16px;
+  background:var(--surface-2);}
+.comp-item .c-name{font-weight:700; font-size:14px;}
+.comp-item .c-stat{margin-top:6px; font-size:12.5px; font-weight:700; display:inline-flex;
+  align-items:center; gap:6px;}
+.c-pass{color:#0ca30c;} .c-fail{color:#d03b3b;}
+.comp-fails{margin:14px 0 0; font-size:12.5px; color:var(--text-2);}
+.comp-fails li{margin:3px 0;}
+
+/* Section heads for risk-grouped findings */
+.rsec{display:flex; align-items:center; gap:10px; margin:26px 0 4px; font-size:15px;
+  font-weight:700;}
+.rsec .rs-bar{width:5px; height:18px; border-radius:3px;}
+.rsec .rs-n{color:var(--muted); font-weight:600;}
+
+/* Filters */
+.filters{display:flex; flex-wrap:wrap; gap:12px 18px; align-items:center;}
+.filters label{font-size:13px; display:inline-flex; align-items:center; gap:6px;
+  cursor:pointer; user-select:none;}
+.filters select{font:inherit; padding:6px 9px; border:1px solid var(--line); border-radius:9px;
+  background:var(--surface); color:var(--text-1);}
+.count{color:var(--muted); font-size:13px; margin-left:auto;}
+
+/* Finding cards */
+.finding{background:var(--surface); border:1px solid var(--line); border-left-width:4px;
+  border-radius:12px; padding:16px 18px; margin:12px 0; box-shadow:0 1px 2px rgba(11,11,11,.04);}
+.finding.hidden{display:none;}
+.finding h3{margin:0 0 12px; font-size:16px; display:flex; align-items:center; gap:9px;
+  flex-wrap:wrap;}
+.finding h3 .vid{color:var(--muted); font-size:12.5px; font-weight:600;}
+.badge{display:inline-block; border-radius:6px; padding:3px 9px; font-size:11px; font-weight:700;
+  text-transform:uppercase; letter-spacing:.03em;}
+.chip{display:inline-block; font-size:11px; font-weight:700; padding:2px 9px; border-radius:999px;
+  background:var(--surface-2); color:var(--text-2);}
+.ok{color:#0ca30c; font-weight:600; font-size:12px;}
+.sec-h{font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted);
+  font-weight:700; margin:14px 0 6px;}
+/* Classification meta-table */
+.mtab{width:100%; border-collapse:collapse; font-size:13px; border:1px solid var(--line-2);
+  border-radius:8px; overflow:hidden;}
+.mtab th{text-align:left; width:210px; color:var(--text-2); font-weight:600; vertical-align:top;
+  background:var(--surface-2); padding:7px 12px; border-bottom:1px solid var(--line-2);}
+.mtab td{padding:7px 12px; border-bottom:1px solid var(--line-2); vertical-align:top;}
+.mtab tr:last-child th, .mtab tr:last-child td{border-bottom:0;}
+.mitre span{display:inline-block; margin:1px 0;}
+.desc{font-size:13.5px; color:var(--text-2); line-height:1.6;}
+.kv table{width:100%; border-collapse:collapse;}
+.kv th{text-align:left; width:170px; color:var(--muted); font-weight:500; vertical-align:top;
+  padding:5px 12px 5px 0; font-size:12.5px;}
+.kv td{padding:5px 0; font-size:13.5px;}
+pre{background:#12151c; color:#e6e8ee; border-radius:9px; padding:11px 13px; margin:6px 0 0;
+  overflow-x:auto; font-size:12.5px; white-space:pre-wrap; word-break:break-all;
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
+pre .hl{color:#ffd166; font-weight:700;}
+.rem{background:var(--rem-bg); border:1px solid var(--rem-line); border-radius:9px;
+  padding:11px 13px; font-size:13.5px; margin-top:12px; color:var(--rem-ink);}
+.brk{width:100%; border-collapse:collapse; font-size:13px;}
+.brk th{text-align:left; color:var(--muted); font-weight:500; font-size:12px; padding:5px 6px;
+  border-bottom:1px solid var(--line-2);}
+.brk td{padding:6px; border-bottom:1px solid var(--line-2); vertical-align:middle;}
+.brk tr:last-child td{border-bottom:0;}
+.none{color:var(--muted); font-style:italic;}
+.foot{color:var(--muted); font-size:12px; margin-top:30px; text-align:center;}
+"""
+
+
+def _iso(dt: datetime | None) -> str:
+    return escape(dt.isoformat()) if dt is not None else "—"
+
+
+def _evidence_value(value: object) -> str:
+    if isinstance(value, (dict, list)):
+        return escape(json.dumps(value, indent=2, ensure_ascii=False))
+    return escape(str(value))
+
+
+_OWASP_ORDER = [f"A{n:02d}" for n in range(1, 11)]
+
+
+def _header_label(entry: str) -> str:
+    name = entry.split(":")[0].split(" /")[0].strip()
+    return f"No {name} header"
+
+
+def _expand(f: Finding) -> list[tuple[str, str]]:
+    if f.check_id == "security-headers":
+        subs = [_header_label(h) for h in f.evidence.get("missing", [])]
+    elif f.check_id == "phpinfo-disclosure":
+        subs = ["PHP information disclosure", *f.evidence.get("insecure_settings", [])]
+    else:
+        subs = [f.title]
+    return [(s, f.owasp) for s in (subs or [f.title])]
+
+
+def _by_type(findings: list[Finding]) -> list[tuple[str, int]]:
+    counts: dict[str, int] = {}
+    for f in findings:
+        for label, _ in _expand(f):
+            counts[label] = counts.get(label, 0) + 1
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+
+
+def _by_owasp(findings: list[Finding]) -> list[tuple[str, int]]:
+    counts: dict[str, int] = {}
+    for f in findings:
+        for _, owasp in _expand(f):
+            key = owasp or "Category not determined"
+            counts[key] = counts.get(key, 0) + 1
+
+    def sort_key(item: tuple[str, int]) -> tuple[int, str]:
+        code = item[0][:3]
+        idx = _OWASP_ORDER.index(code) if code in _OWASP_ORDER else len(_OWASP_ORDER)
+        return (idx, item[0])
+
+    return sorted(counts.items(), key=sort_key)
+
+
+def _by_cwe(findings: list[Finding]) -> list[tuple[str, int]]:
+    counts: dict[str, int] = {}
+    labels: dict[str, str] = {}
+    for f in findings:
+        key = f.cwe or "CWE (unclassified)"
+        counts[key] = counts.get(key, 0) + 1
+        labels.setdefault(key, f"{key} · {f.title}")
+    return sorted(
+        ((labels[k], n) for k, n in counts.items()),
+        key=lambda kv: (-kv[1], kv[0].lower()),
+    )
+
+
+def _type_options(findings: list[Finding]) -> str:
+    seen: dict[str, str] = {}
+    for f in findings:
+        seen.setdefault(f.check_id, f.title)
+    opts = ['<option value="">All types</option>']
+    for check_id, title in sorted(seen.items(), key=lambda kv: kv[1].lower()):
+        opts.append(f'<option value="{escape(check_id)}">{escape(title)}</option>')
+    return "".join(opts)
+
+
+def _mitre(f: Finding) -> list[tuple[str, str]]:
+    cid = f.check_id.lower()
+    for key, techs in _MITRE.items():
+        if key in cid:
+            return techs
+    return _MITRE_DEFAULT
+
+
+# ---------------------------------------------------------------- chart helpers
+def _hbar_chart(pairs: list[tuple[str, int]], *, max_rows: int = 10) -> str:
+    if not pairs:
+        return '<p class="none">Nothing to report.</p>'
+    shown = pairs[:max_rows]
+    mx = max(n for _, n in shown) or 1
+    rows = []
+    for label, n in shown:
+        pct = max(3, round(n / mx * 100))
+        rows.append(
+            f'<div class="hbar-row" title="{escape(label)}: {n}">'
+            f'<div class="hbar-lab">{escape(label)}</div>'
+            f'<div class="hbar-track"><div class="hbar-fill" style="width:{pct}%"></div></div>'
+            f'<div class="hbar-val">{n}</div></div>'
+        )
+    more = (
+        f'<div class="hbar-more">+{len(pairs) - max_rows} more categories</div>'
+        if len(pairs) > max_rows else ""
+    )
+    return f'<div class="hbars">{"".join(rows)}{more}</div>'
+
+
+def _severity_strip(summary: dict[str, int]) -> tuple[str, str]:
+    total = sum(summary.get(str(s), 0) for s in _SEV_SEQ)
+    segs, legend = [], []
+    for sev in _SEV_SEQ:
+        n = summary.get(str(sev), 0)
+        color = _SEV_COLOR[sev]
+        if n:
+            segs.append(
+                f'<div class="seg" style="flex:{n}; background:{color}" '
+                f'title="{escape(str(sev).capitalize())}: {n}"></div>'
+            )
+        legend.append(
+            f'<span class="lg-item"><span class="lg-dot" style="background:{color}"></span>'
+            f'<span class="lg-lab">{escape(str(sev).capitalize())}</span>'
+            f'<span class="lg-val">{n}</span></span>'
+        )
+    strip = (
+        f'<div class="strip">{"".join(segs)}</div>' if total
+        else '<div class="strip empty"></div>'
+    )
+    return strip, f'<div class="legend">{"".join(legend)}</div>'
+
+
+def _donut_svg(summary: dict[str, int]) -> str:
+    """Severity-proportion donut as inline SVG (stroke-dasharray arcs, no library)."""
+    total = sum(summary.get(str(s), 0) for s in _SEV_SEQ)
+    r, cx = 54.0, 70.0
+    circ = 2 * math.pi * r
+    arcs, legend = [], []
+    offset = 0.0
+    for sev in _SEV_SEQ:
+        n = summary.get(str(sev), 0)
+        if not n:
+            continue
+        seg = n / total * circ
+        arcs.append(
+            f'<circle cx="{cx}" cy="{cx}" r="{r}" fill="none" stroke="{_SEV_COLOR[sev]}" '
+            f'stroke-width="20" stroke-dasharray="{seg:.2f} {circ - seg:.2f}" '
+            f'stroke-dashoffset="{-offset:.2f}"/>'
+        )
+        offset += seg
+        legend.append(
+            f'<span class="dl"><span class="d-dot" style="background:{_SEV_COLOR[sev]}"></span>'
+            f'{escape(str(sev).capitalize())} {round(n / total * 100)}%</span>'
+        )
+    if not arcs:
+        return '<p class="none">No findings to chart.</p>'
+    return f"""
+      <svg viewBox="0 0 140 140" width="150" height="150" role="img"
+        aria-label="Severity distribution">
+        <circle cx="70" cy="70" r="54" fill="none" stroke="var(--track)" stroke-width="20"/>
+        <g transform="rotate(-90 70 70)">{"".join(arcs)}</g>
+        <text x="70" y="66" text-anchor="middle" font-size="26" font-weight="800"
+          fill="var(--text-1)">{total}</text>
+        <text x="70" y="84" text-anchor="middle" font-size="11" fill="var(--muted)">findings</text>
+      </svg>
+      <div class="donut-legend">{"".join(legend)}</div>"""
+
+
+def _risk_gauge(summary: dict[str, int], posture_word: str) -> str:
+    kpis = "".join(
+        f'<div class="kpi"><div class="k-val" style="color:{_SEV_COLOR[s]}">'
+        f'{summary.get(str(s), 0)}</div>'
+        f'<div class="k-lab">{escape(str(s).capitalize())}</div></div>'
+        for s in _SEV_SEQ
+    )
+    pos = {"Critical": 95, "High": 74, "Elevated": 50, "Low": 22, "Clean": 4}.get(
+        posture_word, 50)
+    return f"""
+      <div>
+        <div class="kpis">{kpis}</div>
+        <div class="meter"><div class="mark" style="left:calc({pos}% - 2px)"></div></div>
+        <div class="risk-word">Aggregated risk posture: <b>{escape(posture_word)}</b></div>
+      </div>"""
+
+
+def _risk_posture(summary: dict[str, int]) -> tuple[str, str]:
+    if summary.get("critical", 0):
+        return "Critical", _SEV_COLOR[_CRIT]
+    if summary.get("high", 0):
+        return "High", _SEV_COLOR[_HIGH]
+    if summary.get("medium", 0):
+        return "Elevated", _SEV_COLOR[_MED]
+    if summary.get("low", 0) or summary.get("info", 0):
+        return "Low", _SEV_COLOR[_LOW]
+    return "Clean", "#0ca30c"
+
+
+def _stat_tiles(summary: dict[str, int], report: ScanReport, findings: list[Finding]) -> str:
+    total = summary.get("total", 0)
+    verified = sum(1 for f in findings if f.verified)
+    vpct = round(verified / total * 100) if total else 100
+    stats = report.stats or {}
+    tiles: list[tuple[str, str, str | None]] = [
+        ("Total findings", str(total), None),
+        ("Critical", str(summary.get("critical", 0)),
+         _SEV_COLOR[_CRIT] if summary.get("critical") else None),
+        ("High", str(summary.get("high", 0)),
+         _SEV_COLOR[_HIGH] if summary.get("high") else None),
+        ("Verified", f"{vpct}%", None),
+    ]
+    if stats.get("pages_crawled") is not None:
+        tiles.append(("Pages tested", str(stats["pages_crawled"]), None))
+    if stats.get("injectable_inputs") is not None:
+        tiles.append(("Inputs tested", str(stats["injectable_inputs"]), None))
+
+    def _tile(lab: str, val: str, color: str | None) -> str:
+        style = f' style="color:{color}"' if color else ""
+        return (f'<div class="tile"><div class="t-lab">{escape(lab)}</div>'
+                f'<div class="t-val"{style}>{escape(val)}</div></div>')
+
+    return f'<div class="tiles">{"".join(_tile(*t) for t in tiles)}</div>'
+
+
+def _compliance(summary: dict[str, int], findings: list[Finding]) -> str:
+    """PCI DSS / GDPR / OWASP ASVS pass-fail, derived from the findings."""
+    has_real = any(summary.get(str(s), 0) for s in (_CRIT, _HIGH, _MED))
+    has_high = bool(summary.get("critical") or summary.get("high"))
+    exposes_data = any(
+        f.cwe in {"CWE-200", "CWE-311", "CWE-312", "CWE-89", "CWE-284", "CWE-285"}
+        for f in findings
+    )
+    items = [
+        ("PCI DSS 4.0", not has_real, "Req. 6.2.4 — protect against common attacks"),
+        ("GDPR", not (has_high or exposes_data), "Art. 5(1)(f), 32 — integrity & confidentiality"),
+        ("OWASP ASVS L1", not has_real, "Verification requirements"),
+    ]
+    cards = "".join(
+        f'<div class="comp-item"><div class="c-name">{escape(name)}</div>'
+        f'<div class="c-stat {"c-pass" if ok else "c-fail"}">'
+        f'{"✔ Passed" if ok else "✖ Failed"}</div>'
+        f'<div class="muted" style="font-size:11.5px;margin-top:4px">{escape(note)}</div></div>'
+        for name, ok, note in items
+    )
+    failed = _by_owasp(findings)
+    fails_html = ""
+    real_fails = [(lbl, n) for lbl, n in failed if lbl != "Category not determined"]
+    if real_fails:
+        rows = "".join(f"<li>{escape(lbl)} — {n} finding(s)</li>" for lbl, n in real_fails)
+        fails_html = (f'<div class="comp-fails"><b>Failed control areas:</b>'
+                      f'<ul style="margin:6px 0 0;padding-left:18px">{rows}</ul></div>')
+    return f'<div class="comp">{cards}</div>{fails_html}'
+
+
+def _analysis(report: ScanReport, findings: list[Finding], summary: dict[str, int]) -> str:
+    total = summary.get("total", 0)
+    seed = escape(report.target or report.seed_url)
+    if not total:
+        return (f"The scan of <b>{seed}</b> completed with <b>no verified vulnerabilities</b> "
+                "in the tested surface. Configuration hygiene and coverage are still worth "
+                "reviewing, but nothing exploitable was confirmed.")
+    parts = [f"The scan of <b>{seed}</b> surfaced <b>{total}</b> verified finding(s)."]
+    sev_bits = [f"{summary[str(s)]} {str(s)}" for s in _SEV_SEQ if summary.get(str(s), 0)]
+    if sev_bits:
+        parts.append("By severity: " + ", ".join(sev_bits) + ".")
+    prio = summary.get("critical", 0) + summary.get("high", 0)
+    if prio:
+        parts.append(f"<b>{prio}</b> are high-severity or above — remediate these first.")
+    owasp = _by_owasp(findings)
+    if owasp and owasp[0][0] != "Category not determined":
+        parts.append(f"The dominant category is <b>{escape(owasp[0][0])}</b> ({owasp[0][1]}).")
+    verified = sum(1 for f in findings if f.verified)
+    parts.append(f"{round(verified / total * 100)}% carry reproducible, verified evidence.")
+    return " ".join(parts)
+
+
+_FILTER_JS = """
+(function(){
+  var sevBoxes = Array.prototype.slice.call(document.querySelectorAll('[data-sev-filter]'));
+  var typeSel = document.getElementById('typeFilter');
+  var cards = Array.prototype.slice.call(document.querySelectorAll('.finding'));
+  var count = document.getElementById('shownCount');
+  function apply(){
+    var active = {};
+    sevBoxes.forEach(function(b){ active[b.value] = b.checked; });
+    var t = typeSel ? typeSel.value : '';
+    var shown = 0;
+    cards.forEach(function(c){
+      var okSev = active[c.getAttribute('data-sev')];
+      var okType = !t || c.getAttribute('data-type') === t;
+      var show = okSev && okType;
+      c.classList.toggle('hidden', !show);
+      if (show) shown++;
+    });
+    document.querySelectorAll('[data-rsec]').forEach(function(h){
+      var sev = h.getAttribute('data-rsec');
+      var any = cards.some(function(c){
+        return !c.classList.contains('hidden') && c.getAttribute('data-sev')===sev; });
+      h.style.display = any ? '' : 'none';
+    });
+    if (count) count.textContent = 'Showing ' + shown + ' of ' + cards.length;
+  }
+  sevBoxes.forEach(function(b){ b.addEventListener('change', apply); });
+  if (typeSel) typeSel.addEventListener('change', apply);
+  apply();
+})();
+"""
+
+_SEV_ORDER = {_CRIT: 0, _HIGH: 1, _MED: 2, _LOW: 3, _INFO: 4}
+
+
+def _group_findings(findings: list[Finding]) -> list[tuple[Finding, Severity, list[Finding]]]:
+    groups: dict[tuple[str, str], list[Finding]] = {}
+    for f in findings:
+        groups.setdefault((f.check_id, f.title), []).append(f)
+    out: list[tuple[Finding, Severity, list[Finding]]] = []
+    for items in groups.values():
+        rep = min(items, key=lambda f: (_SEV_ORDER.get(f.severity, 9), -f.confidence))
+        out.append((rep, rep.severity, items))
+    out.sort(key=lambda g: (_SEV_ORDER.get(g[1], 9), -len(g[2]), g[0].title.lower()))
+    return out
+
+
+def _evidence_rows(f: Finding) -> str:
+    return "".join(
+        f"<tr><th>{escape(str(k))}</th><td><pre>{_evidence_value(v)}</pre></td></tr>"
+        for k, v in f.evidence.items()
+    )
+
+
+def _remediation_html(f: Finding) -> str:
+    return (f'<div class="rem"><strong>Remediation.</strong> {escape(f.remediation)}</div>'
+            if f.remediation else "")
+
+
+def _description(f: Finding) -> str:
+    """A human-readable description — the check's own detail/note if present, else a
+    templated sentence from the classification."""
+    detail = f.evidence.get("detail") or f.evidence.get("note")
+    where = ""
+    if f.param:
+        where = f' via the <code>{escape(f.param)}</code> {escape(f.location or "parameter")}'
+    lead = (f'A <b>{escape(f.title)}</b> ({escape(f.cwe)}) weakness was confirmed'
+            f'{where} of <code>{escape(f.method)} {escape(f.target_url)}</code>.')
+    if detail:
+        return f'{lead} {escape(str(detail))}'
+    return f'{lead} Confidence {f.confidence:.0%}; evidence is reproduced below.'
+
+
+def _http_evidence(f: Finding) -> str:
+    """Reconstruct the exploitation request + the response proof, mirroring a manual
+    pentest write-up. The request is rebuilt from the finding's method/URL/param; the
+    response side shows the check's captured evidence (matched string, status, body)."""
+    host = urlsplit(f.target_url).netloc
+    payload = (f.evidence.get("payload") or f.evidence.get("detection_payload")
+               or f.evidence.get("marker"))
+    url, body_line = f.target_url, ""
+    loc = (f.location or "").lower()
+    if payload and f.param and loc == "query":
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}{f.param}={payload}"
+    elif payload and f.param:
+        body_line = f"\n\n{escape(str(f.param))}={escape(str(payload))}"
+    req = (f"{escape(f.method)} {escape(url)} HTTP/1.1\n"
+           f"Host: {escape(host)}\nUser-Agent: DAST-Scanner{body_line}")
+    # Every evidence field is shown (escaped) as the reproducible proof.
+    evidence_rows = _evidence_rows(f)
+    proof = (f'<div class="kv"><table>{evidence_rows}</table></div>'
+             if evidence_rows else "")
+    return f"""
+      <div class="sec-h">Vulnerability exploitation</div>
+      <div class="kv"><table>
+        <tr><th>HTTP request</th><td><pre>{req}</pre></td></tr></table></div>
+      {proof}"""
+
+
+def _meta_table(vid: int, rep: Finding, sev: Severity) -> str:
+    score, vector = _CVSS[sev]
+    mitre = "".join(
+        f'<span>{escape(tid)} — {escape(name)}</span><br>' for tid, name in _mitre(rep)
+    )
+    verified = " · ✓ verified" if rep.verified else ""
+    return f"""
+      <table class="mtab">
+        <tr><th>Vulnerability ID</th><td>{vid}</td></tr>
+        <tr><th>Affected URL</th>
+          <td><code>{escape(rep.method)} {escape(rep.target_url)}</code></td></tr>
+        <tr><th>Parameter</th>
+          <td><code>{escape(rep.param or "—")}</code> ({escape(rep.location or "—")})</td></tr>
+        <tr><th>Vulnerability CWE-ID</th><td>{escape(rep.cwe)}</td></tr>
+        <tr><th>OWASP mapping</th><td>{escape(rep.owasp or "Not determined")}</td></tr>
+        <tr><th>MITRE ATT&amp;CK® Techniques</th>
+          <td class="mitre">{mitre}</td></tr>
+        <tr><th>Vulnerability CVE-ID</th><td>Not Assigned or Unknown</td></tr>
+        <tr><th>CVSS v3.1 Base Score</th>
+          <td>{score} <span class="muted">[{escape(vector)}]</span>
+          <span class="muted" style="font-size:11px"> · derived from severity</span></td></tr>
+        <tr><th>Confidence</th><td>{rep.confidence:.0%}{verified}</td></tr>
+        <tr><th>Risk Level</th>
+          <td><b style="color:{_SEV_COLOR.get(sev)}">{escape(str(sev).capitalize())}</b></td></tr>
+      </table>"""
+
+
+def _affected_block(items: list[Finding]) -> str:
+    if len(items) <= 1:
+        return ""
+    rows = "".join(
+        f"<tr><td><code>{escape(f.method)} {escape(f.target_url)}</code></td>"
+        f"<td><code>{escape(f.param or '—')}</code></td>"
+        f"<td>{escape(f.location or '—')}</td></tr>"
+        for f in items
+    )
+    return f"""
+      <div class="sec-h">Affected endpoints ({len(items)})</div>
+      <div class="kv"><table class="brk">
+        <tr><th>Endpoint</th><th>Parameter</th><th>Location</th></tr>{rows}
+      </table></div>"""
+
+
+def _group_html(vid: int, rep: Finding, sev: Severity, items: list[Finding]) -> str:
+    color = _SEV_COLOR.get(sev, "#898781")
+    ink = _SEV_BADGE_INK.get(sev, "#ffffff")
+    count = len(items)
+    count_chip = f'<span class="chip">×{count} instances</span>' if count > 1 else ""
+    return f"""
+    <div class="finding" data-sev="{escape(str(sev))}" data-type="{escape(rep.check_id)}"
+         style="border-left-color:{color}">
+      <h3><span class="badge" style="background:{color}; color:{ink}">{escape(str(sev))}</span>
+        <span>{escape(rep.title)}</span>{count_chip}
+        <span class="vid">#{vid}</span></h3>
+      {_meta_table(vid, rep, sev)}
+      <div class="sec-h">Vulnerability description</div>
+      <div class="desc">{_description(rep)}</div>
+      {_affected_block(items)}
+      {_http_evidence(rep)}
+      {_remediation_html(rep)}
+    </div>"""
+
+
+_RISK_SECTIONS = [
+    (_CRIT, "Critical-risk findings"), (_HIGH, "High-risk findings"),
+    (_MED, "Medium-risk findings"), (_LOW, "Low-risk findings"),
+    (_INFO, "Informational findings"),
+]
+
+
+def _findings_by_section(groups: list[tuple[Finding, Severity, list[Finding]]]) -> str:
+    out, vid = [], 0
+    for sev, heading in _RISK_SECTIONS:
+        sect = [g for g in groups if g[1] == sev]
+        if not sect:
+            continue
+        color = _SEV_COLOR[sev]
+        out.append(
+            f'<div class="rsec" data-rsec="{escape(str(sev))}">'
+            f'<span class="rs-bar" style="background:{color}"></span>{escape(heading)} '
+            f'<span class="rs-n">[{len(sect)}]</span></div>'
+        )
+        for rep, _s, items in sect:
+            vid += 1
+            out.append(_group_html(vid, rep, sev, items))
+    return "".join(out)
+
+
+def render_html(report: ScanReport) -> str:
+    summary = report.summary()
+    total = summary.get("total", 0)
+    findings = report.findings_sorted()
+    groups = _group_findings(findings)
+    posture_word, posture_color = _risk_posture(summary)
+    strip, legend = _severity_strip(summary)
+
+    findings_html = (
+        _findings_by_section(groups) if findings
+        else '<p class="none">No verified findings.</p>'
+    )
+
+    breakdowns_html = (f"""
+  <div class="panel">
+    <h2 class="sec">Findings analysis</h2>
+    <div class="grid3">
+      <div><div class="chart-head">By type</div>{_hbar_chart(_by_type(findings))}</div>
+      <div><div class="chart-head">By CWE</div>{_hbar_chart(_by_cwe(findings))}</div>
+      <div><div class="chart-head">By OWASP Top 10 (2021)</div>
+        {_hbar_chart(_by_owasp(findings))}</div>
+    </div>
+  </div>""" if findings else "")
+
+    compliance_html = (f"""
+  <div class="panel">
+    <h2 class="sec">Compliance &amp; standards status</h2>
+    {_compliance(summary, findings)}
+  </div>""" if findings else "")
+
+    sev_checks = "".join(
+        f'<label><input type="checkbox" data-sev-filter value="{escape(str(sev))}" checked>'
+        f"{escape(str(sev).capitalize())}</label>"
+        for sev in _SEV_SEQ if summary.get(str(sev), 0) > 0
+    )
+    filters_html = (f"""
+  <div class="panel">
+    <h2 class="sec">Filters</h2>
+    <div class="filters">
+      {sev_checks}
+      <select id="typeFilter" aria-label="Filter by type">{_type_options(findings)}</select>
+      <span class="count" id="shownCount">Showing {len(groups)} of {len(groups)}</span>
+    </div>
+  </div>""" if findings else "")
+
+    auth_rows = "".join(
+        f'<tr><th class="auth-th">{escape(str(a.get("target", "")))}</th>'
+        f"<td>by {escape(str(a.get('authorized_by', '')))} · "
+        f"{escape(str(a.get('authorized_at', '')))}</td></tr>"
+        for a in report.authorizations
+    ) or '<tr><td class="none">none recorded</td></tr>'
+    scope_html = "".join(f"<li><code>{escape(r)}</code></li>" for r in report.scope_rules) or (
+        '<li class="none">no scope rules</li>')
+
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DAST report — {escape(report.target or report.seed_url)}</title>
+<style>{_CSS}</style></head><body><div class="wrap">
+  <div class="cover">
+    <span class="tag">Confidential · Authorized testing only</span>
+    <h1>{escape(report.tool_name)} — Application Security Assessment</h1>
+    <div class="c-sub">Dynamic Application Security Testing report</div>
+    <div class="c-meta">
+      <span>Target <b>{escape(report.target or report.seed_url)}</b></span>
+      <span>Scan <b>{escape(report.scan_id)}</b></span>
+      <span>Status <b>{escape(report.status)}</b></span>
+      <span>Generated <b>{_iso(report.generated_at)}</b></span>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2 class="sec">Executive summary</h2>
+    <div class="exec-head">
+      <div class="posture" style="background:{posture_color}">
+        <div class="p-lab">Risk posture</div>
+        <div class="p-val">{escape(posture_word)}</div>
+      </div>
+      <div class="exec-narr">{_analysis(report, findings, summary)}</div>
+    </div>
+    {_stat_tiles(summary, report, findings)}
+  </div>
+
+  <div class="panel">
+    <h2 class="sec">Detected vulnerabilities statistics ({total} findings)</h2>
+    <div class="riskgrid">
+      {_risk_gauge(summary, posture_word)}
+      <div class="donut-wrap">{_donut_svg(summary)}</div>
+    </div>
+    <div style="margin-top:16px">{strip}{legend}</div>
+  </div>
+  {breakdowns_html}
+  {compliance_html}
+  {filters_html}
+
+  {findings_html}
+
+  <div class="panel">
+    <h2 class="sec">Scan metadata</h2>
+    <div class="meta">
+      <div><span>Seed URL</span><b>{escape(report.seed_url)}</b></div>
+      <div><span>Started</span><b>{_iso(report.started_at)}</b></div>
+      <div><span>Finished</span><b>{_iso(report.finished_at)}</b></div>
+      <div><span>Generated</span><b>{_iso(report.generated_at)}</b></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2 class="sec">Authorization &amp; scope (audit attestation)</h2>
+    <table style="width:100%; border-collapse:collapse">{auth_rows}</table>
+    <ul style="margin:10px 0 0; padding-left:18px">{scope_html}</ul>
+  </div>
+
+  <div class="foot">Generated by {escape(report.tool_name)} v{escape(report.tool_version)}.
+    Authorized security testing only. CVSS scores are derived from finding severity.</div>
+</div><script>{_FILTER_JS}</script></body></html>"""

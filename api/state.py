@@ -1,0 +1,1016 @@
+"""Application state — now backed by the persistence layer.
+
+Phase 2b: scope, authorizations, scans, injectable inputs, and findings are
+persisted via the :class:`Repository` (SQLite by default, Postgres-ready) and
+rehydrated on startup, so state survives a restart. The audit log stays as
+append-only JSONL (already durable). An in-memory mirror of scans is kept for fast
+reads and to hold references to running tasks; it is populated from the DB at boot.
+
+``run_scan`` remains the seam a real task queue slots into later.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import re
+import secrets
+import time
+import uuid
+from collections.abc import Callable
+from contextlib import AsyncExitStack
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+from urllib.parse import urlsplit
+
+from detection import Finding
+from detection.engine import Severity
+from detection.orchestrator import LocalDetectionEngine, build_default_engine
+from integrations import Notifier
+from oast import DbCollaborator
+from reports import ScanDiff, compute_diff
+from scanner.crawler import CrawlConfig, Crawler, DynamicCrawler
+from scanner.crawler.dom_probe import PlaywrightDomRenderer
+from scanner.crawler.dom_probe import available as dom_available
+from scanner.executor import Executor
+from scanner.governor import GovernedProber
+from scanner.http_engine import (
+    FormLoginAuthenticator,
+    FormLoginConfig,
+    GuardedHttpEngine,
+    SessionKeeper,
+)
+from scanner.inputs import InjectableInput, InputLocation
+from scanner.scope import (
+    AuditLog,
+    Authorization,
+    ScopeConfig,
+    ScopeError,
+    ScopeManager,
+    ScopeRule,
+    host_of,
+)
+from scanner.smuggling import probe_smuggling
+from scanner.tls_probe import probe_tls
+from scanner.tls_probe import weaknesses as tls_weaknesses
+from scanner.transport import Prober, ProbeRequest
+from scheduling import Schedule, ScheduleSpec
+from storage import Database, Repository
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+_SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+
+def _notifier_from_env() -> Notifier:
+    """Build the scan-completion notifier from environment configuration.
+
+    ``DAST_NOTIFY_WEBHOOK`` / ``DAST_NOTIFY_SLACK`` are comma-separated URL lists;
+    ``DAST_NOTIFY_MIN_SEVERITY`` optionally gates delivery (e.g. ``high``).
+    """
+    def _urls(name: str) -> list[str]:
+        return [u.strip() for u in os.environ.get(name, "").split(",") if u.strip()]
+
+    return Notifier(
+        webhook_urls=_urls("DAST_NOTIFY_WEBHOOK"),
+        slack_urls=_urls("DAST_NOTIFY_SLACK"),
+        min_severity=os.environ.get("DAST_NOTIFY_MIN_SEVERITY") or None,
+    )
+
+# Cookie names that denote a session identifier — used by the session-fixation probe.
+_SESSION_COOKIE_NAMES = re.compile(
+    r"sess|sid|jsessionid|phpsessid|asp\.?net.?sessionid|connect\.sid|auth|token",
+    re.IGNORECASE,
+)
+TRIAGE_STATUSES = ("new", "confirmed", "false_positive", "accepted_risk", "fixed")
+
+
+def _passive_only() -> list:
+    from detection.checks import SecurityHeadersCheck
+
+    return [SecurityHeadersCheck()]
+
+
+def _severity_counts(findings: list[Finding]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for f in findings:
+        counts[str(f.severity)] = counts.get(str(f.severity), 0) + 1
+    return counts
+
+
+def rule_to_dict(r: ScopeRule) -> dict:
+    return {
+        "host": r.host,
+        "schemes": sorted(r.schemes),
+        "ports": sorted(r.ports) if r.ports is not None else None,
+        "include_paths": list(r.include_paths),
+        "exclude_paths": list(r.exclude_paths),
+    }
+
+
+def rule_from_dict(d: dict) -> ScopeRule:
+    return ScopeRule(
+        host=d["host"],
+        schemes=frozenset(d["schemes"]),
+        ports=frozenset(d["ports"]) if d.get("ports") else None,
+        include_paths=tuple(d.get("include_paths", [])),
+        exclude_paths=tuple(d.get("exclude_paths", [])),
+    )
+
+
+@dataclass
+class ScanRecord:
+    id: str
+    seed_url: str
+    target: str | None
+    max_depth: int = 2
+    max_pages: int = 50
+    active: bool = True
+    dynamic: bool = False
+    allow_destructive: bool = False
+    auth_headers: dict[str, str] | None = None  # static auth (bearer / API key / Basic)
+    login: FormLoginConfig | None = None
+    secondary_login: FormLoginConfig | None = None
+    imported_inputs: list[InjectableInput] | None = None
+    imported_endpoints: list[str] | None = None
+    status: str = "queued"
+    created_at: datetime | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    result: dict[str, Any] | None = None
+    inputs: list[InjectableInput] = field(default_factory=list)
+    findings: list[Finding] = field(default_factory=list)
+    error: str | None = None
+
+
+class AppState:
+    def __init__(
+        self,
+        audit_path: str | None = None,
+        db_url: str | None = None,
+        oast_base_url: str = "http://localhost:48000/oast",
+        auth_enabled: bool | None = None,
+    ) -> None:
+        self.audit = AuditLog(audit_path)
+        self.repo = Repository(Database(db_url or "sqlite://"))
+        # Shared (DB-backed) so OOB callbacks are visible across API/worker processes.
+        self.oast = DbCollaborator(oast_base_url, self.repo)
+        # Control-plane auth is on unless explicitly disabled (DAST_AUTH_DISABLED).
+        self.auth_enabled = (
+            os.environ.get("DAST_AUTH_DISABLED") is None if auth_enabled is None else auth_enabled
+        )
+        self.scans: dict[str, ScanRecord] = {}
+        self.scope = self._hydrate_scope()
+        self._hydrate_scans()
+        self._tasks: set[asyncio.Task[None]] = set()
+        # Set by the API lifespan when DAST_REDIS_URL is configured; when present,
+        # scans are enqueued to a real worker instead of an in-process task.
+        self.queue_pool = None
+        self.notifier = _notifier_from_env()
+        # Recurring-scan schedules (in-memory; a persisted table is a later step).
+        self.schedules: dict[str, Schedule] = {}
+
+    # -------------------------------------------------------------- hydration
+    def _hydrate_scope(self) -> ScopeManager:
+        rules = tuple(rule_from_dict(d) for d in self.repo.load_scope())
+        manager = ScopeManager(ScopeConfig(rules=rules), audit=self.audit)
+        for a in self.repo.load_authorizations():
+            manager.restore_authorization(
+                Authorization(
+                    target=a["target"],
+                    authorized_by=a["authorized_by"],
+                    authorized_at=a["authorized_at"],
+                    method=a["method"],
+                    note=a["note"],
+                )
+            )
+        return manager
+
+    def _record_from_dict(self, d: dict) -> ScanRecord:
+        return ScanRecord(
+            id=d["id"],
+            seed_url=d["seed_url"],
+            target=d["target"],
+            max_depth=d["max_depth"],
+            max_pages=d["max_pages"],
+            active=d["active"],
+            status=d["status"],
+            created_at=d["created_at"],
+            started_at=d["started_at"],
+            finished_at=d["finished_at"],
+            result=d["result"],
+            error=d["error"],
+            inputs=self.repo.get_inputs(d["id"]),
+            findings=self.repo.get_findings(d["id"]),
+        )
+
+    def _hydrate_scans(self) -> None:
+        for d in self.repo.list_scans():
+            self.scans[d["id"]] = self._record_from_dict(d)
+
+    # ------------------------------------------------------------- read (DB)
+    def load_scan(self, scan_id: str) -> ScanRecord | None:
+        """Read a scan from the DB — the source of truth, so a worker process's
+        progress is visible to the API regardless of which process ran it."""
+        d = self.repo.get_scan(scan_id)
+        return self._record_from_dict(d) if d else None
+
+    def load_scans(self) -> list[ScanRecord]:
+        return [self._record_from_dict(d) for d in self.repo.list_scans()]
+
+    # ----------------------------------------------------------- scope / auth
+    def set_scope_config(self, config: ScopeConfig) -> None:
+        self.scope.set_config(config)
+        self.repo.save_scope([rule_to_dict(r) for r in config.rules])
+
+    def authorize(
+        self, target: str, authorized_by: str, method: str = "manual-attestation", note: str = ""
+    ) -> Authorization:
+        auth = self.scope.authorize(target, authorized_by, method=method, note=note)
+        self.repo.save_authorization(
+            auth.target, auth.authorized_by, auth.authorized_at, auth.method, auth.note
+        )
+        return auth
+
+    # ------------------------------------------------------------- api tokens
+    @staticmethod
+    def _hash_token(secret: str) -> str:
+        return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+    def create_token(
+        self, name: str, role: str = "viewer", secret: str | None = None
+    ) -> tuple[str, str, str]:
+        """Create an API token with a role. Returns (id, plaintext_secret, prefix).
+        The secret is returned only here and never stored (only its hash is)."""
+        if not secret:
+            secret = "dast_" + secrets.token_urlsafe(32)
+        token_id = uuid.uuid4().hex
+        prefix = secret[:12]
+        self.repo.create_token(token_id, name, self._hash_token(secret), prefix, role, _utcnow())
+        return token_id, secret, prefix
+
+    def verify_token(self, secret: str) -> dict | None:
+        if not secret:
+            return None
+        return self.repo.get_token_by_hash(self._hash_token(secret))
+
+    def list_tokens(self) -> list[dict]:
+        return self.repo.list_tokens()
+
+    def revoke_token(self, token_id: str) -> bool:
+        return self.repo.delete_token(token_id)
+
+    def bootstrap_token(self) -> str | None:
+        """Ensure at least one token exists when auth is on. Returns a generated
+        secret to be logged, or None if none was generated (auth off, tokens exist,
+        or the operator supplied DAST_BOOTSTRAP_TOKEN)."""
+        if not self.auth_enabled or self.repo.count_tokens() > 0:
+            return None
+        env_secret = os.environ.get("DAST_BOOTSTRAP_TOKEN")
+        if env_secret:
+            self.create_token("bootstrap", role="admin", secret=env_secret)
+            return None
+        _, secret, _ = self.create_token("bootstrap", role="admin")
+        return secret
+
+    # ------------------------------------------------------------------ scans
+    def create_scan(
+        self,
+        seed_url: str,
+        *,
+        max_depth: int = 2,
+        max_pages: int = 50,
+        active: bool = True,
+        dynamic: bool = False,
+        allow_destructive: bool = False,
+        auth_headers: dict[str, str] | None = None,
+        login: FormLoginConfig | None = None,
+        secondary_login: FormLoginConfig | None = None,
+        imported_inputs: list[InjectableInput] | None = None,
+        imported_endpoints: list[str] | None = None,
+    ) -> ScanRecord:
+        record = ScanRecord(
+            id=uuid.uuid4().hex,
+            seed_url=seed_url,
+            target=host_of(seed_url),
+            max_depth=max_depth,
+            max_pages=max_pages,
+            active=active,
+            dynamic=dynamic,
+            allow_destructive=allow_destructive,
+            auth_headers=auth_headers or None,
+            login=login,
+            secondary_login=secondary_login,
+            imported_inputs=imported_inputs,
+            imported_endpoints=imported_endpoints,
+            created_at=_utcnow(),
+        )
+        self.scans[record.id] = record
+        self.repo.create_scan(
+            {
+                "id": record.id,
+                "seed_url": record.seed_url,
+                "target": record.target,
+                "status": record.status,
+                "max_depth": record.max_depth,
+                "max_pages": record.max_pages,
+                "active": record.active,
+                "created_at": record.created_at,
+            }
+        )
+        # Persist the login (encrypted) so this scan can be re-run / worker-resumed
+        # authenticated, without re-entering credentials.
+        if login is not None:
+            self.repo.save_scan_login(record.id, asdict(login))
+        return record
+
+    # ----------------------------------------------------------------- triage
+    def set_triage(
+        self, fingerprint: str, status: str, note: str = "", updated_by: str = ""
+    ) -> None:
+        self.repo.set_triage(fingerprint, status, note, updated_by, _utcnow())
+
+    def triage_for(self, fingerprints: list[str]) -> dict[str, dict]:
+        return self.repo.get_triage_map(fingerprints)
+
+    def list_issues(self) -> list[dict]:
+        """Findings de-duplicated by fingerprint across all scans, each with its
+        triage status and how many times it has been seen."""
+        by_fp: dict[str, dict] = {}
+        for f in self.repo.list_all_findings():
+            entry = by_fp.setdefault(f.fingerprint, {"finding": f, "count": 0})
+            entry["count"] += 1
+            if _SEVERITY_ORDER.get(str(f.severity), 9) < _SEVERITY_ORDER.get(
+                str(entry["finding"].severity), 9
+            ):
+                entry["finding"] = f  # keep the most severe representative
+        triage = self.repo.get_triage_map(list(by_fp.keys()))
+        issues = []
+        for fp, entry in by_fp.items():
+            f = entry["finding"]
+            t = triage.get(fp, {})
+            issues.append(
+                {
+                    "fingerprint": fp,
+                    "check_id": f.check_id,
+                    "title": f.title,
+                    "severity": str(f.severity),
+                    "cwe": f.cwe,
+                    "target_url": f.target_url,
+                    "param": f.param,
+                    "occurrences": entry["count"],
+                    "status": t.get("status", "new"),
+                    "note": t.get("note", ""),
+                }
+            )
+        issues.sort(key=lambda i: (_SEVERITY_ORDER.get(i["severity"], 9), -i["occurrences"]))
+        return issues
+
+    # --------------------------------------------------------- scheduling
+    def add_schedule(
+        self,
+        seed_url: str,
+        spec: ScheduleSpec,
+        scan_config: dict | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> Schedule:
+        """Register a recurring scan. Its first fire time is computed from ``now``."""
+        sched = Schedule(
+            id=uuid.uuid4().hex,
+            seed_url=seed_url,
+            spec=spec,
+            scan_config=scan_config or {},
+        )
+        sched.schedule_from(now or _utcnow())
+        self.schedules[sched.id] = sched
+        self.audit.record(
+            "schedule.created", schedule_id=sched.id, target=host_of(seed_url),
+            next_run_at=sched.next_run_at.isoformat() if sched.next_run_at else None,
+        )
+        return sched
+
+    def list_schedules(self) -> list[Schedule]:
+        return list(self.schedules.values())
+
+    def get_schedule(self, schedule_id: str) -> Schedule | None:
+        return self.schedules.get(schedule_id)
+
+    def remove_schedule(self, schedule_id: str) -> bool:
+        existed = self.schedules.pop(schedule_id, None) is not None
+        if existed:
+            self.audit.record("schedule.deleted", schedule_id=schedule_id)
+        return existed
+
+    def run_due_schedules(self, now: datetime | None = None) -> list[str]:
+        """Fire every due schedule as a scan and advance its next run. Returns the
+        created scan ids. Called on a timer by the control plane."""
+        now = now or _utcnow()
+        fired: list[str] = []
+        for sched in list(self.schedules.values()):
+            if not sched.due(now):
+                continue
+            record = self.create_scan(sched.seed_url, **sched.scan_config)
+            self.launch(record)
+            sched.mark_fired(now)
+            self.audit.record("schedule.fired", schedule_id=sched.id, scan_id=record.id)
+            fired.append(record.id)
+        return fired
+
+    def compute_scan_diff(self, scan_id: str, baseline_id: str | None = None) -> ScanDiff | None:
+        """Diff a scan's findings against a baseline scan (by stable fingerprint).
+
+        ``baseline_id`` defaults to the most recent *earlier, completed* scan of the
+        same target — so re-scanning a target automatically yields a since-last-scan
+        view. Returns None if the scan is unknown.
+        """
+        current = self.repo.get_scan(scan_id)
+        if current is None:
+            return None
+        if baseline_id is None:
+            baseline_id = self._auto_baseline(current)
+        baseline_findings = self.repo.get_findings(baseline_id) if baseline_id else []
+        current_findings = self.repo.get_findings(scan_id)
+        return compute_diff(
+            baseline_findings,
+            current_findings,
+            current_scan_id=scan_id,
+            baseline_scan_id=baseline_id,
+        )
+
+    def _auto_baseline(self, current: dict) -> str | None:
+        """The most recent completed scan of the same target that finished before this
+        one. Used as the default diff baseline."""
+        target = current.get("target")
+        cur_id = current["id"]
+        cur_time = current.get("finished_at") or current.get("created_at")
+        best_id: str | None = None
+        best_time = None
+        for s in self.repo.list_scans():
+            if s["id"] == cur_id or s.get("target") != target or s.get("status") != "completed":
+                continue
+            t = s.get("finished_at") or s.get("created_at")
+            if cur_time is not None and t is not None and t >= cur_time:
+                continue  # only strictly-earlier scans
+            if best_id is None or (t is not None and (best_time is None or t > best_time)):
+                best_id, best_time = s["id"], t
+        return best_id
+
+    async def retest_finding(self, fingerprint: str) -> dict | None:
+        """Re-run the exact check for a finding and update its status: 'fixed' if it
+        no longer reproduces, 'confirmed' if it does. Returns None if unknown.
+
+        Retest sends real traffic, so it goes through the same scope+authorization
+        gate; if the target is no longer in scope/authorized it is refused, not run.
+        """
+        target = next(
+            (f for f in self.repo.list_all_findings() if f.fingerprint == fingerprint), None
+        )
+        if target is None:
+            return None
+        host = host_of(target.target_url)
+        if not self.scope.evaluate(target.target_url).allowed or not self.scope.is_authorized(
+            host or ""
+        ):
+            return {"fingerprint": fingerprint, "retested": False,
+                    "reason": "target out of scope or not authorized"}
+
+        engine = build_default_engine(oast=self.oast)
+        active_by_id = {c.check_id: c for c in engine.active_checks}
+        results: list[Finding] = []
+        try:
+            async with GuardedHttpEngine(self.scope) as http:
+                executor = Executor(http)
+                if target.check_id in active_by_id:
+                    inp = InjectableInput(
+                        url=target.target_url,
+                        method=target.method,
+                        location=InputLocation(target.location or "query"),
+                        name=target.param or "",
+                        example_value="",
+                    )
+                    results = await active_by_id[target.check_id].run(inp, executor)
+                else:
+                    # passive finding (e.g. security-headers): refetch + re-inspect
+                    probe = ProbeRequest("GET", target.target_url, marker="retest")
+                    res = await executor.send(probe)
+                    if res.ok and res.transaction is not None:
+                        for check in engine.passive_checks:
+                            results += check.inspect(res.transaction)
+        except ScopeError as exc:
+            return {"fingerprint": fingerprint, "retested": False, "reason": exc.reason}
+
+        still_present = any(f.fingerprint == fingerprint for f in results)
+        status = "confirmed" if still_present else "fixed"
+        self.set_triage(fingerprint, status, note="auto-retest", updated_by="retest")
+        return {
+            "fingerprint": fingerprint,
+            "retested": True,
+            "still_present": still_present,
+            "status": status,
+        }
+
+    def _set_phase(self, record: ScanRecord, phase: str, **extra: Any) -> None:
+        """Persist coarse progress so the UI can show what a running scan is doing."""
+        record.result = {"phase": phase, **extra}
+        self.repo.update_scan(record.id, result=record.result)
+
+    def launch(self, record: ScanRecord) -> None:
+        task = asyncio.create_task(self.run_scan(record))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def run_scan_by_id(self, scan_id: str) -> None:
+        """Worker entry point: load a persisted scan and run it.
+
+        Refreshes scope + authorizations from the DB first, since another process
+        may have changed them since this worker started. (Login config is not
+        persisted, so queued scans run unauthenticated — a documented limitation.)
+        """
+        d = self.repo.get_scan(scan_id)
+        if d is None:
+            return
+        # Don't re-run a scan that already reached a terminal state (e.g. it was
+        # cancelled, or the worker restarted after it finished). Arq can redeliver an
+        # in-flight job on restart; this guard stops a cancelled/done scan resuming.
+        if d.get("status") in {"completed", "failed", "refused", "stopped", "cancelled"}:
+            return
+        self.scope = self._hydrate_scope()
+        record = self._record_from_dict(d)
+        # Reattach the stored (encrypted) login so a worker runs it authenticated.
+        login_dict = self.repo.get_scan_login(scan_id)
+        if login_dict is not None:
+            record.login = FormLoginConfig(**login_dict)
+        await self.run_scan(record)
+
+    def _make_cancel_check(self, scan_id: str) -> Callable[[], bool]:
+        """A cheap 'was this scan cancelled?' probe for the governed prober. The
+        cancel signal crosses processes (API sets status='cancelling' in the DB;
+        the worker runs the scan), so we poll the DB — throttled to ~2s so we don't
+        hammer it on every request."""
+        cache = {"t": -1e9, "cancel": False}
+
+        def check() -> bool:
+            now = time.monotonic()
+            if now - cache["t"] >= 2.0:
+                cache["t"] = now
+                rec = self.repo.get_scan(scan_id)
+                cache["cancel"] = bool(rec and rec.get("status") == "cancelling")
+            return bool(cache["cancel"])
+
+        return check
+
+    def delete_scan(self, scan_id: str) -> bool:
+        ok = self.repo.delete_scan(scan_id)
+        self.scans.pop(scan_id, None)
+        if ok:
+            self.audit.record("scan.deleted", scan_id=scan_id)
+        return ok
+
+    def clear_failed_scans(self) -> int:
+        n = self.repo.delete_scans_by_status(["failed", "refused", "stopped", "cancelled"])
+        if n:
+            self.audit.record("scans.cleared_failed", count=n)
+        return n
+
+    def request_cancel(self, scan_id: str) -> str | None:
+        """Flag a running/queued scan for cancellation. Returns the new status, or
+        None if the scan is unknown. Terminal scans are left as-is."""
+        rec = self.repo.get_scan(scan_id)
+        if rec is None:
+            return None
+        if rec.get("status") in {"queued", "running"}:
+            self.repo.update_scan(scan_id, status="cancelling")
+            self.audit.record("scan.cancel_requested", target=rec.get("target"), scan_id=scan_id)
+            return "cancelling"
+        return rec.get("status")
+
+    async def _secondary_identity(
+        self, record: ScanRecord, stack: AsyncExitStack
+    ) -> Prober | None:
+        """A prober authenticated as a *second* identity, for the IDOR/BOLA check.
+        Its engine is scoped to the same authorization gate as everything else."""
+        if not record.active or record.secondary_login is None:
+            return None
+        engine = await stack.enter_async_context(GuardedHttpEngine(self.scope))
+        auth = await FormLoginAuthenticator(record.secondary_login).authenticate(engine)
+        if not auth.success:
+            return None
+        return SessionKeeper(Executor(engine), engine, record.secondary_login)
+
+    async def _dom_renderer(
+        self, record: ScanRecord, stack: AsyncExitStack
+    ) -> PlaywrightDomRenderer | None:
+        """A browser renderer for DOM XSS — only in dynamic mode and only when
+        Playwright is installed (otherwise DOM XSS is skipped gracefully)."""
+        if not record.active or not record.dynamic or not dom_available():
+            return None
+        renderer = PlaywrightDomRenderer(self.scope)
+        stack.push_async_callback(renderer.aclose)
+        return renderer
+
+    async def _tls_finding(self, url: str) -> Finding | None:
+        """Probe the target's certificate against the system trust store.
+
+        The scan itself proceeds regardless of cert validity (the engine does not
+        verify — test/staging targets routinely use self-signed certs), so an
+        untrusted certificate must not fail the scan. But it *is* a real weakness,
+        so we report it as a Low finding here instead of silently ignoring it.
+        Returns None for plain-HTTP targets and for certs that verify cleanly.
+        """
+        if urlsplit(url).scheme != "https":
+            return None
+        reason: str | None = None
+        try:
+            async with GuardedHttpEngine(self.scope, verify_tls=True, timeout=8) as probe:
+                await probe.get(url)
+        except ScopeError:
+            raise  # a scope/authorization violation must never be swallowed
+        except Exception as exc:  # noqa: BLE001 — any TLS/connect error is classified below
+            low = str(exc).lower()
+            if not any(k in low for k in ("certificate", "ssl", "verify")):
+                return None  # a plain reachability error — the crawl will report it
+            if "self-signed" in low or "self signed" in low:
+                reason = "the certificate is self-signed"
+            elif "expired" in low:
+                reason = "the certificate has expired"
+            elif "hostname mismatch" in low or "does not match" in low:
+                reason = "the certificate does not match the requested hostname"
+            elif "unable to get local issuer" in low or "in certificate chain" in low:
+                reason = "the certificate was issued by an untrusted authority"
+            else:
+                reason = "the certificate could not be validated against a trusted CA"
+        if reason is None:
+            return None
+        return Finding(
+            check_id="tls-untrusted-certificate",
+            title="Untrusted TLS certificate",
+            severity=Severity.LOW,
+            confidence=0.95,
+            cwe="CWE-295",
+            target_url=url,
+            location="transport",
+            method="GET",
+            owasp="A02:2021 Cryptographic Failures",
+            evidence={"reason": reason, "url": url},
+            remediation=(
+                "Serve a certificate issued by a trusted CA that matches the hostname "
+                "and is within its validity period. Untrusted certificates train users "
+                "to click through browser warnings and enable man-in-the-middle attacks."
+            ),
+        )
+
+    @staticmethod
+    def _session_cookie_values(cookies: Any) -> dict[str, str]:
+        """Names→values of the jar's cookies that look like session identifiers."""
+        return {
+            c.name: c.value
+            for c in cookies.jar
+            if c.value and _SESSION_COOKIE_NAMES.search(c.name or "")
+        }
+
+    async def _session_fixation_finding(self, record: ScanRecord) -> Finding | None:
+        """Session fixation (CWE-384): if a session identifier issued to an anonymous
+        visitor survives a *successful* login unchanged, an attacker who fixes that
+        identifier in a victim's browser beforehand then rides the victim's
+        authenticated session.
+
+        Needs valid credentials to cross the auth boundary, so it only runs for an
+        authenticated scan. It uses a **fresh** engine/cookie-jar — not the scan's
+        already-authenticated one — so the pre- vs post-login comparison is clean.
+        Same scope+authorization gate as everything else.
+        """
+        # Needs a real login *form* (compares the session id before/after logging in).
+        # Not applicable to session-cookie mode, which has no login_url to fetch.
+        if not record.active or record.login is None or not record.login.login_url:
+            return None
+        login = record.login
+        try:
+            async with GuardedHttpEngine(self.scope) as engine:
+                if login.cookies:
+                    host = urlsplit(login.login_url).hostname or ""
+                    for name, value in login.cookies.items():
+                        engine.cookies.set(name, value, domain=host, path="/")
+                await engine.get(login.login_url)
+                pre = self._session_cookie_values(engine.cookies)
+                if not pre:
+                    return None  # no anonymous session cookie exists to fixate
+                auth = await FormLoginAuthenticator(login).authenticate(engine)
+                if not auth.success:
+                    return None  # couldn't authenticate → inconclusive, stay silent
+                post = self._session_cookie_values(engine.cookies)
+                unchanged = sorted(n for n, v in pre.items() if post.get(n) == v)
+                if not unchanged:
+                    return None  # session id rotated on login → correct behaviour
+        except ScopeError:
+            raise  # a scope/authorization violation must never be swallowed
+        except Exception:  # noqa: BLE001 — an auth/transport hiccup must not fail the scan
+            return None
+        return Finding(
+            check_id="session-fixation",
+            title="Session identifier not rotated after login",
+            severity=Severity.MEDIUM,
+            confidence=0.7,
+            cwe="CWE-384",
+            target_url=login.login_url,
+            location="cookie",
+            method="POST",
+            owasp="A07:2021 Identification and Authentication Failures",
+            evidence={
+                "unchanged_cookies": unchanged,
+                "detail": (
+                    "The session cookie(s) issued before authentication were still valid, "
+                    "with the same value, after a successful login. An attacker who plants "
+                    "a known session id in a victim's browser then rides the victim's "
+                    "authenticated session."
+                ),
+            },
+            remediation=(
+                "Issue a fresh session identifier on every privilege change — above all at "
+                "login — and invalidate the pre-login session. Most frameworks expose a "
+                "'regenerate session id' call for exactly this."
+            ),
+        )
+
+    async def _tls_config_findings(self, url: str) -> list[Finding]:
+        """Weak TLS configuration (CWE-327): deprecated protocol versions or a weak
+        negotiated cipher. Complements ``_tls_finding`` (which classifies cert trust).
+
+        Uses the raw-socket TLS probe, which is scope-guarded like everything else.
+        Never fatal — any probe failure yields no findings.
+        """
+        parts = urlsplit(url)
+        if parts.scheme != "https" or not parts.hostname:
+            return []
+        try:
+            info = await probe_tls(self.scope, parts.hostname, parts.port or 443)
+        except ScopeError:
+            raise  # a scope violation must never be swallowed
+        except Exception:  # noqa: BLE001 — a TLS/connect hiccup must not fail the scan
+            return []
+        if info is None:
+            return []
+        findings: list[Finding] = []
+        for w in tls_weaknesses(info):
+            findings.append(
+                Finding(
+                    check_id="tls-configuration",
+                    title=(
+                        "Deprecated TLS/SSL protocol supported"
+                        if w.kind == "weak-protocol"
+                        else "Weak TLS cipher negotiated"
+                    ),
+                    severity=Severity.HIGH if w.severity == "high" else Severity.MEDIUM,
+                    confidence=0.9,
+                    cwe="CWE-327",
+                    target_url=f"https://{parts.hostname}:{parts.port or 443}/",
+                    location="transport",
+                    method="GET",
+                    owasp="A02:2021 Cryptographic Failures",
+                    evidence={
+                        "weakness": w.kind,
+                        "detail": w.detail,
+                        "negotiated_protocol": info.negotiated_protocol,
+                        "negotiated_cipher": info.negotiated_cipher,
+                        "weak_protocols": list(info.weak_protocols),
+                    },
+                    remediation=(
+                        "Disable SSLv3, TLS 1.0 and TLS 1.1 and all weak/legacy ciphers "
+                        "(RC4, 3DES, DES, EXPORT, NULL). Require TLS 1.2+ with modern AEAD "
+                        "cipher suites, and enable HSTS."
+                    ),
+                )
+            )
+        return findings
+
+    async def _smuggling_findings(self, record: ScanRecord) -> list[Finding]:
+        """HTTP request smuggling (CWE-444) via safe CL.TE/TE.CL timing probes.
+
+        DESTRUCTIVE — an abnormal request can disturb fragile intermediaries, so it
+        runs only when the scan opts into destructive checks (audit-logged upstream).
+        Uses the scope-guarded raw-socket sender. Never fatal.
+        """
+        if not record.active or not record.allow_destructive:
+            return []
+        parts = urlsplit(record.seed_url)
+        if not parts.hostname:
+            return []
+        use_tls = parts.scheme == "https"
+        port = parts.port or (443 if use_tls else 80)
+        try:
+            verdicts = await probe_smuggling(
+                self.scope, parts.hostname, port, use_tls=use_tls, path=parts.path or "/"
+            )
+        except ScopeError:
+            raise  # a scope violation must never be swallowed
+        except Exception:  # noqa: BLE001 — a raw-socket hiccup must not fail the scan
+            return []
+        findings: list[Finding] = []
+        for technique, reason in verdicts:
+            findings.append(
+                Finding(
+                    check_id="http-request-smuggling",
+                    title=f"Possible HTTP request smuggling ({technique})",
+                    severity=Severity.HIGH,
+                    confidence=0.6,  # timing-based — flag for manual confirmation
+                    cwe="CWE-444",
+                    target_url=record.seed_url,
+                    location="transport",
+                    method="POST",
+                    owasp="A05:2021 Security Misconfiguration",
+                    evidence={
+                        "technique": technique,
+                        "signal": reason,
+                        "note": (
+                            "Timing-based indicator of a front-end/back-end framing desync. "
+                            "Confirm manually before acting — timing can be noisy."
+                        ),
+                    },
+                    remediation=(
+                        "Make the front-end and back-end agree on request framing: reject "
+                        "messages carrying both Content-Length and Transfer-Encoding, "
+                        "normalise or drop ambiguous requests at the edge, and prefer HTTP/2 "
+                        "end-to-end where possible."
+                    ),
+                )
+            )
+        return findings
+
+    async def run_scan(self, record: ScanRecord) -> None:
+        record.status = "running"
+        record.started_at = _utcnow()
+        self.repo.update_scan(record.id, status="running", started_at=record.started_at)
+        self.audit.record("scan.started", target=record.target, scan_id=record.id,
+                           seed_url=record.seed_url, allow_destructive=record.allow_destructive)
+        try:
+            # Classify the target's TLS cert up front (reported as a finding, never
+            # fatal — the scan proceeds even against a self-signed/expired cert).
+            tls_finding = await self._tls_finding(record.seed_url)
+            async with GuardedHttpEngine(self.scope, headers=record.auth_headers or None) as engine:
+                authenticated = None
+                if record.login is not None:
+                    self._set_phase(record, "authenticating")
+                    auth = await FormLoginAuthenticator(record.login).authenticate(engine)
+                    authenticated = auth.success
+                    if not auth.success:
+                        record.status = "failed"
+                        record.error = f"authentication_failed: {auth.detail}"
+                        return
+
+                if record.imported_inputs is not None:
+                    # API scan: inputs come from the spec, not the spider.
+                    self._set_phase(record, "importing")
+                    scan_inputs = record.imported_inputs
+                    scan_endpoints = record.imported_endpoints or []
+                    pages_seen, skipped = len(scan_endpoints), 0
+                else:
+                    self._set_phase(record, "crawling")
+                    crawl_config = CrawlConfig(
+                        max_depth=record.max_depth, max_pages=record.max_pages
+                    )
+                    if record.dynamic:
+                        crawl = await DynamicCrawler(self.scope, crawl_config).crawl(
+                            record.seed_url
+                        )
+                    else:
+                        crawl = await Crawler(engine, crawl_config).crawl(record.seed_url)
+                    scan_inputs = crawl.inputs
+                    scan_endpoints = crawl.urls_visited
+                    pages_seen, skipped = crawl.pages_crawled, crawl.skipped_out_of_scope
+                record.inputs = scan_inputs
+
+                self._set_phase(
+                    record, "testing",
+                    pages_crawled=pages_seen,
+                    injectable_inputs=len(scan_inputs),
+                )
+                # The crawl may have aged out or dropped the session; re-authenticate
+                # so the active pass tests behind the login wall, not the login page.
+                if record.login is not None:
+                    reauth = await FormLoginAuthenticator(record.login).authenticate(engine)
+                    authenticated = reauth.success
+
+                # Keep the session alive across the active pass: if a probe gets
+                # bounced to the login page, re-authenticate and retry (bounded).
+                prober: Prober = Executor(engine)
+                if record.login is not None:
+                    prober = SessionKeeper(prober, engine, record.login)
+
+                # Governance: a scan can't run forever. Wrap the prober so a time
+                # limit, request budget, or a user cancel stops it cleanly (partial
+                # findings preserved).
+                timeout_s = int(os.environ.get("DAST_SCAN_TIMEOUT_SECONDS", "1800"))
+                budget = int(os.environ.get("DAST_SCAN_REQUEST_BUDGET", "25000"))
+                governed = GovernedProber(
+                    prober,
+                    deadline=asyncio.get_event_loop().time() + timeout_s,
+                    max_requests=budget,
+                    is_cancelled=self._make_cancel_check(record.id),
+                )
+
+                async with AsyncExitStack() as extra:
+                    idor_secondary = await self._secondary_identity(record, extra)
+                    dom_renderer = await self._dom_renderer(record, extra)
+                    engine_det = (
+                        build_default_engine(
+                            oast=self.oast,
+                            idor_secondary=idor_secondary,
+                            dom_renderer=dom_renderer,
+                            allow_destructive=record.allow_destructive,
+                        )
+                        if record.active
+                        else LocalDetectionEngine(
+                            active_checks=[], passive_checks=_passive_only()
+                        )
+                    )
+                    try:
+                        # Hard wall-clock backstop in case a single request hangs
+                        # longer than the cooperative check can catch.
+                        findings = await asyncio.wait_for(
+                            engine_det.run(governed, scan_inputs, scan_endpoints),
+                            timeout=timeout_s + 120,
+                        )
+                    except TimeoutError:
+                        findings = []
+                        governed.stopped_reason = "time limit reached (hard stop)"
+                if tls_finding is not None:
+                    findings = [tls_finding, *findings]
+                fixation_finding = await self._session_fixation_finding(record)
+                if fixation_finding is not None:
+                    findings = [fixation_finding, *findings]
+                findings = [*await self._tls_config_findings(record.seed_url), *findings]
+                findings = [*await self._smuggling_findings(record), *findings]
+                record.findings = findings
+
+            stop_reason = governed.stopped_reason
+            unreachable = (
+                pages_seen == 0 and record.imported_inputs is None and stop_reason is None
+            )
+            record.result = {
+                "authenticated": authenticated,
+                "pages_crawled": pages_seen,
+                "injectable_inputs": len(scan_inputs),
+                "skipped_out_of_scope": skipped,
+                "requests_sent": governed.requests_sent,
+                "stop_reason": stop_reason,
+                "note": (
+                    "Target appears unreachable — 0 pages were crawled. Check the URL is "
+                    "reachable from the scanner (inside Docker, localhost is the container; "
+                    "use your host's address)." if unreachable else None
+                ),
+                "findings": len(findings),
+                "findings_by_severity": _severity_counts(findings),
+            }
+            if stop_reason is None:
+                record.status = "completed"
+            elif "cancel" in stop_reason:
+                record.status = "cancelled"
+            else:
+                record.status = "stopped"
+            self.repo.save_inputs(record.id, record.inputs)
+            self.repo.save_findings(record.id, record.findings)
+        except ScopeError as exc:
+            record.status = "refused"
+            record.error = f"{type(exc).__name__}: {exc.reason}"
+        except Exception as exc:  # network/parse/other — recorded, not raised
+            record.status = "failed"
+            record.error = f"{type(exc).__name__}: {exc}"
+        finally:
+            record.finished_at = _utcnow()
+            self.repo.update_scan(
+                record.id,
+                status=record.status,
+                finished_at=record.finished_at,
+                result=record.result,
+                error=record.error,
+            )
+            self.audit.record(
+                "scan.finished",
+                target=record.target,
+                scan_id=record.id,
+                status=record.status,
+                error=record.error,
+            )
+            await self._notify_complete(record)
+
+    async def _notify_complete(self, record: ScanRecord) -> None:
+        """Best-effort scan-completion notification. Never affects scan outcome."""
+        if not self.notifier.enabled:
+            return
+        try:
+            scan = self.repo.get_scan(record.id) or {
+                "id": record.id, "target": record.target, "seed_url": record.seed_url,
+                "status": record.status, "finished_at": record.finished_at,
+            }
+            report = await self.notifier.notify_scan_complete(scan, record.findings)
+            if report.get("errors"):
+                self.audit.record(
+                    "notify.errors", scan_id=record.id, errors=report["errors"]
+                )
+        except Exception:  # noqa: BLE001 — notification must never break a scan
+            pass

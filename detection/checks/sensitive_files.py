@@ -1,0 +1,117 @@
+"""Site check: exposure of well-known sensitive files (CWE-538/CWE-200).
+
+Requests a small, curated list of paths that must never be world-readable — VCS
+metadata, dotenv files, database dumps, editor/OS droppings. To avoid false
+positives from catch-all 200 pages and SPA fallbacks, a hit only counts when the
+body matches a **content signature** specific to that file, not merely status 200.
+Runs once per host, off the site root.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from urllib.parse import urljoin, urlsplit
+
+from scanner.transport import Prober, ProbeRequest
+
+from ..engine import Finding, Severity
+from .base import SiteCheck
+
+
+@dataclass(frozen=True)
+class SensitivePath:
+    path: str
+    title: str
+    signature: re.Pattern
+    severity: Severity
+
+
+def _sig(pattern: str) -> re.Pattern:
+    return re.compile(pattern, re.IGNORECASE)
+
+
+# Curated + bounded. Signatures are deliberately narrow to stay high-precision.
+_PATHS: tuple[SensitivePath, ...] = (
+    SensitivePath(".git/config", "Git repository exposed",
+                  _sig(r"\[core\]|\[remote "), Severity.HIGH),
+    SensitivePath(".git/HEAD", "Git repository exposed",
+                  _sig(r"ref:\s*refs/"), Severity.HIGH),
+    SensitivePath(".env", "Environment file exposed",
+                  _sig(r"(?m)^\s*[A-Z0-9_]+\s*=|APP_KEY|DB_PASSWORD|SECRET"), Severity.HIGH),
+    SensitivePath(".svn/entries", "Subversion metadata exposed",
+                  _sig(r"svn|dir\n"), Severity.MEDIUM),
+    SensitivePath("backup.sql", "Database dump exposed",
+                  _sig(r"INSERT INTO|CREATE TABLE|DROP TABLE"), Severity.HIGH),
+    SensitivePath("database.sql", "Database dump exposed",
+                  _sig(r"INSERT INTO|CREATE TABLE|DROP TABLE"), Severity.HIGH),
+    SensitivePath("backup.zip", "Backup archive exposed",
+                  _sig(r"^PK\x03\x04"), Severity.MEDIUM),
+    SensitivePath("wp-config.php.bak", "WordPress config backup exposed",
+                  _sig(r"DB_PASSWORD|DB_NAME|AUTH_KEY"), Severity.HIGH),
+    SensitivePath("config.php.bak", "Source/config backup exposed",
+                  _sig(r"<\?php|password|db_"), Severity.HIGH),
+    SensitivePath("web.config", "IIS configuration exposed",
+                  _sig(r"<configuration|<system\.web"), Severity.MEDIUM),
+    SensitivePath(".htaccess", "Apache .htaccess exposed",
+                  _sig(r"RewriteEngine|AuthType|Deny from|Require "), Severity.LOW),
+    SensitivePath(".DS_Store", "macOS .DS_Store exposed",
+                  _sig(r"Bud1|\x00\x00\x00\x01Bud1"), Severity.LOW),
+    SensitivePath("phpinfo.php", "phpinfo() page exposed",
+                  _sig(r"phpinfo\(\)|PHP Version"), Severity.MEDIUM),
+    SensitivePath("server-status", "Apache server-status exposed",
+                  _sig(r"Apache Server Status"), Severity.MEDIUM),
+)
+
+_REMEDIATION = (
+    "Remove the file from the web root or block it at the server/CDN. Never deploy "
+    "VCS metadata (.git/.svn), environment files, backups, or database dumps to a "
+    "web-accessible location."
+)
+
+
+class SensitiveFilesCheck(SiteCheck):
+    check_id = "sensitive-file-exposure"
+    name = "Disclosure of potentially sensitive files"
+    cwe = "CWE-538"
+    owasp = "A05:2021 Security Misconfiguration"
+    severity = Severity.MEDIUM
+
+    async def scan(
+        self, base_url: str, endpoints: list[str], prober: Prober
+    ) -> list[Finding]:
+        del endpoints  # sensitive-file probing is host-root scoped, not per-endpoint
+        parts = urlsplit(base_url)
+        root = f"{parts.scheme}://{parts.netloc}/"
+        findings: list[Finding] = []
+        for entry in _PATHS:
+            url = urljoin(root, entry.path)
+            result = await prober.send(ProbeRequest("GET", url))
+            if not result.ok or result.transaction is None:
+                continue
+            tx = result.transaction
+            if tx.status_code != 200 or not tx.text:
+                continue
+            if not entry.signature.search(tx.text):
+                continue
+            findings.append(
+                Finding(
+                    check_id=self.check_id,
+                    title=entry.title,
+                    severity=entry.severity,
+                    confidence=0.9,
+                    cwe=self.cwe,
+                    target_url=url,
+                    location="path",
+                    method="GET",
+                    owasp=self.owasp,
+                    evidence={
+                        "path": entry.path,
+                        "status": tx.status_code,
+                        "snippet": tx.text[:160],
+                    },
+                    remediation=_REMEDIATION,
+                    verified=True,
+                )
+            )
+        return findings

@@ -1,0 +1,27 @@
+# Example: run a DAST scan against a preview/staging deployment on every PR and
+# fail the check if a High+ vulnerability is found. Findings also appear in the
+# repo's Security → Code scanning tab (via the SARIF upload in the action).
+#
+# Copy this into .github/workflows/dast.yml and point `target` at your app.
+
+name: DAST
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write   # required to upload SARIF to code scanning
+
+jobs:
+  dast:
+    runs-on: ubuntu-latest
+    steps:
+      # ... start your app / point at a staging URL first ...
+      - name: DAST scan
+        uses: your-org/dast-scanner/ci/github-action@main
+        with:
+          target: "https://staging.example.com/"
+          authorized-by: "${{ github.actor }}"
+          fail-on: "high"
+          dynamic: "false"

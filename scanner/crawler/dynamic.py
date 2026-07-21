@@ -1,0 +1,186 @@
+"""Dynamic (JavaScript-rendering) crawler — Playwright, behind a feature flag.
+
+The static crawler only sees server-rendered HTML, so it finds almost nothing on a
+single-page app. This crawler drives a headless Chromium so client-side routes,
+JS-injected links/forms, and XHR/fetch API calls all become discoverable inputs.
+
+Scope is still absolute — but the browser, not our HTTP engine, makes the requests,
+so enforcement moves to **request interception**: every request the page tries to
+make (navigation AND every subresource: scripts, images, XHR) is checked, and
+anything out of scope is aborted before it leaves. That means a rendered page can
+never cause us to touch a third-party host, even for a tracker or CDN script.
+
+Playwright is an optional dependency (``pip install '.[browser]' && playwright
+install chromium``); importing it is lazy so the core product never requires it.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from urllib.parse import parse_qsl, urldefrag, urlsplit
+
+from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
+from scanner.scope import ScopeManager
+
+from .crawler import CrawlConfig, CrawlResult
+
+_FETCHABLE_SCHEMES = {"http", "https"}
+_CAPTURE_RESOURCE_TYPES = {"document", "xhr", "fetch"}
+
+_FORM_EXTRACT_JS = """
+() => Array.from(document.querySelectorAll('form')).map(f => ({
+  action: f.action || location.href,
+  method: (f.getAttribute('method') || 'GET').toUpperCase(),
+  fields: Array.from(f.querySelectorAll('input,textarea,select'))
+    .filter(el => el.name)
+    .map(el => ({
+      name: el.name,
+      value: el.value || '',
+      injectable: !['submit','button','image','reset'].includes((el.type||'').toLowerCase())
+    }))
+}))
+"""
+
+
+class DynamicCrawler:
+    def __init__(self, scope: ScopeManager, config: CrawlConfig | None = None) -> None:
+        self._scope = scope
+        self._config = config or CrawlConfig()
+
+    def _allowed(self, url: str) -> bool:
+        parts = urlsplit(url)
+        if parts.scheme not in _FETCHABLE_SCHEMES:
+            return False
+        return self._scope.evaluate(url).allowed and self._scope.is_authorized(parts.hostname or "")
+
+    async def crawl(self, seed_url: str) -> CrawlResult:
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError as exc:  # pragma: no cover - depends on optional install
+            raise RuntimeError(
+                "Dynamic crawling needs Playwright: pip install '.[browser]' && "
+                "playwright install chromium"
+            ) from exc
+
+        result = CrawlResult(seed_url=seed_url)
+        seen_inputs: set[tuple[str, str, str, str]] = set()
+        visited: set[str] = set()
+        blocked_hosts: set[str] = set()
+        queue: deque[tuple[str, int]] = deque([(urldefrag(seed_url).url, 0)])
+
+        def add_input(inp: InjectableInput) -> None:
+            if inp.key not in seen_inputs:
+                seen_inputs.add(inp.key)
+                result.inputs.append(inp)
+
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            context = await browser.new_context(ignore_https_errors=True)
+
+            async def route_handler(route) -> None:  # type: ignore[no-untyped-def]
+                req = route.request
+                if self._allowed(req.url):
+                    # An in-scope XHR/fetch/navigation reveals endpoint params.
+                    if req.resource_type in _CAPTURE_RESOURCE_TYPES and req.method == "GET":
+                        _capture_query_params(req.url, add_input)
+                    await route.continue_()
+                else:
+                    host = urlsplit(req.url).hostname or ""
+                    if host and host not in blocked_hosts:
+                        blocked_hosts.add(host)
+                        result.skipped_out_of_scope += 1
+                    await route.abort()
+
+            await context.route("**/*", route_handler)
+            page = await context.new_page()
+
+            try:
+                while queue and result.pages_crawled < self._config.max_pages:
+                    url, depth = queue.popleft()
+                    if url in visited:
+                        continue
+                    visited.add(url)
+                    if not self._allowed(url):
+                        continue
+                    if not await self._visit(page, url):
+                        continue
+
+                    result.pages_crawled += 1
+                    result.urls_visited.append(url)
+                    _capture_query_params(page.url, add_input)
+                    await self._extract_forms(page, add_input)
+                    await self._enqueue_links(page, visited, queue, depth, result, add_input)
+            finally:
+                await browser.close()
+
+        return result
+
+    async def _visit(self, page, url: str) -> bool:  # type: ignore[no-untyped-def]
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+            await page.wait_for_timeout(400)  # let client-side JS run
+            return True
+        except Exception:  # noqa: BLE001 — a bad page must not kill the crawl
+            return False
+
+    async def _extract_forms(self, page, add_input) -> None:  # type: ignore[no-untyped-def]
+        try:
+            forms = await page.evaluate(_FORM_EXTRACT_JS)
+        except Exception:  # noqa: BLE001
+            return
+        for form in forms or []:
+            action = form.get("action") or page.url
+            if not self._allowed(action):
+                continue
+            method = (form.get("method") or "GET").upper()
+            location = InputLocation.BODY if method == "POST" else InputLocation.QUERY
+            all_fields = {
+                f["name"]: f.get("value") or "" for f in form.get("fields", []) if f.get("name")
+            }
+            for field in form.get("fields", []):
+                name = field.get("name")
+                if not name or not field.get("injectable"):
+                    continue
+                add_input(
+                    InjectableInput(
+                        url=canonical_endpoint(action),
+                        method=method,
+                        location=location,
+                        name=name,
+                        example_value=field.get("value") or "",
+                        siblings={k: v for k, v in all_fields.items() if k != name},
+                    )
+                )
+
+    async def _enqueue_links(self, page, visited, queue, depth, result, add_input) -> None:  # type: ignore[no-untyped-def]
+        try:
+            hrefs = await page.eval_on_selector_all("a[href]", "els => els.map(e => e.href)")
+        except Exception:  # noqa: BLE001
+            return
+        for href in hrefs or []:
+            target = urldefrag(href).url
+            if urlsplit(target).scheme not in _FETCHABLE_SCHEMES:
+                continue
+            if not self._allowed(target):
+                if target not in visited:
+                    result.skipped_out_of_scope += 1
+                    visited.add(target)
+                continue
+            # In-scope link: its query params are injectable even if the depth/page
+            # budget stops us navigating to it.
+            _capture_query_params(target, add_input)
+            if depth < self._config.max_depth and target not in visited:
+                queue.append((target, depth + 1))
+
+
+def _capture_query_params(url: str, add_input) -> None:  # type: ignore[no-untyped-def]
+    for name, value in parse_qsl(urlsplit(url).query):
+        add_input(
+            InjectableInput(
+                url=canonical_endpoint(url),
+                method="GET",
+                location=InputLocation.QUERY,
+                name=name,
+                example_value=value,
+            )
+        )

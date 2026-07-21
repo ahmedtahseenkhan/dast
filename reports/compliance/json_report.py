@@ -1,0 +1,70 @@
+"""Machine-readable JSON serialization of a :class:`ComplianceReport`."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from .model import ComplianceReport
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return dt.isoformat() if dt is not None else None
+
+
+def to_compliance_json(report: ComplianceReport) -> dict[str, Any]:
+    scan = report.scan
+    return {
+        "tool": {"name": scan.tool_name, "version": scan.tool_version},
+        "scan": {
+            "id": scan.scan_id,
+            "target": scan.target,
+            "seed_url": scan.seed_url,
+            "status": scan.status,
+            "started_at": _iso(scan.started_at),
+            "finished_at": _iso(scan.finished_at),
+            "generated_at": _iso(scan.generated_at),
+        },
+        "disclaimer": (
+            "Advisory mapping. DAST evidences weaknesses; a control with no findings is "
+            "'no issues observed', not proof of compliance."
+        ),
+        "attestation": {
+            "scope_rules": scan.scope_rules,
+            "authorizations": scan.authorizations,
+        },
+        "standards": [
+            {
+                "key": sr.standard.key,
+                "name": sr.standard.name,
+                "note": sr.standard.note,
+                "summary": sr.summary(),
+                "controls": [
+                    {
+                        "id": cr.control.id,
+                        "title": cr.control.title,
+                        "status": str(cr.status),
+                        "worst_severity": (
+                            str(cr.worst_severity) if cr.worst_severity else None
+                        ),
+                        "findings": [
+                            {
+                                "check_id": f.check_id,
+                                "title": f.title,
+                                "severity": str(f.severity),
+                                "cwe": f.cwe,
+                                "target_url": f.target_url,
+                            }
+                            for f in cr.findings
+                        ],
+                    }
+                    for cr in sr.controls
+                ],
+                "unmapped_findings": [
+                    {"title": f.title, "cwe": f.cwe, "severity": str(f.severity)}
+                    for f in sr.unmapped
+                ],
+            }
+            for sr in report.standards
+        ],
+    }

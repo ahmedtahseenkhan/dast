@@ -1,0 +1,249 @@
+"""Active check: SQL injection (CWE-89) — error-based and boolean-based.
+
+Both techniques verify before reporting, which is where the false-positive control
+lives:
+
+* **Error-based**: a stray single quote must produce a vendor SQL error that the
+  baseline did not have, AND a *balanced* quote must make that error disappear
+  (proving the error is quote-driven, not incidental), AND the quote error must
+  reproduce. Three conditions → very low FP.
+* **Boolean-based**: an always-true condition must leave the page ~unchanged while
+  an always-false condition changes it — and the differential must *reproduce* on a
+  second run (guards against dynamic/flaky pages). Both string and numeric contexts
+  are attempted so we don't miss the parameter's actual context.
+"""
+
+from __future__ import annotations
+
+import re
+import uuid
+from difflib import SequenceMatcher
+
+from scanner.inputs import InjectableInput, InputLocation
+from scanner.transport import Prober, mutate
+
+from ..engine import Finding, Severity
+from ..payloads.sqli import (
+    BALANCED_QUOTE,
+    BOOLEAN_PAIRS,
+    QUOTE,
+    TIME_DELAY_SECONDS,
+    has_sql_error,
+    time_payloads,
+    union_payloads,
+    zero_delay,
+)
+from .base import ActiveCheck, finding_for_input
+
+_MAX = 20000  # cap body length fed to the similarity comparison
+_SIMILAR = 0.95
+_DIFFERENT = 0.90
+
+_REMEDIATION = (
+    "Use parameterized queries / prepared statements (never string-concatenate user "
+    "input into SQL). Apply least-privilege DB accounts and an allow-list for "
+    "identifiers that cannot be parameterized."
+)
+
+
+def _norm(body: str, injected: str) -> str:
+    """Strip the injected payload and collapse whitespace so reflection of the
+    payload itself doesn't masquerade as a page difference."""
+    b = body.replace(injected, "")[:_MAX]
+    return re.sub(r"\s+", " ", b).strip()
+
+
+def _ratio(a: str, b: str) -> float:
+    return SequenceMatcher(None, a, b).ratio()
+
+
+class SqlInjectionCheck(ActiveCheck):
+    check_id = "sql-injection"
+    name = "SQL Injection"
+    cwe = "CWE-89"
+    owasp = "A03:2021 Injection"
+    severity = Severity.HIGH
+
+    def applies_to(self, inp: InjectableInput) -> bool:
+        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+
+    async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
+        base_value = inp.example_value or "1"
+        base = await prober.send(mutate(inp, base_value))
+        if not base.ok or base.transaction is None:
+            return []
+        base_text = base.transaction.text
+
+        error_finding = await self._error_based(inp, prober, base_value, base_text)
+        if error_finding is not None:
+            return [error_finding]
+
+        union_finding = await self._union_based(inp, prober, base_text)
+        if union_finding is not None:
+            return [union_finding]
+
+        boolean_finding = await self._boolean_based(inp, prober, base_value, base_text)
+        if boolean_finding is not None:
+            return [boolean_finding]
+
+        base_ms = base.transaction.elapsed_ms
+        time_finding = await self._time_based(inp, prober, base_value, base_ms)
+        return [time_finding] if time_finding is not None else []
+
+    async def _error_based(self, inp, prober, base_value, base_text):  # type: ignore[no-untyped-def]
+        if has_sql_error(base_text):
+            return None  # target is already spewing SQL errors; too noisy to trust
+        q = await prober.send(mutate(inp, base_value + QUOTE))
+        if not q.ok or q.transaction is None:
+            return None
+        signature = has_sql_error(q.transaction.text)
+        if not signature:
+            return None
+
+        # Verify: balanced quote clears the error; the quote error reproduces.
+        balanced = await prober.send(mutate(inp, base_value + BALANCED_QUOTE))
+        requote = await prober.send(mutate(inp, base_value + QUOTE))
+        if not balanced.ok or not requote.ok:
+            return None
+        cleared = has_sql_error(balanced.transaction.text) is None
+        reproduced = has_sql_error(requote.transaction.text) is not None
+        if not (cleared and reproduced):
+            return None
+
+        return finding_for_input(
+            self,
+            inp,
+            title="SQL injection (error-based)",
+            confidence=0.95,
+            evidence={
+                "technique": "error-based",
+                "quote_payload": base_value + QUOTE,
+                "error_signature": signature,
+                "balanced_payload": base_value + BALANCED_QUOTE,
+                "note": "Quote produced a SQL error; balanced quote cleared it; error reproduced.",
+            },
+            remediation=_REMEDIATION,
+        )
+
+    async def _union_based(self, inp, prober, base_text):  # type: ignore[no-untyped-def]
+        """Inject UNION SELECT with a unique token; if the token surfaces in the
+        response (and our raw SQL did not merely reflect), attacker-chosen data
+        reached the output. Verified with a second, independent token."""
+        hit = await self._union_probe(inp, prober)
+        if hit is None:
+            return None
+        payload1, token1 = hit
+        verify = await self._union_probe(inp, prober)
+        if verify is None:
+            return None
+        return finding_for_input(
+            self,
+            inp,
+            title="SQL injection (UNION-based)",
+            confidence=0.95,
+            evidence={
+                "technique": "union-based",
+                "payload": payload1,
+                "surfaced_token": token1,
+                "verification_payload": verify[0],
+                "note": "UNION-selected token surfaced in the response, twice, unreflected.",
+            },
+            remediation=_REMEDIATION,
+        )
+
+    async def _union_probe(self, inp, prober):  # type: ignore[no-untyped-def]
+        marker_a = "dqa" + uuid.uuid4().hex[:6]
+        marker_b = "dqb" + uuid.uuid4().hex[:6]
+        needle = marker_a + marker_b  # only forms if the DB concatenated the markers
+        for payload in union_payloads(marker_a, marker_b):
+            r = await prober.send(mutate(inp, payload, marker=needle))
+            if not r.ok or r.transaction is None:
+                continue
+            if needle in r.transaction.text:
+                return payload, needle
+        return None
+
+    async def _time_based(self, inp, prober, base_value, base_ms):  # type: ignore[no-untyped-def]
+        """A payload that sleeps only when injected must delay the response by ~the
+        requested time; a zero-delay control must stay fast, and the delay must
+        reproduce — ruling out a uniformly slow endpoint and network jitter."""
+        delay = TIME_DELAY_SECONDS
+        threshold = base_ms + delay * 1000 * 0.7
+        fast_ceiling = base_ms + delay * 1000 * 0.5
+        for payload in time_payloads(delay):
+            r = await prober.send(mutate(inp, payload))
+            if not r.ok or r.transaction is None or r.transaction.elapsed_ms < threshold:
+                continue
+            control = await prober.send(mutate(inp, zero_delay(payload, delay)))
+            reinject = await prober.send(mutate(inp, payload))
+            if not control.ok or not reinject.ok:
+                continue
+            if (
+                control.transaction.elapsed_ms < fast_ceiling
+                and reinject.transaction.elapsed_ms >= threshold
+            ):
+                return finding_for_input(
+                    self,
+                    inp,
+                    title="SQL injection (time-based blind)",
+                    confidence=0.9,
+                    evidence={
+                        "technique": "time-based blind",
+                        "payload": payload,
+                        "delay_seconds": delay,
+                        "baseline_ms": round(base_ms),
+                        "delayed_ms": round(r.transaction.elapsed_ms),
+                        "control_ms": round(control.transaction.elapsed_ms),
+                        "note": "Injected delay moved response time; zero-delay control "
+                        "stayed fast; delay reproduced.",
+                    },
+                    remediation=_REMEDIATION,
+                )
+        return None
+
+    async def _boolean_based(self, inp, prober, base_value, base_text):  # type: ignore[no-untyped-def]
+        base_norm = _norm(base_text, base_value)
+        for true_suffix, false_suffix in BOOLEAN_PAIRS:
+            diff, evidence = await self._differential(
+                inp, prober, base_norm, base_value, true_suffix, false_suffix
+            )
+            if not diff:
+                continue
+            # Verify: the differential must reproduce.
+            again, _ = await self._differential(
+                inp, prober, base_norm, base_value, true_suffix, false_suffix
+            )
+            if again:
+                evidence["technique"] = "boolean-based"
+                evidence["note"] = (
+                    "True condition preserved the page; false changed it; reproduced."
+                )
+                return finding_for_input(
+                    self,
+                    inp,
+                    title="SQL injection (boolean-based blind)",
+                    confidence=0.8,
+                    evidence=evidence,
+                    remediation=_REMEDIATION,
+                )
+        return None
+
+    async def _differential(  # type: ignore[no-untyped-def]
+        self, inp, prober, base_norm, base_value, true_suffix, false_suffix
+    ) -> tuple[bool, dict]:
+        true_r = await prober.send(mutate(inp, base_value + true_suffix))
+        false_r = await prober.send(mutate(inp, base_value + false_suffix))
+        if not true_r.ok or not false_r.ok:
+            return False, {}
+        true_norm = _norm(true_r.transaction.text, base_value + true_suffix)
+        false_norm = _norm(false_r.transaction.text, base_value + false_suffix)
+        sim_true = _ratio(base_norm, true_norm)
+        sim_false = _ratio(base_norm, false_norm)
+        is_diff = sim_true >= _SIMILAR and sim_false < _DIFFERENT
+        evidence = {
+            "true_payload": base_value + true_suffix,
+            "false_payload": base_value + false_suffix,
+            "similarity_base_vs_true": round(sim_true, 3),
+            "similarity_base_vs_false": round(sim_false, 3),
+        }
+        return is_diff, evidence

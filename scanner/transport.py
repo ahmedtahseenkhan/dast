@@ -1,0 +1,115 @@
+"""Probe transport contract — the boundary between detection and the network.
+
+A **check** (intelligence layer) decides *what* to send by building
+:class:`ProbeRequest` objects and reading :class:`ProbeResult` objects back. The
+**executor** (scanner core) is the only thing that actually sends them, through the
+scope-guarded HTTP engine. The check never imports the engine; it only ever holds a
+:class:`Prober` — which is exactly the RPC boundary that lets the intelligence
+layer become a remote service later (the brain says "send this", the local agent
+sends it and returns the result).
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Protocol, runtime_checkable
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+
+from scanner.inputs import InjectableInput, InputLocation
+
+
+class ScanStopped(Exception):
+    """Signals that a scan must stop early — time limit, request budget, or a user
+    cancel. A governed prober raises it; the detection engine catches it and returns
+    the findings gathered so far. ``reason`` is a short human string."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+@dataclass(frozen=True)
+class HttpTransaction:
+    method: str
+    url: str
+    status_code: int
+    response_headers: dict[str, str]
+    text: str
+    elapsed_ms: float
+    request_headers: dict[str, str] = field(default_factory=dict)
+    request_body: str | None = None
+
+
+@dataclass(frozen=True)
+class ProbeRequest:
+    method: str
+    url: str
+    params: dict[str, str] = field(default_factory=dict)  # merged into the query string
+    data: dict[str, str] = field(default_factory=dict)  # form body
+    headers: dict[str, str] = field(default_factory=dict)
+    marker: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
+    # Multipart file parts: name -> (filename, content, content_type). Present only
+    # for upload probes; the executor forwards these to httpx as ``files=``.
+    files: dict[str, Any] = field(default_factory=dict)
+    # Raw request body (e.g. an XML document for XXE). Mutually exclusive with
+    # ``data``/``files``; sent verbatim with the given headers' Content-Type.
+    content: str | None = None
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    request: ProbeRequest
+    transaction: HttpTransaction | None
+    error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.transaction is not None
+
+
+@runtime_checkable
+class Prober(Protocol):
+    """Sends a probe through the scope gate and returns the observed transaction."""
+
+    async def send(self, probe: ProbeRequest) -> ProbeResult: ...
+
+
+def merge_query(url: str, params: dict[str, str]) -> str:
+    if not params:
+        return url
+    parts = urlsplit(url)
+    q = dict(parse_qsl(parts.query, keep_blank_values=True))
+    q.update(params)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q), parts.fragment))
+
+
+def mutate(inp: InjectableInput, value: str, marker: str = "") -> ProbeRequest:
+    """Build a probe that sets one injectable input to ``value``, leaving the rest.
+
+    Query params ride in the URL; form-body params ride in the form; path params
+    substitute into the URL template ``{name}``; JSON-body params ride in a JSON
+    document (for API endpoints); header/cookie inputs ride in headers.
+    """
+    method = (inp.method or "GET").upper()
+    if inp.location == InputLocation.QUERY:
+        params = {**inp.siblings, inp.name: value}  # carry the rest of the form
+        return ProbeRequest(method=method, url=inp.url, params=params, marker=marker)
+    if inp.location == InputLocation.BODY:
+        method = method if method != "GET" else "POST"
+        data = {**inp.siblings, inp.name: value}
+        return ProbeRequest(method=method, url=inp.url, data=data, marker=marker)
+    if inp.location == InputLocation.PATH:
+        # The URL keeps ``{name}`` for the injectable segment; other path params are
+        # already filled with samples. Substitute (URL-encoded) our value in.
+        url = inp.url.replace("{" + inp.name + "}", quote(value, safe=""))
+        return ProbeRequest(method=method, url=url, marker=marker)
+    if inp.location == InputLocation.JSON_POINTER:
+        method = method if method != "GET" else "POST"
+        body = {**inp.siblings, inp.name: value}
+        return ProbeRequest(
+            method=method, url=inp.url, content=json.dumps(body),
+            headers={"Content-Type": "application/json"}, marker=marker,
+        )
+    return ProbeRequest(method=method, url=inp.url, headers={inp.name: value}, marker=marker)

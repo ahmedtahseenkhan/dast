@@ -1,0 +1,50 @@
+"""Site check: sensitive-file exposure — signature-gated, low false positives."""
+
+from __future__ import annotations
+
+from urllib.parse import urlsplit
+
+from detection.checks import SensitiveFilesCheck
+from scanner.transport import HttpTransaction, ProbeRequest, ProbeResult
+
+
+class _Server:
+    """Serves a fixed map of path -> (status, body); everything else 404s."""
+
+    def __init__(self, files: dict[str, str]) -> None:
+        self._files = files
+
+    async def send(self, probe: ProbeRequest) -> ProbeResult:
+        path = urlsplit(probe.url).path.lstrip("/")
+        if path in self._files:
+            tx = HttpTransaction("GET", probe.url, 200, {}, self._files[path], 1.0)
+        else:
+            tx = HttpTransaction("GET", probe.url, 404, {}, "Not Found", 1.0)
+        return ProbeResult(probe, tx)
+
+
+async def test_git_and_env_exposure_detected() -> None:
+    server = _Server(
+        {
+            ".git/config": "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]",
+            ".env": "APP_KEY=base64:abc\nDB_PASSWORD=s3cret\n",
+        }
+    )
+    findings = await SensitiveFilesCheck().scan("https://app.example.com/", [], server)
+    titles = {f.title for f in findings}
+    assert "Git repository exposed" in titles
+    assert "Environment file exposed" in titles
+    assert all(f.severity == "high" for f in findings)
+
+
+async def test_signature_gate_rejects_soft_404() -> None:
+    """A catch-all page that returns 200 for everything must NOT be flagged."""
+    catch_all = "<html><body>Welcome to our SPA</body></html>"
+    server = _Server({p: catch_all for p in (".git/config", ".env", "backup.sql", "web.config")})
+    assert await SensitiveFilesCheck().scan("https://app.example.com/", [], server) == []
+
+
+async def test_sql_dump_detected() -> None:
+    server = _Server({"backup.sql": "CREATE TABLE users (id INT);\nINSERT INTO users VALUES (1);"})
+    findings = await SensitiveFilesCheck().scan("https://app.example.com/", [], server)
+    assert findings and findings[0].title == "Database dump exposed"

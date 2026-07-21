@@ -1,0 +1,107 @@
+"""Flow check: stored (persistent) XSS (CWE-79).
+
+Two phases, spanning inputs and pages:
+
+  1. **Spray** — inject a uniquely-tokened tag-breaking payload into every injectable
+     input (mostly POST form fields), carrying the form context so the app stores it.
+  2. **Sweep** — re-fetch every crawled endpoint and look for any injected payload
+     surfacing *unencoded*. A hit means input X's payload was persisted and served
+     verbatim on page Y — stored XSS, with the source→sink pair as evidence.
+
+Because each token is unique and random, its appearance on a *different* page proves
+persistence, not reflection. Like reflected XSS, browser-level execution isn't
+proven here (Phase 7 Playwright), so confidence caps below 1.0.
+"""
+
+from __future__ import annotations
+
+import uuid
+
+from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
+from scanner.transport import Prober, ProbeRequest, mutate
+
+from ..engine import Finding, Severity
+from ..payloads.xss import img_payload, is_unencoded_reflection
+from .base import FlowCheck
+
+_MAX_INPUTS = 60  # bound the spray/sweep so a huge crawl can't explode traffic
+_MAX_ENDPOINTS = 60
+
+_REMEDIATION = (
+    "Encode user content on output everywhere it is rendered (not just on input), "
+    "and store it as data, never as markup. A strict Content-Security-Policy is "
+    "defense in depth. Stored XSS is higher impact than reflected — it hits every "
+    "viewer of the page."
+)
+
+
+class StoredXssCheck(FlowCheck):
+    check_id = "stored-xss"
+    name = "Stored Cross-Site Scripting"
+    cwe = "CWE-79"
+    owasp = "A03:2021 Injection"
+    severity = Severity.HIGH
+
+    async def run(
+        self, inputs: list[InjectableInput], endpoints: list[str], prober: Prober
+    ) -> list[Finding]:
+        targets = [
+            i for i in inputs if i.location in {InputLocation.BODY, InputLocation.QUERY}
+        ][:_MAX_INPUTS]
+        # Phase 1 — spray: one uniquely-tokened payload per input.
+        injected: dict[str, tuple[InjectableInput, str]] = {}
+        for inp in targets:
+            token = "dasts" + uuid.uuid4().hex[:10]
+            payload = img_payload(token)
+            result = await prober.send(mutate(inp, payload, marker=token))
+            if result.ok:
+                injected[token] = (inp, payload)
+        if not injected:
+            return []
+
+        # Phase 2 — sweep: look for any token surfacing unencoded on any page.
+        findings: list[Finding] = []
+        matched: set[str] = set()
+        seen_urls: set[str] = set()
+        for url in endpoints:
+            endpoint = canonical_endpoint(url)
+            if endpoint in seen_urls:
+                continue
+            seen_urls.add(endpoint)
+            if len(seen_urls) > _MAX_ENDPOINTS:
+                break
+            res = await prober.send(ProbeRequest("GET", endpoint, marker="stored-xss-sweep"))
+            if not res.ok or res.transaction is None:
+                continue
+            body = res.transaction.text
+            for token, (inp, payload) in injected.items():
+                if token in matched:
+                    continue
+                if is_unencoded_reflection(payload, token, body):
+                    matched.add(token)
+                    findings.append(self._finding(inp, endpoint, payload))
+        return findings
+
+    def _finding(self, source: InjectableInput, sink_url: str, payload: str) -> Finding:
+        return Finding(
+            check_id=self.check_id,
+            title="Stored XSS — injected payload persisted and served unencoded",
+            severity=Severity.HIGH,
+            confidence=0.9,
+            cwe=self.cwe,
+            target_url=sink_url,
+            param=source.name,
+            location=str(source.location),
+            method=(source.method or "GET").upper(),
+            owasp=self.owasp,
+            evidence={
+                "source_input": source.name,
+                "source_url": source.url,
+                "sink_url": sink_url,
+                "payload": payload,
+                "note": "Payload injected at the source input surfaced unencoded on the "
+                "sink page; browser execution not confirmed (see Phase 7).",
+            },
+            remediation=_REMEDIATION,
+            verified=True,
+        )

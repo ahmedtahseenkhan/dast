@@ -1,0 +1,99 @@
+"""Passive check: external scripts / stylesheets loaded without Subresource Integrity.
+
+An external ``<script src>`` or ``<link rel=stylesheet href>`` without an
+``integrity`` attribute means the page trusts whatever the third party (or a MITM
+on a plaintext hop) serves. Flags one finding per page, listing the resources.
+"""
+
+from __future__ import annotations
+
+import re
+from urllib.parse import urlsplit
+
+from scanner.transport import HttpTransaction
+
+from ..engine import Finding, Severity
+from .base import PassiveCheck
+
+_SCRIPT = re.compile(r"<script\b[^>]*>", re.IGNORECASE)
+_LINK = re.compile(r"<link\b[^>]*>", re.IGNORECASE)
+_SRC = re.compile(r"""\bsrc\s*=\s*['"]?([^'"\s>]+)""", re.IGNORECASE)
+_HREF = re.compile(r"""\bhref\s*=\s*['"]?([^'"\s>]+)""", re.IGNORECASE)
+_REL_STYLE = re.compile(r"""\brel\s*=\s*['"]?[^'">]*stylesheet""", re.IGNORECASE)
+_HAS_INTEGRITY = re.compile(r"\bintegrity\s*=", re.IGNORECASE)
+
+
+def _is_external(url: str, page_host: str) -> bool:
+    if url.startswith("//"):
+        return True
+    parts = urlsplit(url)
+    if parts.scheme in ("http", "https") and parts.netloc:
+        return parts.netloc != page_host
+    return False  # relative / same-origin path
+
+
+class SriCheck(PassiveCheck):
+    check_id = "missing-sri"
+    name = "Unverifiable subresource integrity"
+    cwe = "CWE-353"
+    owasp = "A08:2021 Software and Data Integrity Failures"
+    severity = Severity.LOW
+
+    def inspect(self, tx: HttpTransaction) -> list[Finding]:
+        if "html" not in tx.response_headers.get("content-type", "html").lower():
+            return []
+        page_host = urlsplit(tx.url).netloc
+        scripts = self._collect(_SCRIPT, _SRC, tx.text, page_host)
+        styles = self._collect_styles(tx.text, page_host)
+        findings: list[Finding] = []
+        if scripts:
+            findings.append(self._finding(tx, "script", scripts))
+        if styles:
+            findings.append(self._finding(tx, "stylesheet", styles))
+        return findings
+
+    def _collect(self, tag: re.Pattern, attr: re.Pattern, html: str, host: str) -> list[str]:
+        out = []
+        for m in tag.finditer(html):
+            frag = m.group(0)
+            if _HAS_INTEGRITY.search(frag):
+                continue
+            src = attr.search(frag)
+            if src and _is_external(src.group(1), host):
+                out.append(src.group(1))
+        return out
+
+    def _collect_styles(self, html: str, host: str) -> list[str]:
+        out = []
+        for m in _LINK.finditer(html):
+            frag = m.group(0)
+            if not _REL_STYLE.search(frag) or _HAS_INTEGRITY.search(frag):
+                continue
+            href = _HREF.search(frag)
+            if href and _is_external(href.group(1), host):
+                out.append(href.group(1))
+        return out
+
+    def _finding(self, tx: HttpTransaction, kind: str, resources: list[str]) -> Finding:
+        title = (
+            "Unverifiable script integrity"
+            if kind == "script"
+            else "Unverifiable integrity of the style sheet"
+        )
+        return Finding(
+            check_id=f"{self.check_id}-{kind}",
+            title=title,
+            severity=Severity.LOW,
+            confidence=0.9,
+            cwe=self.cwe,
+            target_url=tx.url,
+            location="body",
+            method=tx.method,
+            owasp=self.owasp,
+            evidence={"resources_without_integrity": resources[:20], "count": len(resources)},
+            remediation=(
+                "Add a Subresource Integrity (integrity=\"sha384-…\") attribute and "
+                "crossorigin to external <script>/<link> tags so a tampered resource "
+                "is rejected by the browser."
+            ),
+        )

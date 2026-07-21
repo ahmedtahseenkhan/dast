@@ -1,0 +1,15 @@
+"""Crawler / spider.
+
+Phase 2 (built): static crawler (httpx + BeautifulSoup) that discovers links and
+forms from an in-scope seed and extracts injectable inputs, respecting the
+ScopeManager on every discovered URL.
+
+TODO(Phase 7): dynamic Playwright crawler for SPAs and client-side routes.
+"""
+
+from __future__ import annotations
+
+from .crawler import CrawlConfig, Crawler, CrawlResult
+from .dynamic import DynamicCrawler
+
+__all__ = ["CrawlConfig", "CrawlResult", "Crawler", "DynamicCrawler"]

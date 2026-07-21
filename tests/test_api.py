@@ -1,0 +1,97 @@
+"""The control plane must enforce the authorization gate server-side.
+
+A scan against an out-of-scope or unauthorized target must be refused with 403 and
+the refusal must be audited — regardless of what any UI does.
+"""
+
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+import api.main as apimain
+from api.state import AppState
+
+
+@pytest.fixture
+def client() -> TestClient:
+    # Fresh, file-less state per test.
+    apimain.state = AppState(audit_path=None)
+    return TestClient(apimain.app)
+
+
+def _set_scope(client: TestClient) -> None:
+    resp = client.put(
+        "/scope",
+        json={
+            "rules": [
+                {"host": "app.example.com", "schemes": ["https"], "exclude_paths": ["/logout"]},
+                {"host": "localhost", "schemes": ["http"], "ports": [3000]},
+            ]
+        },
+    )
+    assert resp.status_code == 200
+
+
+def test_healthz(client: TestClient) -> None:
+    assert client.get("/healthz").json() == {"status": "ok"}
+
+
+def test_scan_refused_when_target_not_authorized(client: TestClient) -> None:
+    _set_scope(client)
+    resp = client.post("/scans", json={"seed_url": "https://app.example.com/search"})
+    assert resp.status_code == 403
+    assert "not authorized" in resp.json()["detail"]
+
+    audit = client.get("/audit").json()
+    reasons = [e["detail"].get("reason") for e in audit if e["event"] == "scan.refused"]
+    assert "target_not_authorized" in reasons
+
+
+def test_scan_refused_when_out_of_scope(client: TestClient) -> None:
+    _set_scope(client)
+    # Authorize the evil host, but it's still not in scope → must be refused.
+    client.post(
+        "/authorizations",
+        json={"target": "evil.com", "authorized_by": "t@corp", "confirm": True},
+    )
+    resp = client.post("/scans", json={"seed_url": "https://evil.com/"})
+    assert resp.status_code == 403
+    assert "out of scope" in resp.json()["detail"]
+
+
+def test_authorization_requires_confirmation(client: TestClient) -> None:
+    resp = client.post(
+        "/authorizations",
+        json={"target": "app.example.com", "authorized_by": "t@corp", "confirm": False},
+    )
+    assert resp.status_code == 400
+
+
+def test_authorized_in_scope_scan_is_accepted(client: TestClient) -> None:
+    _set_scope(client)
+    auth = client.post(
+        "/authorizations",
+        json={"target": "app.example.com", "authorized_by": "t@corp", "confirm": True},
+    )
+    assert auth.status_code == 201
+
+    resp = client.post("/scans", json={"seed_url": "https://app.example.com/search"})
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["target"] == "app.example.com"
+    assert body["status"] in {"queued", "running", "completed", "failed", "refused"}
+
+    # The scan is retrievable and the authorization was audited.
+    assert client.get(f"/scans/{body['id']}").status_code == 200
+    events = [e["event"] for e in client.get("/audit").json()]
+    assert "authorization.granted" in events
+
+
+def test_authorization_is_visible_in_listing(client: TestClient) -> None:
+    client.post(
+        "/authorizations",
+        json={"target": "app.example.com", "authorized_by": "t@corp", "confirm": True},
+    )
+    listing = client.get("/authorizations").json()
+    assert any(a["target"] == "app.example.com" for a in listing)
