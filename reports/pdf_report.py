@@ -21,7 +21,7 @@ _PDF_OPTS = {
     "footer_template": (
         '<div style="font-size:8px;color:#94a3b8;width:100%;padding:0 12mm;'
         'display:flex;justify-content:space-between">'
-        "<span>DAST Scanner — Authorized security testing only</span>"
+        "<span>NovaScan — Authorized security testing only</span>"
         '<span class="pageNumber"></span>/<span class="totalPages"></span></div>'
     ),
 }

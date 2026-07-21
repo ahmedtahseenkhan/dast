@@ -43,7 +43,7 @@ class ScanReport:
     scope_rules: list[str] = field(default_factory=list)
     authorizations: list[dict] = field(default_factory=list)
     stats: dict = field(default_factory=dict)
-    tool_name: str = "DAST Scanner"
+    tool_name: str = "NovaScan"
     tool_version: str = "0.1.0"
 
     def summary(self) -> dict[str, int]:

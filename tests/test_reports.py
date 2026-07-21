@@ -54,7 +54,7 @@ def test_json_report_structure() -> None:
     assert doc["summary"]["total"] == 2
     assert doc["summary"]["high"] == 2
     assert {f["cwe"] for f in doc["findings"]} == {"CWE-79", "CWE-89"}
-    assert doc["tool"]["name"] == "DAST Scanner"
+    assert doc["tool"]["name"] == "NovaScan"
 
 
 def test_sarif_report_levels_and_rules() -> None:

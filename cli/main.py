@@ -37,7 +37,7 @@ _SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="dast-scan", description="Run a DAST scan (headless).")
+    p = argparse.ArgumentParser(prog="novascan", description="Run a NovaScan scan (headless).")
     p.add_argument("target", help="Seed URL to scan, e.g. https://staging.example.com/")
     p.add_argument(
         "--authorized-by",

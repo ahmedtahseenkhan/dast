@@ -635,7 +635,7 @@ def _http_evidence(f: Finding) -> str:
     elif payload and f.param:
         body_line = f"\n\n{escape(str(f.param))}={escape(str(payload))}"
     req = (f"{escape(f.method)} {escape(url)} HTTP/1.1\n"
-           f"Host: {escape(host)}\nUser-Agent: DAST-Scanner{body_line}")
+           f"Host: {escape(host)}\nUser-Agent: NovaScan{body_line}")
     # Every evidence field is shown (escaped) as the reproducible proof.
     evidence_rows = _evidence_rows(f)
     proof = (f'<div class="kv"><table>{evidence_rows}</table></div>'
@@ -792,7 +792,7 @@ def render_html(report: ScanReport) -> str:
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DAST report — {escape(report.target or report.seed_url)}</title>
+<title>NovaScan report — {escape(report.target or report.seed_url)}</title>
 <style>{_CSS}</style></head><body><div class="wrap">
   <div class="cover">
     <span class="tag">Confidential · Authorized testing only</span>

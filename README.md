@@ -1,4 +1,4 @@
-# DAST Scanner
+# NovaScan
 
 A Dynamic Application Security Testing platform. See [PLAN.md](PLAN.md) for the
 full product plan and phased roadmap.

@@ -59,13 +59,13 @@ function ThemeToggle() {
 
 export default function App() {
   const loc = useLocation()
-  const title = TITLES[loc.pathname] ?? (loc.pathname.startsWith('/scans/') ? 'Scan detail' : 'DAST')
+  const title = TITLES[loc.pathname] ?? (loc.pathname.startsWith('/scans/') ? 'Scan detail' : 'NovaScan')
   return (
     <div className="app">
       <aside className="sidebar">
         <div className="brand">
           <span className="logo"><Icon.scan /></span>
-          <div><b>Sentinel DAST</b><span>web app scanner</span></div>
+          <div><b>NovaScan</b><span>web app scanner</span></div>
         </div>
         <nav className="nav">
           <NavLink to="/" end><Icon.overview /> Overview</NavLink>

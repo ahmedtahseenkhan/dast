@@ -133,7 +133,7 @@ def _required_role(method: str, path: str) -> str:
     return "viewer"
 
 
-app = FastAPI(title="DAST Scanner — Control Plane", version="0.1.0", lifespan=_lifespan)
+app = FastAPI(title="NovaScan — Control Plane", version="0.1.0", lifespan=_lifespan)
 
 
 @app.middleware("http")
