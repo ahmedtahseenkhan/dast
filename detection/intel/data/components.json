@@ -1,0 +1,95 @@
+{
+  "version": "2026.07.1",
+  "updated_at": "2026-07-15T00:00:00Z",
+  "source": "seed (bundled). Replace via a scheduled OSV/NVD ingest or DAST_INTEL_FEED.",
+  "records": [
+    {
+      "product": "Apache httpd",
+      "cve": "CVE-2021-41773",
+      "severity": "critical",
+      "summary": "Path traversal and RCE in Apache 2.4.49 (mod_cgi / mapped-to-CGI).",
+      "references": ["https://httpd.apache.org/security/vulnerabilities_24.html"],
+      "ranges": [{"introduced": "2.4.49", "last_affected": "2.4.49"}]
+    },
+    {
+      "product": "Apache httpd",
+      "cve": "CVE-2021-42013",
+      "severity": "critical",
+      "summary": "Path traversal and RCE in Apache 2.4.50 (incomplete fix for CVE-2021-41773).",
+      "references": ["https://httpd.apache.org/security/vulnerabilities_24.html"],
+      "ranges": [{"introduced": "2.4.50", "last_affected": "2.4.50"}]
+    },
+    {
+      "product": "OpenSSL",
+      "cve": "CVE-2022-3602",
+      "severity": "high",
+      "summary": "X.509 email address 4-byte buffer overflow in OpenSSL 3.0.0-3.0.6 (punycode).",
+      "references": ["https://www.openssl.org/news/secadv/20221101.txt"],
+      "ranges": [{"introduced": "3.0.0", "fixed": "3.0.7"}]
+    },
+    {
+      "product": "jQuery",
+      "cve": "CVE-2020-11022",
+      "severity": "medium",
+      "summary": "Cross-site scripting via jQuery HTML manipulation of untrusted content before 3.5.0.",
+      "references": ["https://blog.jquery.com/2020/04/10/jquery-3-5-0-released/"],
+      "ranges": [{"introduced": "1.2.0", "fixed": "3.5.0"}]
+    },
+    {
+      "product": "jQuery",
+      "cve": "CVE-2012-6708",
+      "severity": "medium",
+      "summary": "jQuery before 1.9.0 treats text like a selector, enabling location.hash XSS.",
+      "references": ["https://bugs.jquery.com/ticket/11290"],
+      "ranges": [{"fixed": "1.9.0"}]
+    },
+    {
+      "product": "Bootstrap",
+      "cve": "CVE-2019-8331",
+      "severity": "medium",
+      "summary": "XSS in Bootstrap tooltip/popover data-template before 3.4.1.",
+      "references": ["https://github.com/twbs/bootstrap/releases/tag/v3.4.1"],
+      "ranges": [{"introduced": "3.0.0", "fixed": "3.4.1"}]
+    },
+    {
+      "product": "Bootstrap",
+      "cve": "CVE-2019-8331-v4",
+      "severity": "medium",
+      "summary": "XSS in Bootstrap 4 tooltip/popover before 4.3.1.",
+      "references": ["https://github.com/twbs/bootstrap/releases/tag/v4.3.1"],
+      "ranges": [{"introduced": "4.0.0", "fixed": "4.3.1"}]
+    },
+    {
+      "product": "AngularJS",
+      "cve": "CVE-2019-10768",
+      "severity": "medium",
+      "summary": "Prototype pollution / expression-sandbox issues in AngularJS before 1.6.0.",
+      "references": ["https://github.com/angular/angular.js"],
+      "ranges": [{"fixed": "1.6.0"}]
+    },
+    {
+      "product": "PHP",
+      "cve": "PHP-EOL-5",
+      "severity": "medium",
+      "summary": "End-of-life PHP 5.x branch receives no security fixes.",
+      "references": ["https://www.php.net/eol.php"],
+      "ranges": [{"fixed": "7.0.0"}]
+    },
+    {
+      "product": "nginx",
+      "cve": "CVE-2019-20372",
+      "severity": "medium",
+      "summary": "HTTP request smuggling via error_page in nginx before 1.17.7.",
+      "references": ["https://nginx.org/en/security_advisories.html"],
+      "ranges": [{"introduced": "0.7.12", "fixed": "1.17.7"}]
+    },
+    {
+      "product": "lodash",
+      "cve": "CVE-2019-10744",
+      "severity": "high",
+      "summary": "Prototype pollution in lodash before 4.17.12 (defaultsDeep).",
+      "references": ["https://github.com/lodash/lodash/releases/tag/4.17.12"],
+      "ranges": [{"fixed": "4.17.12"}]
+    }
+  ]
+}
