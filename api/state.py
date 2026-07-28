@@ -124,6 +124,22 @@ def _passive_only() -> list:
     return [SecurityHeadersCheck()]
 
 
+# A password field means we are looking at a login page — i.e. NOT authenticated.
+_LOGIN_FORM_RE = re.compile(r"""<input[^>]*type=['"]?password""", re.IGNORECASE)
+
+
+def _looks_authenticated(body: str, login) -> bool:  # type: ignore[no-untyped-def]
+    """Judge whether a response body is an authenticated page.
+
+    Prefer the login's explicit ``success_contains`` marker; otherwise fall back to
+    'not showing a login form'. Used by the logout-invalidation probe to decide
+    whether a replayed session cookie is still valid.
+    """
+    if login.success_contains:
+        return login.success_contains in body
+    return _LOGIN_FORM_RE.search(body) is None
+
+
 def _severity_counts(findings: list[Finding]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for f in findings:
@@ -899,6 +915,94 @@ class AppState:
             if c.value and _SESSION_COOKIE_NAMES.search(c.name or "")
         }
 
+    async def _logout_invalidation_finding(self, record: ScanRecord) -> Finding | None:
+        """Logout does not invalidate the session server-side (CWE-613, WSTG-SESS-06).
+
+        Authenticate, capture the session cookie, call logout, then **replay the old
+        cookie value** (re-set into the jar even if logout cleared it client-side)
+        against the protected page. If it still returns authenticated content, the
+        server never invalidated the session — a stolen or cached cookie stays valid
+        after the user "logs out".
+
+        Needs a form login with a ``verify_url`` so authenticated-vs-not is judgeable,
+        and a way to reach logout: the scan's ``login.logout_url`` if set, else common
+        logout paths on the login host. Uses a fresh engine, same scope+auth gate.
+        """
+        if not record.active or record.login is None or not record.login.login_url:
+            return None
+        login = record.login
+        if not login.verify_url:
+            return None  # can't judge auth state without a protected page to check
+        try:
+            async with GuardedHttpEngine(self.scope) as engine:
+                auth = await FormLoginAuthenticator(login).authenticate(engine)
+                if not auth.success:
+                    return None
+                old_session = self._session_cookie_values(engine.cookies)
+                if not old_session:
+                    return None  # no session cookie to test
+                # Confirm we are actually authenticated first (baseline).
+                before = await engine.get(login.verify_url)
+                if not _looks_authenticated(before.text, login):
+                    return None  # not authenticated to begin with → inconclusive
+
+                await self._invoke_logout(engine, login)
+
+                # Replay the captured session value, overriding any client-side clear.
+                host = urlsplit(login.verify_url).hostname or ""
+                for name, value in old_session.items():
+                    engine.cookies.set(name, value, domain=host, path="/")
+                after = await engine.get(login.verify_url)
+                if not _looks_authenticated(after.text, login):
+                    return None  # session was invalidated → correct behaviour
+        except ScopeError:
+            raise
+        except Exception:  # noqa: BLE001 — an auth/transport hiccup must not fail the scan
+            return None
+
+        return Finding(
+            check_id="logout-not-invalidated",
+            title="Logout does not invalidate the server-side session",
+            severity=Severity.MEDIUM,
+            confidence=0.85,
+            cwe="CWE-613",
+            cvss=cvss.BROKEN_ACCESS_CONTROL,
+            target_url=login.verify_url,
+            location="session",
+            method="GET",
+            owasp="A07:2021 Identification and Authentication Failures",
+            evidence={
+                "note": "The session cookie captured before logout still returned "
+                "authenticated content after logout was called — the server did not "
+                "invalidate the session. A stolen or cached cookie remains valid.",
+                "session_cookies": sorted(old_session),
+            },
+            remediation=(
+                "Invalidate the session server-side on logout (destroy the session "
+                "record / rotate the identifier), not only by clearing the client "
+                "cookie. Enforce absolute and idle timeouts as defence in depth."
+            ),
+        )
+
+    async def _invoke_logout(self, engine: GuardedHttpEngine, login) -> None:  # type: ignore[no-untyped-def]
+        """Trigger logout via a configured URL or common logout paths."""
+        base = login.verify_url or login.login_url
+        parts = urlsplit(base)
+        root = f"{parts.scheme}://{parts.netloc}"
+        candidates = [
+            "/logout", "/logoff", "/signout", "/sign-out", "/log-out",
+            "/account/logout", "/auth/logout", "/users/sign_out", "/api/logout",
+            "/session/logout",
+        ]
+        for path in candidates:
+            try:
+                res = await engine.get(f"{root}{path}")
+                # A logout endpoint typically 200s or redirects; a 404 is not it.
+                if res.status_code < 400 or res.status_code in (301, 302, 303, 307, 308):
+                    return
+            except Exception:  # noqa: BLE001 — try the next candidate
+                continue
+
     async def _session_fixation_finding(self, record: ScanRecord) -> Finding | None:
         """Session fixation (CWE-384): if a session identifier issued to an anonymous
         visitor survives a *successful* login unchanged, an attacker who fixes that
@@ -1447,6 +1551,9 @@ class AppState:
                 fixation_finding = await self._session_fixation_finding(record)
                 if fixation_finding is not None:
                     findings = [fixation_finding, *findings]
+                logout_finding = await self._logout_invalidation_finding(record)
+                if logout_finding is not None:
+                    findings = [logout_finding, *findings]
                 findings = [*await self._tls_config_findings(record.seed_url), *findings]
                 findings = [*await self._smuggling_findings(record), *findings]
                 findings = [*await self._email_security_findings(record), *findings]

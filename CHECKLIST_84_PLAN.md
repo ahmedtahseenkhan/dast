@@ -74,9 +74,17 @@ order), ruff clean, benchmark still 100%/0%.
 
 ---
 
-## Phase 2 — Session lifecycle · ~1.5 weeks
+## Phase 2 — Session lifecycle · ✅ SHIPPED (2026-07-29)
 
 All need an authenticated session; all are genuinely automatable and currently absent.
+
+**Delivered:** `SessionHygieneCheck` (passive) emits `persistent-session-cookie` (#43,
+a session-id cookie carrying Max-Age/Expires) and `sensitive-response-cacheable` (#42,
+a session-bearing response without Cache-Control: no-store). `logout-not-invalidated`
+(#44) lives in `AppState._logout_invalidation_finding`, mirroring the session-fixation
+probe: authenticate, capture the session cookie, call logout (configured path or common
+candidates), replay the old cookie against the verify page, and flag when it is still
+valid. 7 unit tests (vulnerable + safe for each). Full suite 936 passing, ruff clean.
 
 - **#44 Logout invalidation** (`logout-not-invalidated`) — the highest-value check
   here. Capture the authenticated session, call logout, then **replay the old cookie**

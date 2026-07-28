@@ -103,6 +103,7 @@ from .rfi import RemoteFileInclusionCheck
 from .security_headers import SecurityHeadersCheck
 from .sensitive_files import SensitiveFilesCheck
 from .server_config import ServerConfigCheck
+from .session_hygiene import SessionHygieneCheck
 from .sqli import SqlInjectionCheck
 from .sri import SriCheck
 from .ssrf import SsrfCheck
@@ -169,6 +170,7 @@ __all__ = [
     "RemoteFileInclusionCheck",
     "SecretInUrlCheck",
     "SecurityHeadersCheck",
+    "SessionHygieneCheck",
     "SensitiveDataExposureCheck",
     "SensitiveFilesCheck",
     "ServerBannerCheck",
