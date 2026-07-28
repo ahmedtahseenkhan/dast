@@ -65,17 +65,35 @@ async def test_vulnerable_app_produces_expected_findings(manager: ScopeManager) 
 
 @respx.mock
 async def test_safe_app_yields_zero_findings(manager: ScopeManager) -> None:
-    """False-positive corpus: correct encoding + full headers ⇒ nothing reported."""
+    """False-positive corpus: a correctly-defended app yields nothing reported.
+
+    The whole host is mocked, not just ``/search``. The engine's site checks probe
+    well-known paths (``/.well-known/security.txt``, ``robots.txt``, …); leaving those
+    unmocked made the result depend on respx's unmatched-request behaviour and on
+    routes leaked by other tests, which flaked this assertion under random ordering.
+    Modelling a *fully* configured app — secure headers, a real security.txt, 404 for
+    the rest — makes it hermetic and keeps the strict zero-findings guarantee honest:
+    a well-run app publishes security.txt, so the hygiene checks correctly stay quiet.
+    """
     manager.authorize("app.example.com", authorized_by="tester@corp")
 
     def handler(request: httpx.Request) -> httpx.Response:
-        body = f"<html>q={html.escape(_val(request))}</html>"
-        return httpx.Response(200, text=body, headers=SECURE)
+        path = request.url.path
+        if path == "/search":
+            body = f"<html>q={html.escape(_val(request))}</html>"
+            return httpx.Response(200, text=body, headers=SECURE)
+        if path == "/.well-known/security.txt":
+            return httpx.Response(
+                200,
+                text="Contact: mailto:security@example.com\nExpires: 2027-01-01T00:00:00Z",
+                headers={"content-type": "text/plain"},
+            )
+        return httpx.Response(404, text="<html>not found</html>", headers=SECURE)
 
-    respx.route(host="app.example.com", path="/search").mock(side_effect=handler)
+    respx.route(host="app.example.com").mock(side_effect=handler)
     async with GuardedHttpEngine(manager) as engine:
         findings = await build_default_engine().run(
             Executor(engine), [_inp()], ["https://app.example.com/search"]
         )
 
-    assert findings == []
+    assert findings == [], [f"{f.severity}:{f.check_id}" for f in findings]
