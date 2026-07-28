@@ -76,6 +76,71 @@ class PlaywrightDomRenderer:
             await context.close()
         return fired["hit"]
 
+    async def read_storage(self, url: str) -> dict[str, str]:
+        """Load ``url`` and return local/sessionStorage as ``local:key``/``session:key``
+        → value. Used by the client-storage secret scan (#74)."""
+        if not self._in_scope(url):
+            return {}
+        await self._ensure()
+        context = await self._browser.new_context()  # type: ignore[union-attr]
+        page = await context.new_page()
+        await page.route("**/*", self._scope_guard)
+        out: dict[str, str] = {}
+        try:
+            await page.goto(url, wait_until="load", timeout=self._timeout)
+            await page.wait_for_timeout(200)
+            for kind in ("localStorage", "sessionStorage"):
+                entries = await page.evaluate(
+                    f"Object.fromEntries(Object.entries(window.{kind}))"
+                )
+                prefix = "local" if kind == "localStorage" else "session"
+                for k, v in (entries or {}).items():
+                    out[f"{prefix}:{k}"] = str(v)
+        except Exception:  # noqa: BLE001 — a nav/eval error is just "no data"
+            pass
+        finally:
+            await context.close()
+        return out
+
+    async def probe_postmessage(self, url: str, sentinel: str) -> bool:
+        """Load ``url``, dispatch a cross-origin postMessage whose payload calls the
+        sentinel binding, and report whether the page's handler fired it (#76)."""
+        if not self._in_scope(url):
+            return False
+        await self._ensure()
+        fired = {"hit": False}
+        context = await self._browser.new_context()  # type: ignore[union-attr]
+        page = await context.new_page()
+
+        async def _record(token: str) -> None:
+            if token == sentinel:
+                fired["hit"] = True
+
+        await page.expose_function("__dastpm", _record)
+        await page.route("**/*", self._scope_guard)
+        try:
+            await page.goto(url, wait_until="load", timeout=self._timeout)
+            # A handler that writes message data into a sink without an origin check
+            # will execute this; one that validates origin ignores our foreign message.
+            payload = (
+                f"<img src=x onerror=\"window.__dastpm&&window.__dastpm('{sentinel}')\">"
+            )
+            await page.evaluate(
+                "(p) => window.postMessage(p, '*')", payload
+            )
+            await page.wait_for_timeout(300)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            await context.close()
+        return fired["hit"]
+
+    async def _scope_guard(self, route):  # type: ignore[no-untyped-def]
+        if self._in_scope(route.request.url):
+            await route.continue_()
+        else:
+            await route.abort()
+
     async def aclose(self) -> None:
         if self._browser is not None:
             await self._browser.close()

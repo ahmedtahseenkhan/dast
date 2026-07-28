@@ -115,6 +115,9 @@ _MANUAL_ONLY_COVERAGE = (
     "Insecure-deserialization gadget exploitation and JWT algorithm-confusion replay "
     "go only as far as confirming the sink/exposure; turning those into code execution "
     "needs a manual tester with the app's real tokens and dependency set.",
+    "Vertical privilege escalation is tested with a privileged-path heuristic against a "
+    "second (low-privilege) identity; confirming which functions are genuinely "
+    "restricted to a higher role needs a human who knows the app's privilege model.",
 )
 
 

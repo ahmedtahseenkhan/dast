@@ -53,10 +53,12 @@ from __future__ import annotations
 
 from .api_docs import ApiDocsExposureCheck
 from .aspx_cookieless_xss import AspxCookielessXssCheck
+from .authorization import AuthorizationBypassCheck, VerticalPrivEscCheck
 from .base import ActiveCheck, FlowCheck, PassiveCheck, SiteCheck
 from .bopla import ExcessiveDataExposureCheck
 from .business_logic import BusinessLogicNumericCheck
 from .cache_poisoning import CachePoisoningCheck
+from .client_side import ClientStorageCheck, PostMessageCheck
 from .code_injection import JsCodeInjectionCheck, PhpCodeInjectionCheck
 from .command_injection import CommandInjectionCheck
 from .content_discovery import ContentDiscoveryCheck
@@ -121,12 +123,16 @@ from .xxe import XxeCheck
 
 __all__ = [
     "ActiveCheck",
+    "VerticalPrivEscCheck",
+    "AuthorizationBypassCheck",
     "ActiveDeserializationCheck",
     "ApiDocsExposureCheck",
     "ApiRateLimitCheck",
     "AspxCookielessXssCheck",
     "BusinessLogicNumericCheck",
     "CachePoisoningCheck",
+    "ClientStorageCheck",
+    "PostMessageCheck",
     "CommandInjectionCheck",
     "ContentDiscoveryCheck",
     "CorsCheck",
