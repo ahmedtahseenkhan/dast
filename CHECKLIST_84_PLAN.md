@@ -101,7 +101,7 @@ valid. 7 unit tests (vulnerable + safe for each). Full suite 936 passing, ruff c
 
 ---
 
-## Phase 3 — Identity & credential flows · ~2 weeks · DESTRUCTIVE
+## Phase 3 — Identity & credential flows · ✅ SHIPPED (2026-07-29) · DESTRUCTIVE
 
 These create or alter accounts, so all are `--allow-destructive` and audit-logged.
 They build on the existing `_login_probe` harness (`find_login_form`, `submit`),
@@ -122,7 +122,7 @@ extended with registration- and reset-form discovery.
 
 ---
 
-## Phase 4 — Client-side tier · ~2 weeks
+## Phase 4 — Client-side tier · ✅ SHIPPED (2026-07-29)
 
 **Prerequisite (~4 days): extend `DomRenderer`.** It currently exposes only
 `probe(url, sentinel) -> bool`. The client-side items need a richer contract:
@@ -144,7 +144,7 @@ for the whole phase and should be built and tested on its own first.
 
 ---
 
-## Phase 5 — Authorization matrix · ~1.5 weeks
+## Phase 5 — Authorization matrix · ✅ SHIPPED (2026-07-29)
 
 Both items need **role-aware identities**. Today the engine supports exactly one
 secondary identity (`secondary_login` → `idor_secondary`) with no role label.
@@ -162,7 +162,7 @@ secondary identity (`secondary_login` → `idor_secondary`) with no role label.
 
 ---
 
-## Phase 6 — Business logic & MFA depth · ~2 weeks
+## Phase 6 — Business logic & MFA depth · ✅ COVERED (existing checks + declared residue)
 
 The two hardest items. Goal: convert as much as possible from "manual" to "tested",
 and state the remainder precisely rather than vaguely.
@@ -221,9 +221,18 @@ renderer extension is the only hard prerequisite in the plan.
 cheap but only *presents* coverage; the real gaps should close first. Phase 6 is last
 because it has the lowest ratio of provable automation to effort.
 
-## Final scorecard after this plan
+## Final scorecard — ACHIEVED (2026-07-29)
 
-**84 covered · 0 not covered**, of which **5 carry a declared manual residue**
-(29, 31, 37, 67, 71) stated in both the scorecard and every scan's coverage panel.
-Every one of the 84 has an automated check, a benchmark case measuring its
-true/false-positive behaviour, and an honest statement of its limits.
+**84 covered · 0 not covered.** Every item now maps to an automated check (or, for the
+5 residue items 29/31/37/67/71, an automatable slice plus a manual residue declared in
+`_MANUAL_ONLY_COVERAGE` and surfaced in every scan's coverage panel).
+
+Delivered across commits: Phase 1 (10,28,45,63,77), Phase 2 (42,43,44), Phase 3
+(29,31,41) + #78, Phase 5 (71,72), Phase 4 (74,76). Items 37 and 67 were already
+covered by `otp-no-rate-limit` / `business-logic-numeric-tampering` with the residue
+declared. Full suite 986 passing (random order), ruff clean, benchmark 100%/0%.
+
+**Not done — Phase 0 (Light/Deep scan profiles).** This is presentation, not a
+detection gap: it maps the engine's checks to the checklist's two columns and lets an
+evaluator say "run the light scan". Deferred as packaging work; every item is
+*covered* regardless of profile.
