@@ -15,3 +15,7 @@ dist/
 .DS_Store
 .secret_key
 .env
+# Licensing: the vendor's signing key and issued licenses must never be committed.
+vendor-license-key.pem
+*.license-key.pem
+license.key

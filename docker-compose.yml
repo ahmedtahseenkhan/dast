@@ -20,8 +20,10 @@ services:
       DAST_AUDIT_LOG: /app/data/audit.jsonl
       # Public dashboard origin allowed to call this API (from .env).
       DAST_CORS_ORIGINS: "http://${PUBLIC_HOST}:45173"
-      # Auth is ON (a bootstrap admin token is printed once in the api logs on
-      # first start with an empty DB). Paste it into the dashboard's token field.
+      # Auth is DISABLED for local dev — the dashboard won't ask for a token.
+      # Remove this line to re-enable auth (a bootstrap admin token is then
+      # printed once in the api logs on first start; paste it into the token field).
+      DAST_AUTH_DISABLED: "1"
       # OOB callback URL the *target* must be able to reach — public so external
       # scan targets can call back for out-of-band detection.
       DAST_OAST_BASE_URL: "http://${PUBLIC_HOST}:48000/oast"
@@ -33,10 +35,17 @@ services:
       # Shared key that encrypts stored login credentials (from .env); must be
       # identical on the API and worker.
       DAST_SECRET_KEY: "${DAST_SECRET_KEY:?set DAST_SECRET_KEY in .env}"
+      # Signed-license gate (on-prem trial/subscription lock). Leave the pubkey
+      # empty for an unlocked local build; set it (in .env) for a client build to
+      # activate the gate. Client then drops the issued license.key at this path.
+      DAST_LICENSE_PUBKEY: "${DAST_LICENSE_PUBKEY:-}"
+      DAST_LICENSE_FILE: /app/license.key
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - audit-data:/app/data
+      # Client build: uncomment to mount the license the vendor issued.
+      # - ./license.key:/app/license.key:ro
     depends_on:
       juice-shop:
         condition: service_started

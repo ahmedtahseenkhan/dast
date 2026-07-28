@@ -10,22 +10,36 @@ export function NewScan() {
   const nav = useNavigate()
   const pre = (useLocation().state as { prefill?: ScanPrefill } | null)?.prefill
   const [url, setUrl] = useState(pre?.url ?? '')
-  const [authBy, setAuthBy] = useState('')
+  const [authBy, setAuthBy] = useState(pre?.authorized_by ?? '')
+  // Never pre-ticked: re-running against a target is a fresh authorization decision,
+  // so the operator re-attests every time even when everything else is pre-filled.
   const [confirm, setConfirm] = useState(false)
   const [depth, setDepth] = useState(pre?.depth ?? 2)
   const [pages, setPages] = useState(pre?.pages ?? 50)
   const [active, setActive] = useState(pre?.active ?? true)
   const [dynamic, setDynamic] = useState(pre?.dynamic ?? false)
 
-  const [useLogin, setUseLogin] = useState(false)
-  const [authMode, setAuthMode] = useState<'form' | 'cookie'>('form')
+  const preLogin = pre?.login ?? null
+  const [useLogin, setUseLogin] = useState(Boolean(preLogin))
+  const [authMode, setAuthMode] = useState<'form' | 'cookie' | 'token'>(preLogin?.mode ?? 'form')
   const [sessionCookie, setSessionCookie] = useState('')
+  const [headerName, setHeaderName] = useState('Authorization')
+  const [headerValue, setHeaderValue] = useState('')
   const [login, setLogin] = useState<LoginConfig>({
-    login_url: '', username_field: 'username', password_field: 'password',
-    username: '', password: '', csrf_field: '', cookies: {}, verify_url: '', success_contains: '',
+    login_url: preLogin?.login_url ?? '',
+    username_field: preLogin?.username_field ?? 'username',
+    password_field: preLogin?.password_field ?? 'password',
+    username: preLogin?.username ?? '',
+    password: '', // secrets are never sent to the browser — re-enter it
+    csrf_field: preLogin?.csrf_field ?? '',
+    cookies: {},
+    verify_url: preLogin?.verify_url ?? '',
+    success_contains: preLogin?.success_contains ?? '',
   })
-  const [cookiesStr, setCookiesStr] = useState('')
-  const [extraStr, setExtraStr] = useState('')
+  const kvToStr = (kv?: Record<string, string> | null) =>
+    Object.entries(kv ?? {}).map(([k, v]) => `${k}=${v}`).join(', ')
+  const [cookiesStr, setCookiesStr] = useState(kvToStr(preLogin?.cookies))
+  const [extraStr, setExtraStr] = useState(kvToStr(preLogin?.extra_fields))
 
   const [err, setErr] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -39,17 +53,33 @@ export function NewScan() {
     return out
   }
 
+  // Pasting a bare JWT into an `Authorization` header is the most common mistake —
+  // it must be sent as `Bearer <token>`. Add the scheme when it's clearly missing,
+  // but never touch a custom header (X-API-Key etc.) or a value that already has one.
+  function authHeader(): Record<string, string> {
+    const name = headerName.trim() || 'Authorization'
+    let value = headerValue.trim()
+    if (name.toLowerCase() === 'authorization' && !/^(bearer|basic|token|digest)\s/i.test(value)) {
+      value = `Bearer ${value}`
+    }
+    return { [name]: value }
+  }
+
   async function start() {
     setErr(null)
     if (!/^https?:\/\//i.test(url.trim())) { setErr('Enter a full URL, e.g. https://example.com'); return }
     if (!confirm) { setErr('You must confirm you are authorized to test this target.'); return }
     if (!authBy.trim()) { setErr('Enter who is authorizing this scan.'); return }
+    const tokenMode = useLogin && authMode === 'token'
+    if (tokenMode && !headerValue.trim()) { setErr('Paste the API token to send.'); return }
     setBusy(true)
     try {
       const body = {
         target_url: url.trim(), authorized_by: authBy.trim(), confirm,
         max_depth: depth, max_pages: pages, active, dynamic,
-        login: !useLogin
+        auth_headers: tokenMode ? authHeader() : null,
+        // Token auth needs no login step — the header alone authenticates every request.
+        login: !useLogin || tokenMode
           ? null
           : authMode === 'cookie'
             ? {
@@ -146,14 +176,53 @@ export function NewScan() {
             </p>
           ) : (
             <>
+              {preLogin && (
+                <div className="notice" style={{ marginTop: 0 }}>
+                  Login settings were carried over from the previous scan. For security the{' '}
+                  {preLogin.mode === 'cookie' ? 'session cookie is' : 'password is'} never
+                  sent back to the browser — re-enter it below.
+                </div>
+              )}
               <div className="seg" style={{ marginBottom: 14 }}>
                 <button type="button" className={authMode === 'form' ? 'on' : ''}
                   onClick={() => setAuthMode('form')}>Username &amp; password</button>
                 <button type="button" className={authMode === 'cookie' ? 'on' : ''}
                   onClick={() => setAuthMode('cookie')}>Session cookie (OTP / 2FA / SSO)</button>
+                <button type="button" className={authMode === 'token' ? 'on' : ''}
+                  onClick={() => setAuthMode('token')}>API token (Bearer / JWT)</button>
               </div>
 
-              {authMode === 'cookie' ? (
+              {authMode === 'token' ? (
+                <>
+                  <p className="muted" style={{ marginTop: 0 }}>
+                    For apps that keep a token instead of a session cookie — React / Angular /
+                    Vue front-ends on a JSON API. Log in on your site, open DevTools →
+                    Application → Local Storage, and copy the token value. The scanner sends it
+                    on every request, so it reaches everything behind the login.
+                  </p>
+                  <div className="row">
+                    <div style={{ flex: '0 0 200px' }}>
+                      <label className="fld">Header name</label>
+                      <input type="text" value={headerName} placeholder="Authorization"
+                        onChange={(e) => setHeaderName(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="fld">Token</label>
+                      <input type="password" value={headerValue} placeholder="eyJhbGciOiJIUzI1NiIs…"
+                        onChange={(e) => setHeaderValue(e.target.value)} />
+                    </div>
+                  </div>
+                  <p className="hint">
+                    Paste the token on its own — <code>Bearer </code> is added automatically for
+                    the <code>Authorization</code> header. For an API key, change the header name
+                    (e.g. <code>X-API-Key</code>) and the value is sent verbatim.
+                  </p>
+                  <div className="notice" style={{ marginTop: 12 }}>
+                    Tokens expire. If yours has, the scan still runs but every page comes back
+                    401 and the findings will be thin — grab a fresh token and re-run.
+                  </div>
+                </>
+              ) : authMode === 'cookie' ? (
                 <>
                   <p className="muted" style={{ marginTop: 0 }}>
                     Log in on your site in the browser, open DevTools → Application → Cookies,

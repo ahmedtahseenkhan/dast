@@ -62,7 +62,8 @@ export function ScanDetail() {
               <button className="ghost sm" title="Open New Scan pre-filled with this config (add a login, tweak, re-run)"
                 onClick={() => nav('/new', { state: { prefill: {
                   url: scan.seed_url, depth: scan.max_depth, pages: scan.max_pages,
-                  active: scan.active, dynamic: scan.dynamic } } })}>
+                  active: scan.active, dynamic: scan.dynamic,
+                  authorized_by: scan.authorized_by, login: scan.login } } })}>
                 <Icon.scan /> Edit &amp; re-run
               </button>
               <button className="ghost sm" title="Run this exact scan again"

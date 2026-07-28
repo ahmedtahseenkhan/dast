@@ -8,6 +8,7 @@ so nothing above this layer imports the ORM.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from typing import Any
 
@@ -20,6 +21,7 @@ from .db import Database
 from .models import (
     ApiTokenRow,
     AuthorizationRow,
+    CampaignRow,
     FindingRow,
     FindingTriageRow,
     InputRow,
@@ -27,6 +29,7 @@ from .models import (
     ScanLoginRow,
     ScanRow,
     ScopeConfigRow,
+    UserRow,
 )
 from .secrets import decrypt_json, encrypt_json
 
@@ -263,6 +266,89 @@ class Repository:
     def delete_token(self, token_id: str) -> bool:
         with self._db.Session() as s, s.begin():
             row = s.get(ApiTokenRow, token_id)
+            if row is None:
+                return False
+            s.delete(row)
+            return True
+
+    # --------------------------------------------------------------- campaigns
+    def create_campaign(
+        self, campaign_id: str, name: str, client: str, authorized_by: str,
+        scan_ids: list[str], created_at: datetime,
+    ) -> None:
+        with self._db.Session() as s, s.begin():
+            s.add(CampaignRow(
+                id=campaign_id, name=name, client=client, authorized_by=authorized_by,
+                scan_ids=json.dumps(scan_ids), created_at=created_at,
+            ))
+
+    @staticmethod
+    def _campaign_dict(row: CampaignRow) -> dict:
+        try:
+            scan_ids = json.loads(row.scan_ids or "[]")
+        except json.JSONDecodeError:
+            scan_ids = []
+        return {"id": row.id, "name": row.name, "client": row.client,
+                "authorized_by": row.authorized_by, "scan_ids": scan_ids,
+                "created_at": row.created_at}
+
+    def get_campaign(self, campaign_id: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.get(CampaignRow, campaign_id)
+            return self._campaign_dict(row) if row is not None else None
+
+    def list_campaigns(self) -> list[dict]:
+        with self._db.Session() as s:
+            return [self._campaign_dict(r) for r in s.scalars(select(CampaignRow)).all()]
+
+    def delete_campaign(self, campaign_id: str) -> bool:
+        with self._db.Session() as s, s.begin():
+            row = s.get(CampaignRow, campaign_id)
+            if row is None:
+                return False
+            s.delete(row)
+            return True
+
+    # ------------------------------------------------------------- login users
+    def create_user(
+        self, user_id: str, username: str, password_hash: str, salt: str,
+        role: str, created_at: datetime,
+    ) -> None:
+        with self._db.Session() as s, s.begin():
+            s.add(UserRow(
+                id=user_id, username=username, password_hash=password_hash, salt=salt,
+                role=role, created_at=created_at,
+            ))
+
+    def get_user_by_username(self, username: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.scalars(select(UserRow).where(UserRow.username == username)).first()
+            if row is None:
+                return None
+            return {"id": row.id, "username": row.username, "password_hash": row.password_hash,
+                    "salt": row.salt, "role": row.role, "disabled": row.disabled}
+
+    def list_users(self) -> list[dict]:
+        with self._db.Session() as s:
+            rows = s.scalars(select(UserRow)).all()
+            return [{"id": r.id, "username": r.username, "role": r.role,
+                     "disabled": r.disabled, "created_at": r.created_at} for r in rows]
+
+    def count_users(self) -> int:
+        with self._db.Session() as s:
+            return len(s.scalars(select(UserRow.id)).all())
+
+    def set_user_password(self, username: str, password_hash: str, salt: str) -> bool:
+        with self._db.Session() as s, s.begin():
+            row = s.scalars(select(UserRow).where(UserRow.username == username)).first()
+            if row is None:
+                return False
+            row.password_hash, row.salt = password_hash, salt
+            return True
+
+    def delete_user(self, user_id: str) -> bool:
+        with self._db.Session() as s, s.begin():
+            row = s.get(UserRow, user_id)
             if row is None:
                 return False
             s.delete(row)

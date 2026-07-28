@@ -33,6 +33,7 @@ dev = [
 
 [project.scripts]
 dast-scan = "cli.main:main"
+dast-intel-update = "detection.intel.update:main"
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -41,7 +42,7 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 include = [
     "scanner*", "detection*", "api*", "reports*", "storage*", "oast*", "cli*",
-    "worker*", "integrations*", "scheduling*", "mobile*",
+    "worker*", "integrations*", "scheduling*", "mobile*", "licensing*", "recon*",
 ]
 
 [tool.setuptools.package-data]

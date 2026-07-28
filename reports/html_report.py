@@ -525,6 +525,74 @@ def _compliance(summary: dict[str, int], findings: list[Finding]) -> str:
     return f'<div class="comp">{cards}</div>{fails_html}'
 
 
+def _network_panel(report: ScanReport) -> str:
+    """Network service inventory from a port scan — the estate view a client report
+    is expected to carry alongside the application findings."""
+    scans = (report.stats or {}).get("network_scans") or []
+    if not scans:
+        return ""
+    blocks = []
+    for scan in scans:
+        ports = scan.get("open_ports") or []
+        if not ports:
+            continue
+        cells = []
+        for p in ports:
+            software = " ".join(
+                x for x in (str(p.get("product") or ""), str(p.get("version") or "")) if x
+            )
+            note = (
+                '<b style="color:#d03b3b">sensitive</b>' if p.get("sensitive") else "—"
+            )
+            cells.append(
+                "<tr><td><code>"
+                + escape(str(p.get("port")))
+                + "/"
+                + escape(str(p.get("protocol", "tcp")))
+                + "</code></td><td>"
+                + escape(str(p.get("service") or "—"))
+                + "</td><td>"
+                + escape(software or "—")
+                + "</td><td>"
+                + note
+                + "</td></tr>"
+            )
+        rows = "".join(cells)
+        blocks.append(
+            f'<div class="chart-head" style="margin-top:14px">'
+            f'{escape(str(scan.get("host", "")))} '
+            f'<span class="muted" style="font-weight:400">({len(ports)} open · '
+            f'{escape(str(scan.get("backend", "")))})</span></div>'
+            f'<table class="brk"><tr><th>Port</th><th>Service</th><th>Software</th>'
+            f"<th>Note</th></tr>{rows}</table>"
+        )
+    if not blocks:
+        return ""
+    return f"""
+  <div class="panel">
+    <h2 class="sec">Network service inventory</h2>
+    {"".join(blocks)}
+  </div>"""
+
+
+def _coverage_panel(report: ScanReport) -> str:
+    """State what this scan could NOT cover. A clean report that silently skipped a
+    whole check class is indistinguishable from one that ran it — say so explicitly."""
+    warnings = (report.stats or {}).get("coverage_warnings") or []
+    if not warnings:
+        return ""
+    items = "".join(f"<li>{escape(str(w))}</li>" for w in warnings)
+    return f"""
+  <div class="panel">
+    <h2 class="sec">Coverage limitations</h2>
+    <p class="muted" style="margin-top:0; font-size:13px">These checks did not run for
+      this scan. Findings below reflect only what was tested.</p>
+    <ul style="margin:0; padding-left:18px; font-size:13.5px; color:var(--text-2)">
+      {items}
+    </ul>
+  </div>"""
+
+
 def _analysis(report: ScanReport, findings: list[Finding], summary: dict[str, int]) -> str:
     total = summary.get("total", 0)
     seed = escape(report.target or report.seed_url)
@@ -827,7 +895,9 @@ def render_html(report: ScanReport) -> str:
     <div style="margin-top:16px">{strip}{legend}</div>
   </div>
   {breakdowns_html}
+  {_network_panel(report)}
   {compliance_html}
+  {_coverage_panel(report)}
   {filters_html}
 
   {findings_html}

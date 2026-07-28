@@ -145,7 +145,11 @@ def test_known_vulnerable_apache_flagged() -> None:
         _passive_tx(headers={"Server": "Apache/2.4.49 (Debian)"})
     )
     assert findings and findings[0].severity == "critical"
-    assert findings[0].evidence["cve"] == "CVE-2021-41773"
+    # One finding per component carrying its CVE list (not one finding per CVE).
+    evidence = findings[0].evidence
+    assert evidence["product"] == "Apache httpd" and evidence["version"] == "2.4.49"
+    assert "CVE-2021-41773" in evidence["critical_and_high"]  # the 2.4.49 path-traversal RCE
+    assert evidence["cve_count"] >= 1
 
 
 def test_known_vulnerable_jquery_flagged() -> None:
@@ -155,9 +159,20 @@ def test_known_vulnerable_jquery_flagged() -> None:
     assert findings and findings[0].evidence["product"] == "jQuery"
 
 
-def test_current_versions_not_flagged() -> None:
+def test_patched_version_drops_the_cves_fixed_in_it() -> None:
+    """Asserted as a *relationship*, not against a hardcoded 'current' version — new
+    CVEs ship constantly, so 'version X is clean' rots the moment the feed refreshes."""
+    check = KnownComponentsCheck()
+    vulnerable = check.inspect(_passive_tx(headers={"Server": "Apache/2.4.49"}))
+    patched = check.inspect(_passive_tx(headers={"Server": "Apache/2.4.62"}))
+    assert vulnerable[0].evidence["cve_count"] > patched[0].evidence["cve_count"]
+    # The CVE fixed in 2.4.50 must not be reported against a much later release.
+    assert "CVE-2021-41773" not in patched[0].evidence.get("critical_and_high", [])
+
+
+def test_fully_patched_component_is_not_flagged() -> None:
+    # jQuery 3.7.x carries no known advisories in the feed.
     findings = KnownComponentsCheck().inspect(
-        _passive_tx(headers={"Server": "Apache/2.4.58"},
-                    text='<script src="/js/jquery-3.7.1.min.js"></script>')
+        _passive_tx(text='<script src="/js/jquery-3.7.1.min.js"></script>')
     )
-    assert findings == []
+    assert [f for f in findings if f.evidence.get("product") == "jQuery"] == []

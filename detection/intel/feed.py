@@ -34,9 +34,23 @@ from pathlib import Path
 _DATA_PATH = Path(__file__).parent / "data" / "components.json"
 
 
+_LETTER_SUFFIX = re.compile(r"^\s*(\d[\d.]*)([a-z])\b", re.I)
+
+
 def parse_version(v: str) -> tuple[int, ...]:
-    """Parse a version string into a comparable integer tuple (first 4 components)."""
-    return tuple(int(x) for x in re.findall(r"\d+", v)[:4])
+    """Parse a version string into a comparable integer tuple (first 4 components).
+
+    OpenSSL-style letter releases ("1.0.1f") are encoded with the letter as a trailing
+    numeric component (1, 0, 1, 6) so ``1.0.1f < 1.0.1g``. Without this, every
+    1.0.1x release collapses to (1, 0, 1) and letter-scoped CVEs — Heartbleed among
+    them — can never match. A plain "1.0.1" stays (1, 0, 1) and so sorts *before*
+    any of its letter releases, which is the correct ordering.
+    """
+    letter = _LETTER_SUFFIX.match(v or "")
+    if letter:
+        numbers = [int(x) for x in re.findall(r"\d+", letter.group(1))[:3]]
+        return (*numbers, ord(letter.group(2).lower()) - ord("a") + 1)
+    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:4])
 
 
 @dataclass(frozen=True)

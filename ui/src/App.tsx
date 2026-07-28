@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { NavLink, Route, Routes, useLocation } from 'react-router-dom'
-import { getToken, setToken } from './api'
+import { api, AUTH_EVENT, getUsername, isAuthed, logout, type LicenseStatus } from './api'
 import { Icon } from './ui'
+import { Login } from './views/Login'
 import { Overview } from './views/Overview'
 import { NewScan } from './views/NewScan'
 import { Scans } from './views/Scans'
@@ -15,33 +16,41 @@ const TITLES: Record<string, string> = {
   '/issues': 'Issues',
 }
 
-function TokenControl() {
-  const [open, setOpen] = useState(false)
-  const [value, setValue] = useState(getToken())
-  const set = getToken().length > 0
+function UserMenu() {
+  const name = getUsername() || 'account'
   return (
-    <div style={{ position: 'relative' }}>
-      <button className="icon" title="API token" onClick={() => setOpen((o) => !o)}>
-        <span className="dot" style={{ background: set ? 'var(--ok)' : 'var(--ink-3)' }} /> token
-      </button>
-      {open && (
-        <div
-          style={{
-            position: 'absolute', right: 0, top: 40, width: 300, zIndex: 20,
-            background: 'var(--panel)', border: '1px solid var(--line)', borderRadius: 10,
-            boxShadow: 'var(--shadow-lg)', padding: 14,
-          }}
-        >
-          <label className="fld">API token (only if auth is enabled)</label>
-          <input
-            type="password" value={value} placeholder="dast_…"
-            onChange={(e) => setValue(e.target.value)}
-          />
-          <button style={{ marginTop: 10, width: '100%' }} onClick={() => { setToken(value); setOpen(false) }}>
-            Save token
-          </button>
-        </div>
-      )}
+    <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+      <span className="muted" style={{ fontSize: 13 }}>{name}</span>
+      <button className="icon sm" title="Sign out" onClick={() => logout()}>Sign out</button>
+    </div>
+  )
+}
+
+function LicenseBanner() {
+  const [lic, setLic] = useState<LicenseStatus | null>(null)
+  useEffect(() => {
+    let alive = true
+    api.license().then((l) => alive && setLic(l)).catch(() => {})
+    return () => { alive = false }
+  }, [])
+  // Nothing to show when licensing is off or the license is healthy.
+  if (!lic || !lic.enforced) return null
+  if (lic.ok && !lic.expiring_soon) return null
+
+  const expired = !lic.ok
+  const days = lic.days_remaining ?? 0
+  const msg = expired
+    ? `License expired — scanning is disabled. Contact your vendor for a renewed license.`
+    : `License expires in ${days < 1 ? 'less than a day' : `${Math.ceil(days)} day(s)`} — renew to avoid interruption.`
+  return (
+    <div
+      role="alert"
+      style={{
+        padding: '8px 16px', fontSize: 13, fontWeight: 500, textAlign: 'center',
+        color: '#fff', background: expired ? '#b42318' : '#b54708',
+      }}
+    >
+      {msg}
     </div>
   )
 }
@@ -59,6 +68,19 @@ function ThemeToggle() {
 
 export default function App() {
   const loc = useLocation()
+  const [authed, setAuthed] = useState(isAuthed())
+  useEffect(() => {
+    const sync = () => setAuthed(isAuthed())
+    window.addEventListener(AUTH_EVENT, sync)
+    window.addEventListener('storage', sync) // reflect login/logout across tabs
+    return () => {
+      window.removeEventListener(AUTH_EVENT, sync)
+      window.removeEventListener('storage', sync)
+    }
+  }, [])
+
+  if (!authed) return <Login />
+
   const title = TITLES[loc.pathname] ?? (loc.pathname.startsWith('/scans/') ? 'Scan detail' : 'NovaScan')
   return (
     <div className="app">
@@ -78,12 +100,13 @@ export default function App() {
       </aside>
 
       <div className="main">
+        <LicenseBanner />
         <header className="topbar">
           <h1>{title}</h1>
           <div className="grow" />
           <NavLink to="/new"><button className="sm"><Icon.scan /> New scan</button></NavLink>
           <ThemeToggle />
-          <TokenControl />
+          <UserMenu />
         </header>
         <div className="content">
           <Routes>

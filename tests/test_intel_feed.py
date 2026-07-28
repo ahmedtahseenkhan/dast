@@ -102,14 +102,15 @@ def test_check_still_flags_apache_and_jquery() -> None:
     # Behaviour preserved after migrating the check onto the feed.
     apache = KnownComponentsCheck().inspect(_tx(headers={"Server": "Apache/2.4.49 (Debian)"}))
     assert apache and apache[0].severity == "critical"
-    assert apache[0].evidence["cve"] == "CVE-2021-41773"
+    assert "CVE-2021-41773" in apache[0].evidence["critical_and_high"]
 
     jq = KnownComponentsCheck().inspect(_tx(text='<script src="/js/jquery-1.8.3.min.js"></script>'))
     assert jq and jq[0].evidence["product"] == "jQuery"
 
+    # A fully-patched library reports nothing. (Server software is not asserted here:
+    # new CVEs land continuously, so no httpd release stays permanently "clean".)
     clean = KnownComponentsCheck().inspect(
-        _tx(headers={"Server": "Apache/2.4.58"},
-            text='<script src="/js/jquery-3.7.1.min.js"></script>')
+        _tx(text='<script src="/js/jquery-3.7.1.min.js"></script>')
     )
     assert clean == []
 

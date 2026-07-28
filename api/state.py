@@ -32,6 +32,7 @@ from integrations import Notifier
 from oast import DbCollaborator
 from reports import ScanDiff, compute_diff
 from scanner.crawler import CrawlConfig, Crawler, DynamicCrawler
+from scanner.crawler.dynamic import playwright_cookies, storage_seed_from_headers
 from scanner.crawler.dom_probe import PlaywrightDomRenderer
 from scanner.crawler.dom_probe import available as dom_available
 from scanner.executor import Executor
@@ -159,6 +160,7 @@ class AppState:
         self.audit = AuditLog(audit_path)
         self.repo = Repository(Database(db_url or "sqlite://"))
         # Shared (DB-backed) so OOB callbacks are visible across API/worker processes.
+        self.oast_base_url = oast_base_url
         self.oast = DbCollaborator(oast_base_url, self.repo)
         # Control-plane auth is on unless explicitly disabled (DAST_AUTH_DISABLED).
         self.auth_enabled = (
@@ -264,6 +266,63 @@ class AppState:
 
     def revoke_token(self, token_id: str) -> bool:
         return self.repo.delete_token(token_id)
+
+    # -------------------------------------------------------------- login users
+    @staticmethod
+    def _hash_password(password: str, salt: str) -> str:
+        """Salted PBKDF2-HMAC-SHA256 (stdlib, no external dependency)."""
+        return hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt), 200_000
+        ).hex()
+
+    def create_user(self, username: str, password: str, role: str = "operator") -> str:
+        """Create a login account (username unique). Returns the user id."""
+        username = username.strip().lower()
+        if not username or not password:
+            raise ValueError("username and password are required")
+        if self.repo.get_user_by_username(username) is not None:
+            raise ValueError("username already exists")
+        salt = secrets.token_hex(16)
+        user_id = uuid.uuid4().hex
+        self.repo.create_user(
+            user_id, username, self._hash_password(password, salt), salt, role, _utcnow()
+        )
+        return user_id
+
+    def login(self, username: str, password: str) -> dict | None:
+        """Verify credentials and, on success, mint a scoped API token for the
+        session. Returns {token, role, username} or None. Constant-time compare."""
+        user = self.repo.get_user_by_username((username or "").strip().lower())
+        if user is None or user.get("disabled"):
+            # Do the hash anyway so timing doesn't reveal whether the user exists.
+            self._hash_password(password or "", secrets.token_hex(16))
+            return None
+        expected = user["password_hash"]
+        got = self._hash_password(password or "", user["salt"])
+        if not secrets.compare_digest(expected, got):
+            return None
+        _, secret, _ = self.create_token(f"login:{user['username']}", role=user["role"])
+        return {"token": secret, "role": user["role"], "username": user["username"]}
+
+    def list_users(self) -> list[dict]:
+        return self.repo.list_users()
+
+    def delete_user(self, user_id: str) -> bool:
+        return self.repo.delete_user(user_id)
+
+    def ensure_seed_user(self) -> tuple[str, str] | None:
+        """Guarantee at least one admin login exists when auth is on. Uses
+        DAST_ADMIN_USER / DAST_ADMIN_PASSWORD if set, else creates 'admin' with a
+        generated password returned (username, password) for the operator to see."""
+        if not self.auth_enabled or self.repo.count_users() > 0:
+            return None
+        username = os.environ.get("DAST_ADMIN_USER", "admin").strip().lower() or "admin"
+        password = os.environ.get("DAST_ADMIN_PASSWORD", "")
+        generated = not password
+        if generated:
+            password = secrets.token_urlsafe(12)
+        self.create_user(username, password, role="admin")
+        return (username, password) if generated else None
 
     def bootstrap_token(self) -> str | None:
         """Ensure at least one token exists when auth is on. Returns a generated
@@ -421,6 +480,113 @@ class AppState:
             self.audit.record("schedule.fired", schedule_id=sched.id, scan_id=record.id)
             fired.append(record.id)
         return fired
+
+    def stored_login(self, scan_id: str) -> dict | None:
+        """The persisted (encrypted-at-rest) login config for a scan, as a dict.
+
+        Scans loaded from the DB do not carry their login in memory; this is how the
+        API re-reads it to summarise for the UI. Callers must not leak the secret
+        fields — see ``_login_summary`` in the API layer.
+        """
+        try:
+            return self.repo.get_scan_login(scan_id)
+        except Exception:  # noqa: BLE001 — a decryption/config issue must not 500 the page
+            return None
+
+    def coverage_warnings(self, record: ScanRecord) -> list[str]:
+        """Blind spots this scan's configuration creates, reported with the results.
+
+        Silent partial coverage is the dangerous kind: a clean report that simply
+        never ran a class of check reads identical to one that ran it and found
+        nothing. These say which coverage was unavailable and why.
+        """
+        warnings: list[str] = []
+        if not record.active:
+            warnings.append(
+                "Passive scan only — no payloads were sent, so injection classes "
+                "(SQLi, XSS, command injection, traversal) were not tested."
+            )
+            return warnings
+
+        target_host = (host_of(record.seed_url) or "").lower()
+        oast_host = (host_of(self.oast_base_url) or "").lower()
+        local = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal"}
+        if target_host not in local and oast_host in local:
+            warnings.append(
+                "Out-of-band checks (blind SSRF, blind RCE, blind SQLi) could not run: "
+                "the target is remote but the OAST collaborator is "
+                f"'{self.oast_base_url}', which the target cannot reach. Set "
+                "DAST_OAST_BASE_URL to a publicly reachable URL to enable them."
+            )
+        if not record.dynamic:
+            warnings.append(
+                "JavaScript rendering was off — routes and inputs that only exist "
+                "after client-side rendering were not discovered. Enable JS/SPA "
+                "rendering for single-page applications."
+            )
+        return warnings
+
+    # -------------------------------------------------------------- campaigns
+    def create_campaign(
+        self, name: str, client: str, authorized_by: str, scan_ids: list[str]
+    ) -> dict:
+        """Group already-created scans into one named client engagement."""
+        campaign_id = uuid.uuid4().hex
+        self.repo.create_campaign(
+            campaign_id, name, client, authorized_by, scan_ids, _utcnow()
+        )
+        self.audit.record(
+            "campaign.created", target=client or None, campaign_id=campaign_id,
+            name=name, scan_count=len(scan_ids), authorized_by=authorized_by,
+        )
+        return self.get_campaign(campaign_id) or {}
+
+    def get_campaign(self, campaign_id: str) -> dict | None:
+        campaign = self.repo.get_campaign(campaign_id)
+        if campaign is None:
+            return None
+        return campaign | {"scans": self._campaign_scans(campaign["scan_ids"])}
+
+    def list_campaigns(self) -> list[dict]:
+        return [
+            c | {"scans": self._campaign_scans(c["scan_ids"])}
+            for c in self.repo.list_campaigns()
+        ]
+
+    def delete_campaign(self, campaign_id: str) -> bool:
+        return self.repo.delete_campaign(campaign_id)
+
+    def _campaign_scans(self, scan_ids: list[str]) -> list[ScanRecord]:
+        """Load each member scan, skipping any that were deleted."""
+        out: list[ScanRecord] = []
+        for scan_id in scan_ids:
+            record = self.load_scan(scan_id)
+            if record is not None:
+                out.append(record)
+        return out
+
+    @staticmethod
+    def campaign_rollup(scans: list[ScanRecord]) -> dict:
+        """Aggregate status and severity counts across a campaign's scans."""
+        by_status: dict[str, int] = {}
+        by_severity: dict[str, int] = {}
+        findings = 0
+        for record in scans:
+            by_status[record.status] = by_status.get(record.status, 0) + 1
+            for finding in record.findings:
+                sev = str(finding.severity)
+                by_severity[sev] = by_severity.get(sev, 0) + 1
+                findings += 1
+        done = {"completed", "failed", "refused", "stopped", "cancelled"}
+        finished = sum(n for s, n in by_status.items() if s in done)
+        return {
+            "targets": len(scans),
+            "finished": finished,
+            "running": len(scans) - finished,
+            "findings": findings,
+            "findings_by_severity": by_severity,
+            "scans_by_status": by_status,
+        }
 
     def compute_scan_diff(self, scan_id: str, baseline_id: str | None = None) -> ScanDiff | None:
         """Diff a scan's findings against a baseline scan (by stable fingerprint).
@@ -841,6 +1007,25 @@ class AppState:
             )
         return findings
 
+    @staticmethod
+    async def _verify_auth_headers(engine: GuardedHttpEngine, seed_url: str) -> str | None:
+        """Check static auth actually gets us in. Returns None on success, else why not.
+
+        Only 401/403 count as rejection: a 404 seed is a wrong URL, not a bad token,
+        and a network error is reported by the crawl itself with a better message.
+        """
+        try:
+            resp = await engine.get(seed_url)
+        except Exception as exc:  # noqa: BLE001 — reachability is the crawl's story
+            return f"could not reach {seed_url}: {type(exc).__name__}: {exc}"
+        if resp.status_code in (401, 402, 403):
+            return (
+                f"target returned {resp.status_code} for {seed_url} — the token or API "
+                "key was rejected. Check it has not expired, and that the header name "
+                "matches what the app expects."
+            )
+        return None
+
     async def run_scan(self, record: ScanRecord) -> None:
         record.status = "running"
         record.started_at = _utcnow()
@@ -861,6 +1046,18 @@ class AppState:
                         record.status = "failed"
                         record.error = f"authentication_failed: {auth.detail}"
                         return
+                elif record.auth_headers:
+                    # Static-token auth has no login step to fail, so without this a
+                    # junk or expired token scans happily, gets 401/403 everywhere and
+                    # still reports COMPLETED — a clean-looking result that only means
+                    # "we were turned away at the door". Fail loudly instead.
+                    self._set_phase(record, "authenticating")
+                    detail = await self._verify_auth_headers(engine, record.seed_url)
+                    authenticated = detail is None
+                    if detail is not None:
+                        record.status = "failed"
+                        record.error = f"authentication_failed: {detail}"
+                        return
 
                 if record.imported_inputs is not None:
                     # API scan: inputs come from the spec, not the spider.
@@ -874,9 +1071,15 @@ class AppState:
                         max_depth=record.max_depth, max_pages=record.max_pages
                     )
                     if record.dynamic:
-                        crawl = await DynamicCrawler(self.scope, crawl_config).crawl(
-                            record.seed_url
-                        )
+                        # Hand the browser the same session the engine holds, or it
+                        # crawls a logged-in app as a stranger and gets one page.
+                        crawl = await DynamicCrawler(
+                            self.scope,
+                            crawl_config,
+                            headers=record.auth_headers or None,
+                            cookies=playwright_cookies(engine.cookies.jar, record.seed_url),
+                            local_storage=storage_seed_from_headers(record.auth_headers),
+                        ).crawl(record.seed_url)
                     else:
                         crawl = await Crawler(engine, crawl_config).crawl(record.seed_url)
                     scan_inputs = crawl.inputs
@@ -963,6 +1166,7 @@ class AppState:
                     "reachable from the scanner (inside Docker, localhost is the container; "
                     "use your host's address)." if unreachable else None
                 ),
+                "coverage_warnings": self.coverage_warnings(record),
                 "findings": len(findings),
                 "findings_by_severity": _severity_counts(findings),
             }

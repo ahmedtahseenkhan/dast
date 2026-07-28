@@ -24,15 +24,34 @@ export interface Scan {
   finished_at: string | null
   result: ScanResult | null
   error: string | null
+  authorized_by?: string
+  login?: LoginSummary | null
 }
 
 /** Values pre-filled into the New Scan form when cloning/editing a scan. */
+export interface LoginSummary {
+  mode: 'form' | 'cookie'
+  login_url: string
+  username: string
+  username_field: string
+  password_field: string
+  csrf_field?: string | null
+  verify_url?: string | null
+  success_contains?: string | null
+  extra_fields?: Record<string, string>
+  cookies?: Record<string, string>
+}
+
 export interface ScanPrefill {
   url?: string
   depth?: number
   pages?: number
   active?: boolean
   dynamic?: boolean
+  authorized_by?: string
+  /** Non-secret login settings. The password / session cookie are never sent to the
+   *  browser, so they must be re-entered when editing. */
+  login?: LoginSummary | null
 }
 
 export interface Finding {
@@ -107,8 +126,13 @@ export interface QuickScanBody {
   authorized_by: string
   confirm: boolean
   max_depth: number
+  max_pages?: number
   active: boolean
   dynamic: boolean
+  /** Static headers sent on every request, e.g. {"Authorization": "Bearer …"}.
+   *  Used by token-authenticated APIs (JWT in localStorage), which never issue a
+   *  session cookie for the form-login flow to capture. */
+  auth_headers?: Record<string, string> | null
   login?: LoginConfig | null
 }
 

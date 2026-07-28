@@ -153,6 +153,27 @@ class ScheduleOut(BaseModel):
     last_run_at: datetime | None
 
 
+class LoginSummaryOut(BaseModel):
+    """The login config of a past scan, for pre-filling 'Edit & re-run'.
+
+    SECRETS ARE DELIBERATELY EXCLUDED: no password and no session cookie is ever
+    returned to the browser. They stay encrypted server-side (a plain re-run still
+    uses them); the operator re-enters the secret when editing. ``mode`` tells the UI
+    which field to ask for.
+    """
+
+    mode: str = "form"  # form | cookie
+    login_url: str = ""
+    username: str = ""
+    username_field: str = "username"
+    password_field: str = "password"
+    csrf_field: str | None = None
+    verify_url: str | None = None
+    success_contains: str | None = None
+    extra_fields: dict[str, str] = Field(default_factory=dict)
+    cookies: dict[str, str] = Field(default_factory=dict)
+
+
 class ScanOut(BaseModel):
     id: str
     target: str | None
@@ -166,6 +187,8 @@ class ScanOut(BaseModel):
     finished_at: datetime | None = None
     result: dict | None = None
     error: str | None = None
+    authorized_by: str = ""
+    login: LoginSummaryOut | None = None
 
 
 class InjectableInputOut(BaseModel):
@@ -258,3 +281,116 @@ class TokenCreatedOut(BaseModel):
     prefix: str
     role: str
     token: str = Field(..., description="The secret — shown once, store it now.")
+
+
+class DiscoverIn(BaseModel):
+    """Passive asset discovery — certificate transparency + DNS. Touches no client host."""
+
+    root: str = Field(..., description="Root domain, e.g. 'client.com'.")
+    resolve: bool = Field(default=True, description="Resolve candidates over DNS.")
+    max_hosts: int = Field(default=200, ge=1, le=2000)
+
+
+class DiscoveredHostOut(BaseModel):
+    host: str
+    source: str
+    addresses: list[str] = Field(default_factory=list)
+    resolves: bool | None = None
+    in_scope: bool = False
+    authorized: bool = False
+
+
+class DiscoverOut(BaseModel):
+    root: str
+    total: int
+    live: int
+    sources_used: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    hosts: list[DiscoveredHostOut] = Field(default_factory=list)
+
+
+class PortScanIn(BaseModel):
+    """Active network scan. Every host is scope- and authorization-checked first."""
+
+    hosts: list[str] = Field(..., min_length=1, max_length=100)
+    authorized_by: str
+    confirm: bool = Field(..., description="Must be true — the authorization attestation.")
+    ports: list[int] | None = Field(
+        default=None, description="TCP ports; defaults to the common service set."
+    )
+
+
+class OpenPortOut(BaseModel):
+    port: int
+    protocol: str = "tcp"
+    service: str = ""
+    product: str = ""
+    version: str = ""
+    banner: str = ""
+    sensitive: bool = False
+
+
+class HostScanOut(BaseModel):
+    host: str
+    backend: str = ""
+    error: str = ""
+    open_ports: list[OpenPortOut] = Field(default_factory=list)
+
+
+class PortScanOut(BaseModel):
+    scanned: list[HostScanOut] = Field(default_factory=list)
+    refused: list[str] = Field(default_factory=list)
+    findings: list[FindingOut] = Field(default_factory=list)
+
+
+class CampaignIn(BaseModel):
+    """Scan a whole estate in one call — one scan per target, one rolled-up report."""
+
+    name: str = Field(..., description="Engagement name, e.g. 'ACME Q3 external'.")
+    client: str = Field(default="", description="Client/organisation name.")
+    targets: list[str] = Field(..., min_length=1, max_length=200,
+                               description="Target URLs — one scan each.")
+    authorized_by: str
+    confirm: bool = Field(..., description="Must be true — the authorization attestation.")
+    max_depth: int = Field(default=2, ge=0, le=10)
+    max_pages: int = Field(default=80, ge=1, le=2000)
+    active: bool = True
+    dynamic: bool = False
+    allow_destructive: bool = False
+    login: LoginIn | None = None
+
+
+class CampaignOut(BaseModel):
+    id: str
+    name: str
+    client: str
+    authorized_by: str
+    created_at: datetime
+    scan_ids: list[str]
+    rollup: dict
+    scans: list[ScanOut] = Field(default_factory=list)
+
+
+class LoginIn2(BaseModel):
+    username: str
+    password: str
+
+
+class LoginResp(BaseModel):
+    token: str = Field(..., description="API token for this session — send as Bearer.")
+    role: str
+    username: str
+
+
+class UserIn(BaseModel):
+    username: str
+    password: str
+    role: Role = Field(default="operator", description="viewer | operator | admin")
+
+
+class UserOut(BaseModel):
+    id: str
+    username: str
+    role: str
+    disabled: bool = False
+    created_at: datetime

@@ -17,14 +17,25 @@ COPY storage ./storage
 COPY oast ./oast
 COPY cli ./cli
 COPY worker ./worker
+COPY recon ./recon
 COPY api ./api
 COPY integrations ./integrations
 COPY scheduling ./scheduling
 COPY mobile ./mobile
+COPY licensing ./licensing
 COPY migrations ./migrations
 COPY alembic.ini ./alembic.ini
-# Include the Postgres driver so the shipped image supports both SQLite and Postgres.
-RUN pip install --upgrade pip && pip install ".[postgres]"
+# Include the Postgres driver so the shipped image supports both SQLite and Postgres,
+# and Playwright so the JS/SPA crawler works — single-page apps serve an empty shell
+# to a plain HTTP client, so without a real browser an authenticated scan of a React/
+# Angular/Vue app crawls exactly one page and finds nothing.
+RUN pip install --upgrade pip && pip install ".[postgres,browser]"
+
+# Chromium must be installed as root (--with-deps runs apt-get for the system libs).
+# PLAYWRIGHT_BROWSERS_PATH puts it outside root's home so the non-root runtime user
+# below can still find it; a+rX makes it readable to that user.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN playwright install --with-deps chromium && chmod -R a+rX /ms-playwright
 
 # Non-root runtime user.
 RUN useradd --create-home --uid 10001 scanner && \

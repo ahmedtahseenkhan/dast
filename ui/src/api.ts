@@ -1,13 +1,41 @@
 import type { ComplianceReport, Finding, Issue, QuickScanBody, Scan } from './types'
 
+export type LicenseStatus = {
+  ok: boolean
+  reason: string
+  client: string
+  expires_at: number | null
+  days_remaining: number | null
+  enforced: boolean
+  expiring_soon: boolean
+}
+
 const BASE = (import.meta.env.VITE_API_BASE ?? '/api').replace(/\/$/, '')
 const TOKEN_KEY = 'dast_token'
+const USER_KEY = 'dast_user'
+const ROLE_KEY = 'dast_role'
+export const AUTH_EVENT = 'dast-auth-change'
 
 export function getToken(): string {
   return localStorage.getItem(TOKEN_KEY) ?? ''
 }
 export function setToken(token: string): void {
   localStorage.setItem(TOKEN_KEY, token.trim())
+}
+export function getUsername(): string {
+  return localStorage.getItem(USER_KEY) ?? ''
+}
+export function getRole(): string {
+  return localStorage.getItem(ROLE_KEY) ?? ''
+}
+export function isAuthed(): boolean {
+  return getToken().length > 0
+}
+export function logout(): void {
+  localStorage.removeItem(TOKEN_KEY)
+  localStorage.removeItem(USER_KEY)
+  localStorage.removeItem(ROLE_KEY)
+  window.dispatchEvent(new Event(AUTH_EVENT))
 }
 function authHeaders(base: Record<string, string> = {}): Record<string, string> {
   const t = getToken()
@@ -20,7 +48,10 @@ async function req<T>(path: string, opts?: RequestInit): Promise<T> {
     ...opts,
   })
   if (!res.ok) {
-    if (res.status === 401) throw new Error('Unauthorized — set a valid API token (top-right).')
+    if (res.status === 401) {
+      logout() // token missing/expired → drop to the login screen
+      throw new Error('Session expired — please log in again.')
+    }
     let detail = `${res.status} ${res.statusText}`
     try {
       const body = await res.json()
@@ -38,6 +69,26 @@ async function req<T>(path: string, opts?: RequestInit): Promise<T> {
 export const api = {
   base: BASE,
   health: () => req<{ status: string }>('/healthz'),
+  // License status is public (no token) so the banner renders even when locked out.
+  license: () => req<LicenseStatus>('/license'),
+  login: async (username: string, password: string): Promise<{ role: string; username: string }> => {
+    const res = await fetch(`${BASE}/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    })
+    if (!res.ok) {
+      let detail = 'Login failed'
+      try { const b = await res.json(); if (b?.detail) detail = b.detail } catch { /* ignore */ }
+      throw new Error(detail)
+    }
+    const data = await res.json()
+    setToken(data.token)
+    localStorage.setItem(USER_KEY, data.username)
+    localStorage.setItem(ROLE_KEY, data.role)
+    window.dispatchEvent(new Event(AUTH_EVENT))
+    return { role: data.role, username: data.username }
+  },
   quickscan: (body: QuickScanBody) =>
     req<Scan>('/quickscan', { method: 'POST', body: JSON.stringify(body) }),
   listScans: () => req<Scan[]>('/scans'),

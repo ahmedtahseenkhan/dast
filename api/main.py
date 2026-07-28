@@ -39,6 +39,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
+from licensing import check_license, licensing_active
+from recon import DEFAULT_PORTS, ReconGuard, discover, findings_for, scan_hosts
 from reports import ScanReport, render_html, to_json, to_sarif
 from scanner.http_engine import FormLoginConfig
 from scanner.scope import ScopeConfig, ScopeError, ScopeRule, host_of
@@ -48,9 +50,20 @@ from .schemas import (
     AuditEventOut,
     AuthorizationOut,
     AuthorizeIn,
+    CampaignIn,
+    CampaignOut,
+    DiscoveredHostOut,
+    DiscoverIn,
+    DiscoverOut,
     FindingOut,
+    HostScanOut,
     InjectableInputOut,
     IssueOut,
+    LoginIn2,
+    LoginResp,
+    LoginSummaryOut,
+    PortScanIn,
+    PortScanOut,
     QuickScanIn,
     RetestOut,
     ScanOut,
@@ -65,6 +78,8 @@ from .schemas import (
     TokenOut,
     TriageIn,
     TriageOut,
+    UserIn,
+    UserOut,
 )
 from .state import AppState, ScanRecord
 
@@ -78,6 +93,26 @@ async def _lifespan(_app: FastAPI):  # type: ignore[no-untyped-def]
     generated = state.bootstrap_token()
     if generated:
         print(f"[dast] AUTH bootstrap token (store it now): {generated}", flush=True)
+    # Ensure a human login account exists (username+password) when auth is on.
+    seeded = state.ensure_seed_user()
+    if seeded:
+        u, p = seeded
+        print(f"[dast] AUTH login account created — username: {u}  password: {p}", flush=True)
+
+    # License gate: log the state so an operator sees at boot whether the build is
+    # locked and how long the current license has left. No-op when licensing is off.
+    if licensing_active():
+        status = check_license()
+        if not status.ok:
+            print(f"[dast] LICENSE invalid — API is blocked: {status.reason}", flush=True)
+        elif status.expiring_soon:
+            print(
+                f"[dast] LICENSE valid for '{status.client}' — expires in "
+                f"{status.days_remaining:.1f} day(s)",
+                flush=True,
+            )
+        else:
+            print(f"[dast] LICENSE valid for '{status.client}'", flush=True)
 
     redis_url = os.environ.get("DAST_REDIS_URL")
     if redis_url:
@@ -113,7 +148,7 @@ async def _scheduler_loop() -> None:
 
 # Paths reachable without a token: liveness, docs, and the OOB callback (targets
 # call /oast/{token} and obviously have no API token).
-_AUTH_EXEMPT = ("/healthz", "/docs", "/openapi.json", "/redoc")
+_AUTH_EXEMPT = ("/healthz", "/docs", "/openapi.json", "/redoc", "/login", "/license")
 
 # Least-privilege RBAC. viewer: read only. operator: + scan/authorize/configure.
 # admin: + token management.
@@ -125,7 +160,7 @@ def _is_exempt(path: str) -> bool:
 
 
 def _required_role(method: str, path: str) -> str:
-    if path.startswith("/tokens"):
+    if path.startswith("/tokens") or path.startswith("/users"):
         return "admin"
     if method not in ("GET", "HEAD"):
         # writes: set scope, authorize a target, start a scan
@@ -153,6 +188,42 @@ async def _auth_middleware(request: Request, call_next):  # type: ignore[no-unty
             status_code=403, content={"detail": f"requires '{required}' role or higher"}
         )
     return await call_next(request)
+
+
+# Paths that stay reachable even when the license is expired/invalid, so the
+# dashboard can render a clear "license expired" banner instead of a dead app.
+_LICENSE_EXEMPT = ("/healthz", "/license", "/docs", "/openapi.json", "/redoc")
+
+
+@app.middleware("http")
+async def _license_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+    # Registered after auth so it runs *outside* it (checked first) but still inside
+    # CORS, so a 403 here carries CORS headers. When the license is invalid or
+    # expired every endpoint except the exempt few returns 403 — the app "stops
+    # working" until a fresh license file is supplied.
+    if (
+        request.method == "OPTIONS"
+        or not licensing_active()
+        or request.url.path in _LICENSE_EXEMPT
+    ):
+        return await call_next(request)
+    status = check_license()
+    if not status.ok:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": f"license check failed: {status.reason}",
+                "license": status.to_dict(),
+            },
+        )
+    return await call_next(request)
+
+
+@app.get("/license", include_in_schema=True)
+async def license_status() -> JSONResponse:
+    """Current license state — always reachable (even when expired) so the UI can
+    show why the app is locked and how long is left."""
+    return JSONResponse(check_license().to_dict())
 
 
 # CORS for the dashboard. Dev default is permissive; lock down via DAST_CORS_ORIGINS
@@ -252,7 +323,37 @@ def _require_scan(scan_id: str) -> ScanRecord:
     return record
 
 
+def _login_summary(record: ScanRecord) -> LoginSummaryOut | None:
+    """Non-secret view of a scan's login, so 'Edit & re-run' can pre-fill the form.
+
+    The password / session cookie are never included — they remain encrypted at rest
+    and are re-entered by the operator. A plain re-run still runs authenticated
+    because it reuses the stored config server-side.
+    """
+    login = record.login or state.stored_login(record.id)
+    if login is None:
+        return None
+    get = login.get if isinstance(login, dict) else lambda k, d=None: getattr(login, k, d)
+    return LoginSummaryOut(
+        mode="cookie" if get("session_cookie") else "form",
+        login_url=get("login_url", "") or "",
+        username=get("username", "") or "",
+        username_field=get("username_field", "username") or "username",
+        password_field=get("password_field", "password") or "password",
+        csrf_field=get("csrf_field"),
+        verify_url=get("verify_url"),
+        success_contains=get("success_contains"),
+        extra_fields=dict(get("extra_fields", {}) or {}),
+        cookies=dict(get("cookies", {}) or {}),
+    )
+
+
 def _scan_out(record: ScanRecord) -> ScanOut:
+    host = record.target or host_of(record.seed_url) or ""
+    authorized_by = next(
+        (a.authorized_by for a in state.scope.authorizations() if _covers(a.target, host)),
+        "",
+    )
     return ScanOut(
         id=record.id,
         target=record.target,
@@ -266,6 +367,8 @@ def _scan_out(record: ScanRecord) -> ScanOut:
         finished_at=record.finished_at,
         result=record.result,
         error=record.error,
+        authorized_by=authorized_by,
+        login=_login_summary(record),
     )
 
 
@@ -430,9 +533,19 @@ def _login_from(login_in):  # type: ignore[no-untyped-def]
 
 
 async def _dispatch(record: ScanRecord, login) -> None:  # type: ignore[no-untyped-def]
-    # Login config isn't persisted (credentials), so authenticated scans run in
-    # process; everything else can go to a worker when a queue is configured.
-    if state.queue_pool is not None and login is None:
+    # The worker rehydrates a scan from the DB by id, but the DB row only stores a
+    # subset of the config — auth_headers (a credential), dynamic, and
+    # allow_destructive are NOT persisted. Sending such a scan to the worker would
+    # silently drop them: a token scan runs unauthenticated, a JS/SPA scan falls back
+    # to the static crawler (one page on a single-page app). So any scan carrying
+    # non-persisted runtime state runs in-process — the same reason login scans do.
+    runtime_only = (
+        login is not None
+        or record.auth_headers
+        or record.dynamic
+        or record.allow_destructive
+    )
+    if state.queue_pool is not None and not runtime_only:
         await state.queue_pool.enqueue_job("run_scan_job", record.id)
     else:
         state.launch(record)
@@ -791,6 +904,235 @@ async def list_tokens() -> list[TokenOut]:
 async def revoke_token(token_id: str) -> None:
     if not state.revoke_token(token_id):
         raise HTTPException(status_code=404, detail="token not found")
+
+
+# ------------------------------------------------------- recon (assets/network)
+def _finding_out(f) -> FindingOut:  # type: ignore[no-untyped-def]
+    return FindingOut(
+        check_id=f.check_id, title=f.title, severity=str(f.severity),
+        confidence=f.confidence, cwe=f.cwe, owasp=f.owasp, target_url=f.target_url,
+        param=f.param, location=f.location, method=f.method, evidence=f.evidence,
+        remediation=f.remediation, verified=f.verified, fingerprint=f.fingerprint,
+    )
+
+
+@app.post("/recon/discover", response_model=DiscoverOut)
+async def recon_discover(payload: DiscoverIn) -> DiscoverOut:
+    """Enumerate candidate hosts under a domain from public certificate-transparency
+    logs and DNS. Passive: no request is made to the client's infrastructure, and
+    nothing here is scanned — each host is reported with whether it is already in
+    scope and authorized, so the operator decides what to include."""
+    result = await discover(
+        payload.root, resolve=payload.resolve, max_hosts=payload.max_hosts
+    )
+    guard = ReconGuard(state.scope)
+    state.audit.record(
+        "recon.discovered", target=payload.root,
+        total=len(result.hosts), live=len(result.live_hosts),
+    )
+    return DiscoverOut(
+        root=result.root, total=len(result.hosts), live=len(result.live_hosts),
+        sources_used=result.sources_used, errors=result.errors,
+        hosts=[
+            DiscoveredHostOut(
+                host=h.host, source=h.source, addresses=list(h.addresses),
+                resolves=h.resolves, in_scope=guard.in_scope(h.host),
+                authorized=guard.is_authorized(h.host),
+            )
+            for h in result.hosts
+        ],
+    )
+
+
+@app.post("/recon/scan", response_model=PortScanOut)
+async def recon_port_scan(payload: PortScanIn) -> PortScanOut:
+    """Scan authorized hosts for exposed services.
+
+    Active: each host must be in scope AND carry an authorization attestation. Hosts
+    that fail either gate are refused (and audited), never scanned.
+    """
+    if not payload.confirm or not payload.authorized_by.strip():
+        raise HTTPException(status_code=400, detail="authorization attestation required")
+
+    guard = ReconGuard(state.scope)
+    allowed, refused = [], []
+    for host in payload.hosts:
+        clean = host.strip().lower().rstrip(".")
+        # Attest each host explicitly before it is probed.
+        if guard.in_scope(clean):
+            state.authorize(clean, authorized_by=payload.authorized_by, method="port-scan")
+        try:
+            allowed.append(guard.check_active(clean))
+        except ScopeError:
+            refused.append(clean)
+
+    ports = tuple(payload.ports) if payload.ports else DEFAULT_PORTS
+    scans = await scan_hosts(allowed, ports=ports) if allowed else []
+    findings = findings_for(scans)
+    return PortScanOut(
+        scanned=[HostScanOut(**s.to_dict()) for s in scans],
+        refused=refused,
+        findings=[_finding_out(f) for f in findings],
+    )
+
+
+# ------------------------------------------------------------------- campaigns
+def _campaign_out(campaign: dict) -> CampaignOut:
+    scans = campaign.get("scans", [])
+    return CampaignOut(
+        id=campaign["id"], name=campaign["name"], client=campaign["client"],
+        authorized_by=campaign["authorized_by"], created_at=campaign["created_at"],
+        scan_ids=campaign["scan_ids"], rollup=state.campaign_rollup(scans),
+        scans=[_scan_out(s) for s in scans],
+    )
+
+
+@app.post("/campaigns", response_model=CampaignOut, status_code=201)
+async def create_campaign(payload: CampaignIn) -> CampaignOut:
+    """Scan many targets as one engagement. Every target is scope-checked and
+    authorization-attested individually before any traffic is sent."""
+    login = None
+    scan_ids: list[str] = []
+    for target in payload.targets:
+        target_url = _scope_and_authorize(
+            target, payload.authorized_by, payload.confirm, "campaign"
+        )
+        # Resolved once the first target has put its host in scope.
+        if login is None and payload.login is not None:
+            login = _login_from(payload.login)
+        record = state.create_scan(
+            target_url,
+            max_depth=payload.max_depth,
+            max_pages=payload.max_pages,
+            active=payload.active,
+            dynamic=payload.dynamic,
+            allow_destructive=payload.allow_destructive,
+            login=login,
+        )
+        await _dispatch(record, login)
+        scan_ids.append(record.id)
+    campaign = state.create_campaign(
+        payload.name, payload.client, payload.authorized_by, scan_ids
+    )
+    return _campaign_out(campaign)
+
+
+@app.get("/campaigns", response_model=list[CampaignOut])
+async def list_campaigns() -> list[CampaignOut]:
+    return [_campaign_out(c) for c in state.list_campaigns()]
+
+
+@app.get("/campaigns/{campaign_id}", response_model=CampaignOut)
+async def get_campaign(campaign_id: str) -> CampaignOut:
+    campaign = state.get_campaign(campaign_id)
+    if campaign is None:
+        raise HTTPException(status_code=404, detail="campaign not found")
+    return _campaign_out(campaign)
+
+
+@app.delete("/campaigns/{campaign_id}", status_code=204)
+async def delete_campaign(campaign_id: str) -> None:
+    if not state.delete_campaign(campaign_id):
+        raise HTTPException(status_code=404, detail="campaign not found")
+
+
+@app.get("/campaigns/{campaign_id}/report.html")
+async def campaign_report_html(campaign_id: str) -> Response:
+    """One client-level report covering every target in the engagement."""
+    return Response(content=render_html(_build_campaign_report(campaign_id)),
+                    media_type="text/html")
+
+
+@app.get("/campaigns/{campaign_id}/report.json")
+async def campaign_report_json(campaign_id: str) -> JSONResponse:
+    return JSONResponse(to_json(_build_campaign_report(campaign_id)))
+
+
+def _build_campaign_report(campaign_id: str) -> ScanReport:
+    """Merge every member scan into a single report, reusing the scan renderer."""
+    campaign = state.get_campaign(campaign_id)
+    if campaign is None:
+        raise HTTPException(status_code=404, detail="campaign not found")
+    scans: list[ScanRecord] = campaign.get("scans", [])
+    findings = [f for record in scans for f in record.findings]
+    rollup = state.campaign_rollup(scans)
+    hosts = [r.target or host_of(r.seed_url) or "" for r in scans]
+    starts = [r.started_at for r in scans if r.started_at]
+    ends = [r.finished_at for r in scans if r.finished_at]
+    return ScanReport(
+        scan_id=campaign["id"],
+        target=campaign["client"] or campaign["name"],
+        seed_url=", ".join(h for h in hosts if h) or "—",
+        status="completed" if not rollup["running"] else "running",
+        started_at=min(starts) if starts else None,
+        finished_at=max(ends) if ends and not rollup["running"] else None,
+        generated_at=datetime.now(UTC),
+        findings=findings,
+        scope_rules=[
+            _scope_rule_str(r)
+            for r in state.scope.config.rules
+            if any(_covers(r.host, h) for h in hosts)
+        ],
+        authorizations=[
+            {
+                "target": a.target,
+                "authorized_by": a.authorized_by,
+                "authorized_at": a.authorized_at.isoformat(),
+                "method": a.method,
+            }
+            for a in state.scope.authorizations()
+            if any(_covers(a.target, h) for h in hosts)
+        ],
+        stats={
+            "targets": rollup["targets"],
+            "pages_crawled": sum(
+                int((r.result or {}).get("pages_crawled") or 0) for r in scans
+            ),
+            "injectable_inputs": sum(
+                int((r.result or {}).get("injectable_inputs") or 0) for r in scans
+            ),
+            # Blind spots apply to the engagement as a whole — de-duplicated across
+            # member scans so the client report states them once.
+            "coverage_warnings": list(
+                dict.fromkeys(
+                    w
+                    for r in scans
+                    for w in ((r.result or {}).get("coverage_warnings") or [])
+                )
+            ),
+        },
+    )
+
+
+# ------------------------------------------------------------- human login/users
+@app.post("/login", response_model=LoginResp)
+async def login(payload: LoginIn2) -> LoginResp:
+    # Public endpoint: verify username+password, return a session API token.
+    result = state.login(payload.username, payload.password)
+    if result is None:
+        raise HTTPException(status_code=401, detail="invalid username or password")
+    return LoginResp(**result)
+
+
+@app.post("/users", response_model=UserOut, status_code=201)
+async def create_user(payload: UserIn) -> UserOut:
+    try:
+        user_id = state.create_user(payload.username, payload.password, role=payload.role)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return UserOut(id=user_id, username=payload.username.strip().lower(), role=payload.role,
+                   disabled=False, created_at=datetime.now(UTC))
+
+
+@app.get("/users", response_model=list[UserOut])
+async def list_users() -> list[UserOut]:
+    return [UserOut(**u) for u in state.list_users()]
+
+
+@app.delete("/users/{user_id}", status_code=204)
+async def delete_user(user_id: str) -> None:
+    if not state.delete_user(user_id):
+        raise HTTPException(status_code=404, detail="user not found")
 
 
 @app.get("/audit", response_model=list[AuditEventOut])

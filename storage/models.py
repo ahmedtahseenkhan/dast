@@ -92,6 +92,37 @@ class ApiTokenRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class CampaignRow(Base):
+    """A named multi-target assessment — one client engagement covering many hosts.
+
+    A campaign owns the scans it spawned (``scan_ids``) so findings across an entire
+    estate roll up into a single client-level report, instead of one report per app.
+    """
+
+    __tablename__ = "campaigns"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), default="")
+    client: Mapped[str] = mapped_column(String(255), default="")
+    authorized_by: Mapped[str] = mapped_column(String(255), default="")
+    scan_ids: Mapped[str] = mapped_column(Text, default="[]")  # JSON list
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class UserRow(Base):
+    """A human login account. The password is stored only as a salted PBKDF2 hash
+    (never plaintext). Logging in mints a scoped API token — the credential the rest
+    of the control plane already understands."""
+
+    __tablename__ = "users"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    username: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    salt: Mapped[str] = mapped_column(String(64))
+    role: Mapped[str] = mapped_column(String(16), default="operator")  # viewer|operator|admin
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    disabled: Mapped[bool] = mapped_column(default=False)
+
+
 class OastInteractionRow(Base):
     """An out-of-band callback the target made to our collaborator. Persisted so a
     callback recorded by the API process is visible to a worker process polling for

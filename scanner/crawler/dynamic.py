@@ -10,12 +10,22 @@ make (navigation AND every subresource: scripts, images, XHR) is checked, and
 anything out of scope is aborted before it leaves. That means a rendered page can
 never cause us to touch a third-party host, even for a tracker or CDN script.
 
+The browser gets the *same session* as the HTTP engine, or it would crawl a
+logged-in app as a stranger and get bounced to the login page — one rendered page
+and nothing else. Three carriers, because SPAs pick different ones:
+  * ``headers``       — static auth (``Authorization: Bearer …``, API keys),
+  * ``cookies``       — the engine's jar after a form login / session-cookie reuse,
+  * ``local_storage`` — seeded *before* any page script runs, because a token-based
+    SPA reads ``localStorage`` in its router and redirects to /login before it
+    would ever send the header we set.
+
 Playwright is an optional dependency (``pip install '.[browser]' && playwright
 install chromium``); importing it is lazy so the core product never requires it.
 """
 
 from __future__ import annotations
 
+import json
 from collections import deque
 from urllib.parse import parse_qsl, urldefrag, urlsplit
 
@@ -42,10 +52,65 @@ _FORM_EXTRACT_JS = """
 """
 
 
+#: localStorage keys a token-based SPA is likely to read on boot. We seed the bearer
+#: token under all of them because the key name is app-specific and unknowable from
+#: the outside — the cost of an unused key is nil (the browser profile is discarded),
+#: while missing the right one costs the entire authenticated crawl.
+_TOKEN_STORAGE_KEYS = (
+    "token", "accessToken", "access_token", "authToken", "auth_token", "jwt", "id_token",
+)
+
+
+def storage_seed_from_headers(headers: dict[str, str] | None) -> dict[str, str]:
+    """Derive a localStorage seed from an ``Authorization: Bearer <token>`` header.
+
+    Returns ``{}`` for Basic auth or a custom API-key header — those are sent as
+    headers by the app too, so there is nothing a token-in-localStorage SPA needs.
+    """
+    for name, value in (headers or {}).items():
+        if name.lower() != "authorization":
+            continue
+        scheme, _, token = value.partition(" ")
+        if scheme.lower() == "bearer" and token.strip():
+            return dict.fromkeys(_TOKEN_STORAGE_KEYS, token.strip())
+    return {}
+
+
+def playwright_cookies(jar, url: str) -> list[dict[str, str]]:  # type: ignore[no-untyped-def]
+    """Convert an httpx cookie jar into Playwright's ``add_cookies`` format.
+
+    Cookies without a domain (rare, but possible when set programmatically) are
+    anchored to the seed URL so they are still sent.
+    """
+    host = urlsplit(url).hostname or ""
+    out: list[dict[str, str]] = []
+    for cookie in jar or []:
+        entry = {"name": cookie.name, "value": cookie.value or ""}
+        if cookie.domain:
+            entry["domain"] = cookie.domain
+            entry["path"] = cookie.path or "/"
+        else:
+            entry["domain"] = host
+            entry["path"] = "/"
+        out.append(entry)
+    return out
+
+
 class DynamicCrawler:
-    def __init__(self, scope: ScopeManager, config: CrawlConfig | None = None) -> None:
+    def __init__(
+        self,
+        scope: ScopeManager,
+        config: CrawlConfig | None = None,
+        *,
+        headers: dict[str, str] | None = None,
+        cookies: list[dict[str, str]] | None = None,
+        local_storage: dict[str, str] | None = None,
+    ) -> None:
         self._scope = scope
         self._config = config or CrawlConfig()
+        self._headers = headers or None
+        self._cookies = cookies or None
+        self._local_storage = local_storage or None
 
     def _allowed(self, url: str) -> bool:
         parts = urlsplit(url)
@@ -75,7 +140,21 @@ class DynamicCrawler:
 
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(headless=True)
-            context = await browser.new_context(ignore_https_errors=True)
+            context = await browser.new_context(
+                ignore_https_errors=True,
+                extra_http_headers=self._headers,
+            )
+            if self._cookies:
+                await context.add_cookies(self._cookies)
+            if self._local_storage:
+                # Must run *before* the app's own scripts: a SPA router reads the
+                # token on boot and redirects to /login if it isn't already there.
+                await context.add_init_script(
+                    "(() => { try { const kv = "
+                    + json.dumps(self._local_storage)
+                    + "; for (const k in kv) localStorage.setItem(k, kv[k]); }"
+                    + " catch (e) {} })()"
+                )
 
             async def route_handler(route) -> None:  # type: ignore[no-untyped-def]
                 req = route.request
