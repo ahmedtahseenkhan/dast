@@ -71,9 +71,11 @@ class Finding:
 
     ``transaction`` is the exact request/response pair that proved the finding —
     what a reviewer replays to confirm it, and what the report renders. It is
-    sanitised (credentials masked, body capped) by :mod:`detection.evidence` before
-    being attached; see that module for why redaction happens here and not in the
-    executor.
+    sanitised (credentials masked, body capped) in ``__post_init__`` — the single
+    choke point every Finding passes through, whichever check built it. That
+    centralisation is deliberate: redaction used to live only in
+    ``finding_for_input``, and a check that constructed ``Finding`` directly leaked
+    live tokens into reports. Doing it here makes that bypass impossible.
     """
 
     check_id: str
@@ -94,6 +96,16 @@ class Finding:
     #: The metrics are the source of truth; score and vector are derived from them
     #: so the two can never disagree.
     cvss: CvssMetrics | None = None
+
+    def __post_init__(self) -> None:
+        # Sanitise the proving transaction at the one point every Finding must pass
+        # through — credentials masked, body capped — no matter which check built it
+        # or how. capture() is idempotent, so re-running it (e.g. dataclasses.replace
+        # when CVSS is stamped on) is a no-op. Frozen dataclass, hence setattr.
+        if self.transaction is not None:
+            from .evidence import capture
+
+            object.__setattr__(self, "transaction", capture(self.transaction))
 
     @property
     def cvss_score(self) -> float:

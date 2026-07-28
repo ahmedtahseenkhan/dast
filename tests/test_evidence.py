@@ -166,6 +166,39 @@ def _finding(**over) -> Finding:  # type: ignore[no-untyped-def]
     return Finding(**base)  # type: ignore[arg-type]
 
 
+def test_finding_redacts_a_raw_transaction_at_construction() -> None:
+    """The choke point: a check that builds Finding() directly with a *raw*
+    transaction (never calling capture itself) must still have its credentials
+    masked. This is the bypass a security review found — site checks attaching the
+    raw proving transaction leaked live bearer tokens and session cookies into
+    reports and the database. __post_init__ closes it for every construction path.
+    """
+    raw = _tx(
+        request_headers={"Authorization": f"Bearer {BEARER}", "Cookie": SESSION, "Accept": "*/*"}
+    )
+    finding = _finding(transaction=raw)  # note: raw, NOT capture(raw)
+    assert finding.transaction is not None
+    assert BEARER not in str(finding.transaction.request_headers)
+    assert "PHPSESSID=a1b2c3d4e5f6" not in str(finding.transaction.request_headers)
+    assert "[redacted]" in str(finding.transaction.request_headers)
+    # Non-credential headers are untouched.
+    assert finding.transaction.request_headers["Accept"] == "*/*"
+
+
+def test_replace_does_not_double_truncate() -> None:
+    """CVSS stamping uses dataclasses.replace, which re-runs __post_init__. The
+    capture must be idempotent so the body is not re-cut or double-marked."""
+    from dataclasses import replace
+
+    from detection.cvss import FULL_COMPROMISE
+
+    big = _finding(transaction=_tx(text="X" * (DEFAULT_BODY_LIMIT + 500)))
+    once = big.transaction.text
+    twice = replace(big, cvss=FULL_COMPROMISE).transaction.text
+    assert once == twice
+    assert once.count("truncated (") == 1
+
+
 def _report(findings) -> ScanReport:  # type: ignore[no-untyped-def]
     return ScanReport(
         scan_id="scan1",

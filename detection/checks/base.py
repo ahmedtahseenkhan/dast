@@ -23,7 +23,6 @@ from scanner.transport import HttpTransaction, Prober
 
 from ..cvss import CvssMetrics
 from ..engine import Finding, RiskClass, Severity
-from ..evidence import capture
 
 
 class PassiveCheck(ABC):
@@ -111,8 +110,9 @@ def finding_for_input(
     """Build a Finding for an injectable input.
 
     Pass ``transaction`` from the probe that *proved* the finding — the verification
-    pass, not the initial detection probe. It is sanitised here (credentials masked,
-    body capped) so no call site has to remember to do it.
+    pass, not the initial detection probe. It is sanitised (credentials masked, body
+    capped) by ``Finding.__post_init__``, so every construction path is covered — not
+    just this helper.
     """
     return Finding(
         check_id=check.check_id,
@@ -128,6 +128,6 @@ def finding_for_input(
         evidence=evidence,
         remediation=remediation,
         verified=True,
-        transaction=capture(transaction),
+        transaction=transaction,
         cvss=check.cvss,
     )

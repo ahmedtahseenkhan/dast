@@ -91,12 +91,20 @@ def redact_headers(
     }
 
 
+_TRUNCATION_MARKER = "… truncated ("
+
+
 def truncate_body(text: str, limit: int | None = None) -> str:
-    """Cap a body, marking explicitly that it was cut rather than silently ending."""
+    """Cap a body, marking explicitly that it was cut rather than silently ending.
+
+    Idempotent: an already-truncated body is returned unchanged, so capturing the
+    same transaction twice (e.g. via ``dataclasses.replace`` when CVSS is stamped on)
+    does not append a second marker or re-cut the body.
+    """
     cap = body_limit() if limit is None else limit
-    if len(text) <= cap:
+    if len(text) <= cap or _TRUNCATION_MARKER in text[-64:]:
         return text
-    return f"{text[:cap]}\n… truncated ({len(text)} bytes total)"
+    return f"{text[:cap]}\n{_TRUNCATION_MARKER}{len(text)} bytes total)"
 
 
 def capture(
