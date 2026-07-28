@@ -38,6 +38,9 @@ CATEGORY_CHECKS: dict[str, frozenset[str]] = {
     "command-injection": frozenset({"command-injection"}),
     "ssti": frozenset({"ssti"}),
     "open-redirect": frozenset({"open-redirect"}),
+    "css-injection": frozenset({"css-injection"}),
+    "mail-injection": frozenset({"mail-header-injection"}),
+    "malformed-input": frozenset({"malformed-input-handling"}),
 }
 
 
@@ -81,6 +84,15 @@ CORPUS: list[Case] = [
     # Open redirect
     _case("open-redirect-arbitrary", "open-redirect", "/redirect/vuln", "url", True, "/home"),
     _case("open-redirect-relative-only", "open-redirect", "/redirect/safe", "url", False, "/home"),
+    # CSS injection (in-stylesheet, distinct from XSS break-out)
+    _case("css-injection-reflected", "css-injection", "/css/vuln", "theme", True, "blue"),
+    _case("css-injection-allowlisted", "css-injection", "/css/safe", "theme", False, "blue"),
+    # Mail header injection (CRLF into an email-shaped field)
+    _case("mail-injection-crlf", "mail-injection", "/mail/vuln", "email", True, "a@b.com"),
+    _case("mail-injection-stripped", "mail-injection", "/mail/safe", "email", False, "a@b.com"),
+    # Improper error handling on malformed input
+    _case("malformed-unhandled", "malformed-input", "/malformed/vuln", "id", True, "1"),
+    _case("malformed-validated", "malformed-input", "/malformed/safe", "id", False, "1"),
 ]
 
 

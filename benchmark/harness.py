@@ -21,6 +21,9 @@ from dataclasses import dataclass
 
 from detection.checks import (
     CommandInjectionCheck,
+    CssInjectionCheck,
+    MailHeaderInjectionCheck,
+    MalformedInputCheck,
     OpenRedirectCheck,
     PathTraversalCheck,
     ReflectedXssCheck,
@@ -44,6 +47,9 @@ def _checks() -> list:
         CommandInjectionCheck(),
         SstiCheck(),
         OpenRedirectCheck(),
+        CssInjectionCheck(),
+        MailHeaderInjectionCheck(),
+        MalformedInputCheck(),
     ]
 
 

@@ -1,0 +1,99 @@
+"""Site check: dangerous HTTP methods enabled (WSTG-CONF-06, CWE-650).
+
+Sends ``OPTIONS`` to the host root and reads the ``Allow`` header to enumerate the
+methods the server admits. Write/verb methods — ``PUT``, ``DELETE``, ``PATCH`` — and
+the WebDAV verbs are reported: enabled on a content host they allow uploading or
+deleting resources.
+
+Read-only by construction: only ``OPTIONS`` is sent, never the dangerous verbs
+themselves, so nothing is created or destroyed. That keeps the check safe to run in
+the default (non-destructive) profile while still enumerating what *would* be
+possible. Verification is the two-request rule: the ``Allow`` header must report the
+method AND a second ``OPTIONS`` must reproduce it, ruling out a fluke header.
+"""
+
+from __future__ import annotations
+
+from urllib.parse import urlsplit
+
+from scanner.transport import Prober, ProbeRequest
+
+from ..cvss import CvssMetrics, Impact
+from ..engine import Finding, Severity
+from .base import SiteCheck
+
+# Methods that mutate server state or aid attacks when exposed on a web host.
+_DANGEROUS = ("PUT", "DELETE", "PATCH", "CONNECT", "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE")
+
+# Write access to the server's content: attacker uploads or deletes resources.
+_WRITE_METHODS = CvssMetrics(confidentiality=Impact.LOW, integrity=Impact.HIGH)
+
+_REMEDIATION = (
+    "Disable HTTP methods the application does not use. A static or read-only host "
+    "should permit only GET/HEAD/OPTIONS; write verbs (PUT/DELETE/PATCH) and WebDAV "
+    "methods must be turned off at the server or gateway unless explicitly required "
+    "and access-controlled."
+)
+
+
+class HttpMethodsCheck(SiteCheck):
+    check_id = "dangerous-http-methods"
+    name = "Dangerous HTTP methods enabled"
+    cwe = "CWE-650"
+    owasp = "A05:2021 Security Misconfiguration"
+    severity = Severity.MEDIUM
+    cvss = _WRITE_METHODS
+
+    async def scan(
+        self, base_url: str, endpoints: list[str], prober: Prober
+    ) -> list[Finding]:
+        del endpoints
+        parts = urlsplit(base_url)
+        root = f"{parts.scheme}://{parts.netloc}/"
+
+        allowed = await self._allowed_methods(prober, root)
+        if allowed is None:
+            return []
+        dangerous = sorted(m for m in _DANGEROUS if m in allowed)
+        if not dangerous:
+            return []
+        # Verify: a second OPTIONS must report the same dangerous methods.
+        again = await self._allowed_methods(prober, root)
+        if again is None or not {m for m in dangerous if m in again}:
+            return []
+
+        return [
+            Finding(
+                check_id=self.check_id,
+                title=f"Dangerous HTTP methods enabled: {', '.join(dangerous)}",
+                severity=self.severity,
+                confidence=0.9,
+                cwe=self.cwe,
+                cvss=self.cvss,
+                target_url=root,
+                location="server",
+                method="OPTIONS",
+                owasp=self.owasp,
+                evidence={
+                    "allowed_methods": sorted(allowed),
+                    "dangerous_methods": dangerous,
+                    "note": "Reported from the OPTIONS Allow header; the dangerous verbs "
+                    "themselves were not sent.",
+                },
+                remediation=_REMEDIATION,
+            )
+        ]
+
+    @staticmethod
+    async def _allowed_methods(prober: Prober, root: str) -> set[str] | None:
+        res = await prober.send(ProbeRequest("OPTIONS", root))
+        if not res.ok or res.transaction is None:
+            return None
+        allow = ""
+        for name, value in res.transaction.response_headers.items():
+            if name.lower() == "allow":
+                allow = value
+                break
+        if not allow:
+            return None
+        return {m.strip().upper() for m in allow.split(",") if m.strip()}

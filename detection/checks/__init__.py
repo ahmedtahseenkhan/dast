@@ -64,6 +64,7 @@ from .cors import CorsCheck
 from .crlf import CrlfInjectionCheck
 from .csp_analysis import CspAnalysisCheck
 from .csrf import CsrfCheck, CsrfTokenStrengthCheck
+from .css_injection import CssInjectionCheck
 from .default_credentials import DefaultCredentialsCheck
 from .deserialization import DeserializationCheck
 from .deserialization_active import ActiveDeserializationCheck
@@ -72,6 +73,7 @@ from .file_upload import FileUploadCheck
 from .graphql import GraphqlIntrospectionCheck
 from .host_validation import HostHeaderCheck
 from .hpp import HttpParameterPollutionCheck
+from .http_methods import HttpMethodsCheck
 from .idor import IdorCheck
 from .info_disclosure import (
     ErrorMessageDisclosureCheck,
@@ -86,6 +88,8 @@ from .jwt_flaws import JwtFlawsCheck
 from .known_components import KnownComponentsCheck
 from .ldap_injection import LdapInjectionCheck
 from .legacy_headers import LegacyHeadersCheck
+from .mail_injection import MailHeaderInjectionCheck
+from .malformed_input import MalformedInputCheck
 from .mass_assignment import MassAssignmentCheck
 from .nosql_injection import NoSqlInjectionCheck
 from .oob_command_injection import OobCommandInjectionCheck
@@ -138,6 +142,10 @@ __all__ = [
     "HostHeaderCheck",
     "HtmlCommentDisclosureCheck",
     "HttpParameterPollutionCheck",
+    "MalformedInputCheck",
+    "MailHeaderInjectionCheck",
+    "HttpMethodsCheck",
+    "CssInjectionCheck",
     "IdorCheck",
     "InsecureTransportCheck",
     "InternalIpDisclosureCheck",

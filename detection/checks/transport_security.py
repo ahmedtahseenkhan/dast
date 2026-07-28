@@ -23,6 +23,13 @@ _HTTP_RESOURCE = re.compile(
     r"""\b(?:src|href)\s*=\s*['"]?(http://[^'"\s>]+)""", re.IGNORECASE
 )
 _SECRET_PARAMS = {"password", "passwd", "pwd", "pass", "secret", "token", "apikey", "api_key"}
+# Session-identifier parameter names. A session id in the URL leaks the live session
+# via browser history, proxy/server logs, and the Referer header — WSTG-SESS-04.
+_SESSION_PARAMS = {
+    "sid", "sessid", "sessionid", "session_id", "session", "jsessionid", "phpsessid",
+    "aspsessionid", "asp.net_sessionid", "auth", "authtoken", "auth_token",
+    "access_token", "sessiontoken", "session_token",
+}
 
 
 class InsecureTransportCheck(PassiveCheck):
@@ -100,18 +107,24 @@ class SecretInUrlCheck(PassiveCheck):
         reasons: dict[str, object] = {}
         if "@" in parts.netloc and ":" in parts.netloc.split("@")[0]:
             reasons["userinfo"] = "credentials embedded in URL authority"
-        leaked = [
-            k for k, v in parse_qsl(parts.query, keep_blank_values=True)
-            if k.lower() in _SECRET_PARAMS and v
-        ]
+        params = parse_qsl(parts.query, keep_blank_values=True)
+        leaked = [k for k, v in params if k.lower() in _SECRET_PARAMS and v]
+        sessions = [k for k, v in params if k.lower() in _SESSION_PARAMS and v]
         if leaked:
             reasons["secret_parameters"] = leaked
+        if sessions:
+            reasons["session_parameters"] = sessions
         if not reasons:
             return []
+        title = (
+            "URL contains a session identifier"
+            if sessions and not leaked
+            else "URL contains a credential or secret"
+        )
         return [
             Finding(
                 check_id=self.check_id,
-                title="URL contains password",
+                title=title,
                 severity=Severity.LOW,
                 confidence=0.85,
                 cwe=self.cwe,

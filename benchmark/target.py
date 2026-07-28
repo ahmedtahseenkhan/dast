@@ -190,6 +190,66 @@ def redirect_safe(url: str = "/") -> HTMLResponse:
     return HTMLResponse("", status_code=302, headers={"location": location})
 
 
+# --------------------------------------------------------------- CSS injection
+@app.get("/css/vuln", response_class=HTMLResponse)
+def css_vuln(theme: str = "blue") -> str:
+    # Reflects into a <style> block. Angle brackets are stripped — so the XSS
+    # </style> break-out is blocked — but CSS metacharacters ({ } : ; url()) pass
+    # through unencoded, leaving this vulnerable to CSS injection *only*.
+    clean = theme.replace("<", "").replace(">", "")
+    return f"<html><head><style>.banner {{ color: {clean}; }}</style></head><body>x</body></html>"
+
+
+@app.get("/css/safe", response_class=HTMLResponse)
+def css_safe(theme: str = "blue") -> str:
+    # Only allow a word — no CSS metacharacters can land in the stylesheet.
+    clean = re.sub(r"[^a-zA-Z]", "", theme) or "blue"
+    return f"<html><head><style>.banner {{ color: {clean}; }}</style></head><body>x</body></html>"
+
+
+# ------------------------------------------------------------ mail injection
+@app.get("/mail/vuln", response_class=HTMLResponse)
+def mail_vuln(email: str = "a@b.com") -> str:
+    # HTML-escaped (so no incidental XSS) but CRLF is NOT stripped — the newline and
+    # injected header survive, which is exactly the mail-header-injection signal.
+    return f"<html><body>Sending a copy to: {html.escape(email)}</body></html>"
+
+
+@app.get("/mail/safe", response_class=HTMLResponse)
+def mail_safe(email: str = "a@b.com") -> str:
+    # Strip CR/LF before the value is used anywhere.
+    clean = email.replace("\r", "").replace("\n", "")
+    return f"<html><body>Sending a copy to: {html.escape(clean)}</body></html>"
+
+
+# ------------------------------------------------- malformed-input handling
+@app.get("/malformed/vuln", response_class=PlainTextResponse)
+def malformed_vuln(id: str = "1"):  # type: ignore[no-untyped-def]
+    # A normal value works; an oversized/odd one blows up unhandled (500 + trace).
+    if len(id) > 100 or "\x00" in id or "%n" in id:
+        raise RuntimeError(f"Traceback (most recent call last): unhandled value {id[:20]!r}")
+    return f"id={id}"
+
+
+@app.get("/malformed/safe", response_class=PlainTextResponse)
+def malformed_safe(id: str = "1"):  # type: ignore[no-untyped-def]
+    # Validates and returns a controlled 400 for anything unexpected.
+    if not id.isalnum() or len(id) > 64:
+        return PlainTextResponse("bad request", status_code=400)
+    return f"id={id}"
+
+
+# --------------------------------------------------------- dangerous methods
+@app.api_route("/methods/vuln", methods=["GET", "OPTIONS", "PUT", "DELETE"])
+def methods_vuln():  # type: ignore[no-untyped-def]
+    return PlainTextResponse("ok", headers={"Allow": "GET, OPTIONS, PUT, DELETE"})
+
+
+@app.api_route("/methods/safe", methods=["GET", "OPTIONS"])
+def methods_safe():  # type: ignore[no-untyped-def]
+    return PlainTextResponse("ok", headers={"Allow": "GET, HEAD, OPTIONS"})
+
+
 @app.get("/healthz")
 def healthz() -> dict:
     return {"status": "ok"}
