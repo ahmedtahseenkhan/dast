@@ -161,3 +161,58 @@ def test_secondary_login_requires_primary() -> None:
         raise AssertionError("expected ValueError")
     except ValueError:
         pass
+
+
+def test_oauth_from_opts_builds_config() -> None:
+    from cli.main import _oauth_from_opts
+
+    opts = build_parser().parse_args(
+        [
+            "https://api.example.com/",
+            "--authorized-by", "t",
+            "--oauth-token-url", "https://idp.example.com/token",
+            "--oauth-client-id", "svc",
+            "--oauth-client-secret", "s3cret",
+            "--oauth-scope", "read write",
+        ]
+    )
+    cfg = _oauth_from_opts(opts)
+    assert cfg is not None
+    assert cfg.token_url == "https://idp.example.com/token"
+    assert cfg.client_id == "svc"
+    assert cfg.grant == "client_credentials"
+    assert cfg.scope == "read write"
+
+
+def test_oauth_absent_returns_none() -> None:
+    from cli.main import _oauth_from_opts
+
+    opts = build_parser().parse_args(["https://api.example.com/", "--authorized-by", "t"])
+    assert _oauth_from_opts(opts) is None
+
+
+def test_oauth_token_url_requires_client_id() -> None:
+    import pytest as _pytest
+
+    from cli.main import _oauth_from_opts
+
+    opts = build_parser().parse_args(
+        ["https://api.example.com/", "--authorized-by", "t",
+         "--oauth-token-url", "https://idp.example.com/token"]
+    )
+    with _pytest.raises(ValueError, match="oauth-client-id"):
+        _oauth_from_opts(opts)
+
+
+def test_oauth_password_grant_requires_credentials() -> None:
+    import pytest as _pytest
+
+    from cli.main import _oauth_from_opts
+
+    opts = build_parser().parse_args(
+        ["https://api.example.com/", "--authorized-by", "t",
+         "--oauth-token-url", "https://idp.example.com/token",
+         "--oauth-client-id", "svc", "--oauth-grant", "password"]
+    )
+    with _pytest.raises(ValueError, match="username and password"):
+        _oauth_from_opts(opts)

@@ -67,6 +67,15 @@ class GuardedHttpEngine:
         """The live session cookie jar (populated by login, reused on later requests)."""
         return self._client.cookies
 
+    def set_default_header(self, name: str, value: str) -> None:
+        """Set a default header sent on every subsequent request.
+
+        Used by OAuth2 auth to install (and later refresh) the bearer token on the
+        engine, so a token acquired or renewed mid-scan applies to every probe
+        without threading it through each call site.
+        """
+        self._client.headers[name] = value
+
     async def _on_request(self, request: httpx.Request) -> None:
         # Wire-level gate: fires for the initial request AND any redirect httpx
         # follows. Raising here aborts the send before bytes leave.

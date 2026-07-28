@@ -1,26 +1,66 @@
-"""Keep an authenticated session alive across a long active pass.
+"""Keep an authenticated session alive across a long active pass — and, when it
+cannot be kept, make the loss loud instead of silent.
 
-A scan can log in, start testing, and then lose the session — it times out, or a
-probe trips a server-side logout. Everything after that silently tests the *login
-page* instead of the app, producing empty results (exactly the failure we hit
-scanning DVWA). ``SessionKeeper`` wraps the :class:`Prober` the detection layer
-uses: when a response looks like a logged-out redirect to the login page, it
-re-authenticates (bounded, to avoid loops) and retries the probe once.
+A scan can log in, start testing, and then lose the session — a cookie times out, a
+bearer token expires, or a probe trips a server-side logout. Everything sent after
+that silently tests the *logged-out* application: an empty results set that looks
+exactly like a clean bill of health. That is the most dangerous output a scanner can
+produce, and it is what this class exists to prevent.
+
+Two responsibilities:
+
+  * **Recover** where possible. A form-login scan can re-authenticate and retry the
+    probe, so a mid-scan timeout costs one retry rather than the rest of the scan.
+  * **Report** where recovery is impossible. A static bearer token cannot be
+    re-minted; when it expires there is nothing to do but stop trusting the results
+    from that point on. The keeper records that the session was lost so the scan's
+    coverage warnings can say so — the report must not read as "clean".
+
+Detection was historically one signal — a 3xx redirect back to the login path, the
+cookie-web-app case. That missed the API case entirely: an expired bearer token
+returns ``401`` with a JSON body and no redirect, so nothing fired and the scan
+reported COMPLETED after testing error pages. Detection now also covers ``401``, a
+``WWW-Authenticate`` challenge, and a response body that is shaped like a login form.
 
 It stays a thin ``Prober`` decorator, so scope enforcement is unchanged — every
-request, including the re-auth, still goes through the guarded engine.
+request, including any re-auth, still goes through the guarded engine.
 """
 
 from __future__ import annotations
 
+from typing import Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 from scanner.transport import Prober, ProbeRequest, ProbeResult
 
-from .auth import FormLoginAuthenticator, FormLoginConfig
+from .auth import _LOGIN_FORM, FormLoginAuthenticator, FormLoginConfig
 from .engine import GuardedHttpEngine
 
 _REDIRECT = {301, 302, 303, 307, 308}
+
+
+@runtime_checkable
+class Reauthenticator(Protocol):
+    """Something that can restore an authenticated session on the engine.
+
+    Form login implements this by resubmitting credentials. Static-token auth does
+    not — there is no way to refresh a fixed bearer token — so those scans pass no
+    reauthenticator and the keeper runs in detect-and-warn mode only.
+    """
+
+    async def reauthenticate(self, engine: GuardedHttpEngine) -> bool: ...
+
+
+class FormLoginReauthenticator:
+    """Adapts :class:`FormLoginAuthenticator` to the reauthenticator protocol."""
+
+    def __init__(self, login: FormLoginConfig) -> None:
+        self._login = login
+        self.login_path = urlsplit(login.login_url).path or "/"
+
+    async def reauthenticate(self, engine: GuardedHttpEngine) -> bool:
+        result = await FormLoginAuthenticator(self._login).authenticate(engine)
+        return result.success
 
 
 class SessionKeeper:
@@ -28,41 +68,97 @@ class SessionKeeper:
         self,
         inner: Prober,
         engine: GuardedHttpEngine,
-        login: FormLoginConfig,
+        reauthenticator: Reauthenticator | None = None,
         *,
+        login_path: str | None = None,
         max_reauths: int = 3,
+        lost_threshold: int = 3,
     ) -> None:
+        """
+        ``reauthenticator`` — restores the session; ``None`` for un-refreshable auth
+        (a static token), where the keeper only detects and warns.
+        ``login_path`` — a path that is the login page itself, so a probe *of* it is
+        not misread as a logged-out response. Taken from a form reauthenticator when
+        not given explicitly.
+        ``max_reauths`` — cap on re-auth attempts, so a persistently-failing session
+        cannot loop.
+        ``lost_threshold`` — how many logged-out signals a non-recoverable scan must
+        see before it is declared lost. A single ``401`` can be a legitimately
+        privileged endpoint; a pervasive one means the credential died.
+        """
         self._inner = inner
         self._engine = engine
-        self._login = login
-        self._login_path = urlsplit(login.login_url).path or "/"
+        self._reauth = reauthenticator
+        self._login_path = login_path or getattr(reauthenticator, "login_path", None)
         self._max_reauths = max_reauths
+        self._lost_threshold = lost_threshold
         self._reauths = 0
+        self._logout_events = 0
+        self._session_lost = False
 
     async def send(self, probe: ProbeRequest) -> ProbeResult:
         result = await self._inner.send(probe)
-        if self._reauths >= self._max_reauths or not self._looks_logged_out(probe, result):
+        if not self._looks_logged_out(probe, result):
             return result
-        if await self._reauthenticate():
-            return await self._inner.send(probe)  # retry once with a fresh session
+
+        self._logout_events += 1
+
+        # No way to recover a static token — detect, warn once it is pervasive, and
+        # return the result as-is (the check still sees the real response).
+        if self._reauth is None:
+            if self._logout_events >= self._lost_threshold:
+                self._session_lost = True
+            return result
+
+        if self._reauths >= self._max_reauths:
+            self._session_lost = True
+            return result
+
+        self._reauths += 1
+        if await self._reauth.reauthenticate(self._engine):
+            return await self._inner.send(probe)  # retry once with the fresh session
+
+        # Re-auth failed outright — the credentials no longer work.
+        self._session_lost = True
         return result
 
     def _looks_logged_out(self, probe: ProbeRequest, result: ProbeResult) -> bool:
         tx = result.transaction
         if tx is None:
             return False
-        # Don't treat a request to the login page itself as "logged out".
-        if self._login_path in urlsplit(probe.url).path:
+        # A request *to* the login page legitimately returns the login page.
+        if self._login_path and self._login_path in urlsplit(probe.url).path:
             return False
+
+        # Redirect back to the login page — the cookie-web-app case.
         if tx.status_code in _REDIRECT:
             location = tx.response_headers.get("location", "")
-            return self._login_path in location
+            if self._login_path and self._login_path in location:
+                return True
+            # A redirect whose target is login-shaped by name, even without a
+            # configured login path (e.g. /signin, /account/login).
+            return any(p in location.lower() for p in ("/login", "/signin", "/auth/"))
+
+        # The API case: the server explicitly says we are unauthenticated. 401 is the
+        # unambiguous "not authenticated" status; a WWW-Authenticate challenge says
+        # the same regardless of status. 403 is deliberately NOT treated as a logout
+        # on its own — it routinely means "authenticated but forbidden", which is a
+        # legitimate access-control result the scanner must not mask.
+        if tx.status_code == 401:
+            return True
+        if "www-authenticate" in {k.lower() for k in tx.response_headers}:
+            return True
+
+        # A 2xx/403 body shaped like a login form means we were bounced to it.
+        if tx.status_code in (200, 403) and _LOGIN_FORM.search(tx.text):
+            return True
         return False
 
-    async def _reauthenticate(self) -> bool:
-        self._reauths += 1
-        result = await FormLoginAuthenticator(self._login).authenticate(self._engine)
-        return result.success
+    @property
+    def session_lost(self) -> bool:
+        """True once the session was lost and could not be restored — the signal the
+        scan surfaces as a coverage warning."""
+        return self._session_lost
 
     @property
     def reauth_count(self) -> int:

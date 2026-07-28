@@ -46,7 +46,16 @@ def to_sarif(report: ScanReport) -> dict[str, Any]:
                     "owasp": f.owasp,
                     "confidence": f.confidence,
                     "param": f.param,
-                    "security-severity": str(SECURITY_SEVERITY.get(f.severity, 0.0)),
+                    "cvssV3_1_vector": f.cvss_vector,
+                    # GitHub code scanning reads security-severity as a CVSS-style
+                    # number. Now that we compute a real base score, use it — and
+                    # fall back to the severity band only when a finding is unscored,
+                    # so an unscored finding is not silently ranked at 0.0.
+                    "security-severity": str(
+                        f.cvss_score
+                        if f.cvss is not None
+                        else SECURITY_SEVERITY.get(f.severity, 0.0)
+                    ),
                 },
             }
         )

@@ -21,7 +21,9 @@ from abc import ABC, abstractmethod
 from scanner.inputs import InjectableInput
 from scanner.transport import HttpTransaction, Prober
 
+from ..cvss import CvssMetrics
 from ..engine import Finding, RiskClass, Severity
+from ..evidence import capture
 
 
 class PassiveCheck(ABC):
@@ -31,6 +33,7 @@ class PassiveCheck(ABC):
     owasp: str = ""
     severity: Severity = Severity.LOW
     risk_class: RiskClass = RiskClass.PASSIVE
+    cvss: CvssMetrics | None = None
 
     def applies_to_endpoint(self, url: str) -> bool:  # noqa: ARG002
         return True
@@ -46,6 +49,7 @@ class ActiveCheck(ABC):
     owasp: str = ""
     severity: Severity = Severity.MEDIUM
     risk_class: RiskClass = RiskClass.INTRUSIVE
+    cvss: CvssMetrics | None = None
 
     @abstractmethod
     def applies_to(self, inp: InjectableInput) -> bool: ...
@@ -66,6 +70,7 @@ class FlowCheck(ABC):
     owasp: str = ""
     severity: Severity = Severity.HIGH
     risk_class: RiskClass = RiskClass.INTRUSIVE
+    cvss: CvssMetrics | None = None
 
     @abstractmethod
     async def run(
@@ -84,6 +89,7 @@ class SiteCheck(ABC):
     owasp: str = ""
     severity: Severity = Severity.MEDIUM
     risk_class: RiskClass = RiskClass.INTRUSIVE
+    cvss: CvssMetrics | None = None
 
     @abstractmethod
     async def scan(
@@ -100,7 +106,14 @@ def finding_for_input(
     evidence: dict,
     remediation: str,
     severity: Severity | None = None,
+    transaction: HttpTransaction | None = None,
 ) -> Finding:
+    """Build a Finding for an injectable input.
+
+    Pass ``transaction`` from the probe that *proved* the finding — the verification
+    pass, not the initial detection probe. It is sanitised here (credentials masked,
+    body capped) so no call site has to remember to do it.
+    """
     return Finding(
         check_id=check.check_id,
         title=title,
@@ -115,4 +128,6 @@ def finding_for_input(
         evidence=evidence,
         remediation=remediation,
         verified=True,
+        transaction=capture(transaction),
+        cvss=check.cvss,
     )

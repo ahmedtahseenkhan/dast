@@ -22,6 +22,7 @@ from difflib import SequenceMatcher
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..cvss import FULL_COMPROMISE
 from ..engine import Finding, Severity
 from ..payloads.sqli import (
     BALANCED_QUOTE,
@@ -63,6 +64,7 @@ class SqlInjectionCheck(ActiveCheck):
     cwe = "CWE-89"
     owasp = "A03:2021 Injection"
     severity = Severity.HIGH
+    cvss = FULL_COMPROMISE
 
     def applies_to(self, inp: InjectableInput) -> bool:
         return inp.location in {InputLocation.QUERY, InputLocation.BODY}
@@ -123,6 +125,9 @@ class SqlInjectionCheck(ActiveCheck):
                 "note": "Quote produced a SQL error; balanced quote cleared it; error reproduced.",
             },
             remediation=_REMEDIATION,
+            # The reproduction probe is the proof: it carries both the injected quote
+            # and the SQL error the server returned for it.
+            transaction=requote.transaction,
         )
 
     async def _union_based(self, inp, prober, base_text):  # type: ignore[no-untyped-def]
@@ -132,7 +137,7 @@ class SqlInjectionCheck(ActiveCheck):
         hit = await self._union_probe(inp, prober)
         if hit is None:
             return None
-        payload1, token1 = hit
+        payload1, token1, _ = hit
         verify = await self._union_probe(inp, prober)
         if verify is None:
             return None
@@ -149,6 +154,9 @@ class SqlInjectionCheck(ActiveCheck):
                 "note": "UNION-selected token surfaced in the response, twice, unreflected.",
             },
             remediation=_REMEDIATION,
+            # The verification probe's response contains the surfaced token — the
+            # visible proof that attacker-chosen data reached the output.
+            transaction=verify[2],
         )
 
     async def _union_probe(self, inp, prober):  # type: ignore[no-untyped-def]
@@ -160,7 +168,7 @@ class SqlInjectionCheck(ActiveCheck):
             if not r.ok or r.transaction is None:
                 continue
             if needle in r.transaction.text:
-                return payload, needle
+                return payload, needle, r.transaction
         return None
 
     async def _time_based(self, inp, prober, base_value, base_ms):  # type: ignore[no-untyped-def]
@@ -198,19 +206,22 @@ class SqlInjectionCheck(ActiveCheck):
                         "stayed fast; delay reproduced.",
                     },
                     remediation=_REMEDIATION,
+                    # The reproduction probe: its elapsed_ms is the proof, so it is
+                    # the transaction a reviewer should replay.
+                    transaction=reinject.transaction,
                 )
         return None
 
     async def _boolean_based(self, inp, prober, base_value, base_text):  # type: ignore[no-untyped-def]
         base_norm = _norm(base_text, base_value)
         for true_suffix, false_suffix in BOOLEAN_PAIRS:
-            diff, evidence = await self._differential(
+            diff, evidence, _ = await self._differential(
                 inp, prober, base_norm, base_value, true_suffix, false_suffix
             )
             if not diff:
                 continue
             # Verify: the differential must reproduce.
-            again, _ = await self._differential(
+            again, _, proof = await self._differential(
                 inp, prober, base_norm, base_value, true_suffix, false_suffix
             )
             if again:
@@ -225,16 +236,19 @@ class SqlInjectionCheck(ActiveCheck):
                     confidence=0.8,
                     evidence=evidence,
                     remediation=_REMEDIATION,
+                    # The false-condition response is what visibly differs from the
+                    # baseline — the observable half of the differential.
+                    transaction=proof,
                 )
         return None
 
     async def _differential(  # type: ignore[no-untyped-def]
         self, inp, prober, base_norm, base_value, true_suffix, false_suffix
-    ) -> tuple[bool, dict]:
+    ) -> tuple[bool, dict, object]:
         true_r = await prober.send(mutate(inp, base_value + true_suffix))
         false_r = await prober.send(mutate(inp, base_value + false_suffix))
         if not true_r.ok or not false_r.ok:
-            return False, {}
+            return False, {}, None
         true_norm = _norm(true_r.transaction.text, base_value + true_suffix)
         false_norm = _norm(false_r.transaction.text, base_value + false_suffix)
         sim_true = _ratio(base_norm, true_norm)
@@ -246,4 +260,4 @@ class SqlInjectionCheck(ActiveCheck):
             "similarity_base_vs_true": round(sim_true, 3),
             "similarity_base_vs_false": round(sim_false, 3),
         }
-        return is_diff, evidence
+        return is_diff, evidence, false_r.transaction

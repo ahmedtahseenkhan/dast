@@ -21,6 +21,7 @@ from oast import Oast
 from scanner.inputs import InjectableInput, canonical_endpoint
 from scanner.transport import Prober, ProbeRequest
 
+from ..cvss import XXE
 from ..engine import Finding, Severity
 from ..payloads.traversal import PASSWD_SIG
 from ..payloads.xxe import inband_file_read, oob_external_entity, oob_parameter_entity
@@ -42,6 +43,7 @@ class XxeCheck(FlowCheck):
     cwe = "CWE-611"
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.HIGH
+    cvss = XXE
 
     def __init__(self, oast: Oast | None = None, poll_attempts: int = 3,
                  poll_delay: float = 0.25) -> None:

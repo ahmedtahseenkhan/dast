@@ -28,6 +28,7 @@ import re
 
 from scanner.transport import HttpTransaction
 
+from ..cvss import AUTH_BYPASS
 from ..engine import Finding, Severity
 from .base import PassiveCheck
 
@@ -58,6 +59,14 @@ _REMEDIATION_EXP = (
     "Include a short-lived `exp` claim and validate it on every request; pair "
     "long-lived refresh tokens with server-side revocation."
 )
+_REMEDIATION_KEYSRC = (
+    "Never resolve the token's signing key from token-controlled fields. Ignore "
+    "`jku`/`x5u`/`kid` for key lookup, or restrict `kid` to an allow-list and `jku`/"
+    "`x5u` to a fixed trusted URL. Pin the algorithm and key server-side."
+)
+# Characters in a `kid` that hint the value is used to load a key from a path, file,
+# or SQL lookup — i.e. an injectable key-selector.
+_KID_INJECTABLE = re.compile(r"[/\\']|\.\.|;|--|\bunion\b|\.pem\b|\.key\b", re.IGNORECASE)
 
 
 def _b64url_decode(segment: str) -> bytes:
@@ -104,6 +113,7 @@ class JwtFlawsCheck(PassiveCheck):
     cwe = "CWE-347"
     owasp = "A02:2021 Cryptographic Failures"
     severity = Severity.HIGH
+    cvss = AUTH_BYPASS
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         findings: list[Finding] = []
@@ -170,6 +180,34 @@ class JwtFlawsCheck(PassiveCheck):
                     )
                 )
 
+        # Key-source injection: a token header that selects its own verification key
+        # (jku/x5u fetch a key by URL; a path/SQL-shaped kid selects one server-side).
+        for hdr in ("jku", "x5u"):
+            if header.get(hdr):
+                findings.append(
+                    self._finding(
+                        tx, f"JWT header controls the signing key source ({hdr})",
+                        Severity.MEDIUM, "CWE-347",
+                        {**base_ev, "issue": f"{hdr}={header[hdr]}",
+                         "note": "An attacker who controls this URL can supply their own "
+                         "verification key and forge tokens."},
+                        _REMEDIATION_KEYSRC, confidence=0.6,
+                    )
+                )
+        kid = header.get("kid")
+        if isinstance(kid, str) and _KID_INJECTABLE.search(kid):
+            findings.append(
+                self._finding(
+                    tx, "JWT kid looks injectable (key-selector injection)",
+                    Severity.MEDIUM, "CWE-347",
+                    {**base_ev, "issue": f"kid={kid}",
+                     "note": "The kid is used to load a key and carries path/SQL "
+                     "metacharacters — test for directory traversal / SQL injection in "
+                     "key selection."},
+                    _REMEDIATION_KEYSRC, confidence=0.5,
+                )
+            )
+
         if "exp" not in claims:
             findings.append(
                 self._finding(
@@ -185,12 +223,13 @@ class JwtFlawsCheck(PassiveCheck):
     def _finding(
         self, tx: HttpTransaction, title: str, severity: Severity, cwe: str,
         evidence: dict, remediation: str, owasp: str | None = None,
+        confidence: float = 1.0,
     ) -> Finding:
         return Finding(
             check_id=self.check_id,
             title=title,
             severity=severity,
-            confidence=1.0,
+            confidence=confidence,
             cwe=cwe,
             target_url=tx.url,
             location="jwt",

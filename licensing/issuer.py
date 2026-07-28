@@ -67,6 +67,21 @@ def cmd_keygen(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_pubkey(args: argparse.Namespace) -> int:
+    """Print the public key hex for an existing private key, so a client build can
+    be re-packaged without regenerating (and invalidating) the key pair."""
+    priv = _load_private_key(Path(args.key))
+    print(
+        priv.public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        .hex()
+    )
+    return 0
+
+
 def cmd_issue(args: argparse.Namespace) -> int:
     priv = _load_private_key(Path(args.key))
     now = int(time.time())
@@ -129,6 +144,10 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--out", default="vendor-license-key.pem", help="private key output path")
     g.add_argument("--force", action="store_true", help="overwrite an existing key")
     g.set_defaults(func=cmd_keygen)
+
+    p = sub.add_parser("pubkey", help="print the public key hex for a private key")
+    p.add_argument("--key", required=True, help="vendor private key PEM")
+    p.set_defaults(func=cmd_pubkey)
 
     i = sub.add_parser("issue", help="sign a time-limited license file")
     i.add_argument("--key", required=True, help="vendor private key PEM")

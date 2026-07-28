@@ -51,39 +51,54 @@ auth). See PLAN.md §4.
 
 from __future__ import annotations
 
+from .api_docs import ApiDocsExposureCheck
+from .aspx_cookieless_xss import AspxCookielessXssCheck
 from .base import ActiveCheck, FlowCheck, PassiveCheck, SiteCheck
+from .bopla import ExcessiveDataExposureCheck
+from .business_logic import BusinessLogicNumericCheck
 from .cache_poisoning import CachePoisoningCheck
+from .code_injection import JsCodeInjectionCheck, PhpCodeInjectionCheck
 from .command_injection import CommandInjectionCheck
+from .content_discovery import ContentDiscoveryCheck
 from .cors import CorsCheck
 from .crlf import CrlfInjectionCheck
 from .csp_analysis import CspAnalysisCheck
-from .csrf import CsrfCheck
+from .csrf import CsrfCheck, CsrfTokenStrengthCheck
 from .default_credentials import DefaultCredentialsCheck
 from .deserialization import DeserializationCheck
+from .deserialization_active import ActiveDeserializationCheck
 from .dom_xss import DomRenderer, DomXssCheck
 from .file_upload import FileUploadCheck
 from .graphql import GraphqlIntrospectionCheck
 from .host_validation import HostHeaderCheck
+from .hpp import HttpParameterPollutionCheck
 from .idor import IdorCheck
 from .info_disclosure import (
     ErrorMessageDisclosureCheck,
+    HtmlCommentDisclosureCheck,
     InternalIpDisclosureCheck,
     PathDisclosureCheck,
     PhpInfoDisclosureCheck,
+    SensitiveDataExposureCheck,
     ServerBannerCheck,
 )
 from .jwt_flaws import JwtFlawsCheck
 from .known_components import KnownComponentsCheck
 from .ldap_injection import LdapInjectionCheck
 from .legacy_headers import LegacyHeadersCheck
+from .mass_assignment import MassAssignmentCheck
 from .nosql_injection import NoSqlInjectionCheck
 from .oob_command_injection import OobCommandInjectionCheck
 from .oob_sqli import OobSqlInjectionCheck
 from .open_redirect import OpenRedirectCheck
+from .otp_bruteforce import OtpBruteForceCheck
 from .path_traversal import PathTraversalCheck
+from .rate_limit import ApiRateLimitCheck
 from .reflected_xss import ReflectedXssCheck
+from .rfi import RemoteFileInclusionCheck
 from .security_headers import SecurityHeadersCheck
 from .sensitive_files import SensitiveFilesCheck
+from .server_config import ServerConfigCheck
 from .sqli import SqlInjectionCheck
 from .sri import SriCheck
 from .ssrf import SsrfCheck
@@ -98,41 +113,58 @@ from .xxe import XxeCheck
 
 __all__ = [
     "ActiveCheck",
+    "ActiveDeserializationCheck",
+    "ApiDocsExposureCheck",
+    "ApiRateLimitCheck",
+    "AspxCookielessXssCheck",
+    "BusinessLogicNumericCheck",
     "CachePoisoningCheck",
     "CommandInjectionCheck",
+    "ContentDiscoveryCheck",
     "CorsCheck",
     "CrlfInjectionCheck",
     "CspAnalysisCheck",
     "CsrfCheck",
+    "CsrfTokenStrengthCheck",
     "DefaultCredentialsCheck",
     "DeserializationCheck",
     "DomRenderer",
     "DomXssCheck",
     "ErrorMessageDisclosureCheck",
+    "ExcessiveDataExposureCheck",
     "FileUploadCheck",
     "FlowCheck",
     "GraphqlIntrospectionCheck",
     "HostHeaderCheck",
+    "HtmlCommentDisclosureCheck",
+    "HttpParameterPollutionCheck",
     "IdorCheck",
     "InsecureTransportCheck",
     "InternalIpDisclosureCheck",
+    "JsCodeInjectionCheck",
     "JwtFlawsCheck",
     "KnownComponentsCheck",
     "LdapInjectionCheck",
     "LegacyHeadersCheck",
+    "MassAssignmentCheck",
     "NoSqlInjectionCheck",
     "OobCommandInjectionCheck",
     "OobSqlInjectionCheck",
     "OpenRedirectCheck",
+    "OtpBruteForceCheck",
     "PassiveCheck",
     "PathDisclosureCheck",
     "PathTraversalCheck",
+    "PhpCodeInjectionCheck",
     "PhpInfoDisclosureCheck",
     "ReflectedXssCheck",
+    "RemoteFileInclusionCheck",
     "SecretInUrlCheck",
     "SecurityHeadersCheck",
+    "SensitiveDataExposureCheck",
     "SensitiveFilesCheck",
     "ServerBannerCheck",
+    "ServerConfigCheck",
     "SiteCheck",
     "SqlInjectionCheck",
     "SriCheck",

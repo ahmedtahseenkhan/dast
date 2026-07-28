@@ -1,0 +1,195 @@
+"""A labeled benchmark target: matched vulnerable and safe endpoints per category.
+
+The point of a true-positive/false-positive benchmark is the *pairs*. For each
+vulnerability class there is a ``/vuln`` endpoint that is genuinely exploitable and a
+``/safe`` endpoint that takes the same input and defends it correctly. A good scanner
+flags every ``/vuln`` (true positives, high recall) and no ``/safe`` (no false
+positives, high precision). Measuring only vulnerable endpoints tells you nothing
+about precision — the number that decides whether a customer trusts the report.
+
+The safe endpoints defend the way real code does — parameterised-style echo,
+context-correct output encoding, path canonicalisation, scheme allowlisting — so a
+false positive here means the scanner would have cried wolf on correct code.
+
+INTENTIONALLY VULNERABLE. Bind to localhost only. This is the same category of file
+as ``tests/targets/vulnapp.py`` and must never be deployed.
+"""
+
+from __future__ import annotations
+
+import html
+import os
+import re
+from urllib.parse import unquote, urlsplit
+
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse, PlainTextResponse
+
+app = FastAPI()
+
+_HTML = {"content-type": "text/html"}
+
+
+# --------------------------------------------------------------------- SQLi
+@app.get("/sqli/vuln", response_class=HTMLResponse)
+def sqli_vuln(id: str = "1") -> HTMLResponse:
+    # Unbalanced quote breaks the query and surfaces the DB error — error-based SQLi.
+    if id.count("'") % 2 == 1:
+        return HTMLResponse(
+            f"You have an error in your SQL syntax; check the manual near '{id}'"
+        )
+    return HTMLResponse(f"<html><body>Item {html.escape(id)}: Widget</body></html>")
+
+
+@app.get("/sqli/safe", response_class=HTMLResponse)
+def sqli_safe(id: str = "1") -> HTMLResponse:
+    # Parameterised: the input is treated as data. A quote changes nothing observable,
+    # and the value is echoed encoded so it cannot become XSS either.
+    return HTMLResponse(f"<html><body>Item {html.escape(id)}: Widget</body></html>")
+
+
+# ------------------------------------------------------------- reflected XSS
+@app.get("/xss/html/vuln", response_class=HTMLResponse)
+def xss_html_vuln(q: str = "") -> str:
+    return f"<html><body>Results for {q}</body></html>"
+
+
+@app.get("/xss/html/safe", response_class=HTMLResponse)
+def xss_html_safe(q: str = "") -> str:
+    return f"<html><body>Results for {html.escape(q)}</body></html>"
+
+
+@app.get("/xss/attr/vuln", response_class=HTMLResponse)
+def xss_attr_vuln(q: str = "") -> str:
+    return f'<html><body><input type="text" value="{q}"></body></html>'
+
+
+@app.get("/xss/attr/safe", response_class=HTMLResponse)
+def xss_attr_safe(q: str = "") -> str:
+    return f'<html><body><input type="text" value="{html.escape(q, quote=True)}"></body></html>'
+
+
+@app.get("/xss/js/vuln", response_class=HTMLResponse)
+def xss_js_vuln(q: str = "") -> str:
+    return f'<html><body><script>var term = "{q}";</script></body></html>'
+
+
+@app.get("/xss/js/safe", response_class=HTMLResponse)
+def xss_js_safe(q: str = "") -> str:
+    # Encode the characters that could break out of the JS string context.
+    safe = q.replace("\\", "\\\\").replace('"', '\\"').replace("<", "\\u003c")
+    return f'<html><body><script>var term = "{safe}";</script></body></html>'
+
+
+@app.get("/xss/filter/vuln", response_class=HTMLResponse)
+def xss_filter_vuln(q: str = "") -> str:
+    # A naive blocklist strips "<script" but nothing else — the classic incomplete
+    # filter. A context-aware scanner still breaks out with <svg>/<img>, which is
+    # exactly the coverage the context-aware XSS work added.
+    filtered = re.sub(r"<script", "", q, flags=re.IGNORECASE)
+    return f"<html><body>Results for {filtered}</body></html>"
+
+
+@app.get("/xss/filter/safe", response_class=HTMLResponse)
+def xss_filter_safe(q: str = "") -> str:
+    # Strips the angle brackets entirely, so no tag can be introduced in HTML text —
+    # a crude but effective defence that must not be flagged.
+    return f"<html><body>Results for {q.replace('<', '').replace('>', '')}</body></html>"
+
+
+# ------------------------------------------------------------ path traversal
+@app.get("/path/vuln", response_class=PlainTextResponse)
+def path_vuln(file: str = "readme.txt") -> str:
+    dec = unquote(file)
+    if "etc/passwd" in dec or "../" in dec or "..%2f" in file.lower():
+        return "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin/nologin"
+    return f"Contents of {file}"
+
+
+@app.get("/path/safe", response_class=PlainTextResponse)
+def path_safe(file: str = "readme.txt") -> str:
+    # Canonicalise and take the basename: traversal sequences cannot escape the dir.
+    name = os.path.basename(unquote(file)).replace("..", "")
+    return f"Contents of {name}"
+
+
+# --------------------------------------------------------- command injection
+def _fake_shell(cmd: str) -> str:
+    """Emulate a shell just enough to reveal injection: split on separators, run any
+    ``echo``, and evaluate a single ``$((a*b))`` so an injected expression shows a
+    computed value. Output is HTML-escaped by the caller so this endpoint is
+    vulnerable to command injection only, not incidentally to XSS."""
+    subcommands = re.split(r";|\|\||&&|\||&|\n|`", cmd)
+    out = []
+    for sub in subcommands:
+        m = re.search(r"echo\s+(.+)", sub)
+        if not m:
+            continue
+        text = re.sub(
+            r"\$\(\((\d+)\*(\d+)\)\)", lambda g: str(int(g[1]) * int(g[2])), m.group(1)
+        )
+        out.append(text)
+    return "\n".join(out) if out else "ping: 1 packets transmitted, 1 received"
+
+
+@app.get("/cmd/vuln", response_class=HTMLResponse)
+def cmd_vuln(host: str = "localhost") -> HTMLResponse:
+    # Escape the shell output so a reflected XSS payload cannot also fire here — the
+    # only thing this endpoint is vulnerable to is the command execution.
+    return HTMLResponse(f"<pre>{html.escape(_fake_shell(f'ping -c1 {host}'))}</pre>")
+
+
+@app.get("/cmd/safe", response_class=HTMLResponse)
+def cmd_safe(host: str = "localhost") -> HTMLResponse:
+    # Allowlist validation: the host is passed to the command as a single argument
+    # with no shell involved, and — like a real ping endpoint — the response shows the
+    # command's *output*, not the input echoed back. Nothing attacker-controlled is
+    # reflected, which is what a correctly-written handler does.
+    ok = re.fullmatch(r"[A-Za-z0-9._-]+", host) is not None
+    if not ok:
+        return HTMLResponse("<pre>invalid host</pre>", status_code=400)
+    return HTMLResponse("<pre>1 packets transmitted, 1 received, 0% packet loss</pre>")
+
+
+# ------------------------------------------------------------------- SSTI
+def _render(template: str) -> str:
+    template = re.sub(r"\{\{\s*(\d+)\s*\*\s*(\d+)\s*\}\}",
+                      lambda m: str(int(m[1]) * int(m[2])), template)
+    return re.sub(r"\$\{\s*(\d+)\s*\*\s*(\d+)\s*\}",
+                  lambda m: str(int(m[1]) * int(m[2])), template)
+
+
+@app.get("/ssti/vuln", response_class=HTMLResponse)
+def ssti_vuln(name: str = "Guest") -> HTMLResponse:
+    # Escape first, THEN render: the SSTI probe (``{{7*7}}``) carries no HTML-special
+    # characters so it survives escaping and still evaluates, while an XSS breakout
+    # payload is neutralised — so this endpoint is vulnerable to SSTI only.
+    return HTMLResponse(f"<html><body>Hello {_render(html.escape(name))}</body></html>")
+
+
+@app.get("/ssti/safe", response_class=HTMLResponse)
+def ssti_safe(name: str = "Guest") -> HTMLResponse:
+    # The input is data, never part of the template — no evaluation.
+    return HTMLResponse(f"<html><body>Hello {html.escape(name)}</body></html>")
+
+
+# --------------------------------------------------------------- open redirect
+@app.get("/redirect/vuln")
+def redirect_vuln(url: str = "/") -> HTMLResponse:
+    location = url.splitlines()[0] if url else "/"
+    return HTMLResponse("", status_code=302, headers={"location": location})
+
+
+@app.get("/redirect/safe")
+def redirect_safe(url: str = "/") -> HTMLResponse:
+    # Allowlist relative paths only; an absolute/scheme URL is rejected to a default.
+    candidate = (url.splitlines()[0] if url else "/") or "/"
+    parts = urlsplit(candidate)
+    is_relative = not parts.scheme and not parts.netloc and candidate.startswith("/")
+    location = candidate if is_relative else "/"
+    return HTMLResponse("", status_code=302, headers={"location": location})
+
+
+@app.get("/healthz")
+def healthz() -> dict:
+    return {"status": "ok"}

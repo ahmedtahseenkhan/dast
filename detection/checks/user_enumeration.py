@@ -25,6 +25,7 @@ import re
 
 from scanner.transport import HttpTransaction, Prober
 
+from ..cvss import INFO_DISCLOSURE
 from ..engine import Finding, Severity
 from ._login_probe import LoginForm, find_login_form, submit
 from .base import SiteCheck
@@ -47,6 +48,7 @@ class UserEnumerationCheck(SiteCheck):
     cwe = "CWE-204"
     owasp = "A07:2021 Identification and Authentication Failures"
     severity = Severity.MEDIUM
+    cvss = INFO_DISCLOSURE
     # Sends failed-login attempts — intrusive, but bounded and non-destructive.
 
     async def scan(

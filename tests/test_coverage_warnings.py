@@ -26,7 +26,16 @@ def test_remote_target_with_local_collaborator_warns_about_oob() -> None:
 def test_local_target_does_not_warn_about_oob() -> None:
     state = _state()
     record = state.create_scan("http://localhost:4280/", active=True, dynamic=True)
-    assert state.coverage_warnings(record) == []
+    assert not any("Out-of-band" in w for w in state.coverage_warnings(record))
+
+
+def test_manual_only_categories_are_always_declared() -> None:
+    # The residual (non-automatable) slices of MFA and business logic must be declared.
+    state = _state()
+    record = state.create_scan("http://localhost:4280/", active=True, dynamic=True)
+    warnings = state.coverage_warnings(record)
+    assert any("MFA bypass" in w for w in warnings)
+    assert any("Business-logic" in w for w in warnings)
 
 
 def test_public_collaborator_does_not_warn_about_oob() -> None:
@@ -79,3 +88,21 @@ def test_report_omits_the_panel_when_coverage_is_complete() -> None:
         findings=[], stats={},
     )
     assert "Coverage limitations" not in render_html(report)
+
+
+def test_lost_session_is_surfaced_as_a_coverage_warning() -> None:
+    """A scan whose authenticated session died mid-run must say so — otherwise the
+    half of the scan that tested a logged-out app reads as a clean result."""
+    state = _state()
+    record = state.create_scan("https://app.example.com/", active=True)
+    assert not any("session was lost" in w for w in state.coverage_warnings(record))
+    # The active pass sets this when SessionKeeper could not restore the session.
+    record.session_lost = True
+    warnings = state.coverage_warnings(record)
+    assert any("authenticated session was lost" in w for w in warnings)
+
+
+def test_healthy_scan_does_not_warn_about_session() -> None:
+    state = _state()
+    record = state.create_scan("https://app.example.com/", active=True)
+    assert not any("session was lost" in w for w in state.coverage_warnings(record))

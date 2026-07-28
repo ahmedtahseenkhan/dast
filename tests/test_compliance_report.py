@@ -201,9 +201,11 @@ def test_every_control_cwe_is_a_real_emitted_cwe() -> None:
         "CWE-1021", "CWE-1035", "CWE-113", "CWE-1336", "CWE-1392", "CWE-16", "CWE-200",
         "CWE-204", "CWE-209", "CWE-22", "CWE-307", "CWE-319", "CWE-327", "CWE-347", "CWE-350",
         "CWE-352", "CWE-353", "CWE-384", "CWE-434", "CWE-502", "CWE-538", "CWE-598",
-        "CWE-601", "CWE-611", "CWE-613", "CWE-614", "CWE-639", "CWE-643", "CWE-693",
+        "CWE-548", "CWE-601", "CWE-611", "CWE-613", "CWE-614", "CWE-615", "CWE-639",
+        "CWE-643", "CWE-693",
         "CWE-770", "CWE-78", "CWE-79", "CWE-444",
         "CWE-89", "CWE-90", "CWE-918", "CWE-942", "CWE-943",
+        "CWE-94", "CWE-98", "CWE-235", "CWE-915", "CWE-213", "CWE-346", "CWE-840",
     }
     for standard in STANDARDS.values():
         for control in standard.controls:

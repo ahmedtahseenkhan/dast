@@ -2,22 +2,15 @@
 
 from __future__ import annotations
 
-from scanner.http_engine.auth import FormLoginConfig
 from scanner.http_engine.session import SessionKeeper
 from scanner.transport import HttpTransaction, ProbeRequest, ProbeResult
 
-LOGIN = FormLoginConfig(
-    login_url="http://app/login.php",
-    username_field="u",
-    password_field="p",
-    username="admin",
-    password="pw",
-)
 
-
-def _tx(url, status=200, location=None, text="ok"):
-    headers = {"location": location} if location else {}
-    return HttpTransaction("GET", url, status, headers, text, 1.0)
+def _tx(url, status=200, location=None, text="ok", headers=None):  # type: ignore[no-untyped-def]
+    hdrs = dict(headers or {})
+    if location:
+        hdrs["location"] = location
+    return HttpTransaction("GET", url, status, hdrs, text, 1.0)
 
 
 class _Inner:
@@ -34,37 +27,37 @@ class _Inner:
         return ProbeResult(probe, _tx(probe.url, 302, location="/login.php", text=""))
 
 
-class _Engine:
-    """Stub engine whose 'authenticate' flips the inner prober to logged-in."""
+class _FakeReauth:
+    """A reauthenticator that flips the inner prober to logged-in on success."""
 
-    def __init__(self, inner: _Inner) -> None:
+    login_path = "/login.php"
+
+    def __init__(self, inner: _Inner, succeeds: bool) -> None:
         self._inner = inner
+        self._succeeds = succeeds
+
+    async def reauthenticate(self, engine) -> bool:  # type: ignore[no-untyped-def]
+        self._inner.logged_in = self._succeeds
+        return self._succeeds
 
 
-async def _make(monkeypatched_success: bool, inner: _Inner):
-    keeper = SessionKeeper(inner, _Engine(inner), LOGIN, max_reauths=3)
-
-    async def fake_reauth() -> bool:
-        inner.logged_in = monkeypatched_success
-        return monkeypatched_success
-
-    keeper._reauthenticate = fake_reauth  # type: ignore[method-assign]
-    return keeper
+def _keeper(inner: _Inner, succeeds: bool) -> SessionKeeper:
+    return SessionKeeper(inner, engine=None, reauthenticator=_FakeReauth(inner, succeeds))
 
 
 async def test_recovers_by_reauthenticating() -> None:
     inner = _Inner()
-    keeper = await _make(True, inner)
+    keeper = _keeper(inner, succeeds=True)
     result = await keeper.send(ProbeRequest("GET", "http://app/vulnerabilities/sqli/?id=1"))
     assert result.transaction is not None
     assert result.transaction.status_code == 200
     assert "vulnerable" in result.transaction.text
+    assert not keeper.session_lost
 
 
 async def test_login_page_probe_not_treated_as_logout() -> None:
     inner = _Inner()
-    keeper = await _make(True, inner)
-    # A probe to the login path returning a redirect must NOT trigger re-auth.
+    keeper = _keeper(inner, succeeds=True)
     before = keeper.reauth_count
     await keeper.send(ProbeRequest("GET", "http://app/login.php"))
     assert keeper.reauth_count == before
@@ -72,7 +65,8 @@ async def test_login_page_probe_not_treated_as_logout() -> None:
 
 async def test_bounded_reauth_attempts() -> None:
     inner = _Inner()
-    keeper = await _make(False, inner)  # re-auth never succeeds
+    keeper = _keeper(inner, succeeds=False)  # re-auth never succeeds
     for _ in range(10):
         await keeper.send(ProbeRequest("GET", "http://app/x"))
     assert keeper.reauth_count <= 3  # capped, no infinite loop
+    assert keeper.session_lost  # and the loss is recorded, not silent

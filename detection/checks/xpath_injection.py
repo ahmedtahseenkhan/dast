@@ -10,6 +10,7 @@ from __future__ import annotations
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..cvss import INJECTION_DATA_ACCESS
 from ..engine import Finding, Severity
 from ..payloads.injection_misc import (
     XPATH_BOOLEAN_PAIRS,
@@ -39,6 +40,7 @@ class XPathInjectionCheck(ActiveCheck):
     cwe = "CWE-643"
     owasp = "A03:2021 Injection"
     severity = Severity.HIGH
+    cvss = INJECTION_DATA_ACCESS
 
     def applies_to(self, inp: InjectableInput) -> bool:
         return inp.location in {InputLocation.QUERY, InputLocation.BODY}
@@ -56,22 +58,29 @@ class XPathInjectionCheck(ActiveCheck):
                 sig = _has_error(trig.transaction.text)
                 if sig:
                     return [self._finding(inp, "error-based", {"error_signature": sig,
-                            "payload": base_value + XPATH_ERROR_TRIGGER}, 0.8)]
+                            "payload": base_value + XPATH_ERROR_TRIGGER}, 0.8,
+                            # This response is where the XPath engine error surfaced,
+                            # against a baseline that had none.
+                            transaction=trig.transaction)]
 
         base_norm = normalize(base_text, base_value)
         for true_suffix, false_suffix in XPATH_BOOLEAN_PAIRS:
-            evidence = await confirm_boolean_pair(
+            confirmed = await confirm_boolean_pair(
                 inp, prober, base_norm, base_value, true_suffix, false_suffix
             )
-            if evidence:
-                return [self._finding(inp, "boolean-based", evidence, 0.8)]
+            if confirmed:
+                evidence, proof = confirmed
+                # The false-condition response from the reproducing run — what
+                # visibly differs from the baseline.
+                return [self._finding(inp, "boolean-based", evidence, 0.8, transaction=proof)]
         return []
 
-    def _finding(self, inp, technique, evidence, confidence):  # type: ignore[no-untyped-def]
+    def _finding(self, inp, technique, evidence, confidence, *, transaction=None):  # type: ignore[no-untyped-def]
         return finding_for_input(
             self, inp,
             title=f"XPath injection ({technique})",
             confidence=confidence,
             evidence={"technique": technique, **evidence},
             remediation=_REMEDIATION,
+            transaction=transaction,
         )

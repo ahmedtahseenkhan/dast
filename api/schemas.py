@@ -79,6 +79,27 @@ class LoginIn(BaseModel):
     failure_contains: str | None = None
 
 
+class OAuthIn(BaseModel):
+    """OAuth2 machine-to-machine auth. The token endpoint's host must be in scope and
+    authorized, like any request — it is usually a different host than the target."""
+
+    token_url: str
+    client_id: str
+    grant: str = Field(
+        default="client_credentials",
+        description="One of: client_credentials, password, refresh_token.",
+    )
+    client_secret: str = ""
+    scope: str | None = None
+    username: str | None = None  # password grant
+    password: str | None = None  # password grant
+    refresh_token: str | None = None  # refresh_token grant
+    use_basic_auth: bool = Field(
+        default=False,
+        description="Send client credentials as an HTTP Basic header instead of the body.",
+    )
+
+
 class QuickScanIn(BaseModel):
     """One-call scan: derive scope from the URL, record authorization, and start."""
 
@@ -125,6 +146,7 @@ class ScanStartIn(BaseModel):
         '{"Authorization": "Bearer …"} or {"X-API-Key": "…"}.',
     )
     login: LoginIn | None = None
+    oauth: OAuthIn | None = None
 
 
 class ScheduleIn(BaseModel):

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from scanner.transport import Prober, ProbeRequest
 
+from ..cvss import SUBDOMAIN_TAKEOVER
 from ..engine import Finding, RiskClass, Severity
 from .base import SiteCheck
 
@@ -55,6 +56,7 @@ class SubdomainTakeoverCheck(SiteCheck):
     cwe = "CWE-16"
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.HIGH
+    cvss = SUBDOMAIN_TAKEOVER
     risk_class = RiskClass.SAFE  # a single GET, no payloads
 
     async def scan(

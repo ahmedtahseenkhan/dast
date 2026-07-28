@@ -66,7 +66,20 @@ def spa() -> str:
 
 @app.get("/search", response_class=HTMLResponse)
 def search(q: str = "") -> str:
-    return f"<html><body>Results for {q}</body></html>"  # reflected XSS
+    return f"<html><body>Results for {q}</body></html>"  # reflected XSS (HTML text)
+
+
+@app.get("/attr", response_class=HTMLResponse)
+def attr(q: str = "") -> str:
+    # Reflected XSS in a double-quoted attribute value: the quote is not encoded, so
+    # the value can break out of the attribute. Only a context-aware check finds this.
+    return f'<html><body><input type="text" value="{q}"></body></html>'
+
+
+@app.get("/js", response_class=HTMLResponse)
+def js(q: str = "") -> str:
+    # Reflected XSS inside a JS string literal: breaking the string injects code.
+    return f'<html><body><script>var term = "{q}";</script></body></html>'
 
 
 @app.get("/item", response_class=HTMLResponse)

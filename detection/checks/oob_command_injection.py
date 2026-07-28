@@ -17,6 +17,7 @@ from oast import Oast
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..cvss import FULL_COMPROMISE
 from ..engine import Severity
 from .base import ActiveCheck, Finding, finding_for_input
 
@@ -45,6 +46,7 @@ class OobCommandInjectionCheck(ActiveCheck):
     cwe = "CWE-78"
     owasp = "A03:2021 Injection"
     severity = Severity.CRITICAL
+    cvss = FULL_COMPROMISE
 
     def __init__(self, oast: Oast, poll_attempts: int = 3, poll_delay: float = 0.25) -> None:
         self._oast = oast
@@ -78,6 +80,12 @@ class OobCommandInjectionCheck(ActiveCheck):
                     "(out-of-band proof of command execution).",
                 },
                 remediation=_REMEDIATION,
+                # Deliberately no transaction: this is a blind finding. The proof is
+                # the collaborator callback, not any response the target returned,
+                # and we sent several payloads without knowing which one fired. A
+                # request that may not be the triggering one would mislead a
+                # reviewer trying to reproduce it — the callback detail above is the
+                # honest evidence.
             )
         ]
 

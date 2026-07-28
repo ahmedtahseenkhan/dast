@@ -24,6 +24,7 @@ import re
 
 from scanner.transport import HttpTransaction, Prober
 
+from ..cvss import AUTH_BYPASS
 from ..engine import Finding, RiskClass, Severity
 from ._login_probe import LoginForm, find_login_form, response_shows_login_form, submit
 from .base import SiteCheck
@@ -63,6 +64,7 @@ class DefaultCredentialsCheck(SiteCheck):
     cwe = "CWE-1392"
     owasp = "A07:2021 Identification and Authentication Failures"
     severity = Severity.CRITICAL
+    cvss = AUTH_BYPASS
     risk_class = RiskClass.DESTRUCTIVE  # attempts real logins → opt-in only
 
     async def scan(

@@ -20,6 +20,9 @@ from typing import Any, Protocol, runtime_checkable
 # Shared discovery contract lives in the scanner core (it produces these); the
 # intelligence layer only consumes them.
 from scanner.inputs import InjectableInput
+from scanner.transport import HttpTransaction
+
+from .cvss import CvssMetrics
 
 
 class Severity(StrEnum):
@@ -65,6 +68,12 @@ class Finding:
     suspected-but-unconfirmed issue stays a :class:`Candidate` and is never
     surfaced. ``confidence`` and ``evidence`` are always populated so a reviewer can
     reproduce the proof. ``owasp`` maps to the OWASP Top 10 category.
+
+    ``transaction`` is the exact request/response pair that proved the finding —
+    what a reviewer replays to confirm it, and what the report renders. It is
+    sanitised (credentials masked, body capped) by :mod:`detection.evidence` before
+    being attached; see that module for why redaction happens here and not in the
+    executor.
     """
 
     check_id: str
@@ -80,9 +89,31 @@ class Finding:
     evidence: dict[str, Any] = field(default_factory=dict)
     remediation: str = ""
     verified: bool = True
+    transaction: HttpTransaction | None = None
+    #: CVSS v3.1 base metrics for this vulnerability class, declared by the check.
+    #: The metrics are the source of truth; score and vector are derived from them
+    #: so the two can never disagree.
+    cvss: CvssMetrics | None = None
+
+    @property
+    def cvss_score(self) -> float:
+        """CVSS v3.1 base score, or 0.0 when the check declares no metrics."""
+        return self.cvss.score if self.cvss is not None else 0.0
+
+    @property
+    def cvss_vector(self) -> str:
+        """Canonical CVSS v3.1 vector string, or "" when unscored."""
+        return self.cvss.vector if self.cvss is not None else ""
 
     @property
     def dedup_key(self) -> tuple[str, str, str, str]:
+        """Identity of the *vulnerability*, not of the evidence for it.
+
+        Deliberately excludes ``transaction`` (and ``evidence``): triage state and
+        retest results are persisted against :attr:`fingerprint`, which is derived
+        from this tuple. Letting captured evidence into it would mint a new
+        fingerprint every scan and orphan every verdict a user has recorded.
+        """
         return (self.check_id, self.target_url, self.param or "", self.location or "")
 
     @property

@@ -11,6 +11,11 @@ TRAVERSALS: tuple[str, ...] = (
     "..%2f..%2f..%2f..%2f..%2fetc%2fpasswd",
     "%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd",
     "/etc/passwd",
+    # PHP/stream wrappers — an app using include()/file_get_contents on user input
+    # honours these, and they still yield /etc/passwd so the signature below matches.
+    "file:///etc/passwd",
+    "../../../../../../etc/passwd%00",  # null-byte truncation (older PHP)
+    "..%252f..%252f..%252f..%252fetc%252fpasswd",  # double-URL-encoded
 )
 
 # The unmistakable shape of an /etc/passwd line: name:x:0:0:...

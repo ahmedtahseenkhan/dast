@@ -5,7 +5,10 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from detection.evidence import to_dict as tx_to_dict
+
 from .model import ScanReport
+from .reproduction import curl_command, reproduction_notes
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -38,6 +41,10 @@ def to_json(report: ScanReport) -> dict[str, Any]:
                 "confidence": f.confidence,
                 "cwe": f.cwe,
                 "owasp": f.owasp,
+                # Empty vector / 0.0 means the check declared no metrics, not that
+                # the vulnerability is harmless.
+                "cvss_score": f.cvss_score,
+                "cvss_vector": f.cvss_vector,
                 "target_url": f.target_url,
                 "param": f.param,
                 "location": f.location,
@@ -45,6 +52,13 @@ def to_json(report: ScanReport) -> dict[str, Any]:
                 "evidence": f.evidence,
                 "remediation": f.remediation,
                 "verified": f.verified,
+                # The sanitised request/response pair that proved this finding.
+                # Null for blind findings, whose proof is an out-of-band callback.
+                "transaction": tx_to_dict(f.transaction),
+                "reproduction": {
+                    "curl": curl_command(f),
+                    "notes": reproduction_notes(f),
+                },
             }
             for f in report.findings_sorted()
         ],

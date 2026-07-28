@@ -22,6 +22,7 @@ from urllib.parse import urljoin, urlsplit
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, ProbeRequest
 
+from ..cvss import UNRESTRICTED_UPLOAD
 from ..engine import Finding, Severity
 from ..payloads.upload import UPLOAD_PROBES, marker_token
 from .base import ActiveCheck
@@ -40,6 +41,7 @@ class FileUploadCheck(ActiveCheck):
     cwe = "CWE-434"
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.HIGH
+    cvss = UNRESTRICTED_UPLOAD
 
     def applies_to(self, inp: InjectableInput) -> bool:
         return inp.location == InputLocation.FILE

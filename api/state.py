@@ -25,22 +25,27 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-from detection import Finding
+from detection import Finding, cvss
 from detection.engine import Severity
 from detection.orchestrator import LocalDetectionEngine, build_default_engine
 from integrations import Notifier
 from oast import DbCollaborator
+from recon.cloud_storage import probe_cloud_storage
+from recon.email_security import probe_email_security
 from reports import ScanDiff, compute_diff
 from scanner.crawler import CrawlConfig, Crawler, DynamicCrawler
-from scanner.crawler.dynamic import playwright_cookies, storage_seed_from_headers
 from scanner.crawler.dom_probe import PlaywrightDomRenderer
 from scanner.crawler.dom_probe import available as dom_available
+from scanner.crawler.dynamic import playwright_cookies, storage_seed_from_headers
 from scanner.executor import Executor
 from scanner.governor import GovernedProber
 from scanner.http_engine import (
     FormLoginAuthenticator,
     FormLoginConfig,
+    FormLoginReauthenticator,
     GuardedHttpEngine,
+    OAuth2Authenticator,
+    OAuth2Config,
     SessionKeeper,
 )
 from scanner.inputs import InjectableInput, InputLocation
@@ -57,6 +62,7 @@ from scanner.smuggling import probe_smuggling
 from scanner.tls_probe import probe_tls
 from scanner.tls_probe import weaknesses as tls_weaknesses
 from scanner.transport import Prober, ProbeRequest
+from scanner.websocket import probe_origin_validation, unencrypted_ws
 from scheduling import Schedule, ScheduleSpec
 from storage import Database, Repository
 
@@ -88,7 +94,28 @@ _SESSION_COOKIE_NAMES = re.compile(
     r"sess|sid|jsessionid|phpsessid|asp\.?net.?sessionid|connect\.sid|auth|token",
     re.IGNORECASE,
 )
+# A password field in a response marks a login page — used by the auth-coverage probe
+# to tell "bounced to login" from "genuinely public".
+_PASSWORD_FIELD_HTML = re.compile(r"""<input[^>]*type=['"]?password""", re.IGNORECASE)
 TRIAGE_STATUSES = ("new", "confirmed", "false_positive", "accepted_risk", "fixed")
+
+# Residual test categories that still need human judgement after the automated checks
+# have run. The automatable slices ARE covered (OTP brute-force → otp-no-rate-limit;
+# negative/zero price/qty → business-logic-numeric-tampering; live deser sink →
+# insecure-deserialization-active); what remains below is genuinely manual. Declared on
+# every scan so the report never implies full coverage of these. Consistent with the
+# honest compliance vocabulary (gap / no_issues_observed, never "compliant").
+_MANUAL_ONLY_COVERAGE = (
+    "MFA bypass beyond brute-forceable OTP (which IS tested) — e.g. skipping the "
+    "second-factor step, or backup-code/recovery-flow abuse — needs a manual tester "
+    "driving the app's specific 2FA flow.",
+    "Business-logic flaws beyond numeric money/quantity tampering (which IS tested) — "
+    "e.g. multi-step workflow bypass or coupon stacking — depend on the app's intended "
+    "rules and require a human tester who understands them.",
+    "Insecure-deserialization gadget exploitation and JWT algorithm-confusion replay "
+    "go only as far as confirming the sink/exposure; turning those into code execution "
+    "needs a manual tester with the app's real tokens and dependency set.",
+)
 
 
 def _passive_only() -> list:
@@ -137,6 +164,7 @@ class ScanRecord:
     auth_headers: dict[str, str] | None = None  # static auth (bearer / API key / Basic)
     login: FormLoginConfig | None = None
     secondary_login: FormLoginConfig | None = None
+    oauth: OAuth2Config | None = None  # OAuth2 machine-to-machine auth (fetched token)
     imported_inputs: list[InjectableInput] | None = None
     imported_endpoints: list[str] | None = None
     status: str = "queued"
@@ -147,6 +175,14 @@ class ScanRecord:
     inputs: list[InjectableInput] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
     error: str | None = None
+    # Set during the active pass when the authenticated session was lost and could
+    # not be restored (a static token expired, or re-auth failed). Surfaced as a
+    # coverage warning so a half-authenticated scan does not read as clean. Runtime
+    # only — it describes this run, not persisted state.
+    session_lost: bool = False
+    # WebSocket endpoints the dynamic crawler observed the app open. Runtime only;
+    # feeds the WebSocket security findings. Empty unless dynamic mode ran.
+    discovered_websockets: list[str] = field(default_factory=list)
 
 
 class AppState:
@@ -350,6 +386,7 @@ class AppState:
         auth_headers: dict[str, str] | None = None,
         login: FormLoginConfig | None = None,
         secondary_login: FormLoginConfig | None = None,
+        oauth: OAuth2Config | None = None,
         imported_inputs: list[InjectableInput] | None = None,
         imported_endpoints: list[str] | None = None,
     ) -> ScanRecord:
@@ -365,6 +402,7 @@ class AppState:
             auth_headers=auth_headers or None,
             login=login,
             secondary_login=secondary_login,
+            oauth=oauth,
             imported_inputs=imported_inputs,
             imported_endpoints=imported_endpoints,
             created_at=_utcnow(),
@@ -508,6 +546,15 @@ class AppState:
             )
             return warnings
 
+        if record.session_lost:
+            warnings.append(
+                "The authenticated session was lost during the scan and could not be "
+                "restored (a token expired, or re-authentication failed). Requests "
+                "sent after that point tested the application logged-out, so any "
+                "findings behind authentication are incomplete. Re-run with valid, "
+                "longer-lived credentials — or a form login the scanner can refresh."
+            )
+
         target_host = (host_of(record.seed_url) or "").lower()
         oast_host = (host_of(self.oast_base_url) or "").lower()
         local = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal"}
@@ -522,8 +569,19 @@ class AppState:
             warnings.append(
                 "JavaScript rendering was off — routes and inputs that only exist "
                 "after client-side rendering were not discovered. Enable JS/SPA "
-                "rendering for single-page applications."
+                "rendering for single-page applications. WebSocket endpoints are only "
+                "observed in this mode, so WebSocket security was not tested."
             )
+        if record.login is None and record.auth_headers is None and record.oauth is None:
+            warnings.append(
+                "No credentials were provided — the authenticated-vs-unauthenticated "
+                "coverage comparison was skipped, and anything behind a login was not "
+                "reached. Provide a login or auth token to scan authenticated surface."
+            )
+        # Categories no automated DAST can prove on its own — stated explicitly so a
+        # clean report is not mistaken for full coverage of them. These require manual,
+        # human-driven testing.
+        warnings.extend(_MANUAL_ONLY_COVERAGE)
         return warnings
 
     # -------------------------------------------------------------- campaigns
@@ -819,6 +877,7 @@ class AppState:
             severity=Severity.LOW,
             confidence=0.95,
             cwe="CWE-295",
+            cvss=cvss.WEAK_TRANSPORT,
             target_url=url,
             location="transport",
             method="GET",
@@ -883,6 +942,7 @@ class AppState:
             severity=Severity.MEDIUM,
             confidence=0.7,
             cwe="CWE-384",
+            cvss=cvss.AUTH_BYPASS,
             target_url=login.login_url,
             location="cookie",
             method="POST",
@@ -934,6 +994,7 @@ class AppState:
                     severity=Severity.HIGH if w.severity == "high" else Severity.MEDIUM,
                     confidence=0.9,
                     cwe="CWE-327",
+                    cvss=cvss.WEAK_TRANSPORT,
                     target_url=f"https://{parts.hostname}:{parts.port or 443}/",
                     location="transport",
                     method="GET",
@@ -985,6 +1046,7 @@ class AppState:
                     severity=Severity.HIGH,
                     confidence=0.6,  # timing-based — flag for manual confirmation
                     cwe="CWE-444",
+                    cvss=cvss.REQUEST_DESYNC,
                     target_url=record.seed_url,
                     location="transport",
                     method="POST",
@@ -1006,6 +1068,217 @@ class AppState:
                 )
             )
         return findings
+
+    async def _email_security_findings(self, record: ScanRecord) -> list[Finding]:
+        """SPF/DMARC posture (CWE-16) for the target's domain — the "verify domain
+        sources" checklist item. A DNS-TXT concern, so it lives here in the scanner
+        core, not in the network-free detection layer. Never fatal."""
+        host = host_of(record.seed_url) or ""
+        if not host:
+            return []
+        try:
+            weaknesses = await probe_email_security(host)
+        except Exception:  # noqa: BLE001 — a DNS hiccup must not fail the scan
+            return []
+        findings: list[Finding] = []
+        for w in weaknesses:
+            findings.append(
+                Finding(
+                    check_id=f"email-{w.kind}",
+                    title=w.title,
+                    severity=Severity.LOW,
+                    confidence=0.9,
+                    cwe="CWE-16",
+                    cvss=cvss.REDIRECT_PHISHING,
+                    target_url=record.seed_url,
+                    location="dns",
+                    method="GET",
+                    owasp="A05:2021 Security Misconfiguration",
+                    evidence={"weakness": w.kind, "detail": w.detail, "record": w.record},
+                    remediation=(
+                        "Publish an enforcing SPF record ending in '-all' and a DMARC "
+                        "policy of p=quarantine or p=reject with reporting (rua). This "
+                        "blocks attackers from spoofing email as this domain in phishing."
+                    ),
+                )
+            )
+        return findings
+
+    async def _cloud_storage_findings(self, record: ScanRecord) -> list[Finding]:
+        """Publicly-exposed cloud storage buckets (CWE-16) named after the target.
+
+        Buckets live on provider hosts, not the target, so this uses the recon-layer
+        prober (like CT/DNS discovery) rather than the web scope-guard. Candidate names
+        derive only from the target's own domain label, so we probe the client's
+        likely-owned buckets. Read-only and never fatal."""
+        host = host_of(record.seed_url) or ""
+        if not host:
+            return []
+        try:
+            buckets = await probe_cloud_storage(host)
+        except Exception:  # noqa: BLE001 — a cloud-probe hiccup must not fail the scan
+            return []
+        findings: list[Finding] = []
+        for b in buckets:
+            public = b.status == "public"
+            findings.append(
+                Finding(
+                    check_id="cloud-storage-exposure",
+                    title=(
+                        "Publicly listable cloud storage bucket"
+                        if public
+                        else "Cloud storage bucket exists (access-controlled)"
+                    ),
+                    severity=Severity.HIGH if public else Severity.INFO,
+                    confidence=0.9 if public else 0.5,
+                    cwe="CWE-16",
+                    cvss=cvss.REMOTE_FILE_READ if public else cvss.INFO_DISCLOSURE,
+                    target_url=b.url,
+                    location="cloud",
+                    method="GET",
+                    owasp="A05:2021 Security Misconfiguration",
+                    evidence={"provider": b.provider, "bucket": b.bucket,
+                              "status": b.status, "detail": b.detail},
+                    remediation=(
+                        "Disable public access on the bucket (block public ACLs and "
+                        "policies), enable 'Block Public Access', and serve assets through "
+                        "a signed-URL/CDN layer. Confirm the bucket belongs to you."
+                    ),
+                )
+            )
+        return findings
+
+    async def _websocket_findings(self, record: ScanRecord) -> list[Finding]:
+        """WebSocket security (CWE-319 / CWE-346) over endpoints the dynamic crawler
+        observed. Unencrypted ws:// is judged from the URL; missing Origin validation
+        is confirmed with a real cross-site handshake against authorized hosts only.
+        Never fatal."""
+        ws_urls = record.discovered_websockets
+        if not ws_urls:
+            return []
+        findings: list[Finding] = []
+        for w in unencrypted_ws(ws_urls):
+            findings.append(
+                Finding(
+                    check_id="websocket-cleartext",
+                    title="WebSocket uses cleartext transport (ws://)",
+                    severity=Severity.MEDIUM,
+                    confidence=0.95,
+                    cwe="CWE-319",
+                    cvss=cvss.WEAK_TRANSPORT,
+                    target_url=w.url,
+                    location="websocket",
+                    method="GET",
+                    owasp="A02:2021 Cryptographic Failures",
+                    evidence={"url": w.url, "detail": w.detail},
+                    remediation="Serve WebSockets over TLS (wss://) only; never carry "
+                    "session tokens or data over plaintext ws://.",
+                )
+            )
+        # Active Origin-validation probe (Cross-Site WebSocket Hijacking) — bounded,
+        # authorized hosts only, and only when the optional client is installed.
+        for url in ws_urls[:5]:
+            host = (host_of(url) or "").lower()
+            if not host or not self.scope.is_authorized(host):
+                continue
+            try:
+                accepted = await probe_origin_validation(url)
+            except Exception:  # noqa: BLE001 — never let a WS hiccup fail the scan
+                accepted = None
+            if accepted is True:
+                findings.append(
+                    Finding(
+                        check_id="websocket-no-origin-validation",
+                        title="WebSocket accepts cross-site Origin (CSWSH)",
+                        severity=Severity.HIGH,
+                        confidence=0.8,
+                        cwe="CWE-346",
+                        cvss=cvss.CORS_MISCONFIG,
+                        target_url=url,
+                        location="websocket",
+                        method="GET",
+                        owasp="A05:2021 Security Misconfiguration",
+                        evidence={
+                            "url": url,
+                            "note": "The server completed the WebSocket handshake for a "
+                            "foreign Origin — any site can open an authenticated socket "
+                            "in a victim's browser (Cross-Site WebSocket Hijacking).",
+                        },
+                        remediation="Validate the Origin header on the WebSocket handshake "
+                        "against an allow-list and require a per-session CSRF-style token.",
+                    )
+                )
+        return findings
+
+    async def _auth_coverage_finding(
+        self, record: ScanRecord, endpoints: list[str]
+    ) -> list[Finding]:
+        """Authenticated-vs-unauthenticated coverage comparison (checklist item).
+
+        Only meaningful for an authenticated scan. Re-probes a bounded sample of the
+        discovered endpoints with a *fresh, unauthenticated* engine and reports how
+        many were reachable only because credentials were supplied — the surface an
+        unauthenticated scan would have missed. Informational; never fatal."""
+        authenticated = bool(record.login or record.auth_headers or record.oauth)
+        if not authenticated or not endpoints:
+            return []
+        sample = endpoints[:15]
+        protected: list[str] = []
+        public = 0
+        try:
+            async with GuardedHttpEngine(self.scope) as anon:  # no auth carried
+                for url in sample:
+                    try:
+                        resp = await anon.get(url)
+                    except ScopeError:
+                        raise
+                    except Exception:  # noqa: BLE001 — unreachable endpoint, skip
+                        continue
+                    body = resp.text or ""
+                    needs_auth = (
+                        resp.status_code in (401, 403)
+                        or (resp.status_code in (301, 302, 307, 308)
+                            and "login" in resp.headers.get("location", "").lower())
+                        or (_PASSWORD_FIELD_HTML.search(body) is not None)
+                    )
+                    if needs_auth:
+                        protected.append(url)
+                    elif resp.status_code < 400:
+                        public += 1
+        except ScopeError:
+            raise
+        except Exception:  # noqa: BLE001 — coverage probing must not fail the scan
+            return []
+        if not protected:
+            return []
+        return [
+            Finding(
+                check_id="auth-coverage-differential",
+                title="Authenticated scan reached surface an unauthenticated scan cannot",
+                severity=Severity.INFO,
+                confidence=0.9,
+                cwe="CWE-200",
+                cvss=cvss.INFO_DISCLOSURE,
+                target_url=record.seed_url,
+                location="coverage",
+                method="GET",
+                owasp="A01:2021 Broken Access Control",
+                evidence={
+                    "endpoints_sampled": len(sample),
+                    "required_authentication": len(protected),
+                    "reachable_unauthenticated": public,
+                    "protected_sample": protected[:10],
+                    "note": "These endpoints returned an auth challenge to an "
+                    "unauthenticated client, so they are only covered because credentials "
+                    "were provided. An unauthenticated scan would report nothing here.",
+                },
+                remediation=(
+                    "This is a coverage note, not a vulnerability: it quantifies why "
+                    "authenticated scanning matters. Ensure every engagement that has "
+                    "credentials runs authenticated to avoid blind spots."
+                ),
+            )
+        ]
 
     @staticmethod
     async def _verify_auth_headers(engine: GuardedHttpEngine, seed_url: str) -> str | None:
@@ -1038,7 +1311,21 @@ class AppState:
             tls_finding = await self._tls_finding(record.seed_url)
             async with GuardedHttpEngine(self.scope, headers=record.auth_headers or None) as engine:
                 authenticated = None
-                if record.login is not None:
+                oauth_auth: OAuth2Authenticator | None = None
+                if record.oauth is not None:
+                    # OAuth2 machine-to-machine: exchange credentials for a bearer
+                    # token at the identity provider (scope-gated like every request)
+                    # and install it on the engine. Keep the authenticator to refresh
+                    # the token when it expires mid-scan.
+                    self._set_phase(record, "authenticating")
+                    oauth_auth = OAuth2Authenticator(record.oauth)
+                    auth = await oauth_auth.authenticate(engine)
+                    authenticated = auth.success
+                    if not auth.success:
+                        record.status = "failed"
+                        record.error = f"authentication_failed: {auth.detail}"
+                        return
+                elif record.login is not None:
                     self._set_phase(record, "authenticating")
                     auth = await FormLoginAuthenticator(record.login).authenticate(engine)
                     authenticated = auth.success
@@ -1085,6 +1372,7 @@ class AppState:
                     scan_inputs = crawl.inputs
                     scan_endpoints = crawl.urls_visited
                     pages_seen, skipped = crawl.pages_crawled, crawl.skipped_out_of_scope
+                    record.discovered_websockets = list(getattr(crawl, "websockets", []))
                 record.inputs = scan_inputs
 
                 self._set_phase(
@@ -1098,11 +1386,24 @@ class AppState:
                     reauth = await FormLoginAuthenticator(record.login).authenticate(engine)
                     authenticated = reauth.success
 
-                # Keep the session alive across the active pass: if a probe gets
-                # bounced to the login page, re-authenticate and retry (bounded).
+                # Keep the session alive across the active pass. Form-login and OAuth2
+                # scans can re-authenticate and retry when a probe comes back logged
+                # out (a bounce to the login page, or a 401 from an expired token); a
+                # static-token scan cannot refresh its credential, so the keeper runs
+                # in detect-and-warn mode there — either way a lost session becomes a
+                # coverage warning instead of a silently-empty result.
                 prober: Prober = Executor(engine)
-                if record.login is not None:
-                    prober = SessionKeeper(prober, engine, record.login)
+                session_keeper: SessionKeeper | None = None
+                if record.oauth is not None and oauth_auth is not None:
+                    session_keeper = SessionKeeper(prober, engine, oauth_auth)
+                elif record.login is not None:
+                    session_keeper = SessionKeeper(
+                        prober, engine, FormLoginReauthenticator(record.login)
+                    )
+                elif record.auth_headers is not None:
+                    session_keeper = SessionKeeper(prober, engine, reauthenticator=None)
+                if session_keeper is not None:
+                    prober = session_keeper
 
                 # Governance: a scan can't run forever. Wrap the prober so a time
                 # limit, request budget, or a user cancel stops it cleanly (partial
@@ -1148,7 +1449,19 @@ class AppState:
                     findings = [fixation_finding, *findings]
                 findings = [*await self._tls_config_findings(record.seed_url), *findings]
                 findings = [*await self._smuggling_findings(record), *findings]
+                findings = [*await self._email_security_findings(record), *findings]
+                findings = [*await self._cloud_storage_findings(record), *findings]
+                findings = [*await self._websocket_findings(record), *findings]
+                findings = [
+                    *await self._auth_coverage_finding(record, scan_endpoints),
+                    *findings,
+                ]
                 record.findings = findings
+                # If the authenticated session was lost mid-pass and could not be
+                # restored, everything probed after that point tested a logged-out
+                # app. Record it so the report warns instead of reading as clean.
+                if session_keeper is not None and session_keeper.session_lost:
+                    record.session_lost = True
 
             stop_reason = governed.stopped_reason
             unreachable = (

@@ -1,16 +1,22 @@
-"""Active check: reflected XSS (CWE-79).
+"""Active check: reflected XSS (CWE-79), context-aware.
 
-Detection: inject a tag-breaking payload with a unique token and see if it is
-reflected into the response body verbatim (i.e. unencoded in an HTML context).
+The method mirrors how a human tests XSS, and is what lets this catch reflections
+that land somewhere other than HTML text — inside an attribute, a JS string, a URL
+attribute, a comment:
 
-Verification (false-positive control): a *second*, structurally different payload
-with a *different* token must also reflect unencoded. Requiring two independent
-unencoded reflections rules out (a) coincidental pre-existing strings and (b)
-endpoints that reflect but safely HTML-encode — those are never flagged.
+  1. Send a **benign alphanumeric marker** (no metacharacters, so the app encodes
+     nothing and reveals exactly where our input surfaces).
+  2. **Classify the context** at each reflection point.
+  3. Send the **one break-out that escapes that context** and confirm the escaping
+     character survived **unencoded**. An app that entity-encodes it is safe and is
+     never flagged.
+  4. **Verify** with a second, structurally different break-out and a fresh token, so
+     a single fluke cannot produce a finding.
 
-Without a browser we cannot prove script execution, so confidence caps below 1.0;
-DOM-level execution proof is the Playwright tier (Phase 7). Evidence includes the
-reflected snippet so a human can confirm in seconds.
+Browser-level execution still isn't proven here (that is the Playwright/DOM tier), so
+confidence caps below 1.0; the evidence records the exact break-out and reflected
+snippet so a reviewer confirms it in seconds — and the reproduction command (see
+``reports/reproduction.py``) lets them replay it.
 """
 
 from __future__ import annotations
@@ -18,29 +24,56 @@ from __future__ import annotations
 import uuid
 
 from scanner.inputs import InjectableInput, InputLocation
-from scanner.transport import Prober, mutate
+from scanner.transport import HttpTransaction, Prober, mutate
 
+from ..cvss import REFLECTED_XSS
 from ..engine import Finding, Severity
-from ..payloads.xss import breaking_payload, img_payload, is_unencoded_reflection
+from ..payloads.xss_context import (
+    Breakout,
+    Context,
+    Reflection,
+    breakouts,
+    broke_out,
+    find_reflections,
+)
 from .base import ActiveCheck, finding_for_input
 
 _REMEDIATION = (
-    "Contextually encode all user-controlled output (HTML-entity-encode for HTML "
-    "body/attribute contexts). Prefer a framework auto-escaping template engine and "
-    "a strict Content-Security-Policy as defense in depth."
+    "Contextually encode all user-controlled output for the context it lands in "
+    "(HTML-entity-encode in HTML/attribute contexts, JS-string-escape in scripts, "
+    "and allowlist URL schemes for href/src). Prefer a framework auto-escaping "
+    "template engine and a strict Content-Security-Policy as defense in depth."
 )
 
-
-def _token() -> str:
+#: Benign probe: pure alphanumeric, so nothing about it triggers output encoding and
+#: it reflects wherever the app places our input.
+def _marker() -> str:
     return "dastx" + uuid.uuid4().hex[:10]
 
 
-def _snippet(body: str, token: str, span: int = 60) -> str:
-    idx = body.find(token)
+def _snippet(body: str, needle: str, span: int = 40) -> str:
+    idx = body.find(needle)
     if idx < 0:
         return ""
-    start = max(0, idx - span)
-    return body[start : idx + len(token) + span]
+    return body[max(0, idx - span) : idx + len(needle) + span]
+
+
+#: Content types a browser parses as HTML (so a reflection in one can execute).
+_HTML_TYPES = ("text/html", "application/xhtml+xml", "image/svg+xml")
+
+
+def _html_response(tx) -> bool:  # type: ignore[no-untyped-def]
+    """Whether the response is parsed as HTML. An unset content-type is allowed, so a
+    vulnerable app that simply omits the header is not missed; an explicit non-HTML
+    type (text/plain, application/json) is excluded."""
+    ctype = ""
+    for name, value in tx.response_headers.items():
+        if name.lower() == "content-type":
+            ctype = value.lower()
+            break
+    if not ctype:
+        return True
+    return any(t in ctype for t in _HTML_TYPES)
 
 
 class ReflectedXssCheck(ActiveCheck):
@@ -49,47 +82,100 @@ class ReflectedXssCheck(ActiveCheck):
     cwe = "CWE-79"
     owasp = "A03:2021 Injection"
     severity = Severity.HIGH
+    cvss = REFLECTED_XSS
 
     def applies_to(self, inp: InjectableInput) -> bool:
         return inp.location in {InputLocation.QUERY, InputLocation.BODY}
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
-        detected = await self._reflects_unencoded(inp, prober, breaking_payload)
+        # 1. Probe with a benign marker and see where — and whether — it reflects.
+        marker = _marker()
+        probe = await prober.send(mutate(inp, marker, marker=marker))
+        if not probe.ok or probe.transaction is None:
+            return []
+        if not _html_response(probe.transaction):
+            # Reflected XSS needs the reflection to be parsed as HTML. A value echoed
+            # into text/plain or application/json is not executable in a browser, and
+            # flagging it is a false positive — a real one the detection benchmark
+            # caught. An unset content-type is treated as possibly-HTML so a
+            # misconfigured-but-vulnerable app is not missed.
+            return []
+        reflections = find_reflections(probe.transaction.text, marker)
+        if not reflections:
+            return []  # not reflected at all → not reflected XSS
+
+        # 2. Try to break out of each distinct context the marker landed in. The first
+        #    context that yields a confirmed, reproduced break-out is reported.
+        for reflection in reflections:
+            finding = await self._break_out_of(inp, prober, reflection)
+            if finding is not None:
+                return [finding]
+        return []
+
+    async def _break_out_of(
+        self, inp: InjectableInput, prober: Prober, reflection: Reflection
+    ) -> Finding | None:
+        # Detection: send the primary break-out with its own token; require its escape
+        # to survive unencoded.
+        primary = breakouts(reflection, _marker())[0]
+        detected = await self._send_and_check(inp, prober, primary)
         if detected is None:
-            return []
+            return None
 
-        # Verification pass with a different payload + token.
-        confirmed = await self._reflects_unencoded(inp, prober, img_payload)
+        # Verification: a second, structurally different break-out with a fresh token
+        # must also survive — the false-positive control.
+        verify_options = breakouts(reflection, _marker())
+        verifier = verify_options[1] if len(verify_options) > 1 else verify_options[0]
+        confirmed = await self._send_and_check(inp, prober, verifier)
         if confirmed is None:
-            return []
+            return None
 
-        det_token, det_snip = detected
-        conf_token, conf_snip = confirmed
-        return [
-            finding_for_input(
-                self,
-                inp,
-                title="Reflected XSS — user input reflected unencoded in HTML context",
-                confidence=0.9,
-                evidence={
-                    "detection_payload": breaking_payload(det_token),
-                    "detection_reflection": det_snip,
-                    "verification_payload": img_payload(conf_token),
-                    "verification_reflection": conf_snip,
-                    "note": "Two independent payloads reflected unencoded; "
-                    "script execution not browser-confirmed (see Phase 7).",
-                },
-                remediation=_REMEDIATION,
-            )
-        ]
+        label = _label(reflection.context)
+        return finding_for_input(
+            self,
+            inp,
+            title=f"Reflected XSS — input reflected unencoded in {label}",
+            confidence=0.9,
+            evidence={
+                "context": str(reflection.context),
+                "attribute": reflection.attr_name,
+                "detection_payload": primary.payload,
+                "detection_reflection": _snippet(detected.text, primary.proof),
+                "verification_payload": verifier.payload,
+                "verification_reflection": _snippet(confirmed.text, verifier.proof),
+                "note": (
+                    f"Two independent break-outs of the {label} context survived "
+                    "unencoded; browser execution not confirmed (see the DOM-XSS check)."
+                ),
+            },
+            remediation=_REMEDIATION,
+            # The verification response carries the second break-out's escape verbatim.
+            transaction=confirmed,
+        )
 
-    async def _reflects_unencoded(self, inp, prober, make_payload) -> tuple[str, str] | None:  # type: ignore[no-untyped-def]
-        token = _token()
-        payload = make_payload(token)
-        result = await prober.send(mutate(inp, payload, marker=token))
+    async def _send_and_check(
+        self, inp: InjectableInput, prober: Prober, breakout: Breakout
+    ) -> HttpTransaction | None:
+        """Send a break-out; return the proving transaction if its escape survived."""
+        result = await prober.send(mutate(inp, breakout.payload, marker=breakout.payload))
         if not result.ok or result.transaction is None:
             return None
-        body = result.transaction.text
-        if is_unencoded_reflection(payload, token, body):
-            return token, _snippet(body, token)
+        if broke_out(breakout, result.transaction.text):
+            return result.transaction
         return None
+
+
+def _label(context: Context) -> str:
+    return {
+        "html_text": "HTML text",
+        "attr_double_quoted": "a double-quoted attribute",
+        "attr_single_quoted": "a single-quoted attribute",
+        "attr_unquoted": "an unquoted attribute",
+        "url_attr": "a URL attribute (javascript: scheme)",
+        "js_string_double": "a JavaScript double-quoted string",
+        "js_string_single": "a JavaScript single-quoted string",
+        "js_template": "a JavaScript template literal",
+        "js_block": "an inline script block",
+        "css": "a stylesheet block",
+        "html_comment": "an HTML comment",
+    }.get(str(context), str(context))

@@ -19,6 +19,7 @@ from __future__ import annotations
 from scanner.inputs import canonical_endpoint
 from scanner.transport import Prober, ProbeRequest
 
+from ..cvss import CORS_MISCONFIG
 from ..engine import Finding, Severity
 from .base import SiteCheck
 
@@ -38,6 +39,7 @@ class CorsCheck(SiteCheck):
     cwe = "CWE-942"
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.MEDIUM
+    cvss = CORS_MISCONFIG
 
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober

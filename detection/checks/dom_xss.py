@@ -21,6 +21,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
 from scanner.transport import Prober
 
+from ..cvss import REFLECTED_XSS
 from ..engine import Finding, Severity
 from .base import FlowCheck
 
@@ -70,6 +71,7 @@ class DomXssCheck(FlowCheck):
     cwe = "CWE-79"
     owasp = "A03:2021 Injection"
     severity = Severity.HIGH
+    cvss = REFLECTED_XSS
 
     def __init__(self, renderer: DomRenderer | None = None) -> None:
         self._renderer = renderer

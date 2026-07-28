@@ -18,6 +18,7 @@ the Prober, so it can later be lifted out to a remote service unchanged.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from urllib.parse import urlsplit
 
 from scanner.inputs import InjectableInput, canonical_endpoint
@@ -25,41 +26,58 @@ from scanner.transport import Prober, ProbeRequest, ScanStopped
 
 from .checks import (
     ActiveCheck,
+    ActiveDeserializationCheck,
+    ApiDocsExposureCheck,
+    ApiRateLimitCheck,
+    AspxCookielessXssCheck,
+    BusinessLogicNumericCheck,
     CachePoisoningCheck,
     CommandInjectionCheck,
+    ContentDiscoveryCheck,
     CorsCheck,
     CrlfInjectionCheck,
     CspAnalysisCheck,
     CsrfCheck,
+    CsrfTokenStrengthCheck,
     DefaultCredentialsCheck,
     DeserializationCheck,
     DomRenderer,
     DomXssCheck,
     ErrorMessageDisclosureCheck,
+    ExcessiveDataExposureCheck,
     FileUploadCheck,
     FlowCheck,
     GraphqlIntrospectionCheck,
     HostHeaderCheck,
+    HtmlCommentDisclosureCheck,
+    HttpParameterPollutionCheck,
     IdorCheck,
     InsecureTransportCheck,
     InternalIpDisclosureCheck,
+    JsCodeInjectionCheck,
     JwtFlawsCheck,
     KnownComponentsCheck,
     LdapInjectionCheck,
     LegacyHeadersCheck,
+    MassAssignmentCheck,
     NoSqlInjectionCheck,
     OobCommandInjectionCheck,
     OobSqlInjectionCheck,
     OpenRedirectCheck,
+    OtpBruteForceCheck,
     PassiveCheck,
     PathDisclosureCheck,
     PathTraversalCheck,
+    PhpCodeInjectionCheck,
     PhpInfoDisclosureCheck,
     ReflectedXssCheck,
+    RemoteFileInclusionCheck,
     SecretInUrlCheck,
     SecurityHeadersCheck,
+    SensitiveDataExposureCheck,
     SensitiveFilesCheck,
     ServerBannerCheck,
+    ServerConfigCheck,
     SiteCheck,
     SqlInjectionCheck,
     SriCheck,
@@ -131,6 +149,24 @@ class LocalDetectionEngine:
             pass
         return self._finalize(findings)
 
+    @staticmethod
+    def _scored(check, produced: list[Finding]) -> list[Finding]:  # type: ignore[no-untyped-def]
+        """Stamp the producing check's CVSS metrics onto its findings.
+
+        Only ``ActiveCheck`` goes through ``finding_for_input``; passive, site and
+        flow checks build ``Finding`` directly, and requiring ~36 call sites to each
+        remember ``cvss=self.cvss`` is a rule that gets broken the first time someone
+        adds a check. Stamping here means declaring the class attribute is sufficient.
+
+        A finding that already carries its own metrics keeps them, so a check that
+        emits several differently-shaped findings (GraphQL introspection versus query
+        batching, say) can still score each one on its own terms.
+        """
+        metrics = getattr(check, "cvss", None)
+        if metrics is None:
+            return produced
+        return [f if f.cvss is not None else replace(f, cvss=metrics) for f in produced]
+
     async def _site_pass(
         self, prober: Prober, endpoints: list[str], findings: list[Finding]
     ) -> None:
@@ -143,7 +179,9 @@ class LocalDetectionEngine:
             by_host.setdefault(host_root, []).append(url)
         for host_root, host_endpoints in by_host.items():
             for check in self._site:
-                findings.extend(await check.scan(host_root, host_endpoints, prober))
+                findings.extend(
+                    self._scored(check, await check.scan(host_root, host_endpoints, prober))
+                )
 
     async def _passive_pass(
         self, prober: Prober, endpoints: list[str], findings: list[Finding]
@@ -159,7 +197,7 @@ class LocalDetectionEngine:
                 continue
             for check in self._passive:
                 if check.applies_to_endpoint(endpoint):
-                    findings.extend(check.inspect(result.transaction))
+                    findings.extend(self._scored(check, check.inspect(result.transaction)))
 
     async def _active_pass(
         self, prober: Prober, inputs: list[InjectableInput], findings: list[Finding]
@@ -167,14 +205,14 @@ class LocalDetectionEngine:
         for inp in inputs:
             for check in self._active:
                 if check.applies_to(inp):
-                    findings.extend(await check.run(inp, prober))
+                    findings.extend(self._scored(check, await check.run(inp, prober)))
 
     async def _flow_pass(
         self, prober: Prober, inputs: list[InjectableInput], endpoints: list[str],
         findings: list[Finding],
     ) -> None:
         for check in self._flow:
-            findings.extend(await check.run(inputs, endpoints, prober))
+            findings.extend(self._scored(check, await check.run(inputs, endpoints, prober)))
 
     def _finalize(self, findings: list[Finding]) -> list[Finding]:
         deduped: dict[tuple[str, str, str, str], Finding] = {}
@@ -216,13 +254,21 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         CommandInjectionCheck(),
         PathTraversalCheck(),
         SstiCheck(),
+        PhpCodeInjectionCheck(),
+        JsCodeInjectionCheck(),
+        HttpParameterPollutionCheck(),
         OpenRedirectCheck(),
         FileUploadCheck(),
+        ActiveDeserializationCheck(),
     ]
     if oast is not None:
         active.append(SsrfCheck(oast))
         active.append(OobCommandInjectionCheck(oast))
         active.append(OobSqlInjectionCheck(oast))
+        active.append(RemoteFileInclusionCheck(oast))
+    if allow_destructive:
+        # Sends tampered money/quantity values that can create real transactions.
+        active.append(BusinessLogicNumericCheck())
     site_checks: list[SiteCheck] = [
         SensitiveFilesCheck(),
         CorsCheck(),
@@ -231,10 +277,17 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         CachePoisoningCheck(),
         UserEnumerationCheck(),
         GraphqlIntrospectionCheck(),
+        ServerConfigCheck(),
+        ApiDocsExposureCheck(),
+        ContentDiscoveryCheck(),
+        CsrfTokenStrengthCheck(),
+        AspxCookielessXssCheck(),
     ]
     if allow_destructive:
         site_checks.append(DefaultCredentialsCheck())
         site_checks.append(WeakLockoutCheck())
+        site_checks.append(ApiRateLimitCheck())
+        site_checks.append(OtpBruteForceCheck())
     return LocalDetectionEngine(
         active_checks=active,
         passive_checks=[
@@ -246,6 +299,9 @@ def build_default_engine(  # type: ignore[no-untyped-def]
             InternalIpDisclosureCheck(),
             ServerBannerCheck(),
             PhpInfoDisclosureCheck(),
+            HtmlCommentDisclosureCheck(),
+            SensitiveDataExposureCheck(),
+            ExcessiveDataExposureCheck(),
             InsecureTransportCheck(),
             SecretInUrlCheck(),
             CsrfCheck(),
@@ -260,5 +316,6 @@ def build_default_engine(  # type: ignore[no-untyped-def]
             XxeCheck(oast),
             IdorCheck(idor_secondary),
             DomXssCheck(dom_renderer),
+            MassAssignmentCheck(),
         ],
     )

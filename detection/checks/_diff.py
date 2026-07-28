@@ -12,7 +12,7 @@ import re
 from difflib import SequenceMatcher
 
 from scanner.inputs import InjectableInput
-from scanner.transport import Prober, mutate
+from scanner.transport import HttpTransaction, Prober, mutate
 
 _MAX = 20000
 _SAME = 0.95
@@ -36,10 +36,12 @@ async def confirm_boolean_pair(
     base_value: str,
     true_suffix: str,
     false_suffix: str,
-) -> dict | None:
-    """Return evidence if the true/false differential holds AND reproduces, else None."""
+) -> tuple[dict, HttpTransaction] | None:
+    """Return (evidence, proving transaction) if the true/false differential holds AND
+    reproduces, else None. The transaction is the false-condition response from the
+    reproducing run — the observable half of the differential."""
 
-    async def once() -> dict | None:
+    async def once() -> tuple[dict, HttpTransaction] | None:
         t = await prober.send(mutate(inp, base_value + true_suffix))
         f = await prober.send(mutate(inp, base_value + false_suffix))
         if not t.ok or t.transaction is None or not f.ok or f.transaction is None:
@@ -54,10 +56,11 @@ async def confirm_boolean_pair(
                 "false_payload": base_value + false_suffix,
                 "similarity_base_vs_true": round(sim_true, 3),
                 "similarity_base_vs_false": round(sim_false, 3),
-            }
+            }, f.transaction
         return None
 
     first = await once()
     if first is None:
         return None
-    return first if await once() is not None else None
+    again = await once()
+    return (first[0], again[1]) if again is not None else None

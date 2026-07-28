@@ -14,11 +14,13 @@ dependencies = [
     "arq>=0.26",
     "alembic>=1.13",
     "cryptography>=42.0",
+    "dnspython>=2.6",
 ]
 
 [project.optional-dependencies]
 browser = [
     "playwright>=1.40",
+    "websockets>=12.0",
 ]
 postgres = [
     "psycopg[binary]>=3.1",

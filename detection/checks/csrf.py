@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import re
 
-from scanner.transport import HttpTransaction
+from scanner.inputs import canonical_endpoint
+from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
+from ..cvss import CSRF
 from ..engine import Finding, Severity
-from .base import PassiveCheck
+from .base import PassiveCheck, SiteCheck
 
 _FORM = re.compile(r"<form\b.*?</form>", re.IGNORECASE | re.DOTALL)
 _METHOD_POST = re.compile(r"""\bmethod\s*=\s*['"]?post""", re.IGNORECASE)
@@ -22,6 +24,13 @@ _INPUT_NAME = re.compile(r"""<input\b[^>]*\bname\s*=\s*['"]?([^'"\s>]+)""", re.I
 # Broad: any hidden field whose name hints at a CSRF/one-time token counts as defended.
 _TOKEN_HINT = re.compile(
     r"csrf|xsrf|token|nonce|authenticity|verification|__requestverification|_token|antiforgery",
+    re.IGNORECASE,
+)
+# Capture a hidden anti-CSRF field's *value* so we can judge whether it actually varies.
+_TOKEN_FIELD = re.compile(
+    r"""<input\b[^>]*\bname\s*=\s*['"]?"""
+    r"""(csrf[\w-]*|xsrf[\w-]*|[\w-]*_token|authenticity_token|__RequestVerificationToken)"""
+    r"""['"]?[^>]*\bvalue\s*=\s*['"]([^'"]+)['"]""",
     re.IGNORECASE,
 )
 
@@ -32,6 +41,7 @@ class CsrfCheck(PassiveCheck):
     cwe = "CWE-352"
     owasp = "A01:2021 Broken Access Control"
     severity = Severity.LOW
+    cvss = CSRF
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         if "html" not in tx.response_headers.get("content-type", "html").lower():
@@ -70,3 +80,77 @@ class CsrfCheck(PassiveCheck):
                 ),
             )
         ]
+
+
+class CsrfTokenStrengthCheck(SiteCheck):
+    """Active (but non-mutating) CSRF check: a form's anti-CSRF token is only a defense
+    if it is unpredictable and per-request. This fetches a token-bearing page **twice**
+    and reports when the token is byte-identical across two fresh requests — a static
+    token an attacker can embed, which is no better than having none. Only GETs are
+    sent, so nothing is submitted or changed.
+    """
+
+    check_id = "static-csrf-token"
+    name = "Static / predictable anti-CSRF token"
+    cwe = "CWE-352"
+    owasp = "A01:2021 Broken Access Control"
+    severity = Severity.MEDIUM
+    cvss = CSRF
+
+    _MAX_PAGES = 12
+
+    async def scan(
+        self, base_url: str, endpoints: list[str], prober: Prober
+    ) -> list[Finding]:
+        findings: list[Finding] = []
+        seen: set[str] = set()
+        for url in endpoints[: self._MAX_PAGES]:
+            endpoint = canonical_endpoint(url)
+            if endpoint in seen:
+                continue
+            seen.add(endpoint)
+            finding = await self._probe(url, prober)
+            if finding is not None:
+                findings.append(finding)
+        return findings
+
+    async def _probe(self, url: str, prober: Prober) -> Finding | None:
+        first = await prober.send(ProbeRequest("GET", url))
+        if not first.ok or first.transaction is None:
+            return None
+        tokens1 = dict(_TOKEN_FIELD.findall(first.transaction.text or ""))
+        if not tokens1:
+            return None  # no anti-CSRF token field on this page
+        second = await prober.send(ProbeRequest("GET", url))
+        if not second.ok or second.transaction is None:
+            return None
+        tokens2 = dict(_TOKEN_FIELD.findall(second.transaction.text or ""))
+        static = [
+            name for name, val in tokens1.items()
+            if name in tokens2 and tokens2[name] == val and len(val) >= 6
+        ]
+        if not static:
+            return None
+        return Finding(
+            check_id=self.check_id,
+            title="Anti-CSRF token is static across requests",
+            severity=Severity.MEDIUM,
+            confidence=0.7,
+            cwe=self.cwe,
+            cvss=CSRF,
+            target_url=url,
+            location="body",
+            method="GET",
+            owasp=self.owasp,
+            evidence={
+                "static_token_fields": static,
+                "note": "The same token value was served on two independent requests. A "
+                "predictable/static token can be embedded by an attacker, so it does not "
+                "prevent CSRF.",
+            },
+            remediation=(
+                "Issue a fresh, unpredictable anti-CSRF token per session (ideally per "
+                "request), bind it to the user session, and validate it server-side on "
+                "every state-changing request."
+            ),
+        )

@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
+from ..cvss import REDIRECT_PHISHING
 from ..engine import Finding, Severity
 from .base import SiteCheck
 
@@ -50,6 +51,7 @@ class HostHeaderCheck(SiteCheck):
     cwe = "CWE-16"
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.LOW
+    cvss = REDIRECT_PHISHING
 
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober

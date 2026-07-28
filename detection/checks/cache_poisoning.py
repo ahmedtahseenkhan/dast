@@ -23,6 +23,7 @@ from __future__ import annotations
 from scanner.inputs import canonical_endpoint
 from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
+from ..cvss import REQUEST_DESYNC
 from ..engine import Finding, RiskClass, Severity
 from .base import SiteCheck
 
@@ -45,6 +46,7 @@ class CachePoisoningCheck(SiteCheck):
     cwe = "CWE-16"
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.HIGH
+    cvss = REQUEST_DESYNC
     risk_class = RiskClass.INTRUSIVE  # sends crafted headers, non-destructive
 
     async def scan(

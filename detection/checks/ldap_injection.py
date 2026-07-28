@@ -11,6 +11,7 @@ from __future__ import annotations
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..cvss import INJECTION_DATA_ACCESS
 from ..engine import Finding, Severity
 from ..payloads.injection_misc import (
     LDAP_ERROR_SIGNATURES,
@@ -42,6 +43,7 @@ class LdapInjectionCheck(ActiveCheck):
     cwe = "CWE-90"
     owasp = "A03:2021 Injection"
     severity = Severity.HIGH
+    cvss = INJECTION_DATA_ACCESS
 
     def applies_to(self, inp: InjectableInput) -> bool:
         return inp.location in {InputLocation.QUERY, InputLocation.BODY}
@@ -58,14 +60,23 @@ class LdapInjectionCheck(ActiveCheck):
                 sig = _has_error(trig.transaction.text)
                 if sig:
                     return [self._finding(inp, "error-based", {
-                        "error_signature": sig, "payload": base_value + LDAP_ERROR_TRIGGER}, 0.8)]
+                        "error_signature": sig, "payload": base_value + LDAP_ERROR_TRIGGER}, 0.8,
+                        # This response is where the directory/JNDI error surfaced,
+                        # against a baseline that had none.
+                        transaction=trig.transaction)]
 
-        evidence = await self._filter_differential(inp, prober, base_value)
-        if evidence:
-            return [self._finding(inp, "filter-differential", evidence, 0.7)]
+        confirmed = await self._filter_differential(inp, prober, base_value)
+        if confirmed:
+            evidence, proof = confirmed
+            # The wildcard response from the reproducing pair: it carries the
+            # broadened result set that diverged from the false clause.
+            return [self._finding(inp, "filter-differential", evidence, 0.7, transaction=proof)]
         return []
 
     async def _filter_differential(self, inp, prober, base_value):  # type: ignore[no-untyped-def]
+        """Returns (evidence, wildcard transaction) when the differential holds AND
+        reproduces, else ``None``."""
+
         async def pair():  # type: ignore[no-untyped-def]
             w = await prober.send(mutate(inp, base_value + LDAP_WILDCARD))
             f = await prober.send(mutate(inp, base_value + LDAP_FALSE))
@@ -77,19 +88,21 @@ class LdapInjectionCheck(ActiveCheck):
             if sim < _DIFFERENT and wn:  # broaden vs false diverge → input hit the filter
                 return {"wildcard_payload": base_value + LDAP_WILDCARD,
                         "false_payload": base_value + LDAP_FALSE,
-                        "similarity_wildcard_vs_false": round(sim, 3)}
+                        "similarity_wildcard_vs_false": round(sim, 3)}, w.transaction
             return None
 
         first = await pair()
         if first is None:
             return None
-        return first if await pair() is not None else None
+        again = await pair()
+        return (first[0], again[1]) if again is not None else None
 
-    def _finding(self, inp, technique, evidence, confidence):  # type: ignore[no-untyped-def]
+    def _finding(self, inp, technique, evidence, confidence, *, transaction=None):  # type: ignore[no-untyped-def]
         return finding_for_input(
             self, inp,
             title=f"LDAP injection ({technique})",
             confidence=confidence,
             evidence={"technique": technique, **evidence},
             remediation=_REMEDIATION,
+            transaction=transaction,
         )

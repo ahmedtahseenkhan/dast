@@ -19,6 +19,7 @@ from oast import Oast
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..cvss import FULL_COMPROMISE
 from ..engine import Severity
 from ..payloads.sqli import oob_payloads
 from .base import ActiveCheck, Finding, finding_for_input
@@ -36,6 +37,7 @@ class OobSqlInjectionCheck(ActiveCheck):
     cwe = "CWE-89"
     owasp = "A03:2021 Injection"
     severity = Severity.CRITICAL
+    cvss = FULL_COMPROMISE
 
     def __init__(self, oast: Oast, poll_attempts: int = 3, poll_delay: float = 0.25) -> None:
         self._oast = oast
@@ -69,6 +71,12 @@ class OobSqlInjectionCheck(ActiveCheck):
                     "collaborator URL — out-of-band proof of SQL injection.",
                 },
                 remediation=_REMEDIATION,
+                # Deliberately no transaction: this is a blind finding. The proof is
+                # the collaborator callback made by the database, not any response the
+                # target returned, and we sent several payloads without knowing which
+                # one fired. A request that may not be the triggering one would
+                # mislead a reviewer trying to reproduce it — the callback detail
+                # above is the honest evidence.
             )
         ]
 

@@ -55,6 +55,9 @@ class CrawlResult:
     urls_visited: list[str] = field(default_factory=list)
     inputs: list[InjectableInput] = field(default_factory=list)
     skipped_out_of_scope: int = 0
+    # WebSocket endpoints the page opened during a dynamic (browser) crawl. Empty for
+    # the static crawler, which cannot observe client-side socket connections.
+    websockets: list[str] = field(default_factory=list)
 
     def input_count(self) -> int:
         return len(self.inputs)

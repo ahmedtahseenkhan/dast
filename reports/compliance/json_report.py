@@ -52,6 +52,8 @@ def to_compliance_json(report: ComplianceReport) -> dict[str, Any]:
                                 "check_id": f.check_id,
                                 "title": f.title,
                                 "severity": str(f.severity),
+                                "cvss_score": f.cvss_score,
+                                "cvss_vector": f.cvss_vector,
                                 "cwe": f.cwe,
                                 "target_url": f.target_url,
                             }

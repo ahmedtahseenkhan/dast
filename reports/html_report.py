@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from detection import Finding, Severity
 
 from .model import ScanReport
+from .reproduction import curl_command, reproduction_notes
 
 _CRIT, _HIGH, _MED, _LOW, _INFO = (
     Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW, Severity.INFO
@@ -40,16 +41,10 @@ _SEV_COLOR = {
 _SEV_BADGE_INK = {_CRIT: "#ffffff", _HIGH: "#1a1a19", _MED: "#1a1a19",
                   _LOW: "#ffffff", _INFO: "#ffffff"}
 
-# Representative CVSS v3.1 base score + vector by severity band. Automated scanners
-# assign a per-severity CVSS; this is derived from the finding's severity, not a
-# hand-calculated per-instance metric (noted in the report).
-_CVSS = {
-    _CRIT: ("9.8", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"),
-    _HIGH: ("7.5", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"),
-    _MED: ("5.3", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"),
-    _LOW: ("3.1", "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:L/I:N/A:N"),
-    _INFO: ("0.0", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"),
-}
+# CVSS is no longer derived from the severity band. A table keyed on severity gave
+# every finding of a given band an identical score *and vector*, so an SSRF and a
+# stored XSS were metrically indistinguishable. Scores now come from per-check
+# metrics — see detection/cvss.py.
 
 # MITRE ATT&CK® techniques by check family — how the weakness maps to attacker
 # behaviour. Keyed by a substring of the check_id; first match wins.
@@ -265,6 +260,14 @@ pre{background:#12151c; color:#e6e8ee; border-radius:9px; padding:11px 13px; mar
   overflow-x:auto; font-size:12.5px; white-space:pre-wrap; word-break:break-all;
   font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
 pre .hl{color:#ffd166; font-weight:700;}
+.copybtn{float:right; font:inherit; font-size:10px; text-transform:uppercase;
+  letter-spacing:.04em; font-weight:700; color:var(--text-2); background:var(--surface-2);
+  border:1px solid var(--line-2); border-radius:6px; padding:2px 9px; cursor:pointer;}
+.copybtn:hover{color:var(--text);}
+.repro-notes{margin:8px 0 0; padding-left:18px; font-size:12px; color:var(--muted);
+  line-height:1.55;}
+.repro-notes li{margin:2px 0;}
+@media print{.copybtn{display:none;}}
 .rem{background:var(--rem-bg); border:1px solid var(--rem-line); border-radius:9px;
   padding:11px 13px; font-size:13.5px; margin-top:12px; color:var(--rem-ink);}
 .brk{width:100%; border-collapse:collapse; font-size:13px;}
@@ -645,6 +648,32 @@ _FILTER_JS = """
   if (typeSel) typeSel.addEventListener('change', apply);
   apply();
 })();
+(function(){
+  // Copy-to-clipboard for the reproduction commands. The command text is read from
+  // the rendered <pre> rather than injected into JS, so no payload ever reaches a
+  // script context — the same reason every value in this report is HTML-escaped.
+  document.querySelectorAll('[data-copy]').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var pre = document.getElementById(btn.getAttribute('data-copy'));
+      if (!pre) return;
+      var text = pre.textContent;
+      var done = function(){
+        var was = btn.textContent;
+        btn.textContent = 'Copied';
+        setTimeout(function(){ btn.textContent = was; }, 1200);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, function(){});
+      } else {
+        // file:// in older browsers has no async clipboard API.
+        var ta = document.createElement('textarea');
+        ta.value = text; document.body.appendChild(ta); ta.select();
+        try { document.execCommand('copy'); done(); } catch (e) {}
+        document.body.removeChild(ta);
+      }
+    });
+  });
+})();
 """
 
 _SEV_ORDER = {_CRIT: 0, _HIGH: 1, _MED: 2, _LOW: 3, _INFO: 4}
@@ -688,35 +717,109 @@ def _description(f: Finding) -> str:
     return f'{lead} Confidence {f.confidence:.0%}; evidence is reproduced below.'
 
 
+def _header_lines(headers: dict) -> str:
+    """Render headers as wire-format lines. Values arrive already redacted — see
+    detection/evidence.py — so credentials are masked before they reach here."""
+    return "".join(
+        f"\n{escape(str(name))}: {escape(str(value))}" for name, value in headers.items()
+    )
+
+
+def _request_block(tx) -> str:  # type: ignore[no-untyped-def]
+    """The proving request, as it went on the wire."""
+    parts = urlsplit(tx.url)
+    path = parts.path or "/"
+    if parts.query:
+        path = f"{path}?{parts.query}"
+    block = f"{escape(tx.method)} {escape(path)} HTTP/1.1"
+    # httpx does not always surface the Host header it generated; synthesise it from
+    # the URL when absent so the block is a complete, replayable request.
+    if parts.netloc and not any(k.lower() == "host" for k in tx.request_headers):
+        block += f"\nHost: {escape(parts.netloc)}"
+    block += _header_lines(tx.request_headers)
+    if tx.request_body:
+        block += f"\n\n{escape(tx.request_body)}"
+    return block
+
+
+def _response_block(tx) -> str:  # type: ignore[no-untyped-def]
+    """The response that constitutes the proof — status, headers, and body."""
+    block = f"HTTP/1.1 {escape(str(tx.status_code))}"
+    block += _header_lines(tx.response_headers)
+    if tx.text:
+        block += f"\n\n{escape(tx.text)}"
+    return block
+
+
 def _http_evidence(f: Finding) -> str:
-    """Reconstruct the exploitation request + the response proof, mirroring a manual
-    pentest write-up. The request is rebuilt from the finding's method/URL/param; the
-    response side shows the check's captured evidence (matched string, status, body)."""
-    host = urlsplit(f.target_url).netloc
-    payload = (f.evidence.get("payload") or f.evidence.get("detection_payload")
-               or f.evidence.get("marker"))
-    url, body_line = f.target_url, ""
-    loc = (f.location or "").lower()
-    if payload and f.param and loc == "query":
-        sep = "&" if "?" in url else "?"
-        url = f"{url}{sep}{f.param}={payload}"
-    elif payload and f.param:
-        body_line = f"\n\n{escape(str(f.param))}={escape(str(payload))}"
-    req = (f"{escape(f.method)} {escape(url)} HTTP/1.1\n"
-           f"Host: {escape(host)}\nUser-Agent: NovaScan{body_line}")
+    """The exploitation request and the response proving it, as actually observed.
+
+    Both sides come from the transaction the check captured at the moment it proved
+    the finding, so what the reader replays is what the scanner really sent — not a
+    reconstruction that can drift from it. Every value is ``escape()``d: response
+    bodies here are attacker-controlled by definition (they contain our own injected
+    payload), and this report is a self-contained HTML file someone opens in a
+    browser, so nothing may render as live markup.
+    """
     # Every evidence field is shown (escaped) as the reproducible proof.
     evidence_rows = _evidence_rows(f)
     proof = (f'<div class="kv"><table>{evidence_rows}</table></div>'
              if evidence_rows else "")
+
+    tx = f.transaction
+    if tx is None:
+        # Blind findings (out-of-band callback proofs) have no proving response from
+        # the target. Say so rather than showing a request that proves nothing.
+        return f"""
+      <div class="sec-h">Vulnerability evidence</div>
+      <div class="desc">This vulnerability was confirmed out-of-band: the proof is a
+      callback the target made to the scanner's collaborator, not a response it
+      returned. The evidence below records that interaction.</div>
+      {proof}"""
+
     return f"""
       <div class="sec-h">Vulnerability exploitation</div>
       <div class="kv"><table>
-        <tr><th>HTTP request</th><td><pre>{req}</pre></td></tr></table></div>
-      {proof}"""
+        <tr><th>HTTP request</th><td><pre>{_request_block(tx)}</pre></td></tr>
+        <tr><th>HTTP response</th><td><pre>{_response_block(tx)}</pre></td></tr>
+        <tr><th>Elapsed</th><td>{tx.elapsed_ms:.0f} ms</td></tr>
+      </table></div>
+      {proof}
+      {_reproduction_block(f)}"""
+
+
+def _reproduction_block(f: Finding) -> str:
+    """The pasteable command plus the caveats needed to trust its result."""
+    command = curl_command(f)
+    if not command:
+        return ""
+    # Unique per finding so the copy button targets the right block. Derived from the
+    # fingerprint, which is stable and contains only hex.
+    pre_id = f"repro-{f.fingerprint}"
+    notes = "".join(f"<li>{escape(n)}</li>" for n in reproduction_notes(f))
+    return f"""
+      <div class="sec-h">Reproduce it yourself
+        <button class="copybtn" type="button" data-copy="{escape(pre_id)}">Copy</button>
+      </div>
+      <pre id="{escape(pre_id)}">{escape(command)}</pre>
+      <ul class="repro-notes">{notes}</ul>"""
+
+
+def _cvss_cell(rep: Finding) -> str:
+    """The CVSS row's contents.
+
+    Empty when the finding carries no metrics — an unscored finding says so rather
+    than borrowing a number from its severity band, which is what this replaced.
+    """
+    if rep.cvss is None:
+        return '<span class="muted">Not scored</span>'
+    return (
+        f'{rep.cvss_score} <span class="muted">({escape(rep.cvss.rating)})</span><br>'
+        f'<span class="muted" style="font-size:11px">{escape(rep.cvss_vector)}</span>'
+    )
 
 
 def _meta_table(vid: int, rep: Finding, sev: Severity) -> str:
-    score, vector = _CVSS[sev]
     mitre = "".join(
         f'<span>{escape(tid)} — {escape(name)}</span><br>' for tid, name in _mitre(rep)
     )
@@ -733,9 +836,7 @@ def _meta_table(vid: int, rep: Finding, sev: Severity) -> str:
         <tr><th>MITRE ATT&amp;CK® Techniques</th>
           <td class="mitre">{mitre}</td></tr>
         <tr><th>Vulnerability CVE-ID</th><td>Not Assigned or Unknown</td></tr>
-        <tr><th>CVSS v3.1 Base Score</th>
-          <td>{score} <span class="muted">[{escape(vector)}]</span>
-          <span class="muted" style="font-size:11px"> · derived from severity</span></td></tr>
+        <tr><th>CVSS v3.1 Base Score</th><td>{_cvss_cell(rep)}</td></tr>
         <tr><th>Confidence</th><td>{rep.confidence:.0%}{verified}</td></tr>
         <tr><th>Risk Level</th>
           <td><b style="color:{_SEV_COLOR.get(sev)}">{escape(str(sev).capitalize())}</b></td></tr>

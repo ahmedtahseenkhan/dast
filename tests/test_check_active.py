@@ -105,6 +105,17 @@ async def test_sqli_error_based_detected(manager: ScopeManager) -> None:
     assert findings[0].cwe == "CWE-89"
     assert findings[0].evidence["technique"] == "error-based"
 
+    # Regression: the finding must carry the transaction that actually proved it.
+    # The report used to reconstruct this request by looking for an evidence key
+    # named "payload" — which this check does not emit (it emits "quote_payload"),
+    # so the rendered request contained no injection at all and could not be
+    # replayed. The proof is now captured rather than guessed at.
+    tx = findings[0].transaction
+    assert tx is not None
+    assert "%27" in tx.url or "'" in tx.url  # the injected quote is in the request
+    assert "SQL syntax" in tx.text  # the error is in the response
+    assert tx.status_code == 200
+
 
 @respx.mock
 async def test_sqli_boolean_based_detected(manager: ScopeManager) -> None:

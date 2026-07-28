@@ -66,8 +66,13 @@ _INJECTION = (
     "CWE-113",  # HTTP response splitting / CRLF
     "CWE-611",  # XML external entity (XXE)
     "CWE-79",  # cross-site scripting
+    "CWE-94",  # code injection (PHP / JavaScript eval)
+    "CWE-98",  # remote file inclusion
+    "CWE-235",  # improper handling of duplicate parameters (HPP)
 )
-_ACCESS_CONTROL = ("CWE-639", "CWE-352", "CWE-22")  # IDOR/BOLA, CSRF, path traversal
+# IDOR/BOLA, CSRF, path traversal, mass assignment, excessive data exposure (BOPLA),
+# business-logic errors.
+_ACCESS_CONTROL = ("CWE-639", "CWE-352", "CWE-22", "CWE-915", "CWE-213", "CWE-840")
 # cleartext transport, insecure cookie, weak TLS protocol/cipher.
 _CRYPTO_TRANSIT = ("CWE-319", "CWE-614", "CWE-327")
 _MISCONFIG = (
@@ -77,12 +82,15 @@ _MISCONFIG = (
     "CWE-1021",  # clickjacking / improper frame restriction
     "CWE-353",  # missing integrity check (SRI)
     "CWE-350",  # reliance on reverse DNS / host-header trust
+    "CWE-346",  # origin validation error (Cross-Site WebSocket Hijacking)
 )
 _INFO_EXPOSURE = (
     "CWE-200",  # exposure of sensitive information
     "CWE-209",  # error-message information leak
     "CWE-538",  # file/directory information exposure
+    "CWE-548",  # directory listing / autoindex
     "CWE-598",  # information exposure through query string
+    "CWE-615",  # information exposure through comments
 )
 _SSRF_REDIRECT = ("CWE-918", "CWE-601")  # SSRF, open redirect
 _COMPONENTS = ("CWE-1035",)  # vulnerable/outdated components

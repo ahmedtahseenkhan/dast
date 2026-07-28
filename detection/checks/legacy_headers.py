@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from scanner.transport import HttpTransaction
 
+from ..cvss import NO_IMPACT
 from ..engine import Finding, Severity
 from .base import PassiveCheck
 
@@ -25,6 +26,7 @@ class LegacyHeadersCheck(PassiveCheck):
     cwe = "CWE-693"
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.INFO
+    cvss = NO_IMPACT
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         if "html" not in tx.response_headers.get("content-type", "html").lower():

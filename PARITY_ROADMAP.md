@@ -28,10 +28,15 @@ ML (G) are parallelizable and can be staffed independently.
 
 ## Phase A — Compliance report packaging  ·  ✅ SHIPPED (2026-07-14)
 
-**Why first:** you already store `CWE`, `CVSS vector+score`, `severity`, and
-OWASP category on every finding. Compliance reporting is a *mapping + template*
-job, not new scanning. This is the single feature that most closes the
-marketing-page gap.
+**Why first:** you already store `CWE`, `severity`, and OWASP category on every
+finding. Compliance reporting is a *mapping + template* job, not new scanning. This
+is the single feature that most closes the marketing-page gap.
+
+> **Correction (2026-07-28):** this paragraph originally also claimed a
+> `CVSS vector+score` was stored per finding. That was never true — `Finding` had no
+> such field, and the HTML report synthesised a score by looking the finding's
+> *severity band* up in a five-row table, so every HIGH finding carried an identical
+> score and vector. Real per-finding CVSS shipped in `DEPTH_ROADMAP.md` Phase R2.
 
 **Delivered:**
 1. ✅ `reports/compliance/mappings.py` — CWE → control tables for **PCI DSS 4.0,

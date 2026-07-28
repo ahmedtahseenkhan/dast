@@ -48,3 +48,19 @@ async def test_sql_dump_detected() -> None:
     server = _Server({"backup.sql": "CREATE TABLE users (id INT);\nINSERT INTO users VALUES (1);"})
     findings = await SensitiveFilesCheck().scan("https://app.example.com/", [], server)
     assert findings and findings[0].title == "Database dump exposed"
+
+
+async def test_private_key_exposed() -> None:
+    server = _Server(
+        {"server.key": "-----BEGIN RSA PRIVATE KEY-----\nMIIEabc\n-----END RSA PRIVATE KEY-----"}
+    )
+    findings = await SensitiveFilesCheck().scan("https://app.example.com/", [], server)
+    assert findings and findings[0].title == "Private key exposed"
+    assert findings[0].severity == "high"
+
+
+async def test_gzip_backup_detected_by_magic() -> None:
+    # gzip magic bytes 0x1f 0x8b — signature-gated so a soft-404 cannot match.
+    server = _Server({"backup.tar.gz": "\x1f\x8b\x08\x00rest-of-archive"})
+    findings = await SensitiveFilesCheck().scan("https://app.example.com/", [], server)
+    assert findings and findings[0].title == "Backup archive exposed"

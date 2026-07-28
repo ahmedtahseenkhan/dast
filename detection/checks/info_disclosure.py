@@ -12,6 +12,7 @@ from typing import Any
 
 from scanner.transport import HttpTransaction
 
+from ..cvss import INFO_DISCLOSURE, REMOTE_FILE_READ
 from ..engine import Finding, Severity
 from .base import PassiveCheck
 
@@ -53,6 +54,7 @@ class ErrorMessageDisclosureCheck(PassiveCheck):
     name = "Error message data disclosure"
     cwe = "CWE-209"
     owasp = "A05:2021 Security Misconfiguration"
+    cvss = INFO_DISCLOSURE
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         hits = _ERROR_MARKERS.findall(tx.text)
@@ -83,6 +85,7 @@ class PathDisclosureCheck(PassiveCheck):
     name = "Filesystem path disclosure"
     cwe = "CWE-200"
     owasp = "A05:2021 Security Misconfiguration"
+    cvss = INFO_DISCLOSURE
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         unix = _UNIX_PATH.findall(tx.text)
@@ -118,6 +121,7 @@ class InternalIpDisclosureCheck(PassiveCheck):
     name = "Internal IP address disclosure"
     cwe = "CWE-200"
     owasp = "A05:2021 Security Misconfiguration"
+    cvss = INFO_DISCLOSURE
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         ips = _INTERNAL_IP.findall(tx.text)
@@ -143,11 +147,184 @@ class InternalIpDisclosureCheck(PassiveCheck):
         ]
 
 
+class HtmlCommentDisclosureCheck(PassiveCheck):
+    """HTML comments that leak developer intent — TODOs, credentials, internal URLs,
+    debug notes. Low confidence by nature (a comment is not proof of a live issue),
+    so only comments carrying a suspicious token are reported, capped per page."""
+
+    check_id = "html-comment-disclosure"
+    name = "Sensitive data in HTML comments"
+    cwe = "CWE-615"
+    owasp = "A05:2021 Security Misconfiguration"
+    cvss = INFO_DISCLOSURE
+
+    _COMMENT = re.compile(r"<!--(.*?)-->", re.DOTALL)
+    _SUSPICIOUS = re.compile(
+        r"\b(TODO|FIXME|HACK|XXX|BUG|password|passwd|pwd|secret|api[_\-]?key|token|"
+        r"credential|username|backdoor|debug|disable[d]?|staging|internal|deprecated|"
+        r"do not (?:commit|deploy)|remove before)\b",
+        re.IGNORECASE,
+    )
+
+    def inspect(self, tx: HttpTransaction) -> list[Finding]:
+        ctype = tx.response_headers.get("content-type", "")
+        if "html" not in ctype and "<html" not in tx.text[:512].lower():
+            return []
+        flagged: list[str] = []
+        for raw in self._COMMENT.findall(tx.text):
+            comment = raw.strip()
+            # Skip conditional-comment / templating noise and empties.
+            if not comment or comment.startswith(("[if", "/[if", "[endif")):
+                continue
+            if self._SUSPICIOUS.search(comment):
+                flagged.append(comment[:200])
+            if len(flagged) >= 8:
+                break
+        if not flagged:
+            return []
+        return [
+            Finding(
+                check_id=self.check_id,
+                title="Sensitive data in HTML comments",
+                severity=Severity.INFO,
+                confidence=0.5,
+                cwe=self.cwe,
+                target_url=tx.url,
+                location="body",
+                method=tx.method,
+                owasp=self.owasp,
+                evidence={"comments": flagged, "count": len(flagged)},
+                remediation=(
+                    "Strip developer comments from production markup during the build. "
+                    "Never leave credentials, internal URLs, or TODOs in client-served HTML."
+                ),
+            )
+        ]
+
+
+def _luhn_ok(digits: str) -> bool:
+    """Luhn checksum — cuts credit-card false positives from arbitrary digit runs."""
+    total, alt = 0, False
+    for ch in reversed(digits):
+        d = ord(ch) - 48
+        if alt:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+        alt = not alt
+    return total % 10 == 0
+
+
+class SensitiveDataExposureCheck(PassiveCheck):
+    """High-signal secrets and PII surfacing in a response body (CWE-200).
+
+    Every pattern is precise by construction — provider-prefixed API keys, PEM key
+    armour, JWTs, and Luhn-validated card numbers — so a hit is strong evidence rather
+    than a guess. Bulk email exposure (a likely data dump) is flagged only past a high
+    count threshold to avoid tripping on a contact page.
+    """
+
+    check_id = "sensitive-data-exposure"
+    name = "Secrets or PII exposed in response"
+    cwe = "CWE-200"
+    owasp = "A01:2021 Broken Access Control"
+    cvss = REMOTE_FILE_READ  # confidentiality-high: leaked key material / PII
+
+    # (label, pattern, severity). Ordered high-value first.
+    _SECRETS: tuple[tuple[str, re.Pattern[str], Severity], ...] = (
+        ("Private key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
+         Severity.HIGH),
+        ("AWS access key id", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), Severity.HIGH),
+        ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"), Severity.HIGH),
+        ("Slack token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,48}\b"), Severity.HIGH),
+        ("GitHub token", re.compile(r"\bgh[pousr]_[0-9A-Za-z]{36,}\b"), Severity.HIGH),
+        ("Stripe secret key", re.compile(r"\bsk_live_[0-9A-Za-z]{24,}\b"), Severity.HIGH),
+        ("Google OAuth client secret", re.compile(r"\bGOCSPX-[0-9A-Za-z_\-]{20,}\b"),
+         Severity.HIGH),
+        ("JSON Web Token",
+         re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b"),
+         Severity.MEDIUM),
+    )
+    _EMAIL = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
+    _CARD = re.compile(r"\b(?:\d[ -]?){13,16}\b")
+
+    def inspect(self, tx: HttpTransaction) -> list[Finding]:
+        body = tx.text
+        if not body:
+            return []
+        findings: list[Finding] = []
+        for label, pattern, severity in self._SECRETS:
+            hits = pattern.findall(body)
+            if hits:
+                findings.append(self._secret_finding(tx, label, len(hits), severity))
+
+        # Bulk PII — many distinct emails suggest a listing/dump, not a contact link.
+        emails = {e.lower() for e in self._EMAIL.findall(body)}
+        if len(emails) >= 10:
+            findings.append(
+                self._pii_finding(
+                    tx, "Bulk email address exposure",
+                    {"distinct_emails": len(emails), "sample": sorted(emails)[:5]},
+                )
+            )
+        # Luhn-valid card numbers.
+        cards = [c for c in self._CARD.findall(body) if _luhn_ok(re.sub(r"[ -]", "", c))]
+        if cards:
+            findings.append(
+                self._pii_finding(
+                    tx, "Possible card number exposure",
+                    {"count": len(cards), "note": "Luhn-valid PAN-shaped digit sequences."},
+                )
+            )
+        return findings
+
+    def _secret_finding(
+        self, tx: HttpTransaction, label: str, count: int, severity: Severity
+    ) -> Finding:
+        return Finding(
+            check_id=self.check_id,
+            title=f"{label} exposed in response",
+            severity=severity,
+            confidence=0.85,
+            cwe=self.cwe,
+            target_url=tx.url,
+            location="body",
+            method=tx.method,
+            owasp=self.owasp,
+            evidence={"secret_type": label, "occurrences": count},
+            remediation=(
+                "Never return secret material to clients. Rotate the exposed credential "
+                "immediately, remove it from the response, and move secrets to a server-"
+                "side secret store."
+            ),
+        )
+
+    def _pii_finding(self, tx: HttpTransaction, title: str, evidence: dict) -> Finding:
+        return Finding(
+            check_id=self.check_id,
+            title=title,
+            severity=Severity.MEDIUM,
+            confidence=0.6,
+            cwe=self.cwe,
+            target_url=tx.url,
+            location="body",
+            method=tx.method,
+            owasp=self.owasp,
+            evidence=evidence,
+            remediation=(
+                "Do not return bulk PII to unauthenticated or over-broad clients. Apply "
+                "authorization and field-level minimization on data endpoints."
+            ),
+        )
+
+
 class ServerBannerCheck(PassiveCheck):
     check_id = "server-version-disclosure"
     name = "Server / technology version disclosure"
     cwe = "CWE-200"
     owasp = "A05:2021 Security Misconfiguration"
+    cvss = INFO_DISCLOSURE
 
     _HEADERS = ("server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version", "x-generator")
     _HAS_VERSION = re.compile(r"\d+\.\d+")
@@ -185,6 +362,7 @@ class PhpInfoDisclosureCheck(PassiveCheck):
     name = "PHP information disclosure (phpinfo)"
     cwe = "CWE-200"
     owasp = "A05:2021 Security Misconfiguration"
+    cvss = INFO_DISCLOSURE
 
     # phpinfo renders each directive as <td class="e">name</td><td class="v">local</td>…
     _ROW = re.compile(

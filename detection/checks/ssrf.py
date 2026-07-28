@@ -15,6 +15,7 @@ from oast import Oast
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..cvss import SSRF
 from ..engine import Severity
 from .base import ActiveCheck, Finding, finding_for_input
 
@@ -31,6 +32,7 @@ class SsrfCheck(ActiveCheck):
     cwe = "CWE-918"
     owasp = "A10:2021 Server-Side Request Forgery"
     severity = Severity.HIGH
+    cvss = SSRF
 
     def __init__(self, oast: Oast, poll_attempts: int = 3, poll_delay: float = 0.2) -> None:
         self._oast = oast
@@ -67,6 +69,11 @@ class SsrfCheck(ActiveCheck):
                     "scanner knew — out-of-band proof of SSRF.",
                 },
                 remediation=_REMEDIATION,
+                # Deliberately no transaction: this check is entirely blind. The proof
+                # is the collaborator callback, and the target's own response to the
+                # injected URL shows nothing of the fetch it made — attaching it would
+                # give a reviewer a request whose response contains no evidence. The
+                # callback detail above is the honest evidence.
             )
         ]
 

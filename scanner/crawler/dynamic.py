@@ -173,6 +173,20 @@ class DynamicCrawler:
             await context.route("**/*", route_handler)
             page = await context.new_page()
 
+            # Capture WebSocket endpoints the app opens. Checks are network-free and
+            # cannot observe sockets, so the crawl records the URLs and the detection
+            # side reasons about them. Only in-scope hosts are recorded.
+            ws_seen: set[str] = set()
+
+            def _on_websocket(ws) -> None:  # type: ignore[no-untyped-def]
+                url = getattr(ws, "url", "") or ""
+                host = urlsplit(url).hostname or ""
+                if url and url not in ws_seen and host and self._scope.is_authorized(host):
+                    ws_seen.add(url)
+                    result.websockets.append(url)
+
+            page.on("websocket", _on_websocket)
+
             try:
                 while queue and result.pages_crawled < self._config.max_pages:
                     url, depth = queue.popleft()

@@ -21,6 +21,7 @@ import json
 from scanner.inputs import canonical_endpoint
 from scanner.transport import Prober, ProbeRequest
 
+from ..cvss import INFO_DISCLOSURE
 from ..engine import Finding, Severity
 from .base import SiteCheck
 
@@ -46,6 +47,7 @@ class GraphqlIntrospectionCheck(SiteCheck):
     cwe = "CWE-200"
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.MEDIUM
+    cvss = INFO_DISCLOSURE
 
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober

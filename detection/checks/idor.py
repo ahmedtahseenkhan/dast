@@ -22,6 +22,7 @@ from difflib import SequenceMatcher
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..cvss import BROKEN_ACCESS_CONTROL
 from ..engine import Finding, Severity
 from .base import FlowCheck
 
@@ -70,6 +71,7 @@ class IdorCheck(FlowCheck):
     cwe = "CWE-639"
     owasp = "A01:2021 Broken Access Control"
     severity = Severity.HIGH
+    cvss = BROKEN_ACCESS_CONTROL
 
     def __init__(self, secondary: Prober | None = None) -> None:
         self._secondary = secondary

@@ -13,6 +13,36 @@ client can't extend the date without your private key.
 > **Always back it with a written evaluation agreement** — that is your real
 > enforcement.
 
+## Shipping a client bundle (the usual path)
+
+`tools/package_client.sh` does the whole job — key, licence, bundle, zip:
+
+```bash
+tools/package_client.sh --client "Acme Corp" --days 14
+# -> dist/novascan-acme-corp-<date>/  and  dist/novascan-acme-corp-<date>.zip
+```
+
+Send the client the zip. They unzip it, run `./start.sh`, and the dashboard comes
+up on port 45173 with the licence already in place; `START_HERE.md` inside the
+bundle walks them through it.
+
+What the script does, and deliberately leaves out:
+
+- copies only the source needed to run — no `tests/`, no `PLAN.md` /
+  `PARITY_ROADMAP.md` / this file, no sample reports, no `.env` or `.secret_key`
+- deletes `licensing/issuer.py` from the copy, so the client cannot mint licences
+  even with the source in hand
+- embeds the public key in the copy's `licensing/gate.py`, which flips the gate
+  from fail-open to **fail-closed**
+- issues and drops in `license.key`, and mounts it in the bundle's compose file
+- swaps in a client compose: auth **on**, the vulnerable practice targets moved
+  behind a `demo` profile (off by default), `PUBLIC_HOST` defaulting to localhost
+
+**Renewing:** re-run the same command with a new `--days`. It reuses
+`vendor-license-key.pem`, so you can send just the fresh `license.key` — the
+client drops it in place of the old one and runs `./start.sh`. Guard that key
+file: lose it and no already-shipped bundle can ever be renewed.
+
 ## One-time setup (vendor)
 
 Generate your signing key pair. Keep the private key secret and off the client's box.

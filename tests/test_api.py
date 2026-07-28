@@ -95,3 +95,46 @@ def test_authorization_is_visible_in_listing(client: TestClient) -> None:
     )
     listing = client.get("/authorizations").json()
     assert any(a["target"] == "app.example.com" for a in listing)
+
+
+def test_scan_with_oauth_rejects_unauthorized_token_endpoint(client: TestClient) -> None:
+    """The OAuth token endpoint (the IdP) is usually a different host than the target.
+    If it is not authorized, the API must refuse with a clear message up front."""
+    _set_scope(client)
+    client.post(
+        "/authorizations",
+        json={"target": "app.example.com", "authorized_by": "t@corp", "confirm": True},
+    )
+    resp = client.post(
+        "/scans",
+        json={
+            "seed_url": "https://app.example.com/search",
+            "oauth": {
+                "token_url": "https://idp.example.com/token",
+                "client_id": "svc",
+                "client_secret": "s3cret",
+            },
+        },
+    )
+    assert resp.status_code == 403
+    assert "token endpoint" in resp.json()["detail"].lower()
+
+
+def test_scan_with_oauth_bad_grant_is_422(client: TestClient) -> None:
+    _set_scope(client)
+    client.post(
+        "/authorizations",
+        json={"target": "app.example.com", "authorized_by": "t@corp", "confirm": True},
+    )
+    resp = client.post(
+        "/scans",
+        json={
+            "seed_url": "https://app.example.com/search",
+            "oauth": {
+                "token_url": "https://app.example.com/token",  # in scope + authorized
+                "client_id": "svc",
+                "grant": "password",  # but missing username/password
+            },
+        },
+    )
+    assert resp.status_code == 422

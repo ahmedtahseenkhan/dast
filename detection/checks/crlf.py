@@ -18,6 +18,7 @@ import uuid
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..cvss import RESPONSE_SPLITTING
 from ..engine import Finding, Severity
 from .base import ActiveCheck, finding_for_input
 
@@ -42,6 +43,7 @@ class CrlfInjectionCheck(ActiveCheck):
     cwe = "CWE-113"
     owasp = "A03:2021 Injection"
     severity = Severity.HIGH
+    cvss = RESPONSE_SPLITTING
 
     def applies_to(self, inp: InjectableInput) -> bool:
         return inp.location in {InputLocation.QUERY, InputLocation.BODY}
@@ -50,9 +52,10 @@ class CrlfInjectionCheck(ActiveCheck):
         hit = await self._inject(inp, prober)
         if hit is None:
             return []
-        payload, header = hit
+        payload, header, _ = hit
         # Verify with a fresh, independent header name.
-        if await self._inject(inp, prober) is None:
+        verified = await self._inject(inp, prober)
+        if verified is None:
             return []
         return [
             finding_for_input(
@@ -66,13 +69,16 @@ class CrlfInjectionCheck(ActiveCheck):
                     "response can be split.",
                 },
                 remediation=_REMEDIATION,
+                # The verification response carries the injected header — the proof
+                # is visible in its response headers.
+                transaction=verified[2],
             )
         ]
 
-    async def _inject(self, inp: InjectableInput, prober: Prober) -> tuple[str, str] | None:
+    async def _inject(self, inp: InjectableInput, prober: Prober):  # type: ignore[no-untyped-def]
         header = f"x-dast-{uuid.uuid4().hex[:8]}"
         for payload in _payloads(header):
             r = await prober.send(mutate(inp, payload, marker=header))
             if r.ok and r.transaction is not None and header in r.transaction.response_headers:
-                return payload, header
+                return payload, header, r.transaction
         return None

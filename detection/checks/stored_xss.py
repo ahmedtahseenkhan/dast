@@ -20,8 +20,9 @@ import uuid
 from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
 from scanner.transport import Prober, ProbeRequest, mutate
 
+from ..cvss import STORED_XSS
 from ..engine import Finding, Severity
-from ..payloads.xss import img_payload, is_unencoded_reflection
+from ..payloads.xss_context import polyglot, polyglot_broke_out
 from .base import FlowCheck
 
 _MAX_INPUTS = 60  # bound the spray/sweep so a huge crawl can't explode traffic
@@ -41,6 +42,7 @@ class StoredXssCheck(FlowCheck):
     cwe = "CWE-79"
     owasp = "A03:2021 Injection"
     severity = Severity.HIGH
+    cvss = STORED_XSS
 
     async def run(
         self, inputs: list[InjectableInput], endpoints: list[str], prober: Prober
@@ -48,11 +50,15 @@ class StoredXssCheck(FlowCheck):
         targets = [
             i for i in inputs if i.location in {InputLocation.BODY, InputLocation.QUERY}
         ][:_MAX_INPUTS]
-        # Phase 1 — spray: one uniquely-tokened payload per input.
+        # Phase 1 — spray: one uniquely-tokened polyglot per input. Stored XSS injects
+        # before it knows where the value will surface, so a single-context payload
+        # (the old HTML-tag-only one) missed anything persisted into an attribute or
+        # other context. The polyglot escapes HTML text and both quoted-attribute
+        # contexts at once, so the sweep can catch it wherever it lands.
         injected: dict[str, tuple[InjectableInput, str]] = {}
         for inp in targets:
             token = "dasts" + uuid.uuid4().hex[:10]
-            payload = img_payload(token)
+            payload = polyglot(token)
             result = await prober.send(mutate(inp, payload, marker=token))
             if result.ok:
                 injected[token] = (inp, payload)
@@ -77,7 +83,9 @@ class StoredXssCheck(FlowCheck):
             for token, (inp, payload) in injected.items():
                 if token in matched:
                     continue
-                if is_unencoded_reflection(payload, token, body):
+                # A hit means the polyglot's break-out characters survived unencoded
+                # on this page — the injected value is served as markup, not data.
+                if polyglot_broke_out(token, body):
                     matched.add(token)
                     findings.append(self._finding(inp, endpoint, payload))
         return findings

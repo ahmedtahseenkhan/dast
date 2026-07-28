@@ -11,6 +11,7 @@ from __future__ import annotations
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..cvss import REMOTE_FILE_READ
 from ..engine import Severity
 from ..payloads.traversal import PASSWD_SIG, TRAVERSALS
 from .base import ActiveCheck, Finding, finding_for_input
@@ -28,6 +29,7 @@ class PathTraversalCheck(ActiveCheck):
     cwe = "CWE-22"
     owasp = "A01:2021 Broken Access Control"
     severity = Severity.HIGH
+    cvss = REMOTE_FILE_READ
 
     def applies_to(self, inp: InjectableInput) -> bool:
         return inp.location in {InputLocation.QUERY, InputLocation.BODY}
@@ -56,6 +58,9 @@ class PathTraversalCheck(ActiveCheck):
                                 "note": "Two independent traversal encodings leaked the file.",
                             },
                             remediation=_REMEDIATION,
+                            # The second leaking encoding — the response that confirms
+                            # it, with /etc/passwd contents in its body.
+                            transaction=r.transaction,
                         )
                     ]
         return []

@@ -16,6 +16,7 @@ import uuid
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..cvss import FULL_COMPROMISE
 from ..engine import Severity
 from ..payloads.cmdi import CMDI_SEPARATORS
 from .base import ActiveCheck, Finding, finding_for_input
@@ -33,17 +34,20 @@ class CommandInjectionCheck(ActiveCheck):
     cwe = "CWE-78"
     owasp = "A03:2021 Injection"
     severity = Severity.CRITICAL
+    cvss = FULL_COMPROMISE
 
     def applies_to(self, inp: InjectableInput) -> bool:
         return inp.location in {InputLocation.QUERY, InputLocation.BODY}
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
-        detect = await self._echo_eval(inp, prober, 7, 7, "49")
-        if detect is None:
+        detected = await self._echo_eval(inp, prober, 7, 7, "49")
+        if detected is None:
             return []
-        verify = await self._echo_eval(inp, prober, 13, 13, "169")
-        if verify is None:
+        verified = await self._echo_eval(inp, prober, 13, 13, "169")
+        if verified is None:
             return []
+        detect, _ = detected
+        verify, proof = verified
         return [
             finding_for_input(
                 self,
@@ -57,10 +61,13 @@ class CommandInjectionCheck(ActiveCheck):
                     "(execution, not reflection).",
                 },
                 remediation=_REMEDIATION,
+                # The verification response contains the shell-computed 169 — proof
+                # the target evaluated the expression rather than echoing it.
+                transaction=proof,
             )
         ]
 
-    async def _echo_eval(self, inp, prober, a, b, product) -> str | None:  # type: ignore[no-untyped-def]
+    async def _echo_eval(self, inp, prober, a, b, product):  # type: ignore[no-untyped-def]
         left = "DAST" + uuid.uuid4().hex[:6]
         right = uuid.uuid4().hex[:6] + "END"
         expected = f"{left}{product}{right}"
@@ -68,5 +75,5 @@ class CommandInjectionCheck(ActiveCheck):
             payload = f"{sep}echo {left}$(({a}*{b})){right}"
             r = await prober.send(mutate(inp, payload))
             if r.ok and r.transaction and expected in r.transaction.text:
-                return payload
+                return payload, r.transaction
         return None

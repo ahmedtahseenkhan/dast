@@ -463,6 +463,7 @@ async def start_scan(payload: ScanStartIn) -> ScanOut:
         )
 
     login = _login_from(payload.login)
+    oauth = _oauth_from(payload.oauth)
     record = state.create_scan(
         payload.seed_url,
         max_depth=payload.max_depth,
@@ -472,6 +473,7 @@ async def start_scan(payload: ScanStartIn) -> ScanOut:
         allow_destructive=payload.allow_destructive,
         auth_headers=payload.auth_headers,
         login=login,
+        oauth=oauth,
     )
     await _dispatch(record, login)
     return _scan_out(record)
@@ -532,6 +534,43 @@ def _login_from(login_in):  # type: ignore[no-untyped-def]
     return login
 
 
+def _oauth_from(oauth_in):  # type: ignore[no-untyped-def]
+    if oauth_in is None:
+        return None
+    from scanner.http_engine import OAuth2Config
+
+    token_url = _apply_gateway(oauth_in.token_url) or oauth_in.token_url
+    # The token endpoint is a real outbound request; it must be in scope and
+    # authorized like the target. The IdP is usually a separate host, so this catches
+    # the common "forgot to authorize the identity provider" misconfiguration up
+    # front with a clear 403 rather than failing the scan later.
+    if not state.scope.evaluate(token_url).allowed or not state.scope.is_authorized(
+        host_of(token_url) or ""
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "OAuth2 token endpoint out of scope or not authorized — its host is "
+                "usually the identity provider, a different host than the target, and "
+                "must be authorized separately."
+            ),
+        )
+    try:
+        return OAuth2Config(
+            token_url=token_url,
+            client_id=oauth_in.client_id,
+            client_secret=oauth_in.client_secret,
+            grant=oauth_in.grant,
+            scope=oauth_in.scope,
+            username=oauth_in.username,
+            password=oauth_in.password,
+            refresh_token=oauth_in.refresh_token,
+            use_basic_auth=oauth_in.use_basic_auth,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 async def _dispatch(record: ScanRecord, login) -> None:  # type: ignore[no-untyped-def]
     # The worker rehydrates a scan from the DB by id, but the DB row only stores a
     # subset of the config — auth_headers (a credential), dynamic, and
@@ -541,6 +580,7 @@ async def _dispatch(record: ScanRecord, login) -> None:  # type: ignore[no-untyp
     # non-persisted runtime state runs in-process — the same reason login scans do.
     runtime_only = (
         login is not None
+        or record.oauth is not None
         or record.auth_headers
         or record.dynamic
         or record.allow_destructive

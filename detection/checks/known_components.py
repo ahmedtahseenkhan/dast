@@ -14,6 +14,7 @@ import re
 from detection.intel import default_feed, parse_version
 from scanner.transport import HttpTransaction
 
+from ..cvss import INFO_DISCLOSURE
 from ..engine import Finding, Severity
 from .base import PassiveCheck
 
@@ -77,6 +78,7 @@ class KnownComponentsCheck(PassiveCheck):
     name = "Known-vulnerable component"
     cwe = "CWE-1035"
     owasp = "A06:2021 Vulnerable and Outdated Components"
+    cvss = INFO_DISCLOSURE
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         detected: list[tuple[str, str]] = []

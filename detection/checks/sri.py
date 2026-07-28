@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from scanner.transport import HttpTransaction
 
+from ..cvss import WEAK_HARDENING
 from ..engine import Finding, Severity
 from .base import PassiveCheck
 
@@ -38,6 +39,7 @@ class SriCheck(PassiveCheck):
     cwe = "CWE-353"
     owasp = "A08:2021 Software and Data Integrity Failures"
     severity = Severity.LOW
+    cvss = WEAK_HARDENING
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         if "html" not in tx.response_headers.get("content-type", "html").lower():

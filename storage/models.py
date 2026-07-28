@@ -167,3 +167,15 @@ class FindingRow(Base):
     evidence: Mapped[dict] = mapped_column(JSON, default=dict)
     remediation: Mapped[str] = mapped_column(Text, default="")
     verified: Mapped[bool] = mapped_column(Boolean, default=True)
+    # The sanitised request/response pair that proved this finding (see
+    # detection/evidence.py). Nullable: blind checks prove via an out-of-band
+    # callback and legitimately have no proving transaction, and rows written
+    # before this column existed have none either.
+    transaction: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # Canonical CVSS v3.1 vector. The vector rather than the score, because it is
+    # the standard's own lossless form and the score is derivable from it — storing
+    # both invites the two to drift apart.
+    # server_default (not just default): a Python-side default does nothing for rows
+    # that already exist, so without this the column cannot be added NOT NULL to a
+    # populated table — by ALTER, by migration, or by the reconciler in db.py.
+    cvss_vector: Mapped[str] = mapped_column(String(64), default="", server_default="")

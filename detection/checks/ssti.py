@@ -11,6 +11,7 @@ from __future__ import annotations
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..cvss import FULL_COMPROMISE
 from ..engine import Severity
 from ..payloads.ssti import SSTI_TEMPLATES
 from .base import ActiveCheck, Finding, finding_for_input
@@ -27,17 +28,20 @@ class SstiCheck(ActiveCheck):
     cwe = "CWE-1336"
     owasp = "A03:2021 Injection"
     severity = Severity.HIGH
+    cvss = FULL_COMPROMISE
 
     def applies_to(self, inp: InjectableInput) -> bool:
         return inp.location in {InputLocation.QUERY, InputLocation.BODY}
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
-        detect = await self._eval(inp, prober, "191*7", "1337")
-        if detect is None:
+        detected = await self._eval(inp, prober, "191*7", "1337")
+        if detected is None:
             return []
-        verify = await self._eval(inp, prober, "193*7", "1351")
-        if verify is None:
+        verified = await self._eval(inp, prober, "193*7", "1351")
+        if verified is None:
             return []
+        detect, _ = detected
+        verify, proof = verified
         return [
             finding_for_input(
                 self,
@@ -51,10 +55,13 @@ class SstiCheck(ActiveCheck):
                     "verification_result": "193*7 -> 1351",
                 },
                 remediation=_REMEDIATION,
+                # The verification response shows the engine-computed 1351 with the
+                # literal 193*7 absent — evaluation, not reflection.
+                transaction=proof,
             )
         ]
 
-    async def _eval(self, inp, prober, expr: str, expected: str) -> str | None:  # type: ignore[no-untyped-def]
+    async def _eval(self, inp, prober, expr: str, expected: str):  # type: ignore[no-untyped-def]
         for template in SSTI_TEMPLATES:
             payload = template % expr
             r = await prober.send(mutate(inp, payload))
@@ -62,5 +69,5 @@ class SstiCheck(ActiveCheck):
                 continue
             text = r.transaction.text
             if expected in text and expr not in text:
-                return payload
+                return payload, r.transaction
         return None

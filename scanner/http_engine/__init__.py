@@ -10,13 +10,18 @@ from .auth import (
     bearer_auth_header,
 )
 from .engine import GuardedHttpEngine
-from .session import SessionKeeper
+from .oauth import OAuth2Authenticator, OAuth2Config
+from .session import FormLoginReauthenticator, Reauthenticator, SessionKeeper
 
 __all__ = [
     "AuthResult",
     "FormLoginAuthenticator",
     "FormLoginConfig",
+    "FormLoginReauthenticator",
     "GuardedHttpEngine",
+    "OAuth2Authenticator",
+    "OAuth2Config",
+    "Reauthenticator",
     "SessionKeeper",
     "basic_auth_header",
     "bearer_auth_header",

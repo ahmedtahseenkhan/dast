@@ -15,6 +15,7 @@ from urllib.parse import urljoin, urlsplit
 
 from scanner.transport import Prober, ProbeRequest
 
+from ..cvss import REMOTE_FILE_READ
 from ..engine import Finding, Severity
 from .base import SiteCheck
 
@@ -59,6 +60,32 @@ _PATHS: tuple[SensitivePath, ...] = (
                   _sig(r"Bud1|\x00\x00\x00\x01Bud1"), Severity.LOW),
     SensitivePath("phpinfo.php", "phpinfo() page exposed",
                   _sig(r"phpinfo\(\)|PHP Version"), Severity.MEDIUM),
+    # Private keys, certificates, and keystores — direct key material or the means to
+    # impersonate the service. Signatures are the PEM armour / archive magic so a
+    # generic 200 page cannot trip them.
+    SensitivePath("server.key", "Private key exposed",
+                  _sig(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
+                  Severity.HIGH),
+    SensitivePath("private.key", "Private key exposed",
+                  _sig(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
+                  Severity.HIGH),
+    SensitivePath("id_rsa", "SSH private key exposed",
+                  _sig(r"-----BEGIN (?:RSA |OPENSSH )?PRIVATE KEY-----"), Severity.HIGH),
+    SensitivePath("server.pem", "Private key / certificate bundle exposed",
+                  _sig(r"-----BEGIN (?:RSA |EC )?PRIVATE KEY-----"), Severity.HIGH),
+    SensitivePath("keystore.jks", "Java keystore exposed",
+                  _sig(r"^\xfe\xed\xfe\xed|\xce\xce\xce\xce"), Severity.HIGH),
+    SensitivePath("keystore.p12", "PKCS#12 keystore exposed",
+                  _sig(r"^\x30\x82"), Severity.HIGH),
+    SensitivePath("certificate.pfx", "PKCS#12 keystore exposed",
+                  _sig(r"^\x30\x82"), Severity.HIGH),
+    # Additional archive/backup shapes beyond backup.zip above.
+    SensitivePath("backup.tar.gz", "Backup archive exposed",
+                  _sig(r"^\x1f\x8b"), Severity.MEDIUM),
+    SensitivePath("backup.tar", "Backup archive exposed",
+                  _sig(r"ustar"), Severity.MEDIUM),
+    SensitivePath("www.zip", "Source archive exposed",
+                  _sig(r"^PK\x03\x04"), Severity.MEDIUM),
     SensitivePath("server-status", "Apache server-status exposed",
                   _sig(r"Apache Server Status"), Severity.MEDIUM),
 )
@@ -76,6 +103,7 @@ class SensitiveFilesCheck(SiteCheck):
     cwe = "CWE-538"
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.MEDIUM
+    cvss = REMOTE_FILE_READ
 
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober

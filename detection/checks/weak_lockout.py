@@ -21,6 +21,7 @@ import re
 
 from scanner.transport import HttpTransaction, Prober
 
+from ..cvss import CREDENTIAL_ATTACK_ENABLER
 from ..engine import Finding, RiskClass, Severity
 from ._login_probe import LoginForm, find_login_form, submit
 from .base import SiteCheck
@@ -48,6 +49,7 @@ class WeakLockoutCheck(SiteCheck):
     cwe = "CWE-307"
     owasp = "A07:2021 Identification and Authentication Failures"
     severity = Severity.MEDIUM
+    cvss = CREDENTIAL_ATTACK_ENABLER
     risk_class = RiskClass.DESTRUCTIVE  # bursts failed logins → opt-in only
 
     async def scan(

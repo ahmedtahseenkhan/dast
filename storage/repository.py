@@ -15,6 +15,9 @@ from typing import Any
 from sqlalchemy import delete, select
 
 from detection import Finding, Severity
+from detection.cvss import from_vector as cvss_from_vector
+from detection.evidence import from_dict as tx_from_dict
+from detection.evidence import to_dict as tx_to_dict
 from scanner.inputs import InjectableInput, InputLocation
 
 from .db import Database
@@ -142,6 +145,8 @@ class Repository:
                     evidence=f.evidence,
                     remediation=f.remediation,
                     verified=f.verified,
+                    transaction=tx_to_dict(f.transaction),
+                    cvss_vector=f.cvss_vector,
                 )
                 for f in findings
             )
@@ -416,6 +421,8 @@ class Repository:
             evidence=dict(r.evidence or {}),
             remediation=r.remediation,
             verified=r.verified,
+            transaction=tx_from_dict(r.transaction),
+            cvss=cvss_from_vector(r.cvss_vector or ""),
         )
 
     # -------------------------------------------------------------- triage

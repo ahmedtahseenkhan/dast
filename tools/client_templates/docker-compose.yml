@@ -1,0 +1,136 @@
+# NovaScan — evaluation deployment.
+#
+#   ./start.sh          start everything (first run also builds the images)
+#   ./stop.sh           stop everything
+#
+#   Dashboard:  http://localhost:45173
+#   API:        http://localhost:48000   (interactive docs at /docs)
+#
+# Settings live in .env (start.sh creates it for you on the first run). To reach
+# the dashboard from another machine, set PUBLIC_HOST there to this server's
+# hostname or IP and re-run ./start.sh.
+
+services:
+  api:
+    build: .
+    image: novascan-api:__VERSION__
+    ports:
+      - "48000:48000"
+    environment:
+      DAST_AUDIT_LOG: /app/data/audit.jsonl
+      # Browser origin allowed to call this API.
+      DAST_CORS_ORIGINS: "http://${PUBLIC_HOST:-localhost}:45173"
+      # Out-of-band callback URL. A scan target must be able to reach this for
+      # blind/out-of-band detection (SSRF, blind command injection) to confirm.
+      DAST_OAST_BASE_URL: "http://${PUBLIC_HOST:-localhost}:48000/oast"
+      DAST_DATABASE_URL: "postgresql+psycopg://dast:dast@postgres:5432/dast"
+      DAST_REDIS_URL: "redis://redis:6379"
+      # Inside a container "localhost" is the container itself, so localhost /
+      # 127.0.0.1 scan targets are mapped to this machine automatically.
+      DAST_HOST_GATEWAY: "host.docker.internal"
+      # Encrypts stored target-login credentials. Must match the worker.
+      DAST_SECRET_KEY: "${DAST_SECRET_KEY:?run ./start.sh, which creates .env for you}"
+      # Optional: choose your own dashboard sign-in instead of the generated one.
+      # Set these in .env BEFORE the very first start — they seed the admin account
+      # and are ignored once an account exists. Left empty, a random password is
+      # generated and printed once in the api log.
+      DAST_ADMIN_USER: "${DAST_ADMIN_USER:-}"
+      DAST_ADMIN_PASSWORD: "${DAST_ADMIN_PASSWORD:-}"
+      # Evaluation license. license.key is signed by the vendor and mounted below.
+      DAST_LICENSE_FILE: /app/license.key
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - audit-data:/app/data
+      - ./license.key:/app/license.key:ro
+    depends_on:
+      redis:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build: .
+    # Same image content as `api`, but a distinct tag on purpose: two services
+    # writing one tag in the same parallel build race each other and the build
+    # fails with "image already exists". The layers are shared, so this costs
+    # no extra disk.
+    image: novascan-worker:__VERSION__
+    command: ["arq", "worker.main.WorkerSettings"]
+    environment:
+      DAST_AUDIT_LOG: /app/data/audit.jsonl
+      DAST_OAST_BASE_URL: "http://${PUBLIC_HOST:-localhost}:48000/oast"
+      DAST_DATABASE_URL: "postgresql+psycopg://dast:dast@postgres:5432/dast"
+      DAST_REDIS_URL: "redis://redis:6379"
+      DAST_HOST_GATEWAY: "host.docker.internal"
+      DAST_SECRET_KEY: "${DAST_SECRET_KEY:?run ./start.sh, which creates .env for you}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - audit-data:/app/data
+    # The worker is a queue consumer with no HTTP port, so check Redis instead.
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import os,socket,urllib.parse as u; d=u.urlparse(os.environ['DAST_REDIS_URL']); socket.create_connection((d.hostname, d.port or 6379), 2).close()\""]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    depends_on:
+      redis:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: dast
+      POSTGRES_PASSWORD: dast
+      POSTGRES_DB: dast
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dast"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  ui:
+    build:
+      context: ./ui
+      args:
+        VITE_API_BASE: http://${PUBLIC_HOST:-localhost}:48000
+    image: novascan-ui:__VERSION__
+    ports:
+      - "45173:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Optional practice target — NOT started by default.
+  #
+  #   docker compose --profile demo up -d
+  #
+  # OWASP Juice Shop is a deliberately vulnerable web app, published for security
+  # training. Use it to see what a full scan report looks like without pointing
+  # the scanner at your own systems yet. It is bound to 127.0.0.1 so nothing
+  # outside this machine can reach it. Do not run it on an internet-facing host,
+  # and stop it when you are done: docker compose --profile demo down
+  # ---------------------------------------------------------------------------
+  juice-shop:
+    profiles: ["demo"]
+    image: bkimminich/juice-shop:latest
+    ports:
+      - "127.0.0.1:43000:3000"
+    restart: unless-stopped
+
+volumes:
+  audit-data:
+  pg-data:

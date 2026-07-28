@@ -57,6 +57,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--openapi", metavar="PATH",
                    help="Import an OpenAPI/Swagger spec (JSON or YAML) as the attack "
                         "surface instead of crawling. Set the target to the API base URL.")
+    p.add_argument("--postman", metavar="PATH",
+                   help="Import a Postman v2.1 collection as the attack surface instead "
+                        "of crawling. {{variables}} resolve against the collection; the "
+                        "target URL overrides its baseUrl.")
+    p.add_argument("--postman-env", metavar="PATH",
+                   help="Postman environment export whose values override the "
+                        "collection's own variables (use with --postman).")
+    p.add_argument("--har", metavar="PATH",
+                   help="Import a HAR capture (browser devtools export) as the attack "
+                        "surface. Static assets and analytics are filtered out and "
+                        "repeated requests collapsed. Restricted to the target's host. "
+                        "NOTE: a HAR of a logged-in session contains live credentials — "
+                        "headers and cookies are deliberately never imported.")
     p.add_argument("--json", dest="json_path", help="Write the JSON report here.")
     p.add_argument("--sarif", dest="sarif_path", help="Write the SARIF report here.")
     p.add_argument("--junit", dest="junit_path", help="Write a JUnit XML report here (CI display).")
@@ -99,6 +112,24 @@ def build_parser() -> argparse.ArgumentParser:
     auth.add_argument("--idor-username",
                       help="Second identity's username — enables the IDOR/BOLA check.")
     auth.add_argument("--idor-password", help="Second identity's password.")
+
+    oauth = p.add_argument_group("authenticated scanning (OAuth2)")
+    oauth.add_argument("--oauth-token-url",
+                       help="OAuth2 token endpoint. Enables OAuth2 auth. Its host must be "
+                            "in scope and authorized (the identity provider is usually a "
+                            "separate host from the target).")
+    oauth.add_argument("--oauth-grant", default="client_credentials",
+                       choices=["client_credentials", "password", "refresh_token"],
+                       help="OAuth2 grant type (default: client_credentials).")
+    oauth.add_argument("--oauth-client-id", help="OAuth2 client id.")
+    oauth.add_argument("--oauth-client-secret", default="", help="OAuth2 client secret.")
+    oauth.add_argument("--oauth-scope", help="Requested OAuth2 scope(s).")
+    oauth.add_argument("--oauth-username", help="Resource-owner username (password grant).")
+    oauth.add_argument("--oauth-password", help="Resource-owner password (password grant).")
+    oauth.add_argument("--oauth-refresh-token", help="Refresh token (refresh_token grant).")
+    oauth.add_argument("--oauth-basic-auth", action="store_true",
+                       help="Send client credentials as an HTTP Basic header "
+                            "(client_secret_basic) instead of in the request body.")
     return p
 
 
@@ -160,6 +191,29 @@ def _login_from_opts(opts: argparse.Namespace) -> FormLoginConfig | None:
     )
 
 
+def _oauth_from_opts(opts: argparse.Namespace):  # type: ignore[no-untyped-def]
+    if not opts.oauth_token_url:
+        return None
+    if not opts.oauth_client_id:
+        raise ValueError("--oauth-token-url requires --oauth-client-id")
+    from scanner.http_engine import OAuth2Config
+
+    # OAuth2Config validates the grant-specific requirements (username/password for
+    # the password grant, a refresh token for the refresh grant) and raises a clear
+    # error, so the CLI does not re-check them here.
+    return OAuth2Config(
+        token_url=opts.oauth_token_url,
+        client_id=opts.oauth_client_id,
+        client_secret=opts.oauth_client_secret,
+        grant=opts.oauth_grant,
+        scope=opts.oauth_scope,
+        username=opts.oauth_username,
+        password=opts.oauth_password,
+        refresh_token=opts.oauth_refresh_token,
+        use_basic_auth=opts.oauth_basic_auth,
+    )
+
+
 def _scope_from_target(target: str) -> ScopeConfig:
     parts = urlsplit(target)
     if parts.scheme not in {"http", "https"} or not parts.hostname:
@@ -205,6 +259,57 @@ def _build_report(state: AppState, record) -> ScanReport:  # type: ignore[no-unt
     )
 
 
+def _read(path: str, flag: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except OSError as exc:
+        print(f"error: cannot read --{flag} file: {exc}", file=sys.stderr)
+        return None
+
+
+def _import_surface(opts, source: str):  # type: ignore[no-untyped-def]
+    """Parse the chosen import file into (inputs, endpoints), or None on failure.
+
+    Returning None rather than raising keeps the caller's exit-code handling in one
+    place; every failure path here has already printed why.
+    """
+    from scanner.importers import parse_har, parse_openapi, parse_postman
+
+    text = _read(getattr(opts, source), source)
+    if text is None:
+        return None
+
+    if source == "openapi":
+        result = parse_openapi(text, base_url=opts.target)
+        label = "OpenAPI spec"
+    elif source == "postman":
+        environment = None
+        if opts.postman_env:
+            environment = _read(opts.postman_env, "postman-env")
+            if environment is None:
+                return None
+        result = parse_postman(text, base_url=opts.target, environment=environment)
+        label = "Postman collection"
+    else:
+        # Restricted to the target's host: a capture of a real session is full of
+        # third-party requests we hold no authorization for, and they should not
+        # reach the scan configuration even though the scope gate would refuse them.
+        result = parse_har(text, base_url=opts.target)
+        label = "HAR capture"
+
+    if not result.inputs:
+        print(f"error: no injectable inputs found in the {label}", file=sys.stderr)
+        return None
+    if not opts.quiet:
+        print(
+            f"imported {len(result.inputs)} inputs, {len(result.endpoints)} endpoints "
+            f"from {getattr(opts, source)}",
+            file=sys.stderr,
+        )
+    return result.inputs, result.endpoints
+
+
 def _gate_tripped(findings, fail_on: str | None) -> bool:  # type: ignore[no-untyped-def]
     if not fail_on:
         return False
@@ -218,6 +323,7 @@ async def _run(opts: argparse.Namespace) -> int:
         login = _login_from_opts(opts)
         secondary_login = _secondary_login_from_opts(opts, login)
         auth_headers = _auth_headers_from_opts(opts)
+        oauth = _oauth_from_opts(opts)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -226,27 +332,38 @@ async def _run(opts: argparse.Namespace) -> int:
         return 2
 
     imported_inputs = imported_endpoints = None
-    if opts.openapi:
-        from scanner.importers import parse_openapi
-        try:
-            with open(opts.openapi, encoding="utf-8") as fh:
-                spec_text = fh.read()
-        except OSError as exc:
-            print(f"error: cannot read --openapi file: {exc}", file=sys.stderr)
+    chosen = [f for f in ("openapi", "postman", "har") if getattr(opts, f, None)]
+    if len(chosen) > 1:
+        print(f"error: choose one import source, got --{' --'.join(chosen)}", file=sys.stderr)
+        return 2
+    if chosen:
+        outcome = _import_surface(opts, chosen[0])
+        if outcome is None:
             return 2
-        result = parse_openapi(spec_text, base_url=opts.target)
-        imported_inputs, imported_endpoints = result.inputs, result.endpoints
-        if not imported_inputs:
-            print("error: no injectable inputs found in the OpenAPI spec", file=sys.stderr)
-            return 2
-        if not opts.quiet:
-            print(f"imported {len(imported_inputs)} inputs, {len(imported_endpoints)} endpoints "
-                  f"from {opts.openapi}", file=sys.stderr)
+        imported_inputs, imported_endpoints = outcome
 
     host = next(iter(scope.rules)).host
+    # The OAuth2 token endpoint is a real outbound request through the scope gate, and
+    # the identity provider is usually a different host than the target. Add it to
+    # scope and authorize it under the same attestation, or the token fetch is refused.
+    idp_host = None
+    if oauth is not None:
+        idp_host = urlsplit(oauth.token_url).hostname
+        if idp_host and idp_host != host:
+            idp_parts = urlsplit(oauth.token_url)
+            scope = ScopeConfig(
+                rules=(
+                    *scope.rules,
+                    ScopeRule(host=idp_host, schemes=frozenset({idp_parts.scheme or "https"})),
+                )
+            )
+
     state = AppState(audit_path=None)  # in-memory; CLI run is self-contained
     state.set_scope_config(scope)
     state.authorize(host, authorized_by=opts.authorized_by, method="cli-attestation")
+    if idp_host and idp_host != host:
+        state.authorize(idp_host, authorized_by=opts.authorized_by,
+                        method="cli-attestation (oauth token endpoint)")
 
     record = state.create_scan(
         opts.target,
@@ -258,6 +375,7 @@ async def _run(opts: argparse.Namespace) -> int:
         auth_headers=auth_headers,
         login=login,
         secondary_login=secondary_login,
+        oauth=oauth,
         imported_inputs=imported_inputs,
         imported_endpoints=imported_endpoints,
     )

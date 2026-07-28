@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from scanner.transport import HttpTransaction
 
+from ..cvss import WEAK_HARDENING
 from ..engine import Finding, Severity
 from .base import PassiveCheck
 
@@ -34,6 +35,7 @@ class CspAnalysisCheck(PassiveCheck):
     cwe = "CWE-693"
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.LOW
+    cvss = WEAK_HARDENING
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         raw = tx.response_headers.get("content-security-policy", "")
