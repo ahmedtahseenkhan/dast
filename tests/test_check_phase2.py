@@ -140,3 +140,24 @@ async def test_logout_invalidated_no_finding() -> None:
     rec = st.create_scan("https://app.example.com/", login=_login())
     finding = await st._logout_invalidation_finding(rec)
     assert finding is None
+
+
+# ------------------------------------------------------------ #78 flash content
+def test_flash_object_flagged() -> None:
+    from detection.checks import FlashContentCheck
+    tx = HttpTransaction(
+        "GET", "https://app.example.com/", 200, {"content-type": "text/html"},
+        '<html><body><embed src="/movie.swf" type="application/x-shockwave-flash"></body></html>',
+        1.0,
+    )
+    fs = FlashContentCheck().inspect(tx)
+    assert len(fs) == 1 and fs[0].check_id == "flash-content-present"
+
+
+def test_no_flash_not_flagged() -> None:
+    from detection.checks import FlashContentCheck
+    tx = HttpTransaction(
+        "GET", "https://app.example.com/", 200, {"content-type": "text/html"},
+        "<html><body>no flash here, just a link to file.swf</body></html>", 1.0,
+    )
+    assert FlashContentCheck().inspect(tx) == []

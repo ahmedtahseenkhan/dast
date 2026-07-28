@@ -47,6 +47,7 @@ from .checks import (
     ErrorMessageDisclosureCheck,
     ExcessiveDataExposureCheck,
     FileUploadCheck,
+    FlashContentCheck,
     FlowCheck,
     GraphqlIntrospectionCheck,
     HostHeaderCheck,
@@ -70,11 +71,14 @@ from .checks import (
     OpenRedirectCheck,
     OtpBruteForceCheck,
     PassiveCheck,
+    PasswordPolicyCheck,
+    PasswordResetAbuseCheck,
     PathDisclosureCheck,
     PathTraversalCheck,
     PhpCodeInjectionCheck,
     PhpInfoDisclosureCheck,
     ReflectedXssCheck,
+    RegistrationWeaknessCheck,
     RemoteFileInclusionCheck,
     SecretInUrlCheck,
     SecurityHeadersCheck,
@@ -297,6 +301,9 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         site_checks.append(WeakLockoutCheck())
         site_checks.append(ApiRateLimitCheck())
         site_checks.append(OtpBruteForceCheck())
+        site_checks.append(RegistrationWeaknessCheck())
+        site_checks.append(PasswordPolicyCheck())
+        site_checks.append(PasswordResetAbuseCheck())
     return LocalDetectionEngine(
         active_checks=active,
         passive_checks=[
@@ -319,6 +326,7 @@ def build_default_engine(  # type: ignore[no-untyped-def]
             DeserializationCheck(),
             LegacyHeadersCheck(),
             KnownComponentsCheck(),
+            FlashContentCheck(),
         ],
         site_checks=site_checks,
         flow_checks=[

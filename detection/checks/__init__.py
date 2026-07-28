@@ -70,10 +70,12 @@ from .deserialization import DeserializationCheck
 from .deserialization_active import ActiveDeserializationCheck
 from .dom_xss import DomRenderer, DomXssCheck
 from .file_upload import FileUploadCheck
+from .flash_content import FlashContentCheck
 from .graphql import GraphqlIntrospectionCheck
 from .host_validation import HostHeaderCheck
 from .hpp import HttpParameterPollutionCheck
 from .http_methods import HttpMethodsCheck
+from .identity_flows import PasswordPolicyCheck, RegistrationWeaknessCheck
 from .idor import IdorCheck
 from .info_disclosure import (
     ErrorMessageDisclosureCheck,
@@ -96,6 +98,7 @@ from .oob_command_injection import OobCommandInjectionCheck
 from .oob_sqli import OobSqlInjectionCheck
 from .open_redirect import OpenRedirectCheck
 from .otp_bruteforce import OtpBruteForceCheck
+from .password_reset import PasswordResetAbuseCheck
 from .path_traversal import PathTraversalCheck
 from .rate_limit import ApiRateLimitCheck
 from .reflected_xss import ReflectedXssCheck
@@ -138,6 +141,7 @@ __all__ = [
     "ErrorMessageDisclosureCheck",
     "ExcessiveDataExposureCheck",
     "FileUploadCheck",
+    "FlashContentCheck",
     "FlowCheck",
     "GraphqlIntrospectionCheck",
     "HostHeaderCheck",
@@ -161,6 +165,9 @@ __all__ = [
     "OobSqlInjectionCheck",
     "OpenRedirectCheck",
     "OtpBruteForceCheck",
+    "PasswordPolicyCheck",
+    "RegistrationWeaknessCheck",
+    "PasswordResetAbuseCheck",
     "PassiveCheck",
     "PathDisclosureCheck",
     "PathTraversalCheck",
