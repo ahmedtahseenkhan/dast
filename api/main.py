@@ -471,6 +471,7 @@ async def start_scan(payload: ScanStartIn) -> ScanOut:
         active=payload.active,
         dynamic=payload.dynamic,
         allow_destructive=payload.allow_destructive,
+        profile=payload.profile,
         auth_headers=payload.auth_headers,
         login=login,
         oauth=oauth,

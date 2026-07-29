@@ -140,6 +140,11 @@ class ScanStartIn(BaseModel):
         description="Enable DESTRUCTIVE checks (default-credential login attempts, "
         "login-lockout bursting). Off by default; audit-logged when enabled.",
     )
+    profile: str = Field(
+        default="deep",
+        description="Scan profile: 'light' (recon/config/passive, non-intrusive) or "
+        "'deep' (full catalog, default).",
+    )
     auth_headers: dict[str, str] | None = Field(
         default=None,
         description="Static auth headers sent on every request, e.g. "

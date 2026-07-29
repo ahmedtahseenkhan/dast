@@ -30,7 +30,7 @@ retain a declared manual residue under rule 4 — stated up front rather than bu
 
 ---
 
-## Phase 0 — Light / Deep scan profiles · ~3 days
+## Phase 0 — Light / Deep scan profiles · ✅ SHIPPED (2026-07-29)
 
 **Why first:** the checklist itself is organised by *Light Scan* and *Deep Scan*
 columns, and NovaScan has no such concept — only the orthogonal `active`,
@@ -232,7 +232,8 @@ Delivered across commits: Phase 1 (10,28,45,63,77), Phase 2 (42,43,44), Phase 3
 covered by `otp-no-rate-limit` / `business-logic-numeric-tampering` with the residue
 declared. Full suite 986 passing (random order), ruff clean, benchmark 100%/0%.
 
-**Not done — Phase 0 (Light/Deep scan profiles).** This is presentation, not a
-detection gap: it maps the engine's checks to the checklist's two columns and lets an
-evaluator say "run the light scan". Deferred as packaging work; every item is
-*covered* regardless of profile.
+**Phase 0 (Light/Deep scan profiles) — shipped.** `build_default_engine(profile=)`
+filters to a non-intrusive light allowlist (recon/config/passive + open-redirect) or
+the full deep catalog (default); threaded through `ScanRecord`, `create_scan`, the CLI
+(`--profile`), and the API. A guardrail test asserts the allowlist references only real
+check_ids and that light excludes every intrusive tier. **All 7 phases complete.**

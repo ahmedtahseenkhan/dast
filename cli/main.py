@@ -50,6 +50,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-pages", type=int, default=50)
     p.add_argument("--passive", action="store_true", help="Passive checks only (no payloads).")
     p.add_argument("--dynamic", action="store_true", help="Use the JS-rendering crawler.")
+    p.add_argument("--profile", choices=["light", "deep"], default="deep",
+                   help="Scan profile: 'light' (recon + config + passive disclosure, "
+                        "fast/non-intrusive) or 'deep' (full catalog, default).")
     p.add_argument("--allow-destructive", action="store_true",
                    help="Enable DESTRUCTIVE checks (default-credential login attempts, "
                         "login-lockout bursting). Off by default; these send real logins "
@@ -372,6 +375,7 @@ async def _run(opts: argparse.Namespace) -> int:
         active=not opts.passive,
         dynamic=opts.dynamic,
         allow_destructive=opts.allow_destructive,
+        profile=opts.profile,
         auth_headers=auth_headers,
         login=login,
         secondary_login=secondary_login,

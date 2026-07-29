@@ -180,6 +180,10 @@ class ScanRecord:
     active: bool = True
     dynamic: bool = False
     allow_destructive: bool = False
+    # Scan profile: "deep" (full catalog, default) or "light" (recon + config +
+    # passive disclosure only — fast, non-intrusive). Maps to the evaluation
+    # checklist's Light/Deep columns.
+    profile: str = "deep"
     auth_headers: dict[str, str] | None = None  # static auth (bearer / API key / Basic)
     login: FormLoginConfig | None = None
     secondary_login: FormLoginConfig | None = None
@@ -402,6 +406,7 @@ class AppState:
         active: bool = True,
         dynamic: bool = False,
         allow_destructive: bool = False,
+        profile: str = "deep",
         auth_headers: dict[str, str] | None = None,
         login: FormLoginConfig | None = None,
         secondary_login: FormLoginConfig | None = None,
@@ -418,6 +423,7 @@ class AppState:
             active=active,
             dynamic=dynamic,
             allow_destructive=allow_destructive,
+            profile=profile,
             auth_headers=auth_headers or None,
             login=login,
             secondary_login=secondary_login,
@@ -1533,6 +1539,7 @@ class AppState:
                             idor_secondary=idor_secondary,
                             dom_renderer=dom_renderer,
                             allow_destructive=record.allow_destructive,
+                            profile=record.profile,
                         )
                         if record.active
                         else LocalDetectionEngine(

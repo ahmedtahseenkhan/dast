@@ -113,6 +113,46 @@ _SEVERITY_ORDER = {
     Severity.INFO: 4,
 }
 
+#: The **light** scan profile: recon, server-configuration, and passive disclosure —
+#: fast and non-intrusive. It deliberately omits the active injection sweeps, the
+#: out-of-band and browser tiers, and everything destructive/login-driven, which are
+#: the **deep** profile. Referenced by class ``check_id``; a guardrail test asserts
+#: every id here is real.
+_LIGHT_CHECK_IDS: frozenset[str] = frozenset({
+    # passive (cheap header/body inspection)
+    "security-headers", "csp-weak-directive", "missing-sri", "legacy-headers",
+    "error-message-disclosure", "path-disclosure", "internal-ip-disclosure",
+    "server-version-disclosure", "phpinfo-disclosure", "html-comment-disclosure",
+    "sensitive-data-exposure", "excessive-data-exposure", "insecure-transport",
+    "secret-in-url", "session-hygiene", "missing-csrf-token", "jwt-weakness",
+    "insecure-deserialization-exposure", "known-vulnerable-component",
+    "flash-content-present",
+    # recon / server-configuration site checks (read-only, non-intrusive)
+    "sensitive-file-exposure", "cors-misconfiguration", "host-header-validation",
+    "subdomain-takeover", "web-cache-poisoning", "graphql-introspection",
+    "server-config", "api-docs-exposure", "admin-interface-exposure",
+    "static-csrf-token", "aspx-cookieless-xss", "dangerous-http-methods",
+    # cheap active
+    "open-redirect",
+})
+
+
+def _for_profile(engine: LocalDetectionEngine, profile: str) -> LocalDetectionEngine:
+    """Return ``engine`` unchanged for the deep profile, or filtered to the light
+    allowlist for the light profile."""
+    if profile != "light":
+        return engine
+
+    def keep(checks):  # type: ignore[no-untyped-def]
+        return [c for c in checks if c.check_id in _LIGHT_CHECK_IDS]
+
+    return LocalDetectionEngine(
+        active_checks=keep(engine.active_checks),
+        passive_checks=keep(engine.passive_checks),
+        site_checks=keep(engine.site_checks),
+        flow_checks=keep(engine.flow_checks),
+    )
+
 
 class LocalDetectionEngine:
     def __init__(
@@ -245,6 +285,7 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     idor_secondary: Prober | None = None,
     dom_renderer: DomRenderer | None = None,
     allow_destructive: bool = False,
+    profile: str = "deep",
 ) -> LocalDetectionEngine:
     """The default check catalog.
 
@@ -308,7 +349,7 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         site_checks.append(RegistrationWeaknessCheck())
         site_checks.append(PasswordPolicyCheck())
         site_checks.append(PasswordResetAbuseCheck())
-    return LocalDetectionEngine(
+    engine = LocalDetectionEngine(
         active_checks=active,
         passive_checks=[
             SecurityHeadersCheck(),
@@ -345,3 +386,4 @@ def build_default_engine(  # type: ignore[no-untyped-def]
             MassAssignmentCheck(),
         ],
     )
+    return _for_profile(engine, profile)
