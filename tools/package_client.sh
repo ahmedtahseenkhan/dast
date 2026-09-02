@@ -97,6 +97,7 @@ rsync -a \
   --exclude 'tools' \
   --exclude 'PLAN.md' --exclude 'PARITY_ROADMAP.md' --exclude 'LICENSING.md' \
   --exclude 'README.md' \
+  --exclude 'CHECKLIST_*.md' --exclude 'DEPTH_ROADMAP.md' \
   --exclude 'dvwa-report.*' --exclude '*-presentation.html' \
   --exclude 'vendor-license-key.pem' --exclude '*.license-key.pem' \
   --exclude 'license.key' \

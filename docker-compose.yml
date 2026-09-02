@@ -40,6 +40,13 @@ services:
       # activate the gate. Client then drops the issued license.key at this path.
       DAST_LICENSE_PUBKEY: "${DAST_LICENSE_PUBKEY:-}"
       DAST_LICENSE_FILE: /app/license.key
+      # Scan budgets. A scan governs its own runtime; the queue's job timeout must
+      # stay ABOVE the scan's internal hard stop (scan timeout + 120s) or arq kills
+      # the job mid-pass and the scan never writes a terminal status. Leave both
+      # blank to use the defaults (1800s scan / 2400s job); raise them together for
+      # very large targets.
+      DAST_SCAN_TIMEOUT_SECONDS: "${DAST_SCAN_TIMEOUT_SECONDS:-}"
+      DAST_JOB_TIMEOUT_SECONDS: "${DAST_JOB_TIMEOUT_SECONDS:-}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -68,6 +75,13 @@ services:
       # Shared key that encrypts stored login credentials (from .env); must be
       # identical on the API and worker.
       DAST_SECRET_KEY: "${DAST_SECRET_KEY:?set DAST_SECRET_KEY in .env}"
+      # Scan budgets. A scan governs its own runtime; the queue's job timeout must
+      # stay ABOVE the scan's internal hard stop (scan timeout + 120s) or arq kills
+      # the job mid-pass and the scan never writes a terminal status. Leave both
+      # blank to use the defaults (1800s scan / 2400s job); raise them together for
+      # very large targets.
+      DAST_SCAN_TIMEOUT_SECONDS: "${DAST_SCAN_TIMEOUT_SECONDS:-}"
+      DAST_JOB_TIMEOUT_SECONDS: "${DAST_JOB_TIMEOUT_SECONDS:-}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

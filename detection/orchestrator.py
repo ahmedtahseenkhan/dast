@@ -18,6 +18,7 @@ the Prober, so it can later be lifted out to a remote service unchanged.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from urllib.parse import urlsplit
 
@@ -154,6 +155,34 @@ def _for_profile(engine: LocalDetectionEngine, profile: str) -> LocalDetectionEn
     )
 
 
+class _Progress:
+    """Counts completed work units and forwards them to a caller's callback.
+
+    Wrapping the callback keeps the passes free of ``if on_progress is not None``
+    noise, and swallowing callback errors keeps a progress *report* — typically a DB
+    write — from ever failing the scan that is reporting it.
+    """
+
+    __slots__ = ("_cb", "_total", "_done")
+
+    def __init__(self, cb: Callable[[int, int], None] | None, total: int) -> None:
+        self._cb = cb
+        self._total = total
+        self._done = 0
+
+    def advance(self) -> None:
+        self._done += 1
+        if self._cb is None:
+            return
+        try:
+            self._cb(self._done, self._total)
+        except Exception:  # noqa: BLE001 — progress must never break detection
+            pass
+
+
+_NO_PROGRESS = _Progress(None, 0)
+
+
 class LocalDetectionEngine:
     def __init__(
         self,
@@ -183,21 +212,41 @@ class LocalDetectionEngine:
     def flow_checks(self) -> list[FlowCheck]:
         return list(self._flow)
 
+    def work_units(self, inputs: list[InjectableInput], endpoints: list[str]) -> int:
+        """How many progress ticks :meth:`run` will emit for this workload.
+
+        One tick per endpoint baselined, per input probed, per flow check and per
+        host examined — the same units ``run`` counts. Callers use this to size a
+        progress bar *before* the pass starts, since the active pass is the longest
+        stretch of a scan and reporting nothing for its duration reads as a hang.
+        """
+        unique_endpoints = {canonical_endpoint(url) for url in endpoints}
+        hosts = {f"{urlsplit(u).scheme}://{urlsplit(u).netloc}/" for u in endpoints}
+        return (
+            len(unique_endpoints)
+            + len(inputs)
+            + len(self._flow)
+            + (len(hosts) * len(self._site) if self._site else 0)
+        )
+
     async def run(
         self,
         prober: Prober,
         inputs: list[InjectableInput],
         endpoints: list[str],
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> list[Finding]:
         # Passes append to a shared list so a mid-scan stop (ScanStopped from a
         # governed prober — time limit / budget / cancel) still returns everything
         # found up to that point.
         findings: list[Finding] = []
+        total = self.work_units(inputs, endpoints) if on_progress is not None else 0
+        tick = _Progress(on_progress, total)
         try:
-            await self._passive_pass(prober, endpoints, findings)
-            await self._active_pass(prober, inputs, findings)
-            await self._flow_pass(prober, inputs, endpoints, findings)
-            await self._site_pass(prober, endpoints, findings)
+            await self._passive_pass(prober, endpoints, findings, tick)
+            await self._active_pass(prober, inputs, findings, tick)
+            await self._flow_pass(prober, inputs, endpoints, findings, tick)
+            await self._site_pass(prober, endpoints, findings, tick)
         except ScanStopped:
             pass
         return self._finalize(findings)
@@ -221,7 +270,8 @@ class LocalDetectionEngine:
         return [f if f.cvss is not None else replace(f, cvss=metrics) for f in produced]
 
     async def _site_pass(
-        self, prober: Prober, endpoints: list[str], findings: list[Finding]
+        self, prober: Prober, endpoints: list[str], findings: list[Finding],
+        tick: _Progress = _NO_PROGRESS,
     ) -> None:
         if not self._site:
             return
@@ -235,9 +285,11 @@ class LocalDetectionEngine:
                 findings.extend(
                     self._scored(check, await check.scan(host_root, host_endpoints, prober))
                 )
+                tick.advance()
 
     async def _passive_pass(
-        self, prober: Prober, endpoints: list[str], findings: list[Finding]
+        self, prober: Prober, endpoints: list[str], findings: list[Finding],
+        tick: _Progress = _NO_PROGRESS,
     ) -> None:
         seen: set[str] = set()
         for url in endpoints:
@@ -246,6 +298,7 @@ class LocalDetectionEngine:
                 continue
             seen.add(endpoint)
             result = await prober.send(ProbeRequest("GET", endpoint, marker="passive-baseline"))
+            tick.advance()
             if not result.ok or result.transaction is None:
                 continue
             for check in self._passive:
@@ -253,19 +306,22 @@ class LocalDetectionEngine:
                     findings.extend(self._scored(check, check.inspect(result.transaction)))
 
     async def _active_pass(
-        self, prober: Prober, inputs: list[InjectableInput], findings: list[Finding]
+        self, prober: Prober, inputs: list[InjectableInput], findings: list[Finding],
+        tick: _Progress = _NO_PROGRESS,
     ) -> None:
         for inp in inputs:
             for check in self._active:
                 if check.applies_to(inp):
                     findings.extend(self._scored(check, await check.run(inp, prober)))
+            tick.advance()
 
     async def _flow_pass(
         self, prober: Prober, inputs: list[InjectableInput], endpoints: list[str],
-        findings: list[Finding],
+        findings: list[Finding], tick: _Progress = _NO_PROGRESS,
     ) -> None:
         for check in self._flow:
             findings.extend(self._scored(check, await check.run(inputs, endpoints, prober)))
+            tick.advance()
 
     def _finalize(self, findings: list[Finding]) -> list[Finding]:
         deduped: dict[tuple[str, str, str, str], Finding] = {}

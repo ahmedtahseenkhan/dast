@@ -12,7 +12,10 @@ Two invariants:
     checks first so it doesn't generate refusals for links it already knows are out
     of bounds.)
   * **Bounded work.** ``max_depth`` and ``max_pages`` cap the crawl; the engine's
-    per-host rate limit paces it.
+    per-host rate limit paces it. ``crawl()`` also takes a ``should_stop`` predicate
+    so a wall-clock deadline or a user cancel can end it — the page budget alone is
+    not a time bound, since a slow target can spend the per-request timeout on every
+    one of them.
 """
 
 from __future__ import annotations
@@ -86,7 +89,21 @@ class Crawler:
         except Exception:  # noqa: BLE001 — lxml not present → stdlib parser
             return BeautifulSoup(html, "html.parser")
 
-    async def crawl(self, seed_url: str) -> CrawlResult:
+    async def crawl(
+        self,
+        seed_url: str,
+        *,
+        on_page: Callable[[int, int], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> CrawlResult:
+        """Spider from ``seed_url`` and return what was discovered.
+
+        ``on_page`` is called after each fetched page with ``(pages_crawled,
+        page_budget)`` so a caller can report progress; the crawl is otherwise
+        silent for its whole duration, which on a large target is most of the scan.
+        ``should_stop`` is polled once per page — returning True ends the crawl
+        early and returns what was found so far.
+        """
         result = CrawlResult(seed_url=seed_url)
         seen_inputs: set[tuple[str, str, str, str]] = set()
         visited: set[str] = set()
@@ -98,6 +115,8 @@ class Crawler:
                 result.inputs.append(inp)
 
         while queue and result.pages_crawled < self._config.max_pages:
+            if should_stop is not None and should_stop():
+                break
             url, depth = queue.popleft()
             if url in visited:
                 continue
@@ -114,6 +133,8 @@ class Crawler:
 
             result.pages_crawled += 1
             result.urls_visited.append(url)
+            if on_page is not None:
+                on_page(result.pages_crawled, self._config.max_pages)
             self._capture_query_params(url, "GET", add_input)
 
             if "html" not in resp.headers.get("content-type", "").lower():

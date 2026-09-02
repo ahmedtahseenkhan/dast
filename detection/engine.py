@@ -13,9 +13,13 @@ will implement. See PLAN.md §3 and §8.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from .stride import Stride
 
 # Shared discovery contract lives in the scanner core (it produces these); the
 # intelligence layer only consumes them.
@@ -108,6 +112,17 @@ class Finding:
             object.__setattr__(self, "transaction", capture(self.transaction))
 
     @property
+    def stride(self) -> tuple[Stride, ...]:
+        """STRIDE threat categories for this finding, derived from its CWE.
+
+        A reporting-layer view for clients whose threat model runs on STRIDE; empty
+        when the CWE is unknown or unmapped. See :mod:`detection.stride`.
+        """
+        from .stride import stride_for_cwe
+
+        return stride_for_cwe(self.cwe)
+
+    @property
     def cvss_score(self) -> float:
         """CVSS v3.1 base score, or 0.0 when the check declares no metrics."""
         return self.cvss.score if self.cvss is not None else 0.0
@@ -146,5 +161,9 @@ class DetectionEngine(Protocol):
     """
 
     async def run(
-        self, prober: Any, inputs: list[InjectableInput], endpoints: list[str]
+        self,
+        prober: Any,
+        inputs: list[InjectableInput],
+        endpoints: list[str],
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> list[Finding]: ...

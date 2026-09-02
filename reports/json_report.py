@@ -41,6 +41,7 @@ def to_json(report: ScanReport) -> dict[str, Any]:
                 "confidence": f.confidence,
                 "cwe": f.cwe,
                 "owasp": f.owasp,
+                "stride": [s.label for s in f.stride],
                 # Empty vector / 0.0 means the check declared no metrics, not that
                 # the vulnerability is harmless.
                 "cvss_score": f.cvss_score,

@@ -27,7 +27,11 @@ def to_sarif(report: ScanReport) -> dict[str, Any]:
             rules[f.check_id] = {
                 "id": f.check_id,
                 "name": f.title,
-                "properties": {"cwe": f.cwe, "owasp": f.owasp},
+                "properties": {
+                    "cwe": f.cwe,
+                    "owasp": f.owasp,
+                    "stride": [s.label for s in f.stride],
+                },
                 "helpUri": f"https://cwe.mitre.org/data/definitions/{f.cwe.removeprefix('CWE-')}.html",
             }
 
@@ -44,6 +48,7 @@ def to_sarif(report: ScanReport) -> dict[str, Any]:
                 "properties": {
                     "cwe": f.cwe,
                     "owasp": f.owasp,
+                    "stride": [s.label for s in f.stride],
                     "confidence": f.confidence,
                     "param": f.param,
                     "cvssV3_1_vector": f.cvss_vector,

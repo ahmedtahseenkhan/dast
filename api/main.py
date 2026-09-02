@@ -114,6 +114,11 @@ async def _lifespan(_app: FastAPI):  # type: ignore[no-untyped-def]
         else:
             print(f"[dast] LICENSE valid for '{status.client}'", flush=True)
 
+    # Close out scans a previous process left marked running when it was killed —
+    # otherwise they poll forever in the dashboard with a frozen progress bar.
+    for scan_id in state.reap_stale_scans():
+        print(f"[dast] reaped orphaned scan on startup: {scan_id}", flush=True)
+
     redis_url = os.environ.get("DAST_REDIS_URL")
     if redis_url:
         from arq import create_pool
@@ -136,13 +141,22 @@ async def _lifespan(_app: FastAPI):  # type: ignore[no-untyped-def]
 
 
 async def _scheduler_loop() -> None:
-    """Periodically fire due schedules. Best-effort; errors never stop the loop."""
+    """Periodically fire due schedules and sweep orphaned scans.
+
+    Best-effort; errors never stop the loop. The orphan sweep also runs as a worker
+    cron job, but is repeated here so a deployment running scans in-process (no
+    Redis, no worker) still self-heals rather than needing an API restart.
+    """
     interval = int(os.environ.get("DAST_SCHEDULER_INTERVAL_SECONDS", "60"))
     while True:
         await asyncio.sleep(interval)
         try:
             state.run_due_schedules()
         except Exception:  # noqa: BLE001 — a scheduling hiccup must not kill the loop
+            pass
+        try:
+            state.reap_stale_scans()
+        except Exception:  # noqa: BLE001 — same: never kill the loop
             pass
 
 

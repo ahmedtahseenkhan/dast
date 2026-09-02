@@ -121,11 +121,13 @@ PUBLIC_HOST=localhost
 # Encrypts stored target-login credentials. Generated once; do not change it.
 DAST_SECRET_KEY=$secret
 
-# Optional: pick your own dashboard sign-in rather than the random password that
-# gets printed at first start. Uncomment BOTH lines and choose a password before
-# the first ./start.sh — once the account exists these are ignored.
-#DAST_ADMIN_USER=admin
-#DAST_ADMIN_PASSWORD=change-me-please
+# Dashboard sign-in. These seed the admin account on the FIRST start and are
+# ignored afterwards (the account already exists). Change the password here BEFORE
+# the first ./start.sh if you want a different one. SECURITY: this is a shared
+# default — change it, and after signing in create per-user accounts rather than
+# sharing this login.
+DAST_ADMIN_USER=admin
+DAST_ADMIN_PASSWORD=NovaScan@2026
 EOF
   # Best effort: Windows drives mounted in WSL reject chmod, and that must not
   # abort the run.

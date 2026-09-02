@@ -8,7 +8,26 @@ import {
 } from '../ui'
 
 const TERMINAL = new Set(['completed', 'failed', 'refused', 'stopped', 'cancelled'])
-const PHASE_PCT: Record<string, number> = { authenticating: 15, crawling: 45, testing: 80 }
+// Each phase owns a band of the bar rather than a single value. A scan spends
+// nearly all its time in `crawling` and `testing`, so a one-value-per-phase bar
+// parks on 45 and then 80 for minutes at a stretch and reads as a hang. Progress
+// within a band is interpolated from the phase_done/phase_total the backend
+// reports as it works.
+const PHASE_BAND: Record<string, [number, number]> = {
+  authenticating: [8, 15],
+  crawling: [15, 45],
+  testing: [45, 97],
+}
+
+function phasePercent(r: { phase?: string; phase_done?: number; phase_total?: number } | null | undefined): number {
+  const band = PHASE_BAND[r?.phase ?? '']
+  if (!band) return 8 // queued, or a phase this build doesn't know about
+  const [from, to] = band
+  const total = r?.phase_total ?? 0
+  const done = r?.phase_done ?? 0
+  if (total <= 0) return from
+  return from + (to - from) * Math.min(1, done / total)
+}
 
 export function ScanDetail() {
   const { id = '' } = useParams()
@@ -105,11 +124,13 @@ export function ScanDetail() {
             )
           }
         >
-          <div className="progress-track"><div style={{ width: `${PHASE_PCT[r?.phase ?? ''] ?? 8}%` }} /></div>
+          <div className="progress-track">
+            <div style={{ width: `${phasePercent(r)}%`, transition: 'width .4s ease' }} />
+          </div>
           <p className="muted" style={{ marginTop: 10 }}>
             {r?.phase === 'authenticating' && 'Logging in…'}
-            {r?.phase === 'crawling' && 'Crawling the target for links, forms and inputs…'}
-            {r?.phase === 'testing' && `Testing ${r?.injectable_inputs ?? ''} inputs across ${r?.pages_crawled ?? ''} pages…`}
+            {r?.phase === 'crawling' && `Crawling the target for links, forms and inputs… ${r?.phase_done ?? 0} page${(r?.phase_done ?? 0) === 1 ? '' : 's'} so far`}
+            {r?.phase === 'testing' && `Testing ${r?.injectable_inputs ?? ''} inputs across ${r?.pages_crawled ?? ''} pages… ${r?.phase_done ?? 0}/${r?.phase_total ?? '?'} checks done`}
             {!r?.phase && 'Queued…'}
           </p>
         </Card>

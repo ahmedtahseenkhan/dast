@@ -37,6 +37,13 @@ RUN pip install --upgrade pip && pip install ".[postgres,browser]"
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN playwright install --with-deps chromium && chmod -R a+rX /ms-playwright
 
+# nmap gives the recon port-scanner its preferred backend: -sV service/version
+# detection, whose version banners drive the component-CVE findings. Without it the
+# scanner silently falls back to a pure-Python TCP-connect scan with no versioning.
+# Must be installed as root, before the USER switch below.
+RUN apt-get update && apt-get install -y --no-install-recommends nmap && \
+    rm -rf /var/lib/apt/lists/*
+
 # Non-root runtime user.
 RUN useradd --create-home --uid 10001 scanner && \
     mkdir -p /app/data && chown -R scanner:scanner /app

@@ -71,6 +71,67 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+def _env_int(name: str, default: int) -> int:
+    """An int from the environment, falling back to ``default`` when it is unset,
+    empty or not a number.
+
+    Timeouts are surfaced as optional compose/.env overrides, so an unset variable
+    arrives as an empty string rather than being absent. Treating that as a crash
+    would take the whole worker down over a blank line in a client's .env.
+    """
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+def scan_timeout_seconds() -> int:
+    """Wall-clock budget for a single scan's probing, in seconds."""
+    return _env_int("DAST_SCAN_TIMEOUT_SECONDS", 1800)
+
+
+def job_timeout_seconds() -> int:
+    """How long the queue lets a scan job run before it cancels it.
+
+    Arq's own default is 300s — far below a real scan — so the worker must override
+    it. The value has to sit *above* the scan's internal hard backstop
+    (``scan_timeout_seconds() + 120``), or the queue kills the job mid-pass and the
+    scan never gets to write a terminal status. The extra headroom covers the crawl
+    (which runs before the governed deadline starts) plus report assembly.
+
+    Defined here rather than in the worker so the reaper below and the worker agree
+    on one number.
+    """
+    return _env_int("DAST_JOB_TIMEOUT_SECONDS", scan_timeout_seconds() + 600)
+
+
+def crawl_timeout_seconds() -> int:
+    """Wall-clock budget for the crawl.
+
+    The crawl runs *before* the governed prober exists, so until this it was the one
+    unbounded stretch of a scan: ``max_pages`` caps pages, not time, and a target
+    that eats the full per-request timeout on every page can spend far longer there
+    than the whole probing budget. A third of the scan budget leaves the majority
+    for actually testing what was found.
+    """
+    return _env_int("DAST_CRAWL_TIMEOUT_SECONDS", scan_timeout_seconds() // 3)
+
+
+# How often a long phase may write its sub-progress to the DB. Matches the
+# dashboard's poll interval — writing faster than the UI reads is pure cost.
+_PROGRESS_INTERVAL_S = 1.5
+
+
+def stale_scan_age_seconds() -> float:
+    """Age past which a scan still marked running must be dead.
+
+    Nothing can legitimately outlive the queue's job timeout, so anything older than
+    that — plus slack for clock skew between the API and worker processes — is an
+    orphan, not a slow scan.
+    """
+    return float(job_timeout_seconds() + 300)
+
+
 _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
@@ -273,6 +334,60 @@ class AppState:
     def _hydrate_scans(self) -> None:
         for d in self.repo.list_scans():
             self.scans[d["id"]] = self._record_from_dict(d)
+
+    # --------------------------------------------------------------- reaping
+    def reap_stale_scans(self) -> list[str]:
+        """Close out scans whose process died without writing a terminal status.
+
+        A scan row only leaves "running" because the process running it said so. If
+        that process is killed outright — a queue timeout, an OOM, a container
+        restart, ``docker compose down`` mid-scan — nothing writes the row, and it
+        sits at "running" forever while the dashboard polls it every 1.5s with the
+        spinner up and the progress bar frozen at whatever phase it died in. That is
+        indistinguishable, to the operator, from a scan that is merely slow.
+
+        Sweeping on age (rather than blanket-failing every running scan at startup)
+        keeps this safe with several workers: a scan another worker is legitimately
+        still running is younger than the queue's own job timeout, so it is never
+        touched.
+
+        Returns the ids it closed.
+        """
+        cutoff = stale_scan_age_seconds()
+        now = _utcnow()
+        reaped: list[str] = []
+        for d in self.repo.list_scans():
+            if d.get("status") not in {"running", "cancelling"}:
+                continue
+            started = d.get("started_at") or d.get("created_at")
+            if started is None:
+                continue
+            if started.tzinfo is None:  # older rows may be stored naive
+                started = started.replace(tzinfo=UTC)
+            if (now - started).total_seconds() < cutoff:
+                continue
+            error = "interrupted: the scan process stopped without finishing"
+            result = {
+                **(d.get("result") or {}),
+                "stop_reason": (
+                    "the scan process stopped without finishing (worker timeout, "
+                    "restart or crash)"
+                ),
+            }
+            self.repo.update_scan(
+                d["id"], status="failed", finished_at=now, result=result, error=error
+            )
+            record = self.scans.get(d["id"])
+            if record is not None:
+                record.status = "failed"
+                record.finished_at = now
+                record.result = result
+                record.error = error
+            self.audit.record(
+                "scan.reaped", scan_id=d["id"], target=d.get("target"), age_cutoff_s=cutoff
+            )
+            reaped.append(d["id"])
+        return reaped
 
     # ------------------------------------------------------------- read (DB)
     def load_scan(self, scan_id: str) -> ScanRecord | None:
@@ -768,6 +883,29 @@ class AppState:
         """Persist coarse progress so the UI can show what a running scan is doing."""
         record.result = {"phase": phase, **extra}
         self.repo.update_scan(record.id, result=record.result)
+
+    def _phase_reporter(
+        self, record: ScanRecord, phase: str, **extra: Any
+    ) -> Callable[[int, int], None]:
+        """A throttled sub-phase progress callback.
+
+        The crawl and the active pass are the two stretches that dominate a scan's
+        runtime, and neither used to report anything while it ran — so the
+        dashboard's progress bar sat on the phase's starting value for minutes and
+        read as a hang. This writes counts as they arrive, rate-limited to the
+        dashboard's own poll interval so a scan with thousands of work units doesn't
+        become thousands of DB writes. The final tick always lands.
+        """
+        last = {"t": 0.0}
+
+        def report(done: int, total: int) -> None:
+            now = time.monotonic()
+            if done < total and now - last["t"] < _PROGRESS_INTERVAL_S:
+                return
+            last["t"] = now
+            self._set_phase(record, phase, phase_done=done, phase_total=total, **extra)
+
+        return report
 
     def launch(self, record: ScanRecord) -> None:
         task = asyncio.create_task(self.run_scan(record))
@@ -1422,6 +1560,9 @@ class AppState:
             # Classify the target's TLS cert up front (reported as a finding, never
             # fatal — the scan proceeds even against a self-signed/expired cert).
             tls_finding = await self._tls_finding(record.seed_url)
+            # Why the crawl ended early, if it did — folded into the scan's stop
+            # reason below so a truncated crawl reports as partial, not clean.
+            crawl_stop: dict[str, str | None] = {"reason": None}
             async with GuardedHttpEngine(self.scope, headers=record.auth_headers or None) as engine:
                 authenticated = None
                 oauth_auth: OAuth2Authenticator | None = None
@@ -1466,10 +1607,31 @@ class AppState:
                     scan_endpoints = record.imported_endpoints or []
                     pages_seen, skipped = len(scan_endpoints), 0
                 else:
-                    self._set_phase(record, "crawling")
+                    self._set_phase(
+                        record, "crawling", phase_done=0, phase_total=record.max_pages
+                    )
                     crawl_config = CrawlConfig(
                         max_depth=record.max_depth, max_pages=record.max_pages
                     )
+                    # The crawl predates the governed prober, so it needs its own
+                    # deadline and cancel wiring — without them a slow target can
+                    # crawl past the whole scan budget, and the dashboard's Cancel
+                    # button does nothing until the crawl happens to finish.
+                    crawl_cancelled = self._make_cancel_check(record.id)
+                    crawl_deadline = (
+                        asyncio.get_event_loop().time() + crawl_timeout_seconds()
+                    )
+
+                    def crawl_should_stop() -> bool:
+                        if crawl_cancelled():
+                            crawl_stop["reason"] = "cancelled by user"
+                            return True
+                        if asyncio.get_event_loop().time() >= crawl_deadline:
+                            crawl_stop["reason"] = "crawl time limit reached"
+                            return True
+                        return False
+
+                    on_page = self._phase_reporter(record, "crawling")
                     if record.dynamic:
                         # Hand the browser the same session the engine holds, or it
                         # crawls a logged-in app as a stranger and gets one page.
@@ -1479,20 +1641,31 @@ class AppState:
                             headers=record.auth_headers or None,
                             cookies=playwright_cookies(engine.cookies.jar, record.seed_url),
                             local_storage=storage_seed_from_headers(record.auth_headers),
-                        ).crawl(record.seed_url)
+                        ).crawl(
+                            record.seed_url,
+                            on_page=on_page,
+                            should_stop=crawl_should_stop,
+                        )
                     else:
-                        crawl = await Crawler(engine, crawl_config).crawl(record.seed_url)
+                        crawl = await Crawler(engine, crawl_config).crawl(
+                            record.seed_url,
+                            on_page=on_page,
+                            should_stop=crawl_should_stop,
+                        )
                     scan_inputs = crawl.inputs
                     scan_endpoints = crawl.urls_visited
                     pages_seen, skipped = crawl.pages_crawled, crawl.skipped_out_of_scope
                     record.discovered_websockets = list(getattr(crawl, "websockets", []))
                 record.inputs = scan_inputs
 
-                self._set_phase(
-                    record, "testing",
-                    pages_crawled=pages_seen,
-                    injectable_inputs=len(scan_inputs),
-                )
+                testing_extra = {
+                    "pages_crawled": pages_seen,
+                    "injectable_inputs": len(scan_inputs),
+                }
+                # phase_total is filled in by the engine's first progress tick,
+                # which knows how many checks are actually registered for this
+                # profile; the engine isn't built until further down.
+                self._set_phase(record, "testing", phase_done=0, **testing_extra)
                 # The crawl may have aged out or dropped the session; re-authenticate
                 # so the active pass tests behind the login wall, not the login page.
                 if record.login is not None:
@@ -1521,7 +1694,7 @@ class AppState:
                 # Governance: a scan can't run forever. Wrap the prober so a time
                 # limit, request budget, or a user cancel stops it cleanly (partial
                 # findings preserved).
-                timeout_s = int(os.environ.get("DAST_SCAN_TIMEOUT_SECONDS", "1800"))
+                timeout_s = scan_timeout_seconds()
                 budget = int(os.environ.get("DAST_SCAN_REQUEST_BUDGET", "25000"))
                 governed = GovernedProber(
                     prober,
@@ -1550,7 +1723,12 @@ class AppState:
                         # Hard wall-clock backstop in case a single request hangs
                         # longer than the cooperative check can catch.
                         findings = await asyncio.wait_for(
-                            engine_det.run(governed, scan_inputs, scan_endpoints),
+                            engine_det.run(
+                                governed, scan_inputs, scan_endpoints,
+                                on_progress=self._phase_reporter(
+                                    record, "testing", **testing_extra
+                                ),
+                            ),
                             timeout=timeout_s + 120,
                         )
                     except TimeoutError:
@@ -1580,7 +1758,10 @@ class AppState:
                 if session_keeper is not None and session_keeper.session_lost:
                     record.session_lost = True
 
-            stop_reason = governed.stopped_reason
+            # A crawl that hit its deadline or was cancelled truncates the scan just
+            # as a probing limit does, so it must surface the same way — otherwise a
+            # half-crawled target reports as a clean, complete scan.
+            stop_reason = governed.stopped_reason or crawl_stop["reason"]
             unreachable = (
                 pages_seen == 0 and record.imported_inputs is None and stop_reason is None
             )
@@ -1614,6 +1795,25 @@ class AppState:
         except Exception as exc:  # network/parse/other — recorded, not raised
             record.status = "failed"
             record.error = f"{type(exc).__name__}: {exc}"
+        except BaseException as exc:  # noqa: BLE001 — see below; re-raised immediately
+            # A queue-level kill (arq's job_timeout, a worker shutdown, a container
+            # restart) cancels this task, and CancelledError is a BaseException — so
+            # without this clause it slips past `except Exception`, the finally block
+            # writes back the *untouched* status="running", and the scan is wedged as
+            # running forever. The UI never sees a terminal status, so it polls with
+            # the spinner up and the progress bar frozen at whatever phase it died
+            # in. Land on a terminal status instead, then re-raise so the
+            # cancellation still unwinds the task as asyncio requires.
+            record.status = "stopped"
+            record.error = f"interrupted: {type(exc).__name__}"
+            record.result = {
+                **(record.result or {}),
+                "stop_reason": (
+                    "the scan was interrupted before it finished (worker timeout, "
+                    "restart or shutdown)"
+                ),
+            }
+            raise
         finally:
             record.finished_at = _utcnow()
             self.repo.update_scan(

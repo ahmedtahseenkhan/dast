@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import os
 
+from arq import cron
 from arq.connections import RedisSettings
 
-from api.state import AppState
+from api.state import AppState, job_timeout_seconds
 
 
 async def run_scan_job(ctx: dict, scan_id: str) -> str:
@@ -27,12 +28,30 @@ async def run_scan_job(ctx: dict, scan_id: str) -> str:
     return record.status if record else "unknown"
 
 
+async def reap_stale_scans_job(ctx: dict) -> int:
+    """Close out scans orphaned by a killed worker (see AppState.reap_stale_scans).
+
+    Runs on a schedule rather than only at startup, so a scan orphaned by one worker
+    in a multi-worker deployment gets cleaned up without waiting for a restart.
+    """
+    state: AppState = ctx["state"]
+    reaped = state.reap_stale_scans()
+    if reaped:
+        print(f"[dast] reaped {len(reaped)} orphaned scan(s): {', '.join(reaped)}", flush=True)
+    return len(reaped)
+
+
 async def _startup(ctx: dict) -> None:
-    ctx["state"] = AppState(
+    state = AppState(
         audit_path=os.environ.get("DAST_AUDIT_LOG"),
         db_url=os.environ.get("DAST_DATABASE_URL"),
         oast_base_url=os.environ.get("DAST_OAST_BASE_URL", "http://localhost:48000/oast"),
     )
+    ctx["state"] = state
+    # Sweep first thing rather than waiting up to five minutes for the cron tick:
+    # a restart is the most common way scans get orphaned in the first place.
+    for scan_id in state.reap_stale_scans():
+        print(f"[dast] reaped orphaned scan on startup: {scan_id}", flush=True)
 
 
 def redis_settings() -> RedisSettings:
@@ -41,6 +60,16 @@ def redis_settings() -> RedisSettings:
 
 class WorkerSettings:
     functions = [run_scan_job]
+    cron_jobs = [cron(reap_stale_scans_job, minute=set(range(0, 60, 5)), run_at_startup=False)]
     on_startup = _startup
     redis_settings = redis_settings()
     max_jobs = int(os.environ.get("DAST_WORKER_CONCURRENCY", "4"))
+    # Arq's default job_timeout is 300s, far below a real scan: the active pass walks
+    # the whole check catalog over every discovered input, serially, at up to 15s per
+    # request. Left at the default, arq cancels the job around the five-minute mark
+    # and the scan is stranded mid-pass.
+    job_timeout = job_timeout_seconds()
+    # A scan is expensive and re-probes the target from scratch on every attempt, so
+    # arq's default of 5 tries turns one failure into five full scans against a
+    # client's app. Fail once, visibly.
+    max_tries = 1

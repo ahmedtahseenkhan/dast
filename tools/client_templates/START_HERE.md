@@ -169,26 +169,25 @@ file yourself first — `docker compose` will tell you if it is missing.
 
 ## 3. Signing in
 
-At the very first start the API creates an admin account and prints it **once**:
+Open **http://localhost:45173** and sign in with:
 
-```
-[dast] AUTH login account created — username: admin  password: xY3kQ8vL2mNp
-```
+| | |
+|---|---|
+| **Username** | `admin` |
+| **Password** | `NovaScan@2026` |
 
-Copy that password carefully — in a narrow terminal the line wraps, and it is easy
-to grab a stray space or miss a character. You can always re-read it with
-`docker compose logs api | grep AUTH`.
+That's it — no commands needed. These are set in the `.env` file the start script
+creates.
 
-**Prefer to choose your own?** Before your first start, uncomment these two lines
-in `.env` and set a password you'll remember:
-
-```
-DAST_ADMIN_USER=admin
-DAST_ADMIN_PASSWORD=your-chosen-password
-```
-
-They seed the account on first boot and are ignored afterwards, so this only works
-before the account exists.
+> **Change this password.** It is a shared default that ships with every copy, so
+> anyone who has this guide knows it. To use a different one, edit
+> `DAST_ADMIN_PASSWORD` in `.env` **before your first start**. If NovaScan is
+> already running, change it with:
+> ```
+> docker compose down -v   # wipes the empty database — only do this before real scans exist
+> # edit DAST_ADMIN_PASSWORD in .env, then:
+> bash start.sh
+> ```
 
 ### If the password is rejected
 

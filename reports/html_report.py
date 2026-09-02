@@ -7,20 +7,21 @@ are no external resources; the CSS/JS/charts are inlined (charts are plain HTML/
 + inline SVG, no libraries) so the file opens offline anywhere and prints to PDF.
 
 Visual design follows a professional pentest-report layout: an executive summary
-with a risk gauge + severity donut, distribution breakdowns (type / CWE / OWASP), a
-compliance pass/fail panel, then per-finding cards carrying the classification
-table (CWE, MITRE ATT&CK, CVSS), reproduction steps, HTTP evidence, and remediation.
+with a risk gauge + severity donut, distribution breakdowns (type / CWE / OWASP /
+STRIDE), a compliance pass/fail panel, then per-finding cards carrying the
+classification table (CWE, OWASP, STRIDE, MITRE ATT&CK, CVSS), reproduction steps,
+HTTP evidence, and remediation.
 """
 
 from __future__ import annotations
 
 import json
 import math
-from datetime import datetime
+from datetime import UTC, datetime
 from html import escape
 from urllib.parse import urlsplit
 
-from detection import Finding, Severity
+from detection import Finding, Severity, Stride
 
 from .model import ScanReport
 from .reproduction import curl_command, reproduction_notes
@@ -280,8 +281,30 @@ pre .hl{color:#ffd166; font-weight:700;}
 """
 
 
+def _fmt_dt(dt: datetime | None) -> str:
+    """Human-readable UTC timestamp for the report, e.g. '2026-08-03 14:12 UTC'.
+    Drops microseconds and the numeric offset, which read as clutter to a reader.
+    The full machine-readable ISO form is kept in the JSON/SARIF outputs."""
+    if dt is None:
+        return "—"
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(UTC)
+    return dt.strftime("%Y-%m-%d %H:%M UTC")
+
+
 def _iso(dt: datetime | None) -> str:
-    return escape(dt.isoformat()) if dt is not None else "—"
+    return escape(_fmt_dt(dt)) if dt is not None else "—"
+
+
+def _fmt_dt_str(value: str) -> str:
+    """Same formatting for a timestamp that reaches us as an ISO string (e.g. an
+    audit record's authorized_at). Falls back to the raw value if it won't parse."""
+    if not value:
+        return "—"
+    try:
+        return _fmt_dt(datetime.fromisoformat(value))
+    except ValueError:
+        return value
 
 
 def _evidence_value(value: object) -> str:
@@ -342,6 +365,37 @@ def _by_cwe(findings: list[Finding]) -> list[tuple[str, int]]:
         ((labels[k], n) for k, n in counts.items()),
         key=lambda kv: (-kv[1], kv[0].lower()),
     )
+
+
+def _stride_labels(f: Finding) -> str:
+    """The finding's STRIDE categories as an escaped, comma-joined string."""
+    cats = f.stride
+    if not cats:
+        return "Not determined"
+    return escape(", ".join(s.label for s in cats))
+
+
+def _by_stride(findings: list[Finding]) -> list[tuple[str, int]]:
+    """Distribution across STRIDE categories, in canonical S-T-R-I-D-E order.
+
+    A finding maps to one or more categories and is counted under each — the columns
+    describe threat coverage, so they intentionally sum to more than the finding count.
+    """
+    counts: dict[Stride, int] = {}
+    undetermined = 0
+    for f in findings:
+        cats = f.stride
+        if not cats:
+            undetermined += 1
+            continue
+        for s in cats:
+            counts[s] = counts.get(s, 0) + 1
+    order = {s: i for i, s in enumerate(Stride)}
+    rows = sorted(counts.items(), key=lambda kv: order[kv[0]])
+    out = [(s.label, n) for s, n in rows]
+    if undetermined:
+        out.append(("Not determined", undetermined))
+    return out
 
 
 def _type_options(findings: list[Finding]) -> str:
@@ -805,18 +859,38 @@ def _reproduction_block(f: Finding) -> str:
       <ul class="repro-notes">{notes}</ul>"""
 
 
-def _cvss_cell(rep: Finding) -> str:
+#: CVSS's own qualitative bands, keyed the same way as _SEV_ORDER so the two scales
+#: can be compared without re-deriving either.
+_CVSS_BAND_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "none": 4}
+
+
+def _cvss_cell(rep: Finding, sev: Severity) -> str:
     """The CVSS row's contents.
 
     Empty when the finding carries no metrics — an unscored finding says so rather
     than borrowing a number from its severity band, which is what this replaced.
+
+    Where the CVSS band and our Risk Level disagree, say so in place. The two answer
+    different questions: CVSS scores the vulnerability class in the abstract, while
+    Risk Level is what this engagement gates and triages on. Printing "Low" beside
+    "5.3 (Medium)" with no explanation reads as an arithmetic error to a reviewer or
+    an auditor, and that costs more credibility than the gap itself is worth.
     """
     if rep.cvss is None:
         return '<span class="muted">Not scored</span>'
-    return (
+    cell = (
         f'{rep.cvss_score} <span class="muted">({escape(rep.cvss.rating)})</span><br>'
         f'<span class="muted" style="font-size:11px">{escape(rep.cvss_vector)}</span>'
     )
+    sev_band = _SEV_ORDER.get(sev)
+    cvss_band = _CVSS_BAND_ORDER.get(rep.cvss.rating.lower())
+    if sev_band is not None and cvss_band is not None and sev_band != cvss_band:
+        cell += (
+            '<br><span class="muted" style="font-size:11px">CVSS rates this class '
+            f'<b>{escape(rep.cvss.rating)}</b> in the abstract; the assessed Risk Level '
+            f'for this instance is <b>{escape(str(sev).capitalize())}</b>.</span>'
+        )
+    return cell
 
 
 def _meta_table(vid: int, rep: Finding, sev: Severity) -> str:
@@ -833,12 +907,13 @@ def _meta_table(vid: int, rep: Finding, sev: Severity) -> str:
           <td><code>{escape(rep.param or "—")}</code> ({escape(rep.location or "—")})</td></tr>
         <tr><th>Vulnerability CWE-ID</th><td>{escape(rep.cwe)}</td></tr>
         <tr><th>OWASP mapping</th><td>{escape(rep.owasp or "Not determined")}</td></tr>
+        <tr><th>STRIDE category</th><td>{_stride_labels(rep)}</td></tr>
         <tr><th>MITRE ATT&amp;CK® Techniques</th>
           <td class="mitre">{mitre}</td></tr>
         <tr><th>Vulnerability CVE-ID</th><td>Not Assigned or Unknown</td></tr>
-        <tr><th>CVSS v3.1 Base Score</th><td>{_cvss_cell(rep)}</td></tr>
+        <tr><th>CVSS v3.1 Base Score</th><td>{_cvss_cell(rep, sev)}</td></tr>
         <tr><th>Confidence</th><td>{rep.confidence:.0%}{verified}</td></tr>
-        <tr><th>Risk Level</th>
+        <tr><th>Risk Level <span class="muted" style="font-weight:400">(assessed)</span></th>
           <td><b style="color:{_SEV_COLOR.get(sev)}">{escape(str(sev).capitalize())}</b></td></tr>
       </table>"""
 
@@ -925,6 +1000,8 @@ def render_html(report: ScanReport) -> str:
       <div><div class="chart-head">By CWE</div>{_hbar_chart(_by_cwe(findings))}</div>
       <div><div class="chart-head">By OWASP Top 10 (2021)</div>
         {_hbar_chart(_by_owasp(findings))}</div>
+      <div><div class="chart-head">By STRIDE category</div>
+        {_hbar_chart(_by_stride(findings))}</div>
     </div>
   </div>""" if findings else "")
 
@@ -952,7 +1029,7 @@ def render_html(report: ScanReport) -> str:
     auth_rows = "".join(
         f'<tr><th class="auth-th">{escape(str(a.get("target", "")))}</th>'
         f"<td>by {escape(str(a.get('authorized_by', '')))} · "
-        f"{escape(str(a.get('authorized_at', '')))}</td></tr>"
+        f"{escape(_fmt_dt_str(str(a.get('authorized_at', ''))))}</td></tr>"
         for a in report.authorizations
     ) or '<tr><td class="none">none recorded</td></tr>'
     scope_html = "".join(f"<li><code>{escape(r)}</code></li>" for r in report.scope_rules) or (
@@ -1020,5 +1097,7 @@ def render_html(report: ScanReport) -> str:
   </div>
 
   <div class="foot">Generated by {escape(report.tool_name)} v{escape(report.tool_version)}.
-    Authorized security testing only. CVSS scores are derived from finding severity.</div>
+    Authorized security testing only. CVSS v3.1 base scores are computed per finding
+    from its own metrics, independently of the Risk Level band &mdash; see the scoring
+    note above.</div>
 </div><script>{_FILTER_JS}</script></body></html>"""

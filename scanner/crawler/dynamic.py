@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 from collections import deque
+from collections.abc import Callable
 from urllib.parse import parse_qsl, urldefrag, urlsplit
 
 from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
@@ -118,7 +119,17 @@ class DynamicCrawler:
             return False
         return self._scope.evaluate(url).allowed and self._scope.is_authorized(parts.hostname or "")
 
-    async def crawl(self, seed_url: str) -> CrawlResult:
+    async def crawl(
+        self,
+        seed_url: str,
+        *,
+        on_page: Callable[[int, int], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> CrawlResult:
+        """Browser-driven crawl. ``on_page`` and ``should_stop`` behave exactly as
+        on the static :class:`~scanner.crawler.crawler.Crawler` — progress reporting
+        and early exit. They matter more here: every page costs a real navigation
+        plus a settle delay, so a browser crawl is the slowest part of a scan."""
         try:
             from playwright.async_api import async_playwright
         except ImportError as exc:  # pragma: no cover - depends on optional install
@@ -189,6 +200,8 @@ class DynamicCrawler:
 
             try:
                 while queue and result.pages_crawled < self._config.max_pages:
+                    if should_stop is not None and should_stop():
+                        break
                     url, depth = queue.popleft()
                     if url in visited:
                         continue
@@ -200,6 +213,8 @@ class DynamicCrawler:
 
                     result.pages_crawled += 1
                     result.urls_visited.append(url)
+                    if on_page is not None:
+                        on_page(result.pages_crawled, self._config.max_pages)
                     _capture_query_params(page.url, add_input)
                     await self._extract_forms(page, add_input)
                     await self._enqueue_links(page, visited, queue, depth, result, add_input)

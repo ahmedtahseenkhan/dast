@@ -1,0 +1,904 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NovaScan — Technical &amp; Operational Briefing</title>
+<style>
+  :root{
+    --bg:#0a0e17;
+    --bg-2:#0f1522;
+    --panel:#131a2a;
+    --panel-2:#182036;
+    --line:#25304a;
+    --ink:#eaf0fb;
+    --muted:#93a1bf;
+    --dim:#64718f;
+    --accent:#4da3ff;
+    --accent-2:#7b5cff;
+    --green:#37d399;
+    --amber:#ffb454;
+    --red:#ff6b6b;
+    --font:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;
+    --mono:'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    font-family:var(--font);
+    background:
+      radial-gradient(1200px 700px at 80% -10%, rgba(123,92,255,.18), transparent 60%),
+      radial-gradient(1000px 600px at 0% 110%, rgba(77,163,255,.14), transparent 55%),
+      var(--bg);
+    color:var(--ink);
+    overflow:hidden;
+    -webkit-font-smoothing:antialiased;
+  }
+
+  /* ---------- deck ---------- */
+  .deck{position:relative;width:100vw;height:100vh;}
+  .slide{
+    position:absolute;inset:0;
+    display:none;
+    flex-direction:column;
+    padding:clamp(24px,4.4vw,66px) clamp(28px,7vw,120px) clamp(72px,8vw,96px);
+    opacity:0;
+    animation:fade .5s ease forwards;
+    overflow:auto;
+  }
+  .slide.active{display:flex}
+  @keyframes fade{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+
+  .kicker{
+    font-size:.78rem;letter-spacing:.22em;text-transform:uppercase;
+    color:var(--accent);font-weight:600;margin-bottom:14px;
+    display:flex;align-items:center;gap:10px;
+  }
+  .kicker::before{content:"";width:26px;height:2px;background:var(--accent);border-radius:2px}
+  .kicker.ops{color:var(--amber)}
+  .kicker.ops::before{background:var(--amber)}
+  h1{font-size:clamp(2.4rem,6vw,4.6rem);line-height:1.02;letter-spacing:-.03em;font-weight:800}
+  h2{font-size:clamp(1.6rem,3.2vw,2.6rem);line-height:1.08;letter-spacing:-.02em;font-weight:750;margin-bottom:8px}
+  .lead{font-size:clamp(1rem,1.7vw,1.35rem);color:var(--muted);max-width:60ch;line-height:1.5;margin-top:18px}
+  .sub{color:var(--muted);font-size:clamp(.92rem,1.3vw,1.05rem);margin-bottom:26px;max-width:78ch;line-height:1.5}
+
+  /* ---------- title slide ---------- */
+  .title-wrap{margin:auto 0}
+  .logo{display:flex;align-items:center;gap:16px;margin-bottom:34px}
+  .mark{
+    width:56px;height:56px;border-radius:14px;
+    background:linear-gradient(135deg,var(--accent),var(--accent-2));
+    display:grid;place-items:center;font-weight:800;font-size:1.6rem;
+    box-shadow:0 8px 30px rgba(77,163,255,.35);
+  }
+  .logo b{font-size:1.5rem;letter-spacing:-.02em}
+  .logo span{color:var(--dim);font-size:.9rem;display:block;font-weight:400;letter-spacing:.04em}
+  .gradient{background:linear-gradient(120deg,#eaf0fb 20%,#9db8ff 55%, #b79dff 90%);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .pill-row{display:flex;gap:12px;flex-wrap:wrap;margin-top:36px}
+  .pill{
+    padding:8px 16px;border:1px solid var(--line);border-radius:999px;
+    background:rgba(255,255,255,.02);font-size:.85rem;color:var(--muted);
+    display:flex;align-items:center;gap:8px;
+  }
+  .pill .dot{width:7px;height:7px;border-radius:50%;background:var(--green)}
+  .pill .dot.amber{background:var(--amber)}
+
+  /* ---------- section divider ---------- */
+  .sect{margin:auto 0}
+  .sect .idx{font-family:var(--mono);color:var(--dim);font-size:.85rem;letter-spacing:.18em;margin-bottom:18px}
+  .sect h1{font-size:clamp(2rem,5vw,3.8rem)}
+  .sect .rule{height:2px;width:120px;margin-top:28px;border-radius:2px;background:linear-gradient(90deg,var(--accent),var(--accent-2))}
+
+  /* ---------- grids / cards ---------- */
+  .grid{display:grid;gap:16px;margin-top:8px}
+  .g2{grid-template-columns:repeat(2,1fr)}
+  .g3{grid-template-columns:repeat(3,1fr)}
+  .g4{grid-template-columns:repeat(4,1fr)}
+  .card{
+    background:linear-gradient(180deg,var(--panel),var(--bg-2));
+    border:1px solid var(--line);border-radius:16px;padding:20px 20px 18px;
+    position:relative;overflow:hidden;transition:.25s;
+  }
+  .card:hover{border-color:#33436a;transform:translateY(-3px)}
+  .card .ico{font-size:1.4rem;margin-bottom:10px;display:block}
+  .card h3{font-size:1.08rem;margin-bottom:6px;letter-spacing:-.01em}
+  .card p{color:var(--muted);font-size:.9rem;line-height:1.5}
+  .card .tag{position:absolute;top:16px;right:16px;font-size:.68rem;color:var(--dim);font-family:var(--mono)}
+  .card.accent{border-color:rgba(77,163,255,.4);background:linear-gradient(180deg,rgba(77,163,255,.08),var(--bg-2))}
+  .card.warn{border-color:rgba(255,180,84,.38);background:linear-gradient(180deg,rgba(255,180,84,.07),var(--bg-2))}
+  .card.good{border-color:rgba(55,211,153,.38);background:linear-gradient(180deg,rgba(55,211,153,.07),var(--bg-2))}
+
+  ul.feat{list-style:none;margin-top:14px;display:flex;flex-direction:column;gap:13px}
+  ul.feat li{display:flex;gap:14px;align-items:flex-start}
+  ul.feat .b{
+    flex:none;width:30px;height:30px;border-radius:9px;background:var(--panel-2);
+    border:1px solid var(--line);display:grid;place-items:center;font-size:.95rem;color:var(--accent)
+  }
+  ul.feat li b{font-weight:650}
+  ul.feat li span{color:var(--muted);font-size:.94rem;line-height:1.45}
+
+  /* ---------- pipeline ---------- */
+  .flow{display:flex;align-items:stretch;gap:0;margin-top:30px;flex-wrap:wrap}
+  .step{
+    flex:1;min-width:130px;background:var(--panel);border:1px solid var(--line);
+    border-radius:14px;padding:18px 14px;position:relative;text-align:center;
+  }
+  .flow .arrow{align-self:center;color:var(--dim);font-size:1.4rem;padding:0 4px}
+  .step .n{font-family:var(--mono);font-size:.72rem;color:var(--accent);letter-spacing:.1em}
+  .step h4{font-size:1rem;margin:8px 0 6px}
+  .step p{color:var(--muted);font-size:.79rem;line-height:1.4}
+
+  /* ---------- safety gates ---------- */
+  .gate{display:flex;gap:18px;margin-top:24px;flex-wrap:wrap}
+  .gate .col{flex:1;min-width:240px;background:linear-gradient(180deg,var(--panel),var(--bg-2));border:1px solid var(--line);border-radius:16px;padding:24px}
+  .gate .num{font-family:var(--mono);font-size:.8rem;color:var(--accent-2)}
+  .gate h3{margin:6px 0 10px;font-size:1.22rem}
+  .gate p{color:var(--muted);font-size:.93rem;line-height:1.5}
+  .chokepoint{margin-top:20px;padding:15px 20px;border:1px dashed var(--line);border-radius:14px;background:rgba(55,211,153,.05);color:var(--muted);font-size:.9rem;line-height:1.5}
+  .chokepoint code{font-family:var(--mono);color:var(--green);background:rgba(55,211,153,.1);padding:2px 7px;border-radius:6px}
+
+  /* ---------- chips ---------- */
+  .chips{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}
+  .chip{
+    padding:11px 16px;border-radius:12px;border:1px solid var(--line);
+    background:var(--panel);display:flex;flex-direction:column;gap:3px;min-width:142px;
+  }
+  .chip b{font-size:.94rem}
+  .chip small{font-family:var(--mono);color:var(--dim);font-size:.7rem}
+
+  /* ---------- stats ---------- */
+  .stats{display:flex;gap:18px;flex-wrap:wrap;margin-top:26px}
+  .stat{flex:1;min-width:150px;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:22px}
+  .stat .big{font-size:clamp(1.8rem,3.6vw,2.8rem);font-weight:800;background:linear-gradient(120deg,var(--accent),var(--accent-2));-webkit-background-clip:text;background-clip:text;color:transparent;letter-spacing:-.02em}
+  .stat .lbl{color:var(--muted);font-size:.86rem;margin-top:6px;line-height:1.4}
+
+  /* ---------- tables ---------- */
+  .tblwrap{margin-top:20px;overflow-x:auto;border:1px solid var(--line);border-radius:14px;background:var(--panel)}
+  table.tbl{width:100%;border-collapse:collapse;font-size:.88rem;min-width:520px}
+  table.tbl th{
+    text-align:left;padding:13px 16px;font-size:.72rem;letter-spacing:.13em;text-transform:uppercase;
+    color:var(--dim);font-weight:600;border-bottom:1px solid var(--line);background:var(--bg-2);white-space:nowrap;
+  }
+  table.tbl td{padding:12px 16px;border-bottom:1px solid rgba(37,48,74,.55);color:var(--muted);line-height:1.45;vertical-align:top}
+  table.tbl tr:last-child td{border-bottom:none}
+  table.tbl td strong,table.tbl td b{color:var(--ink);font-weight:650}
+  table.tbl td.num{font-family:var(--mono);color:var(--green);text-align:right;white-space:nowrap}
+  table.tbl tr.total td{background:rgba(77,163,255,.06);color:var(--ink)}
+  code{font-family:var(--mono);font-size:.86em;color:var(--accent);background:rgba(77,163,255,.1);padding:2px 6px;border-radius:5px}
+
+  /* ---------- badges ---------- */
+  .bdg{display:inline-block;padding:3px 9px;border-radius:999px;font-size:.7rem;font-weight:650;letter-spacing:.03em;white-space:nowrap}
+  .bdg.crit{background:rgba(255,107,107,.16);color:#ff8f8f;border:1px solid rgba(255,107,107,.35)}
+  .bdg.high{background:rgba(255,140,84,.15);color:#ffa06b;border:1px solid rgba(255,140,84,.32)}
+  .bdg.med{background:rgba(255,180,84,.15);color:var(--amber);border:1px solid rgba(255,180,84,.32)}
+  .bdg.low{background:rgba(77,163,255,.14);color:#7cbcff;border:1px solid rgba(77,163,255,.3)}
+  .bdg.ok{background:rgba(55,211,153,.14);color:var(--green);border:1px solid rgba(55,211,153,.32)}
+  .bdg.off{background:rgba(100,113,143,.16);color:var(--muted);border:1px solid var(--line)}
+
+  /* ---------- escalation ladder ---------- */
+  .ladder{display:flex;flex-direction:column;gap:12px;margin-top:22px}
+  .rung{display:flex;gap:18px;align-items:stretch;background:linear-gradient(90deg,var(--panel),var(--bg-2));border:1px solid var(--line);border-radius:14px;padding:18px 20px}
+  .rung .lvl{flex:none;width:74px;font-family:var(--mono);font-size:.74rem;color:var(--accent-2);letter-spacing:.08em;padding-top:3px}
+  .rung h4{font-size:1.02rem;margin-bottom:5px}
+  .rung p{color:var(--muted);font-size:.89rem;line-height:1.5}
+  .rung .sla{flex:none;margin-left:auto;align-self:center;font-family:var(--mono);font-size:.76rem;color:var(--dim);white-space:nowrap;padding-left:16px}
+
+  .note{margin-top:auto;padding-top:18px;color:var(--dim);font-size:.82rem;line-height:1.5;max-width:90ch}
+  .note b{color:var(--muted)}
+
+  /* ---------- footer / nav ---------- */
+  .foot{position:fixed;bottom:20px;left:0;right:0;display:flex;justify-content:space-between;align-items:center;padding:0 clamp(28px,7vw,120px);pointer-events:none;z-index:20}
+  .foot .brand{font-size:.8rem;color:var(--dim);font-weight:600;letter-spacing:.04em}
+  .nav{display:flex;gap:8px;align-items:center;pointer-events:auto}
+  .nav button{
+    width:38px;height:38px;border-radius:10px;border:1px solid var(--line);
+    background:var(--panel);color:var(--ink);cursor:pointer;font-size:1rem;transition:.2s;
+    display:grid;place-items:center;
+  }
+  .nav button:hover{background:var(--panel-2);border-color:#3a4a6e}
+  .nav .count{font-family:var(--mono);font-size:.8rem;color:var(--muted);min-width:52px;text-align:center}
+  .progress{position:fixed;top:0;left:0;height:3px;background:linear-gradient(90deg,var(--accent),var(--accent-2));z-index:30;transition:width .4s ease}
+  .hint{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);color:var(--dim);font-size:.75rem;z-index:20;opacity:.7}
+  kbd{font-family:var(--mono);background:var(--panel-2);border:1px solid var(--line);border-radius:5px;padding:1px 6px;font-size:.72rem}
+
+  @media(max-width:900px){
+    .g3,.g4,.g2{grid-template-columns:1fr 1fr}
+    .flow{flex-direction:column}.flow .arrow{transform:rotate(90deg)}
+    .rung{flex-wrap:wrap}.rung .sla{margin-left:0;padding-left:0}
+  }
+  @media(max-width:560px){.g3,.g4,.g2{grid-template-columns:1fr}.hint{display:none}}
+  @media print{body{overflow:visible}.slide{position:static;display:flex!important;opacity:1!important;page-break-after:always;height:100vh}.foot,.hint,.progress{display:none}}
+</style>
+</head>
+<body>
+<div class="progress" id="prog"></div>
+<div class="deck" id="deck">
+
+  <!-- 1 · TITLE -->
+  <section class="slide active">
+    <div class="title-wrap">
+      <div class="logo">
+        <div class="mark">N</div>
+        <div><b>NovaScan</b><span>Dynamic Application Security Testing</span></div>
+      </div>
+      <div class="kicker">Customer Briefing</div>
+      <h1 class="gradient">How we test.<br>How we prove it.<br>How we work with you.</h1>
+      <p class="lead">Technical detail on the scanning platform, and the operational
+      policies that govern every scan we run against your systems — procedures,
+      reporting, and how to challenge a finding.</p>
+      <div class="pill-row">
+        <span class="pill"><span class="dot"></span>89 detection checks</span>
+        <span class="pill"><span class="dot"></span>Verified findings only</span>
+        <span class="pill"><span class="dot"></span>Deny-by-default safety model</span>
+        <span class="pill"><span class="dot amber"></span>Defined dispute process</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2 · AGENDA -->
+  <section class="slide">
+    <div class="kicker">Agenda</div>
+    <h2>Two questions, answered in full</h2>
+    <p class="sub">This briefing covers exactly what you asked for, in two parts.</p>
+    <div class="grid g2">
+      <div class="card accent">
+        <span class="ico">🔬</span>
+        <span class="tag">PART ONE</span>
+        <h3>Technical details of the solution</h3>
+        <p>Architecture · the scan pipeline · how we discover attack surface · the
+        detection catalogue · why our findings are verified rather than guessed ·
+        risk scoring · measured accuracy · the safety model that makes scanning
+        your production systems defensible.</p>
+      </div>
+      <div class="card warn">
+        <span class="ico">📋</span>
+        <span class="tag">PART TWO</span>
+        <h3>Operational policies</h3>
+        <p>Authorization · scan classification and approvals · the end-to-end scan
+        procedure · abort criteria · report templates and distribution ·
+        remediation service levels · and the dispute resolution process for
+        challenging any finding we report.</p>
+      </div>
+    </div>
+    <div class="chokepoint" style="margin-top:22px">
+      Both parts are backed by written documentation:
+      <code>TECHNICAL_DOCUMENTATION.md</code> and <code>OPERATIONAL_POLICIES.md</code>.
+      This deck is the walkthrough; those documents are the reference.
+    </div>
+  </section>
+
+  <!-- 3 · SECTION: TECHNICAL -->
+  <section class="slide">
+    <div class="sect">
+      <div class="idx">PART ONE</div>
+      <h1 class="gradient">Technical details<br>of the platform</h1>
+      <p class="lead">What it is, how it tests, and how it decides that something
+      is genuinely a vulnerability.</p>
+      <div class="rule"></div>
+    </div>
+  </section>
+
+  <!-- 4 · AT A GLANCE -->
+  <section class="slide">
+    <div class="kicker">At a Glance</div>
+    <h2>The platform in numbers</h2>
+    <p class="sub">Every figure on this slide is measured or enumerated from the
+    shipping product — not a marketing estimate.</p>
+    <div class="stats">
+      <div class="stat"><div class="big">89</div><div class="lbl">Distinct detection checks across 61 modules</div></div>
+      <div class="stat"><div class="big">1.000</div><div class="lbl">Youden score on the labelled benchmark corpus</div></div>
+      <div class="stat"><div class="big">6</div><div class="lbl">Compliance frameworks mapped</div></div>
+      <div class="stat"><div class="big">8</div><div class="lbl">Report formats, human and machine</div></div>
+    </div>
+    <div class="grid g3" style="margin-top:20px">
+      <div class="card"><h3>Verified, not suspected</h3><p>A suspicion is a <em>Candidate</em>. Only a confirmed one becomes a <em>Finding</em>. Candidates are never shown, never counted, never reported.</p></div>
+      <div class="card"><h3>Evidence on every finding</h3><p>The exact request and response that proved it, plus a replayable <code>curl</code> command you can run yourself.</p></div>
+      <div class="card"><h3>Runs in your environment</h3><p>Self-contained Docker stack. No scan data, target detail, or findings leave your network.</p></div>
+    </div>
+  </section>
+
+  <!-- 5 · ARCHITECTURE -->
+  <section class="slide">
+    <div class="kicker">Architecture</div>
+    <h2>Control plane, queue, workers — built to survive a restart</h2>
+    <p class="sub">A dashboard and API for humans and integrations; a durable queue and
+    stateless workers that do the scanning; PostgreSQL for state.</p>
+    <div class="grid g4">
+      <div class="card"><span class="ico">🖥️</span><h3>Dashboard</h3><p>React + TypeScript. Configure scope, authorize targets, run and watch scans, triage findings.</p></div>
+      <div class="card"><span class="ico">🔌</span><h3>Control-plane API</h3><p>FastAPI. Bearer-token authenticated, role-based access control on every endpoint.</p></div>
+      <div class="card"><span class="ico">⚙️</span><h3>Workers</h3><p>Stateless and horizontally scalable. Recon, crawl, detect, report. Scans survive an API restart.</p></div>
+      <div class="card"><span class="ico">🗄️</span><h3>State</h3><p>PostgreSQL with Alembic migrations, Redis queue, and a separate append-only audit log.</p></div>
+    </div>
+    <ul class="feat">
+      <li><span class="b">↔</span><span><b>Data residency —</b> the whole stack runs inside your network or cloud account. Nothing is sent to an external service.</span></li>
+      <li><span class="b">⛓</span><span><b>Air-gap capable —</b> supported; the vulnerability-intelligence feed is the only network-dependent feature and degrades gracefully.</span></li>
+      <li><span class="b">▶</span><span><b>One command to run —</b> <code>docker compose up</code> brings up the full six-service stack.</span></li>
+    </ul>
+  </section>
+
+  <!-- 6 · PIPELINE -->
+  <section class="slide">
+    <div class="kicker">How a Scan Works</div>
+    <h2>Authorize → Discover → Probe → Verify → Score → Report</h2>
+    <p class="sub">Nine stages. The gate at the front and the verification pass in the
+    middle are the two that matter most.</p>
+    <div class="flow">
+      <div class="step"><div class="n">01</div><h4>Authorize</h4><p>A named human attests in writing. No record, no requests.</p></div>
+      <div class="arrow">→</div>
+      <div class="step"><div class="n">02</div><h4>Recon</h4><p>Non-intrusive surface map: DNS, ports, TLS, email, buckets.</p></div>
+      <div class="arrow">→</div>
+      <div class="step"><div class="n">03</div><h4>Crawl</h4><p>Static, browser-driven, or imported traffic → injectable inputs.</p></div>
+      <div class="arrow">→</div>
+      <div class="step"><div class="n">04</div><h4>Probe</h4><p>Checks emit probes; only the executor puts them on the wire.</p></div>
+      <div class="arrow">→</div>
+      <div class="step"><div class="n">05</div><h4>Verify</h4><p>Mandatory confirmation. Fail it and the candidate is discarded.</p></div>
+      <div class="arrow">→</div>
+      <div class="step"><div class="n">06</div><h4>Report</h4><p>CVSS scored, CWE classified, evidenced, reproducible.</p></div>
+    </div>
+    <div class="chokepoint">
+      Checks never touch the network themselves. They describe the probe they want sent;
+      the executor sends it through <code>ScopeManager.guard()</code>. That is why every
+      payload — from every check — is subject to the same gate and the same rate limits.
+    </div>
+  </section>
+
+  <!-- 7 · DISCOVERY -->
+  <section class="slide">
+    <div class="kicker">Discovery</div>
+    <h2>Finding the attack surface, including the parts a crawler misses</h2>
+    <p class="sub">Modern applications hide most of their surface behind JavaScript and
+    APIs. Four discovery routes, all bound by the same scope guarantee.</p>
+    <div class="grid g2">
+      <div class="card"><span class="ico">🕸️</span><h3>Static crawler</h3><p>Links and forms, bounded by configurable depth and page caps.</p></div>
+      <div class="card"><span class="ico">🎭</span><h3>Dynamic crawler (SPA)</h3><p>Headless Chromium discovers client-side routes, JS-injected forms, and XHR/fetch endpoints. Scope is enforced by <b>request interception</b> — the browser aborts out-of-scope requests, including subresources.</p></div>
+      <div class="card"><span class="ico">📥</span><h3>Traffic import</h3><p>HAR files, OpenAPI/Swagger specs — every operation fuzzed — and Postman collections. The fastest route to full API coverage.</p></div>
+      <div class="card"><span class="ico">📱</span><h3>Mobile &amp; recon</h3><p>APK static analysis extracts backend endpoints for scanning. Recon adds subdomains, services, TLS, SPF/DMARC, and exposed cloud storage.</p></div>
+    </div>
+    <ul class="feat">
+      <li><span class="b">🔑</span><span><b>Authenticated scanning —</b> form login with a success assertion; the session is reused for the whole crawl. A second identity enables cross-account access-control testing.</span></li>
+      <li><span class="b">⚖</span><span><b>Coverage differential —</b> we compare the authenticated and unauthenticated reachable surface and report the delta.</span></li>
+    </ul>
+  </section>
+
+  <!-- 8 · CATALOGUE -->
+  <section class="slide">
+    <div class="kicker">Detection Catalogue</div>
+    <h2>89 checks — and every one verifies before it reports</h2>
+    <p class="sub">Grouped by class. The full check-by-check inventory is in the technical documentation.</p>
+    <div class="chips">
+      <div class="chip"><b>Injection</b><small>SQL · NoSQL · LDAP · XPath · OS cmd · SSTI · PHP · JS · CRLF · XXE · HPP</small></div>
+      <div class="chip"><b>XSS</b><small>reflected · stored · DOM · ASP.NET cookieless</small></div>
+      <div class="chip"><b>File &amp; path</b><small>traversal · LFI/RFI · upload · sensitive files</small></div>
+      <div class="chip"><b>Access control</b><small>IDOR/BOLA · mass assignment · BOPLA · CSRF</small></div>
+      <div class="chip"><b>Auth &amp; session</b><small>fixation · JWT · default creds · lockout · OTP · enumeration</small></div>
+      <div class="chip"><b>Server-side request</b><small>SSRF · open redirect · host header · smuggling · cache poisoning</small></div>
+      <div class="chip"><b>Configuration</b><small>headers · CSP · CORS · TLS · transport · methods</small></div>
+      <div class="chip"><b>Disclosure</b><small>errors · paths · internal IPs · secrets · PII · PAN</small></div>
+      <div class="chip"><b>Components</b><small>known CVEs · outdated JS · SRI</small></div>
+      <div class="chip"><b>API &amp; modern</b><small>GraphQL · rate limiting · WebSocket</small></div>
+      <div class="chip"><b>Business logic</b><small>numeric tampering</small></div>
+      <div class="chip"><b>Deserialization</b><small>exposure · active sink confirmation</small></div>
+    </div>
+    <div class="grid g2" style="margin-top:22px">
+      <div class="card good"><h3>Light profile</h3><p>Recon, configuration, and passive disclosure — roughly 35 checks, nothing intrusive. Built for frequent scanning against production.</p></div>
+      <div class="card accent"><h3>Deep profile</h3><p>The full catalogue, subject to per-scan flags. Built for scheduled assessments and pre-release gates.</p></div>
+    </div>
+  </section>
+
+  <!-- 9 · VERIFICATION -->
+  <section class="slide">
+    <div class="kicker">The Core Design Decision</div>
+    <h2>A suspicion is not a finding</h2>
+    <p class="sub">This is the single most important property of the engine, and the
+    reason our reports are short enough to act on.</p>
+    <div class="gate">
+      <div class="col">
+        <div class="num">STAGE 1</div>
+        <h3>Candidate</h3>
+        <p>A response looked suspicious. That is all it is. A Candidate is never
+        surfaced to a user, never counted in a total, and never appears in a report —
+        no matter how confident the pattern match was.</p>
+      </div>
+      <div class="col">
+        <div class="num">STAGE 2</div>
+        <h3>Finding</h3>
+        <p>The check ran a class-appropriate confirmation and it succeeded. A Finding
+        cannot come into existence any other way — the type system enforces it, so a
+        check physically cannot report an unverified result.</p>
+      </div>
+    </div>
+    <div class="tblwrap">
+      <table class="tbl">
+        <thead><tr><th>Verification technique</th><th>Applied to</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Out-of-band callback receipt</strong></td><td>SSRF, blind command injection, blind SQLi, RFI, OOB XXE — near-certain proof: the callback can only have come from your server executing our payload</td></tr>
+          <tr><td><strong>Deterministic marker reflection</strong></td><td>XSS, SSTI, command injection — payloads carry computed markers, not generic error strings</td></tr>
+          <tr><td><strong>Differential response analysis</strong></td><td>Boolean SQLi, IDOR/BOLA, mass assignment, auth coverage</td></tr>
+          <tr><td><strong>Time-based inference</strong></td><td>Blind SQLi, HTTP request smuggling</td></tr>
+          <tr><td><strong>Second-request confirmation</strong></td><td>Stored XSS, session fixation, cache poisoning</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 10 · SCORING -->
+  <section class="slide">
+    <div class="kicker">Risk Scoring</div>
+    <h2>CVSS vectors that actually describe the vulnerability</h2>
+    <p class="sub">CVSS v3.1 implemented directly from the specification equations as a
+    deterministic function. Each check declares the metrics for what it actually proves.</p>
+    <div class="grid g2">
+      <div class="card warn">
+        <span class="tag">THE PROBLEM</span>
+        <h3>Table-driven scoring</h3>
+        <p>Most tools look the score up from a table keyed on their own severity band.
+        Every High finding then carries an identical score <em>and an identical vector</em> —
+        an SSRF and a stored XSS come out metrically indistinguishable. Any
+        security-literate reader spots it immediately.</p>
+      </div>
+      <div class="card good">
+        <span class="tag">OUR APPROACH</span>
+        <h3>Metrics declared by the check</h3>
+        <p>A vector is a claim about how a vulnerability behaves — attack path,
+        privileges needed, what it costs you. The check is the thing that knows what it
+        proved, so it declares the metrics. Score and vector are derived from them and
+        can never disagree.</p>
+      </div>
+    </div>
+    <ul class="feat">
+      <li><span class="b">✓</span><span><b>Enforced by test —</b> a guardrail test enumerates the entire engine and fails the build if any check ships without declared metrics.</span></li>
+      <li><span class="b">🏷</span><span><b>Every finding also carries —</b> a CWE identifier, OWASP Top 10 and OWASP API Top 10 categories, a 0.00–1.00 confidence value, evidence, and remediation guidance.</span></li>
+    </ul>
+  </section>
+
+  <!-- 11 · ACCURACY -->
+  <section class="slide">
+    <div class="kicker">Measured Accuracy</div>
+    <h2>Scored as a classifier, over vulnerable <em>and</em> safe endpoints</h2>
+    <p class="sub">A labelled corpus of matched vulnerable and safe endpoints. Each
+    category is scored across the whole corpus — so a check firing on a safe endpoint
+    counts against us. Youden = recall − false-positive rate.</p>
+    <div class="tblwrap">
+      <table class="tbl">
+        <thead><tr><th>Category</th><th style="text-align:right">Cases</th><th style="text-align:right">Recall</th><th style="text-align:right">FP rate</th><th style="text-align:right">Precision</th><th style="text-align:right">Youden</th></tr></thead>
+        <tbody>
+          <tr><td>SQL injection</td><td class="num">24</td><td class="num">100.0%</td><td class="num">0.0%</td><td class="num">100.0%</td><td class="num">1.000</td></tr>
+          <tr><td>Cross-site scripting</td><td class="num">24</td><td class="num">100.0%</td><td class="num">0.0%</td><td class="num">100.0%</td><td class="num">1.000</td></tr>
+          <tr><td>Command injection</td><td class="num">24</td><td class="num">100.0%</td><td class="num">0.0%</td><td class="num">100.0%</td><td class="num">1.000</td></tr>
+          <tr><td>Path traversal</td><td class="num">24</td><td class="num">100.0%</td><td class="num">0.0%</td><td class="num">100.0%</td><td class="num">1.000</td></tr>
+          <tr><td>SSTI</td><td class="num">24</td><td class="num">100.0%</td><td class="num">0.0%</td><td class="num">100.0%</td><td class="num">1.000</td></tr>
+          <tr><td>Open redirect</td><td class="num">24</td><td class="num">100.0%</td><td class="num">0.0%</td><td class="num">100.0%</td><td class="num">1.000</td></tr>
+          <tr><td>CSS injection · mail injection · malformed input</td><td class="num">72</td><td class="num">100.0%</td><td class="num">0.0%</td><td class="num">100.0%</td><td class="num">1.000</td></tr>
+          <tr class="total"><td><strong>Overall</strong></td><td class="num">216</td><td class="num">100.0%</td><td class="num">0.0%</td><td class="num">100.0%</td><td class="num">1.000</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="note">
+      <b>Stated honestly:</b> this is a self-hosted corpus structured the same way as the
+      OWASP Benchmark — labelled cases, per-category confusion matrix — not an official
+      OWASP Benchmark run, which requires a deployed Benchmark instance and a Maven/Java
+      build. Our harness accepts the official expected-results file, so an official run
+      can be scored with the same tooling. The corpus covers the injection classes the
+      engine targets and reports numbers only for those. We do not claim coverage of
+      classes we do not test.
+    </div>
+  </section>
+
+  <!-- 12 · SAFETY GATES -->
+  <section class="slide">
+    <div class="kicker">Safety Model</div>
+    <h2>The scanner cannot touch anything it isn't allowed to</h2>
+    <p class="sub">Two independent gates. Both must pass. Neither can be bypassed by a
+    check, because both live inside a single chokepoint.</p>
+    <div class="gate">
+      <div class="col">
+        <div class="num">GATE 01</div>
+        <h3>Scope</h3>
+        <p>The URL must match your configured allow rules — host, scheme, port, path.
+        Your exclusions always win. <b>Deny by default:</b> anything not explicitly
+        allowed is refused.</p>
+      </div>
+      <div class="col">
+        <div class="num">GATE 02</div>
+        <h3>Authorization</h3>
+        <p>The target host must carry an explicit, human-confirmed authorization record
+        naming the person who attested to it. A scan of an unauthorized target is
+        refused with a 403 <b>before any request is sent</b>.</p>
+      </div>
+    </div>
+    <div class="chokepoint">
+      Enforcement lives at one place — <code>ScopeManager.guard()</code> — which the HTTP
+      engine calls before every request <b>and re-checks at the wire</b> via a transport
+      event hook, so even a followed redirect is gated. In browser mode, Chromium
+      additionally aborts out-of-scope requests by interception, including subresources.
+      Every contact, refusal, authorization, and scan start/stop is written to an
+      <b>append-only audit log</b> — your evidence that we only ever touched what you authorized.
+    </div>
+  </section>
+
+  <!-- 13 · BLAST RADIUS -->
+  <section class="slide">
+    <div class="kicker">Non-Disruption</div>
+    <h2>Risk tiers and hard limits — so production scanning is defensible</h2>
+    <p class="sub">Every check declares what it is permitted to do to your systems.
+    The dangerous tier is off by default and requires your written approval.</p>
+    <div class="tblwrap">
+      <table class="tbl">
+        <thead><tr><th>Risk class</th><th>Behaviour</th><th>Enabled by</th></tr></thead>
+        <tbody>
+          <tr><td><span class="bdg ok">PASSIVE</span></td><td>Inspects responses already received. Sends nothing extra</td><td>Always</td></tr>
+          <tr><td><span class="bdg low">SAFE</span></td><td>Sends benign, non-mutating probes</td><td>Always</td></tr>
+          <tr><td><span class="bdg med">INTRUSIVE</span></td><td>Sends attack payloads; may create log noise and WAF alerts</td><td>Active scans (default on)</td></tr>
+          <tr><td><span class="bdg crit">DESTRUCTIVE</span></td><td>Real login and OTP attempts, rate-limit exhaustion, request smuggling, business-logic tampering. <b>Will trigger lockouts and alerting</b></td><td><b>Written per-scan approval only.</b> Non-production by default. Audit-logged</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="grid g4" style="margin-top:20px">
+      <div class="card"><h3>5</h3><p>Max concurrent requests, by default</p></div>
+      <div class="card"><h3>100 ms</h3><p>Minimum interval between requests, per host</p></div>
+      <div class="card"><h3>Budgets</h3><p>Hard caps on total requests and elapsed time</p></div>
+      <div class="card"><h3>Instant abort</h3><p>Cancellable at any moment, from UI, API, or CLI</p></div>
+    </div>
+    <div class="note">The <b>governor</b> wraps the single component every check reaches the network
+    through, so time, request, and cancellation limits apply to the whole scan regardless of
+    which checks are running. A scan that runs long — a large site behind a tarpitting WAF —
+    ends cleanly with partial results rather than running indefinitely.</div>
+  </section>
+
+  <!-- 14 · EVIDENCE HANDLING -->
+  <section class="slide">
+    <div class="kicker">Evidence &amp; Data Protection</div>
+    <h2>We capture proof — and we handle it carefully</h2>
+    <p class="sub">A finding is only persuasive if you can check it yourself. That means
+    capturing real request/response data, which then has to be protected.</p>
+    <div class="grid g3">
+      <div class="card"><span class="ico">🛡️</span><h3>Credentials masked at one chokepoint</h3><p>Every finding sanitises its proving transaction on construction, whichever check built it. Redaction used to live in a helper — a check that built a finding directly leaked live tokens. Moving it into the constructor made that bypass impossible.</p></div>
+      <div class="card"><span class="ico">🧯</span><h3>The report cannot self-XSS</h3><p>Every payload is HTML-escaped on render. Opening a report that contains a stored-XSS payload is safe.</p></div>
+      <div class="card"><span class="ico">⌨️</span><h3>Reproduction commands are shell-safe</h3><p>Our payloads <em>are</em> command-injection strings. Every value is shell-quoted, so pasting our <code>curl</code> does not execute our payload on your analyst's machine.</p></div>
+    </div>
+    <ul class="feat">
+      <li><span class="b">🔒</span><span><b>Platform security —</b> hashed Bearer API tokens on every endpoint; role-based access control across viewer, operator, and admin; append-only audit log held separately from the application database.</span></li>
+      <li><span class="b">⏱</span><span><b>Sensitive evidence —</b> where a finding <em>is</em> an exposure of secrets or personal data, we notify your technical contact out of band within 4 hours, ahead of the report, and redact the retained record on request.</span></li>
+    </ul>
+  </section>
+
+  <!-- 15 · OUTPUTS -->
+  <section class="slide">
+    <div class="kicker">Outputs &amp; Integration</div>
+    <h2>Eight formats — for humans, auditors, and pipelines</h2>
+    <div class="grid g4">
+      <div class="card"><h3>JSON</h3><p>Lossless and machine-readable. The integration format.</p></div>
+      <div class="card"><h3>HTML &amp; PDF</h3><p>Self-contained report for review, and a formal archival deliverable.</p></div>
+      <div class="card"><h3>SARIF 2.1.0</h3><p>GitHub code scanning and any SARIF consumer.</p></div>
+      <div class="card"><h3>JUnit XML</h3><p>Pipeline test-result reporting.</p></div>
+      <div class="card"><h3>Compliance</h3><p>Control-by-control mapping across six frameworks.</p></div>
+      <div class="card"><h3>Diff</h3><p>New, fixed, and persisting versus the previous scan.</p></div>
+      <div class="card"><h3>Retest</h3><p>Re-runs a finding's exact check and sets fixed or confirmed automatically.</p></div>
+      <div class="card"><h3>Campaign</h3><p>Roll-up across many targets for programme reporting.</p></div>
+    </div>
+    <div class="chokepoint">
+      <b>Compliance mapping</b> covers PCI DSS, HIPAA, SOC 2, GDPR, OWASP Top 10, and OWASP
+      API Top 10. Each control resolves to <code>gap</code> or <code>no_issues_observed</code> —
+      deliberately <b>never "compliant"</b>. A DAST scan observes; it does not certify. Findings
+      whose CWE maps to no control are surfaced separately rather than silently dropped.
+    </div>
+    <ul class="feat">
+      <li><span class="b">🚦</span><span><b>Pipeline gate —</b> the <code>dast-scan</code> CLI runs headless and exits non-zero when findings breach <code>--fail-on</code>. Ships with a GitHub Action that uploads SARIF to code scanning.</span></li>
+    </ul>
+  </section>
+
+  <!-- 16 · LIMITS -->
+  <section class="slide">
+    <div class="kicker">What We Don't Claim</div>
+    <h2>The coverage-limitations panel is in every report</h2>
+    <p class="sub">This is not boilerplate. It exists so a report can never imply that a
+    category was covered when it wasn't.</p>
+    <div class="grid g2">
+      <div class="card warn">
+        <span class="tag">PARTIALLY AUTOMATED</span>
+        <h3>MFA bypass</h3>
+        <p><b>Automated:</b> brute-forceable OTP is tested.<br>
+        <b>Manual:</b> a bypass that skips the second factor entirely, or abuses
+        backup and recovery codes, needs a tester who understands your specific flow.</p>
+      </div>
+      <div class="card warn">
+        <span class="tag">PARTIALLY AUTOMATED</span>
+        <h3>Business logic</h3>
+        <p><b>Automated:</b> negative and zero price/quantity tampering is tested.<br>
+        <b>Manual:</b> multi-step workflow bypass, coupon stacking, and price-derivation
+        abuse need a tester who understands your intended rules.</p>
+      </div>
+      <div class="card">
+        <span class="tag">EXPOSURE, NOT EXPLOITATION</span>
+        <h3>Deserialization &amp; JWT key sources</h3>
+        <p>We confirm a live deserialization sink and confirm JWT key-source weaknesses.
+        Turning either into working code execution is a manual exercise, and we say so
+        rather than overstating the result.</p>
+      </div>
+      <div class="card accent">
+        <span class="tag">POSITION</span>
+        <h3>Why we publish this</h3>
+        <p>No automated DAST tool proves these reliably. A vendor claiming otherwise is
+        reporting unverified suspicion. We would rather show you an honest boundary than
+        an impressive number you cannot trust.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 17 · SECTION: OPERATIONS -->
+  <section class="slide">
+    <div class="sect">
+      <div class="idx">PART TWO</div>
+      <h1 class="gradient">Operational<br>policies</h1>
+      <p class="lead">How scans are authorized, planned, run, reported — and how you
+      challenge anything we report.</p>
+      <div class="rule"></div>
+    </div>
+  </section>
+
+  <!-- 18 · CLASSIFICATION -->
+  <section class="slide">
+    <div class="kicker ops">Scan Classification</div>
+    <h2>Four classes — each with its own approval requirement</h2>
+    <p class="sub">Every scan is classified before it runs. The class determines which
+    approvals are needed and which checks are permitted to run.</p>
+    <div class="tblwrap">
+      <table class="tbl">
+        <thead><tr><th>Class</th><th>Checks permitted</th><th>Approval required</th><th>Environment</th></tr></thead>
+        <tbody>
+          <tr><td><strong>1 — Passive</strong> <span class="bdg ok">LIGHT</span></td><td>Passive and recon only. No payloads sent</td><td>Standing authorization</td><td>Production</td></tr>
+          <tr><td><strong>2 — Standard</strong> <span class="bdg low">DEEP</span></td><td>Passive, safe, and intrusive. No destructive tier</td><td>Standing authorization + agreed scan window</td><td>Production off-peak, or staging</td></tr>
+          <tr><td><strong>3 — Extended</strong> <span class="bdg med">DEEP+</span></td><td>Adds browser-driven and out-of-band confirmation</td><td>Per-scan approval from your technical contact</td><td>Staging preferred</td></tr>
+          <tr><td><strong>4 — Destructive</strong> <span class="bdg crit">OPT-IN</span></td><td>Adds brute-force, rate-limit exhaustion, smuggling, business-logic tampering</td><td><b>Written per-scan approval</b> from your authorizing officer</td><td><b>Non-production only</b>, unless separately agreed in writing</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="chokepoint" style="background:rgba(255,107,107,.05)">
+      <b>Class 4 is off by default.</b> Those checks send real login attempts, real OTP
+      attempts, and real quota-consuming traffic. They <em>will</em> trigger account
+      lockouts and alerting. We never enable them against production without a signed,
+      scan-specific approval.
+    </div>
+  </section>
+
+  <!-- 19 · PROCEDURE -->
+  <section class="slide">
+    <div class="kicker ops">Scan Procedure</div>
+    <h2>Four phases, from authorization to retest</h2>
+    <div class="flow">
+      <div class="step"><div class="n">PHASE 1</div><h4>Pre-engagement</h4><p>Target inventory · written authorization · scope and exclusions · windows · test credentials · escalation contacts · WAF allowlisting</p></div>
+      <div class="arrow">→</div>
+      <div class="step"><div class="n">PHASE 2</div><h4>Planning</h4><p>Classify · obtain class-specific approvals · set depth, page, request and time budgets · confirm rate limits · issue notification</p></div>
+      <div class="arrow">→</div>
+      <div class="step"><div class="n">PHASE 3</div><h4>Execution</h4><p>Pre-flight verification · recon · crawl · detection · <b>live monitoring for the whole window</b> · abort on any trigger</p></div>
+      <div class="arrow">→</div>
+      <div class="step"><div class="n">PHASE 4</div><h4>Post-scan</h4><p>Operator quality review · report delivery · findings walkthrough · dispute window opens · retest on remediation</p></div>
+    </div>
+    <div class="grid g3" style="margin-top:24px">
+      <div class="card"><h3>Notification</h3><p>At least <b>2 business days</b> before any Class 2+ scan. States targets, exclusions, window, expected load, expected side effects, source IPs, and the abort contact.</p></div>
+      <div class="card"><h3>Test credentials</h3><p>Dedicated test accounts only — never real user or admin accounts. Stored encrypted, masked in all evidence, destroyed at engagement end.</p></div>
+      <div class="card"><h3>Report delivery</h3><p>Within <b>2 business days</b> of scan completion. Critical findings escalate out of band <b>within 4 hours of verification</b>, ahead of the report.</p></div>
+    </div>
+    <div class="note">Recommended cadence: passive weekly and standard monthly against production;
+    extended per release candidate and destructive quarterly against staging; light scans on every
+    pull request through the CI gate. Agreed with you during onboarding.</div>
+  </section>
+
+  <!-- 20 · ABORT -->
+  <section class="slide">
+    <div class="kicker ops">Abort Criteria</div>
+    <h2>You can stop a scan at any moment, for any reason</h2>
+    <p class="sub">No justification required at the time. We stop first and ask afterwards.</p>
+    <div class="grid g3">
+      <div class="card good"><span class="ico">🛑</span><h3>You ask</h3><p>By any channel, at any time. We abort immediately — no questions asked first.</p></div>
+      <div class="card"><span class="ico">📉</span><h3>Target degradation</h3><p>Performance or error rates attributable to the scan. We abort without waiting to be told.</p></div>
+      <div class="card"><span class="ico">🚨</span><h3>Any production incident</h3><p>Declared for any reason, related or not. Scanning stops.</p></div>
+      <div class="card"><span class="ico">🚧</span><h3>Exclusion breach</h3><p>Automatic — the scope gate refuses it — followed by investigation.</p></div>
+      <div class="card"><span class="ico">⏳</span><h3>Authorization lapses</h3><p>Withdrawn or expired mid-scan. Automatic abort.</p></div>
+      <div class="card"><span class="ico">❓</span><h3>Unexpected state change</h3><p>Anything observed on the target that we did not expect.</p></div>
+    </div>
+    <div class="chokepoint">
+      An abort ends the scan cleanly and <b>preserves partial results</b>. It is never
+      treated as a failure and never as grounds for dispute — you receive the partial
+      report with the abort reason and the actual coverage stated. If a scan is ever
+      suspected of contributing to a disruption, the append-only audit log is the
+      authoritative record of every request we sent, and it is preserved unmodified.
+    </div>
+  </section>
+
+  <!-- 21 · REPORTS -->
+  <section class="slide">
+    <div class="kicker ops">Report Templates</div>
+    <h2>What you receive, and who receives it</h2>
+    <div class="grid g2">
+      <div class="card accent">
+        <span class="tag">FOR MANAGEMENT</span>
+        <h3>Executive summary</h3>
+        <p>Engagement details and authorization attestation · results by severity ·
+        change since the last scan · a plain-language risk narrative for the three most
+        material findings · ranked remediation priorities · <b>coverage statement</b> ·
+        compliance position · attestation and audit-log reference.</p>
+      </div>
+      <div class="card">
+        <span class="tag">FOR ENGINEERS</span>
+        <h3>Technical finding</h3>
+        <p>Stable finding ID · severity and full CVSS v3.1 vector · confidence · CWE and
+        OWASP categories · affected URL, method and parameter · <b>the exact request and
+        response that proved it</b> · how it was verified · a shell-safe reproduction
+        command · specific remediation guidance · references.</p>
+      </div>
+    </div>
+    <div class="tblwrap">
+      <table class="tbl">
+        <thead><tr><th>Severity</th><th>Acknowledge</th><th>Remediate or formally accept</th><th>Retest</th></tr></thead>
+        <tbody>
+          <tr><td><span class="bdg crit">CRITICAL</span></td><td>24 hours</td><td>7 calendar days</td><td>On fix notification</td></tr>
+          <tr><td><span class="bdg high">HIGH</span></td><td>2 business days</td><td>30 calendar days</td><td>On fix notification</td></tr>
+          <tr><td><span class="bdg med">MEDIUM</span></td><td>5 business days</td><td>90 calendar days</td><td>Next scheduled scan</td></tr>
+          <tr><td><span class="bdg low">LOW</span></td><td>10 business days</td><td>Next major release</td><td>Next scheduled scan</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="note">All reports are classified <b>confidential — security sensitive</b> and go to
+    named recipients only, over an agreed secure channel. <b>You own the reports</b> — onward
+    disclosure to your auditors or regulators is entirely at your discretion. Service levels shown
+    are our defaults; they are confirmed or replaced in your engagement agreement.</div>
+  </section>
+
+  <!-- 22 · DISPUTE GROUNDS -->
+  <section class="slide">
+    <div class="kicker ops">Dispute Resolution</div>
+    <h2>Disagreeing with a finding is a normal outcome</h2>
+    <p class="sub">This process exists so disputes are settled on evidence, within a
+    defined time, with a written record. <b>A disputed finding is not chased for
+    remediation while the dispute is open.</b></p>
+    <div class="tblwrap">
+      <table class="tbl">
+        <thead><tr><th>Ground</th><th>Meaning</th><th>Evidence you provide</th></tr></thead>
+        <tbody>
+          <tr><td><strong>A — False positive</strong></td><td>The behaviour doesn't occur, or doesn't constitute the vulnerability reported</td><td>The result of running our reproduction command, or why the response isn't the vulnerability. Logs or source excerpts help considerably</td></tr>
+          <tr><td><strong>B — Incorrect severity</strong></td><td>Real, but the CVSS metrics misrepresent it in your environment</td><td>The environmental facts that change the metrics — real network exposure, privileges genuinely required, actual data sensitivity</td></tr>
+          <tr><td><strong>C — Compensating control</strong></td><td>Real and exploitable in isolation, but a control outside our view prevents it</td><td>Identification of the control and evidence it applies to <em>this</em> vector — a blocked request, not "the WAF handles it"</td></tr>
+          <tr><td><strong>D — Out of scope</strong></td><td>Relates to an excluded path, or an asset you don't own</td><td>Asset ownership, or the exclusion-list reference</td></tr>
+          <tr><td><strong>E — Duplicate</strong></td><td>The same underlying issue as another finding</td><td>The finding ID of the original</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="note"><b>On Ground C:</b> a compensating control changes the <em>risk</em>, not the
+    <em>defect</em>. We normally resolve these as <em>accepted risk</em> with the control documented,
+    rather than as a false positive — so the underlying defect isn't lost from your record.
+    Submit via the dashboard, the API, or email, quoting the finding ID. Window: <b>15 business days</b>
+    from report delivery.</div>
+  </section>
+
+  <!-- 23 · ESCALATION -->
+  <section class="slide">
+    <div class="kicker ops">Dispute Resolution</div>
+    <h2>Three levels, each with a deadline</h2>
+    <div class="ladder">
+      <div class="rung">
+        <div class="lvl">LEVEL 1</div>
+        <div>
+          <h4>Technical review by the scan operator</h4>
+          <p>We re-examine the captured evidence, re-run the finding's exact check via the
+          retest endpoint, and assess your evidence. Most disputes resolve here. You get a
+          written determination with reasoning.</p>
+        </div>
+        <div class="sla">5 business days</div>
+      </div>
+      <div class="rung">
+        <div class="lvl">LEVEL 2</div>
+        <div>
+          <h4>Independent senior review</h4>
+          <p>Conducted by a reviewer with no involvement in the original scan or the Level 1
+          determination. Where the dispute concerns detection logic, they examine the check's
+          verification method directly. May include a joint technical call.</p>
+        </div>
+        <div class="sla">10 business days</div>
+      </div>
+      <div class="rung">
+        <div class="lvl">LEVEL 3</div>
+        <div>
+          <h4>Joint review board</h4>
+          <p>Your risk owner and our security lead review the finding together against the
+          evidence and both prior determinations. Where we cannot agree, the position is
+          recorded as <b>"disputed — unresolved"</b> with <b>both positions documented in full</b>
+          in every subsequent report. A disagreement is documented, never erased.</p>
+        </div>
+        <div class="sla">15 business days</div>
+      </div>
+    </div>
+    <div class="tblwrap">
+      <table class="tbl">
+        <thead><tr><th>Outcome</th><th>Recorded as</th><th>Effect</th></tr></thead>
+        <tbody>
+          <tr><td>Upheld — false positive</td><td><code>false_positive</code></td><td>Removed from the active count. Persists across future scans by fingerprint, so it never returns as new noise</td></tr>
+          <tr><td>Upheld — severity revised</td><td><code>confirmed</code>, amended</td><td>Report reissued with corrected CVSS metrics and the rationale</td></tr>
+          <tr><td>Upheld — out of scope / duplicate</td><td>Withdrawn / merged</td><td>Removed or consolidated; the exclusion list is corrected to prevent recurrence</td></tr>
+          <tr><td>Resolved as accepted risk</td><td><code>accepted_risk</code></td><td>Finding stands, control documented, formally accepted by your risk owner with a mandatory review date</td></tr>
+          <tr><td>Not upheld</td><td><code>confirmed</code></td><td>Finding stands with written reasoning. The remediation clock restarts from the determination date</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 24 · FEEDBACK LOOP -->
+  <section class="slide">
+    <div class="kicker ops">Closing the Loop</div>
+    <h2>An upheld false positive is a defect in our tooling</h2>
+    <p class="sub">Not an administrative outcome to be filed away. This is the part of the
+    dispute process that most vendors leave out.</p>
+    <div class="grid g4">
+      <div class="card"><span class="ico">1️⃣</span><h3>Root cause</h3><p>Every upheld false positive is analysed to find which check produced it and why its verification pass let it through.</p></div>
+      <div class="card"><span class="ico">2️⃣</span><h3>Fix the check</h3><p>The verification logic is corrected — not the report. The defect is in the detection, so that is what changes.</p></div>
+      <div class="card"><span class="ico">3️⃣</span><h3>Add a regression case</h3><p>The case is added to the labelled benchmark corpus, so the same false positive cannot recur unnoticed.</p></div>
+      <div class="card warn"><span class="ico">4️⃣</span><h3>Suspend if systemic</h3><p>Where a pattern of upheld disputes emerges against one check, it is reviewed and may be suspended pending correction. <b>You are notified when that happens.</b></p></div>
+    </div>
+    <ul class="feat">
+      <li><span class="b">📊</span><span><b>Quarterly service review —</b> findings trends, remediation SLA performance, a full dispute summary with outcomes and corrective actions, and any coverage changes.</span></li>
+      <li><span class="b">🔔</span><span><b>Change notification —</b> when a check is added, changed, or suspended, it's noted in the next report's coverage statement. A rise in finding count can mean better detection rather than worse security, and your reports must let you tell the difference.</span></li>
+      <li><span class="b">📁</span><span><b>Records —</b> every dispute is retained with ground, evidence, reviewer, determination, reasoning, and escalation history for the engagement term plus 24 months.</span></li>
+    </ul>
+  </section>
+
+  <!-- 25 · CLOSE -->
+  <section class="slide">
+    <div class="title-wrap">
+      <div class="kicker">Summary</div>
+      <h2 style="font-size:clamp(1.9rem,4.2vw,3.2rem)">Everything we report, you can<br>reproduce, challenge, or reject.</h2>
+      <div class="grid g3" style="margin-top:34px">
+        <div class="card good"><h3>Technically</h3><p>89 verified checks, CVSS vectors derived from what each check actually proves, evidence and a runnable reproduction on every finding, and a deny-by-default safety model with an append-only audit trail.</p></div>
+        <div class="card accent"><h3>Operationally</h3><p>Written authorization, classified scans with class-specific approvals, notification before every scan, instant abort on request, and defined report and remediation service levels.</p></div>
+        <div class="card warn"><h3>When we're wrong</h3><p>Five grounds for dispute, three escalation levels with deadlines, unresolved disagreements documented in full — and every upheld false positive fixed in the tooling, not just the report.</p></div>
+      </div>
+      <div class="pill-row">
+        <span class="pill"><span class="dot"></span>TECHNICAL_DOCUMENTATION.md</span>
+        <span class="pill"><span class="dot amber"></span>OPERATIONAL_POLICIES.md</span>
+        <span class="pill"><span class="dot"></span>Checklist scorecard available on request</span>
+      </div>
+      <p class="lead" style="margin-top:30px;font-size:1.05rem">Next step: onboarding —
+      we agree your target inventory, scope exclusions, scan windows, escalation contacts,
+      and the service levels that will apply.</p>
+    </div>
+  </section>
+
+</div>
+
+<div class="foot">
+  <div class="brand">NOVASCAN · TECHNICAL &amp; OPERATIONAL BRIEFING</div>
+  <div class="nav">
+    <button id="prev" aria-label="Previous">‹</button>
+    <span class="count" id="count">01 / 25</span>
+    <button id="next" aria-label="Next">›</button>
+  </div>
+</div>
+<div class="hint">Use <kbd>←</kbd> <kbd>→</kbd> arrows or <kbd>Space</kbd> to navigate</div>
+
+<script>
+  const slides=[...document.querySelectorAll('.slide')];
+  const prog=document.getElementById('prog');
+  const count=document.getElementById('count');
+  let i=0;
+  const pad=n=>String(n).padStart(2,'0');
+  function show(n){
+    i=Math.max(0,Math.min(slides.length-1,n));
+    slides.forEach((s,x)=>s.classList.toggle('active',x===i));
+    const a=slides[i]; a.style.animation='none'; a.offsetHeight; a.style.animation='';
+    a.scrollTop=0;
+    prog.style.width=((i+1)/slides.length*100)+'%';
+    count.textContent=`${pad(i+1)} / ${pad(slides.length)}`;
+  }
+  document.getElementById('next').onclick=()=>show(i+1);
+  document.getElementById('prev').onclick=()=>show(i-1);
+  document.addEventListener('keydown',e=>{
+    if(e.key==='ArrowRight'||e.key===' '||e.key==='PageDown'){e.preventDefault();show(i+1)}
+    if(e.key==='ArrowLeft'||e.key==='PageUp'){e.preventDefault();show(i-1)}
+    if(e.key==='Home')show(0); if(e.key==='End')show(slides.length-1);
+  });
+  let sx=0;
+  addEventListener('touchstart',e=>sx=e.touches[0].clientX,{passive:true});
+  addEventListener('touchend',e=>{const dx=e.changedTouches[0].clientX-sx; if(Math.abs(dx)>50)show(i+(dx<0?1:-1))},{passive:true});
+  show(0);
+</script>
+</body>
+</html>

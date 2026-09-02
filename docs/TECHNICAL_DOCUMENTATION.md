@@ -1,0 +1,509 @@
+# NovaScan — Technical Documentation
+
+**Dynamic Application Security Testing (DAST) platform**
+Document version 1.0 · Prepared for customer technical review · 2026-07-30
+
+---
+
+## 1. Purpose and scope of this document
+
+This document describes **what NovaScan is, how it tests, how it decides something is
+a real vulnerability, and what it deliberately does not claim to test**. It is written
+for a technical evaluator: an application security lead, a platform/infrastructure
+owner who must approve scanning against production or staging, or an auditor who needs
+to understand how a reported finding was produced.
+
+Operational process — how scans are requested, scheduled, reported, and how you
+dispute a finding — is covered in the companion document
+[OPERATIONAL_POLICIES.md](OPERATIONAL_POLICIES.md).
+
+---
+
+## 2. Executive summary
+
+| Attribute | Detail |
+|---|---|
+| Testing type | Black-box / grey-box **DAST** — tests the running application over HTTP(S) and WebSocket |
+| Detection catalogue | **89 distinct checks** across 61 detection modules |
+| Evidence standard | Every finding carries the **exact request/response pair** that proved it, plus a replayable `curl` command |
+| False-positive control | **Verification pass is mandatory** — an unverified suspicion is never reported |
+| Benchmark result | 100% recall, 0% false-positive rate, **Youden 1.000** on the bundled labelled corpus (216 cases) |
+| Risk scoring | **CVSS v3.1** base metrics declared per vulnerability class; score and vector are derived, never hand-assigned |
+| Classification | CWE + OWASP Top 10 + OWASP API Top 10 on every finding |
+| Compliance mapping | PCI DSS, HIPAA, SOC 2, GDPR, OWASP Top 10, OWASP API Top 10 |
+| Output formats | JSON, HTML, PDF, SARIF 2.1.0, JUnit XML, compliance JSON/HTML, scan-to-scan diff |
+| Safety model | Deny-by-default **scope gate** + explicit **authorization gate**, both enforced at a single chokepoint, every request audited |
+| Deployment | Self-contained Docker Compose stack, on-premise or customer cloud; no data leaves the customer environment |
+
+---
+
+## 3. Architecture
+
+### 3.1 Component map
+
+```
+                        ┌──────────────────────────┐
+                        │  React + TypeScript UI   │   Control plane for humans
+                        └────────────┬─────────────┘
+                                     │ REST (Bearer token, RBAC)
+                        ┌────────────▼─────────────┐
+                        │  FastAPI control plane   │   Scope, authorization, scans,
+                        │        (api/)            │   findings, triage, reports
+                        └──────┬────────────┬──────┘
+                               │            │
+                  enqueue scan │            │ persist
+                        ┌──────▼─────┐  ┌───▼──────────────┐
+                        │ Redis/Arq  │  │ PostgreSQL       │  Scope, authorizations,
+                        │  queue     │  │ (SQLite for dev) │  scans, inputs, findings,
+                        └──────┬─────┘  └──────────────────┘  triage state, tokens
+                               │
+                        ┌──────▼──────────────────────────────────────┐
+                        │  Worker process (worker/)                    │
+                        │                                              │
+                        │  recon/     DNS, ports, TLS, email, buckets  │
+                        │  scanner/   scope gate → HTTP engine →       │
+                        │             crawler → executor               │
+                        │  detection/ 89 checks → verify → CVSS        │
+                        │  reports/   JSON · HTML · PDF · SARIF ·      │
+                        │             JUnit · compliance · diff        │
+                        └──────┬───────────────────────────────────────┘
+                               │ every outbound request passes
+                        ┌──────▼──────────┐        ┌────────────────────┐
+                        │ ScopeManager    │        │ OAST collaborator  │
+                        │ .guard()        │        │ (out-of-band       │
+                        │ + audit log     │        │  callback catcher) │
+                        └─────────────────┘        └────────────────────┘
+```
+
+### 3.2 Module responsibilities
+
+| Module | Responsibility |
+|---|---|
+| `scanner/scope/` | Scope rules, authorization gate, append-only audit log |
+| `scanner/http_engine/` | Scope-guarded async HTTP sender, session/cookie persistence, form login, per-host rate limiting |
+| `scanner/crawler/` | Static HTML crawler + dynamic Playwright (headless Chromium) crawler |
+| `scanner/importers/` | HAR, OpenAPI/Swagger, and Postman collection ingestion |
+| `scanner/executor/` | Probe executor — the only thing that puts a payload on the wire |
+| `scanner/governor.py` | Scan-wide time budget, request budget, and cancellation |
+| `scanner/tls_probe.py`, `smuggling.py`, `raw_http.py`, `websocket.py` | Non-HTTP-engine probes (TLS, request smuggling, raw sockets, WebSocket) |
+| `recon/` | Subdomain/service discovery, port scanning, SPF/DMARC, cloud-storage exposure |
+| `mobile/` | APK static analysis — extracts endpoints to feed back into the web scan |
+| `detection/` | Check catalogue, verification, CVSS metrics, payload library, orchestration |
+| `oast/` | Self-hosted out-of-band collaborator for blind vulnerability confirmation |
+| `reports/` | All output formats plus compliance mapping and scan-to-scan diff |
+| `storage/`, `migrations/` | SQLAlchemy models and Alembic schema migrations |
+| `cli/`, `ci/github-action/` | Headless scanner agent for pipelines |
+| `integrations/` | Webhook and Slack notification delivery |
+| `scheduling/` | Recurring scan schedules |
+
+### 3.3 Deployment topology
+
+The entire stack runs from a single `docker compose up --build`, bringing up six
+services: `api`, `worker`, `redis`, `postgres`, `ui`, and (in evaluation bundles only)
+an intentionally-vulnerable practice target.
+
+- **Data residency** — everything runs inside the customer's own network or cloud
+  account. No scan data, target information, or findings are transmitted to any
+  external service.
+- **Scale-out** — workers are stateless and horizontally scalable; scans survive an
+  API restart because state lives in PostgreSQL and the queue.
+- **Air-gapped operation** — supported. Vulnerability intelligence feeds for component
+  fingerprinting are the only network-dependent feature and degrade gracefully.
+- **Production schema management** — Alembic migrations (`alembic upgrade head`) with
+  `DAST_SKIP_SCHEMA_CREATE=1`; auto-create is dev/test only.
+
+---
+
+## 4. The scan lifecycle
+
+```
+ Authorize  →  Recon  →  Crawl  →  Probe  →  Verify  →  Score  →  Report  →  Triage  →  Retest
+    │            │          │         │          │          │         │          │          │
+  human       passive     static/   payloads  mandatory   CVSS     6 output   status     re-runs the
+  attests     surface    dynamic   through   confirm-    v3.1      formats   lifecycle  exact check
+  in writing   map       + import  executor   ation      metrics             per finding
+```
+
+**1. Authorize.** No request is sent to any host without a stored authorization record
+naming a human attester. This is a hard gate, not a warning.
+
+**2. Recon.** Non-intrusive surface mapping — DNS, service/port discovery, TLS
+configuration, SPF/DMARC posture, cloud-storage exposure, subdomain-takeover
+candidates.
+
+**3. Crawl.** The static crawler follows links and forms. The dynamic crawler drives a
+headless Chromium to discover client-side routes, JS-injected links and forms, and
+XHR/fetch endpoints on single-page applications. Existing traffic can be imported
+directly from HAR, OpenAPI/Swagger, or Postman collections. Authenticated crawls log
+in first and reuse the session for the whole run. Output is a deduplicated list of
+**injectable inputs** — query parameters, form fields, headers, JSON body fields.
+
+**4. Probe.** Checks never touch the network themselves. They emit `Probe` objects
+that the executor sends through the scope-guarded HTTP engine. This keeps every
+payload subject to the same gate and the same rate limits.
+
+**5. Verify.** A suspicious response produces a `Candidate`, not a finding. Each check
+runs a class-appropriate confirmation — differential response comparison, boolean
+inference, time-based inference, out-of-band callback receipt, or live-sink error
+confirmation. **A candidate that fails verification is discarded and never surfaced.**
+
+**6. Score.** The check declares CVSS v3.1 base metrics for the vulnerability class it
+proved; score and vector string are computed from those metrics, so they can never
+disagree with each other.
+
+**7. Report.** Six output formats plus compliance mapping and diff-against-previous-scan.
+
+**8–9. Triage and retest.** Findings carry a stable cross-scan fingerprint and a
+persistent status. A retest re-runs that finding's exact check through the same gates
+and automatically sets *fixed* or *confirmed*.
+
+---
+
+## 5. Discovery capabilities
+
+| Capability | Detail |
+|---|---|
+| Static crawl | Links, forms, depth- and page-bounded (`max_depth` ≤ 10, `max_pages` ≤ 2000) |
+| Dynamic crawl (SPA) | Headless Playwright Chromium; discovers client-side routes and XHR/fetch endpoints. **Scope is enforced by request interception** — the browser aborts any out-of-scope request, including subresources |
+| Traffic import | HAR files, OpenAPI/Swagger specs (every operation fuzzed), Postman collections |
+| Authenticated scanning | Form login with success assertion; session cookie reused across the crawl. Multi-identity mode supplies a second credential set for access-control differential testing |
+| Auth coverage differential | Compares authenticated vs unauthenticated reachable surface and reports the delta |
+| API discovery | GraphQL introspection, exposed API documentation endpoints, admin interface discovery |
+| Mobile | APK static analysis extracts backend endpoints, which are then scanned as web targets |
+| Recon | Subdomain discovery, port/service scan, TLS inspection, SPF/DMARC, public cloud-storage buckets |
+
+---
+
+## 6. Detection engine
+
+### 6.1 Catalogue — 89 checks
+
+| Category | Checks |
+|---|---|
+| **Injection** | SQL injection (error-, boolean-, UNION-, time-based, and out-of-band), NoSQL, LDAP, XPath, OS command injection (in-band + out-of-band), SSTI, PHP code injection, JavaScript code injection, CRLF/response splitting, mail header injection, CSS injection, XXE (in-band + OOB), HTTP parameter pollution |
+| **Cross-site scripting** | Reflected, stored, DOM-based (browser-driven), ASP.NET cookieless XSS |
+| **File & path** | Path traversal / LFI (including PHP wrappers), remote file inclusion, unrestricted file upload, sensitive file exposure (archives, backups, `.pem`, `.jks`, `.p12`, `id_rsa`), directory listing |
+| **Access control** | IDOR / BOLA (cross-identity differential), mass assignment, BOPLA / excessive data exposure, CSRF (missing and static tokens), dangerous HTTP methods, authorization matrix |
+| **Authentication & session** | Session fixation, session hygiene, cookie flags, default credentials, weak lockout, OTP brute-forceability, user enumeration, password-reset weaknesses, identity flows, JWT weaknesses (`alg=none`, weak secret, missing `exp`, `jku`/`x5u`/`kid` injection) |
+| **Server-side request** | SSRF (out-of-band confirmed), open redirect, host header injection, HTTP request smuggling (CL.TE / TE.CL timing), web cache poisoning |
+| **Configuration & transport** | Security headers, CSP analysis, legacy headers, CORS misconfiguration, TLS configuration and certificate trust, insecure transport / mixed content, cross-domain policy files, `security.txt`, TRACE/TRACK, server config |
+| **Information disclosure** | Error messages, path disclosure, internal IP disclosure, `phpinfo`, HTML comments, secrets in URLs, sensitive data exposure (API keys, PEM blocks, JWTs, bulk email, Luhn-valid card numbers) |
+| **Components & client-side** | Known vulnerable components (NVD/OSV intelligence), Subresource Integrity, outdated JavaScript libraries, Flash content |
+| **API & modern** | GraphQL (introspection, suggestions, batching), rate limiting / throttling, WebSocket cleartext and origin validation |
+| **Business logic** | Numeric tampering (negative/zero price and quantity acceptance) |
+| **Deserialization** | Serialized-object exposure and active error-based sink confirmation |
+
+### 6.2 The verification requirement
+
+This is the single most important design property of the engine.
+
+> A `Candidate` is a suspected vulnerability. A `Finding` is a **verified** one.
+> The type system enforces the distinction: a `Finding` only comes into existence
+> after a check's verification pass has succeeded. Candidates are never surfaced to
+> users, never counted, and never appear in a report.
+
+Verification techniques by class:
+
+| Technique | Used for |
+|---|---|
+| Differential response analysis | SQLi (boolean), IDOR/BOLA, auth coverage, mass assignment |
+| Deterministic marker reflection | XSS, SSTI, command injection (e.g. `DAST$((7*7))END` → `49`) |
+| Time-based inference | Blind SQLi, request smuggling |
+| Out-of-band callback receipt | SSRF, blind command injection, blind SQLi, RFI, OOB XXE — **near-certain proof**, since the callback can only originate from the target executing our payload |
+| Live-sink error confirmation | Active deserialization |
+| Second-request confirmation | Stored XSS, session fixation, cache poisoning |
+
+### 6.3 Scan profiles
+
+| Profile | Contents | Typical use |
+|---|---|---|
+| **Light** | Recon, server configuration, passive disclosure, and a small set of cheap active checks (~35 check IDs). No injection sweeps, no browser tier, no out-of-band, nothing destructive | Frequent/continuous scanning, production, first-pass triage |
+| **Deep** | The full 89-check catalogue subject to per-scan flags | Scheduled assessments, pre-release gates, staging |
+
+### 6.4 Risk classes — what a check is permitted to do
+
+Every check declares a risk class. This is the control that makes production scanning
+defensible.
+
+| Risk class | Behaviour | Enabled by |
+|---|---|---|
+| `PASSIVE` | Inspects responses already received. Sends nothing extra | Always |
+| `SAFE` | Sends benign, non-mutating probes | Always |
+| `INTRUSIVE` | Sends attack payloads that may create log noise | Active scans (default on) |
+| `DESTRUCTIVE` | Sends real attempts that change state or consume quota — login/OTP brute force, rate-limit exhaustion, request smuggling, business-logic tampering | **Explicit `--allow-destructive` opt-in only**, and audit-logged |
+
+### 6.5 Configuration-gated capabilities
+
+Four capability groups are present but **inactive unless configured**. They must be
+switched on before an evaluation or acceptance run, or they will appear absent:
+
+| Capability | Requirement |
+|---|---|
+| DOM-XSS, WebSocket testing | Dynamic mode — `--dynamic` and the `[browser]` extra |
+| Brute-force, rate-limit, smuggling, business-logic checks | `--allow-destructive` |
+| Blind SSRF / RFI / OOB SQLi / OOB command injection / OOB XXE | An OAST collaborator URL reachable from the target (`DAST_OAST_BASE_URL`) |
+| IDOR / BOLA | A second set of credentials for the cross-account differential |
+
+---
+
+## 7. Risk scoring and classification
+
+**CVSS v3.1 base scoring** is implemented directly from the specification equations
+(§7.1 and Appendix A) as a pure, deterministic function. Each check declares the
+metrics appropriate to what it actually proves — attack vector, complexity, privileges
+required, user interaction, scope, and CIA impacts — and the score and vector string
+are derived from those metrics.
+
+This matters for report credibility: an earlier table-driven approach gave every High
+finding an identical score and an identical vector, making an SSRF and a stored XSS
+metrically indistinguishable. A vector is a claim about how a vulnerability behaves,
+so it is per-class. A guardrail test enumerates the entire engine and fails the build
+if any check ships without declared metrics.
+
+Every finding also carries:
+
+- **Severity band** — `critical` / `high` / `medium` / `low` / `info`
+- **Confidence** — 0.0–1.0, populated on every finding
+- **CWE identifier** and **OWASP Top 10** / **OWASP API Top 10** category
+- **Evidence** — the sanitised proving request/response transaction
+- **Remediation guidance**
+- **Reproduction command** — a shell-safe `curl` built from the *captured* transaction
+
+---
+
+## 8. Accuracy and false-positive control
+
+### 8.1 Benchmark results
+
+Measured against a labelled corpus of matched vulnerable and safe endpoints. Each
+category is scored as a binary classifier across the **whole** corpus, so a check
+firing on a safe endpoint counts as a false positive. Youden score = recall − FP rate;
+1.0 is perfect.
+
+| Category | Cases | Recall | FP rate | Precision | Youden |
+|---|--:|--:|--:|--:|--:|
+| Command injection | 24 | 100.0% | 0.0% | 100.0% | 1.000 |
+| CSS injection | 24 | 100.0% | 0.0% | 100.0% | 1.000 |
+| Mail injection | 24 | 100.0% | 0.0% | 100.0% | 1.000 |
+| Malformed input | 24 | 100.0% | 0.0% | 100.0% | 1.000 |
+| Open redirect | 24 | 100.0% | 0.0% | 100.0% | 1.000 |
+| Path traversal | 24 | 100.0% | 0.0% | 100.0% | 1.000 |
+| SQL injection | 24 | 100.0% | 0.0% | 100.0% | 1.000 |
+| SSTI | 24 | 100.0% | 0.0% | 100.0% | 1.000 |
+| XSS | 24 | 100.0% | 0.0% | 100.0% | 1.000 |
+| **Overall** | **216** | **100.0%** | **0.0%** | **100.0%** | **1.000** |
+
+**Stated honestly:** this is a *self-hosted* corpus structured the same way as the
+OWASP Benchmark (labelled cases, per-category confusion matrix) — it is not an
+official OWASP Benchmark run, which requires a deployed Benchmark instance and a
+Maven/Java build. The harness accepts the official expected-results file, so an
+official run can be scored with the same tooling. The corpus covers the injection
+classes the engine targets and reports numbers only for those; it does not claim
+coverage of classes it does not test.
+
+### 8.2 Design controls against false positives
+
+1. **Mandatory verification** — unverified candidates are structurally incapable of
+   becoming findings.
+2. **Deterministic markers** — payloads carry computed markers (arithmetic results,
+   unique tokens) rather than relying on generic error-string matching.
+3. **Out-of-band proof for blind classes** — a callback our collaborator receives can
+   only have been made by the target.
+4. **Confidence scoring** — every finding carries a numeric confidence for triage
+   ordering.
+5. **Cross-scan fingerprinting** — a finding disposition (including *false positive*)
+   persists across scans, so a rejected finding does not return as new noise.
+6. **Honest vocabulary** — compliance results use `gap` and `no_issues_observed`,
+   never "compliant". The scanner reports what it observed, not what it certifies.
+
+---
+
+## 9. Safety, non-disruption, and legal defensibility
+
+### 9.1 The two gates
+
+Every outbound request must pass **both** gates. Neither can be bypassed by a check,
+because both are enforced inside `ScopeManager.guard()` — a single chokepoint called
+by the HTTP engine before every request **and re-checked at the wire** via an httpx
+event hook, so even a followed redirect is gated.
+
+| Gate | Rule |
+|---|---|
+| **Scope** | The URL must match configured allow rules (host / scheme / port / path). Exclusions win. **Deny by default** |
+| **Authorization** | The target host must have an explicit, human-confirmed authorization record before any request is sent. A scan of an unauthorized target is refused with HTTP 403 |
+
+In dynamic (browser) mode, scope is additionally enforced by **request interception**
+inside Chromium — the browser aborts out-of-scope requests, including subresources
+such as images, fonts, and third-party scripts.
+
+### 9.2 Load and blast-radius controls
+
+| Control | Default |
+|---|---|
+| Max concurrent requests | 5 |
+| Per-host minimum request interval | 100 ms |
+| Crawl depth cap | 2 (max 10) |
+| Page cap | 50–80 (max 2000) |
+| Scan time budget | Configurable deadline; scan ends cleanly as a partial result |
+| Request budget | Configurable hard cap |
+| Cancellation | Immediate, from API or dashboard |
+
+The **governor** wraps the prober — the single point every check reaches the network
+through — so time, request, and cancellation limits apply to the whole scan regardless
+of which checks are running. A runaway scan (for example, a large site behind a WAF
+that tarpits every request) terminates cleanly and returns partial results rather than
+running indefinitely.
+
+### 9.3 Evidence handling and report safety
+
+- **Credential redaction at a single chokepoint.** Every `Finding` sanitises its
+  proving transaction on construction — credentials masked, bodies capped. This was
+  deliberately centralised: redaction previously lived in one helper, and a check that
+  constructed a finding directly leaked live tokens into reports. Placing it in the
+  constructor makes that bypass impossible.
+- **The HTML report cannot self-XSS.** Every payload is HTML-escaped on render, so
+  opening a report containing a stored-XSS payload is safe.
+- **Reproduction commands are shell-safe.** Our payloads *are* command-injection
+  strings. Every interpolated value passes through `shlex.quote`, so an analyst
+  pasting a reproduction command does not execute our injection payload against their
+  own machine.
+
+### 9.4 Audit trail
+
+An **append-only** audit log records every contact, every refusal, every authorization
+grant, and every scan start and stop. This is the evidence trail that demonstrates the
+scanner only ever touched authorized targets — available via the API and retained with
+the scan record.
+
+---
+
+## 10. Platform security
+
+| Control | Implementation |
+|---|---|
+| API authentication | Bearer API tokens on every control-plane endpoint; tokens stored **hashed**. Only `/healthz` and the OAST callback path are unauthenticated |
+| Role-based access control | **viewer** (read only) → **operator** (+ configure scope, authorize targets, run scans) → **admin** (+ manage tokens and users). Enforced least-privilege on every request |
+| Token lifecycle | Create, list, revoke via `/tokens`; a bootstrap token is emitted once on first start |
+| Audit | Append-only JSONL, separate from the application database |
+| Data at rest | PostgreSQL; standard disk/volume encryption applies at the customer's infrastructure layer |
+| Data in transit | HTTPS termination at the customer's ingress; internal service traffic stays inside the compose network |
+| Licensing | Ed25519-signed licence with an embedded public key for time-limited evaluation deployments |
+
+---
+
+## 11. Outputs and integrations
+
+### 11.1 Report formats
+
+| Format | Endpoint | Purpose |
+|---|---|---|
+| JSON | `/scans/{id}/report.json` | Lossless, machine-readable — the integration format |
+| HTML | `/scans/{id}/report.html` | Self-contained styled report for human review |
+| PDF | `/scans/{id}/report.pdf` | Formal deliverable / archival |
+| SARIF 2.1.0 | `/scans/{id}/report.sarif` | GitHub code scanning and other SARIF consumers |
+| JUnit XML | `/scans/{id}/report.junit` | Pipeline test-result reporting |
+| Compliance | `/scans/{id}/report/compliance.{json,html}` | Control-by-control mapping |
+| Diff | `/scans/{id}/report/diff` | New / fixed / persisting versus a previous scan |
+| Campaign | `/campaigns/{id}/report.{html,json}` | Roll-up across multiple targets |
+
+### 11.2 Compliance mapping
+
+Findings are folded into control results for six frameworks: **PCI DSS**, **HIPAA**,
+**SOC 2**, **GDPR**, **OWASP Top 10**, and **OWASP API Top 10**.
+
+Each control resolves to `gap` (a finding was observed against it) or
+`no_issues_observed` (nothing was observed) — deliberately **never "compliant"**, because
+a DAST scan cannot certify a control. Findings whose CWE maps to no control in a given
+framework are surfaced separately rather than silently dropped.
+
+### 11.3 Pipeline and workflow integration
+
+- **`dast-scan` CLI** — full headless scan, no server required. Writes JSON/SARIF/HTML
+  and **exits non-zero when findings breach `--fail-on <severity>`**. Exit codes:
+  `0` clean, `1` gate tripped, `2` usage/authorization error, `3` scan failed. The
+  authorization attestation is mandatory on the CLI as well.
+- **GitHub Action** — drop-in workflow that runs on every PR and uploads SARIF to code
+  scanning.
+- **Notifications** — scan-completion delivery to generic webhooks and Slack, with a
+  severity gate. Delivery is best-effort and can never delay or fail a scan.
+- **Scheduling** — recurring scan schedules with due-run execution.
+- **Campaigns** — grouped multi-target scans with a consolidated report.
+
+### 11.4 Finding lifecycle API
+
+| Status | Meaning |
+|---|---|
+| `new` | Reported, not yet reviewed |
+| `confirmed` | Accepted as a genuine issue |
+| `false_positive` | Rejected — see the dispute process in the operational policies |
+| `accepted_risk` | Genuine, but formally accepted by the risk owner |
+| `fixed` | Remediated and verified by retest |
+
+`GET /findings` returns the deduplicated cross-scan issues view.
+`POST /findings/{fingerprint}/triage` sets status.
+`POST /findings/{fingerprint}/retest` reconstructs the finding's input, re-runs its
+exact check through the scope and authorization gates, and automatically sets *fixed*
+or *confirmed*.
+
+---
+
+## 12. Coverage limitations — stated explicitly
+
+NovaScan reports what it can prove. Two areas are **partially automated by design**,
+and this is declared in the *Coverage limitations* panel of every scan report rather
+than being quietly implied as covered:
+
+| Area | Automated | Requires a human |
+|---|---|---|
+| **MFA bypass** | Brute-forceable OTP is tested | A bypass that skips the second factor entirely, or abuses backup/recovery codes, requires a tester who understands the specific flow |
+| **Business logic** | Negative/zero price and quantity tampering is tested | Multi-step workflow bypass, coupon stacking, and price-derivation abuse require a tester who understands the application's intended rules |
+
+Additionally, the following are proven as **exposures**, not as full exploitation:
+
+- Insecure deserialization — a live sink is confirmed; turning it into code execution
+  is a manual exercise.
+- JWT key-source issues — the weakness is confirmed; weaponising it is manual.
+
+No automated DAST tool proves these reliably. Any vendor claiming otherwise is
+reporting unverified suspicion.
+
+---
+
+## 13. Independent evaluation
+
+NovaScan has been self-assessed against a 60-item DAST solution evaluation checklist
+used for vendor acceptance testing, scoring **58 Pass · 2 Partial · 0 Fail**. The two
+Partials are the MFA-bypass and business-logic items described in §12 — each covers
+the mechanically automatable slice and declares the remainder as manual.
+
+The full item-by-item mapping, including which check produces the evidence for each
+item, is available as a separate scorecard on request.
+
+---
+
+## 14. Requirements
+
+| Item | Requirement |
+|---|---|
+| Host | Linux or macOS with Docker and Docker Compose |
+| Resources | 4 vCPU / 8 GB RAM baseline; scale workers for parallel scanning |
+| Network | Outbound HTTP(S) reachability to authorized targets only |
+| Optional | Playwright Chromium (dynamic/SPA scanning); target-reachable OAST endpoint (blind vulnerability confirmation) |
+| Runtime | Python 3.12, PostgreSQL, Redis — all containerised |
+
+---
+
+## 15. Legal and authorized-use position
+
+NovaScan is authorized security-testing tooling. It is designed so that scanning an
+unauthorized system requires deliberately defeating two independent gates, and so that
+every request it makes is evidenced in an append-only audit log.
+
+**Only systems you own, or have explicit written permission to test, may be scanned.**
+The scope gate, the authorization gate, and the audit log exist to enforce that and to
+evidence it afterwards. The authorization procedure is defined in
+[OPERATIONAL_POLICIES.md](OPERATIONAL_POLICIES.md) §4.
+
+---
+
+*Document ends. Companion document: [Operational Policies](OPERATIONAL_POLICIES.md).*

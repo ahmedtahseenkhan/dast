@@ -1,5 +1,9 @@
 export interface ScanResult {
   phase?: string
+  // Sub-phase progress within `phase`. The crawl and the active pass each run for
+  // most of a scan, so without these the bar has nothing to move on.
+  phase_done?: number
+  phase_total?: number
   authenticated?: boolean | null
   pages_crawled?: number
   injectable_inputs?: number

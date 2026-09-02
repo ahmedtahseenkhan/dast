@@ -18,6 +18,7 @@ from .engine import (
     Severity,
 )
 from .orchestrator import LocalDetectionEngine, build_default_engine
+from .stride import Stride, stride_for_cwe
 
 __all__ = [
     "Candidate",
@@ -29,5 +30,7 @@ __all__ = [
     "Probe",
     "RiskClass",
     "Severity",
+    "Stride",
     "build_default_engine",
+    "stride_for_cwe",
 ]
