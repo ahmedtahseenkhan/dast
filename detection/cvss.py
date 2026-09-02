@@ -267,6 +267,31 @@ BROKEN_ACCESS_CONTROL = CvssMetrics(
 #: banners, verbose errors, directory listings.
 INFO_DISCLOSURE = CvssMetrics(confidentiality=Impact.LOW)
 
+#: Read of a server config/metadata file that reveals structure — rewrite rules,
+#: internal paths, directory layout — but no credentials. Distinct from
+#: ``REMOTE_FILE_READ``: reading ``.htaccess`` is a partial confidentiality loss, not
+#: a total one, and scoring it as total is what made a Low finding carry a 7.5.
+CONFIG_FILE_READ = CvssMetrics(confidentiality=Impact.LOW)
+
+#: A browser-scoped API identifier that the vendor documents as safe to ship to
+#: clients (a Firebase Web API key, a publishable Stripe key). The exposure itself is
+#: not the vulnerability — missing key restrictions or backend rules would be — so
+#: this scores as disclosure, not as leaked key material.
+CLIENT_SCOPED_KEY = CvssMetrics(confidentiality=Impact.LOW)
+
+#: Absent rate limiting demonstrated by a burst that was never throttled. We prove
+#: the control is missing, not that the service fell over, so availability impact is
+#: Low — ``RESOURCE_EXHAUSTION`` (A:H) claims an outage we did not observe.
+MISSING_THROTTLING = CvssMetrics(availability=Impact.LOW)
+
+#: Plaintext HTTP and mixed content: an attacker must already hold a network
+#: position (AC:H) to read or tamper with the unprotected leg.
+PASSIVE_INTERCEPTION = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH,
+    confidentiality=Impact.LOW,
+    integrity=Impact.LOW,
+)
+
 #: Missing hardening that enables an attack rather than being one — absent security
 #: headers, weak cookie flags, missing SRI. Low integrity impact, needs a victim.
 WEAK_HARDENING = CvssMetrics(

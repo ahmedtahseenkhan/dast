@@ -15,7 +15,7 @@ from urllib.parse import urljoin, urlsplit
 
 from scanner.transport import Prober, ProbeRequest
 
-from ..cvss import REMOTE_FILE_READ
+from ..cvss import CONFIG_FILE_READ, REMOTE_FILE_READ, CvssMetrics
 from ..engine import Finding, Severity
 from .base import SiteCheck
 
@@ -26,6 +26,17 @@ class SensitivePath:
     title: str
     signature: re.Pattern
     severity: Severity
+
+    @property
+    def cvss(self) -> CvssMetrics:
+        """Metrics for *this* file, not for the check as a whole.
+
+        The list spans key material (total confidentiality loss) and layout hints
+        such as ``.htaccess`` (partial). Sharing one class-level preset meant a Low
+        finding was published with a 7.5/High vector, which reads as a contradiction
+        to anyone who checks the arithmetic — and clients do check.
+        """
+        return REMOTE_FILE_READ if self.severity is Severity.HIGH else CONFIG_FILE_READ
 
 
 def _sig(pattern: str) -> re.Pattern:
@@ -127,6 +138,7 @@ class SensitiveFilesCheck(SiteCheck):
                     check_id=self.check_id,
                     title=entry.title,
                     severity=entry.severity,
+                    cvss=entry.cvss,
                     confidence=0.9,
                     cwe=self.cwe,
                     target_url=url,

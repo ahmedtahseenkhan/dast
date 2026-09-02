@@ -12,7 +12,7 @@ from typing import Any
 
 from scanner.transport import HttpTransaction
 
-from ..cvss import INFO_DISCLOSURE, REMOTE_FILE_READ
+from ..cvss import CLIENT_SCOPED_KEY, INFO_DISCLOSURE, REMOTE_FILE_READ, CvssMetrics
 from ..engine import Finding, Severity
 from .base import PassiveCheck
 
@@ -216,6 +216,64 @@ def _luhn_ok(digits: str) -> bool:
     return total % 10 == 0
 
 
+# A Firebase web config ships the API key next to these fields. Google documents the
+# Web API key as a project *identifier* that is expected to be public — access is
+# governed by Security Rules, App Check and per-key API restrictions, not by keeping
+# the string secret. Reporting it as a leaked credential ("rotate immediately") is
+# wrong on the facts and costs us credibility on the findings that are real.
+_FIREBASE_CONTEXT = re.compile(
+    r"authDomain|firebaseapp\.com|messagingSenderId|firebasejs|firebaseio\.com"
+    r"|storageBucket|databaseURL",
+    re.IGNORECASE,
+)
+
+# Ad-tech and analytics identifiers that are digit-shaped but are never PANs. Luhn
+# alone does not save us here: roughly one in ten arbitrary digit runs passes it, and
+# ad slot ids / epoch-millisecond timestamps are everywhere in page markup.
+_NON_PAN_IDENTIFIER = re.compile(
+    r"(?:ca-pub-|ca-app-pub-|pub-|gpt-ad-|div-gpt-ad-|UA-|GTM-|G-|AW-|DC-)[\d-]*$",
+    re.IGNORECASE,
+)
+
+#: Issuer prefixes for the brands that actually exist, with their valid lengths. A PAN
+#: is not merely "13-16 Luhn-valid digits" — it begins with an assigned IIN, and
+#: requiring one removes almost every coincidental match.
+_PAN_BRANDS: tuple[tuple[re.Pattern[str], frozenset[int]], ...] = (
+    (re.compile(r"^4"), frozenset({13, 16})),                       # Visa
+    (re.compile(r"^5[1-5]"), frozenset({16})),                      # Mastercard
+    (re.compile(r"^2(?:22[1-9]|2[3-9]\d|[3-6]\d\d|7[01]\d|720)"), frozenset({16})),
+    (re.compile(r"^3[47]"), frozenset({15})),                       # American Express
+    (re.compile(r"^6(?:011|5\d\d|4[4-9]\d|22[1-9])"), frozenset({16})),  # Discover
+    (re.compile(r"^35(?:2[89]|[3-8]\d)"), frozenset({16})),          # JCB
+    (re.compile(r"^3(?:0[0-5]|[68]\d)"), frozenset({14})),           # Diners Club
+)
+
+
+def _is_pan(digits: str) -> bool:
+    """True only for a digit run that looks like a real card number.
+
+    Brand prefix *and* brand-appropriate length *and* Luhn. Requiring all three is
+    what separates a cardholder-data finding from a timestamp.
+    """
+    if not _luhn_ok(digits):
+        return False
+    return any(
+        pattern.match(digits) and len(digits) in lengths
+        for pattern, lengths in _PAN_BRANDS
+    )
+
+
+def _drop_known_identifiers(body: str, matches: list[str]) -> list[str]:
+    """Discard digit runs immediately preceded by a known ad/analytics id prefix."""
+    kept: list[str] = []
+    for m in matches:
+        idx = body.find(m)
+        if idx > 0 and _NON_PAN_IDENTIFIER.search(body[max(0, idx - 20) : idx]):
+            continue
+        kept.append(m)
+    return kept
+
+
 class SensitiveDataExposureCheck(PassiveCheck):
     """High-signal secrets and PII surfacing in a response body (CWE-200).
 
@@ -229,9 +287,14 @@ class SensitiveDataExposureCheck(PassiveCheck):
     name = "Secrets or PII exposed in response"
     cwe = "CWE-200"
     owasp = "A01:2021 Broken Access Control"
+    # Both are the *defaults* for this check's headline shape — leaked key material —
+    # and every emit path below overrides them together. They are declared as a pair
+    # so a new branch cannot inherit a Low band alongside a 7.5 vector.
+    severity = Severity.HIGH
     cvss = REMOTE_FILE_READ  # confidentiality-high: leaked key material / PII
 
-    # (label, pattern, severity). Ordered high-value first.
+    # (label, pattern, severity). Ordered high-value first. Each carries its own
+    # metrics via _secret_cvss so the vector describes the credential actually found.
     _SECRETS: tuple[tuple[str, re.Pattern[str], Severity], ...] = (
         ("Private key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
          Severity.HIGH),
@@ -246,18 +309,53 @@ class SensitiveDataExposureCheck(PassiveCheck):
          re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b"),
          Severity.MEDIUM),
     )
+
+    #: Label used when an ``AIza`` key sits inside a Firebase web config.
+    _FIREBASE_LABEL = "Firebase Web API key"
+    _FIREBASE_REMEDIATION = (
+        "This is a browser-scoped project identifier, not a secret — rotating it alone "
+        "achieves nothing. Confirm the key is restricted in the Google Cloud console "
+        "(HTTP referrer allow-list plus an explicit API allow-list so it cannot be "
+        "replayed against billable APIs), and that the data it fronts is protected by "
+        "Firebase Security Rules and App Check rather than by the key's obscurity."
+    )
     _EMAIL = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
-    _CARD = re.compile(r"\b(?:\d[ -]?){13,16}\b")
+    # Either 4-digit groups separated by a single space/dash, or one contiguous run.
+    # The lookarounds stop us reaching into a longer id such as
+    # `div-gpt-ad-1761920329905-0`, whose digits are Luhn-valid by coincidence.
+    _CARD = re.compile(
+        r"(?<![\w.-])(?:\d{4}[ -]){2,4}\d{1,4}(?![\w-])"
+        r"|(?<![\w.-])\d{13,16}(?![\w-])"
+    )
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         body = tx.text
         if not body:
             return []
         findings: list[Finding] = []
+        firebase_ctx = bool(_FIREBASE_CONTEXT.search(body))
         for label, pattern, severity in self._SECRETS:
             hits = pattern.findall(body)
-            if hits:
-                findings.append(self._secret_finding(tx, label, len(hits), severity))
+            if not hits:
+                continue
+            # A Google API key inside a Firebase web config is a public identifier by
+            # design; report it as a restriction/rules question, not a leaked secret.
+            if label == "Google API key" and firebase_ctx:
+                findings.append(
+                    self._secret_finding(
+                        tx, self._FIREBASE_LABEL, len(hits), Severity.LOW,
+                        cvss=CLIENT_SCOPED_KEY,
+                        remediation=self._FIREBASE_REMEDIATION,
+                        note=(
+                            "Found in a Firebase web config. Google documents this key as "
+                            "safe to expose; the risk is unrestricted key usage or "
+                            "permissive Security Rules, both of which need console "
+                            "confirmation and cannot be proven from the response alone."
+                        ),
+                    )
+                )
+                continue
+            findings.append(self._secret_finding(tx, label, len(hits), severity))
 
         # Bulk PII — many distinct emails suggest a listing/dump, not a contact link.
         emails = {e.lower() for e in self._EMAIL.findall(body)}
@@ -268,8 +366,10 @@ class SensitiveDataExposureCheck(PassiveCheck):
                     {"distinct_emails": len(emails), "sample": sorted(emails)[:5]},
                 )
             )
-        # Luhn-valid card numbers.
-        cards = [c for c in self._CARD.findall(body) if _luhn_ok(re.sub(r"[ -]", "", c))]
+        # Luhn-valid card numbers, minus ad/analytics identifiers that are merely
+        # PAN-shaped (an AdSense ca-pub-… id is 16 digits and often starts with a 4).
+        cards = [c for c in self._CARD.findall(body) if _is_pan(re.sub(r"[ -]", "", c))]
+        cards = _drop_known_identifiers(body, cards)
         if cards:
             findings.append(
                 self._pii_finding(
@@ -280,20 +380,34 @@ class SensitiveDataExposureCheck(PassiveCheck):
         return findings
 
     def _secret_finding(
-        self, tx: HttpTransaction, label: str, count: int, severity: Severity
+        self,
+        tx: HttpTransaction,
+        label: str,
+        count: int,
+        severity: Severity,
+        *,
+        cvss: CvssMetrics | None = None,
+        remediation: str | None = None,
+        note: str | None = None,
     ) -> Finding:
+        evidence: dict[str, Any] = {"secret_type": label, "occurrences": count}
+        if note:
+            evidence["note"] = note
         return Finding(
             check_id=self.check_id,
             title=f"{label} exposed in response",
             severity=severity,
+            # Defaults to the check's key-material metrics; overridden for credentials
+            # that are public by design, whose score must not claim total data loss.
+            cvss=cvss or self.cvss,
             confidence=0.85,
             cwe=self.cwe,
             target_url=tx.url,
             location="body",
             method=tx.method,
             owasp=self.owasp,
-            evidence={"secret_type": label, "occurrences": count},
-            remediation=(
+            evidence=evidence,
+            remediation=remediation or (
                 "Never return secret material to clients. Rotate the exposed credential "
                 "immediately, remove it from the response, and move secrets to a server-"
                 "side secret store."
@@ -305,6 +419,7 @@ class SensitiveDataExposureCheck(PassiveCheck):
             check_id=self.check_id,
             title=title,
             severity=Severity.MEDIUM,
+            cvss=REMOTE_FILE_READ,  # PII reaching an unauthenticated client
             confidence=0.6,
             cwe=self.cwe,
             target_url=tx.url,

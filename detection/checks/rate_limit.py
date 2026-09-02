@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from scanner.transport import Prober, ProbeRequest
 
-from ..cvss import RESOURCE_EXHAUSTION
+from ..cvss import MISSING_THROTTLING
 from ..engine import Finding, Severity
 from .base import SiteCheck
 
@@ -31,7 +31,7 @@ class ApiRateLimitCheck(SiteCheck):
     cwe = "CWE-770"
     owasp = "API4:2023 Unrestricted Resource Consumption"
     severity = Severity.LOW
-    cvss = RESOURCE_EXHAUSTION
+    cvss = MISSING_THROTTLING
 
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober
@@ -59,7 +59,7 @@ class ApiRateLimitCheck(SiteCheck):
                 severity=Severity.LOW,
                 confidence=0.6,
                 cwe=self.cwe,
-                cvss=RESOURCE_EXHAUSTION,
+                cvss=MISSING_THROTTLING,
                 target_url=target,
                 location="endpoint",
                 method="GET",

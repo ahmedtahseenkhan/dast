@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from scanner.transport import HttpTransaction
 
-from ..cvss import INFO_DISCLOSURE, WEAK_TRANSPORT
+from ..cvss import INFO_DISCLOSURE, PASSIVE_INTERCEPTION
 from ..engine import Finding, Severity
 from .base import PassiveCheck
 
@@ -37,7 +37,7 @@ class InsecureTransportCheck(PassiveCheck):
     name = "Insecure transport"
     cwe = "CWE-319"
     owasp = "A02:2021 Cryptographic Failures"
-    cvss = WEAK_TRANSPORT
+    cvss = PASSIVE_INTERCEPTION
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         parts = urlsplit(tx.url)
