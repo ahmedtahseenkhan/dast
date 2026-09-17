@@ -28,20 +28,33 @@ The web address you want to scan.
 - To scan a specific area, point at it directly: `https://app.mycompany.com/admin`
 - Include `https://` (or `http://`) at the front.
 
-### 2. Crawl depth
+### 2. Profile — Deep or Light
+How much the scan tests.
+
+- **Deep** (the default) = the full set of checks: it explores the site, finds every
+  input, and sends attack probes. Use it for a real assessment.
+- **Light** = a quick, gentle pass: configuration, headers, exposed files and other
+  things it can see without attacking. Good for production sites and frequent checks.
+
+### 3. Crawl depth
 How many "clicks deep" the scanner follows links from the starting page.
 
 - **1** = only the starting page and the pages it links to directly.
-- **10** (the default) = follows links up to 10 levels deep — a thorough sweep.
-- Higher = more coverage, but slower. For a quick demo, 2–3 is plenty.
+- **2** (the default) = one more level beyond that.
+- Up to **10** for a thorough sweep. Higher = more coverage, but slower.
 
-### 3. Max pages
+The scanner also reads the site's `sitemap.xml` and `robots.txt` and looks inside its
+JavaScript for hidden API addresses, so it often finds pages that no link points to.
+
+### 4. Max pages
 A safety cap on how many pages to visit in total.
 
 - Default **50**. The scan stops once it has seen this many pages.
 - Raise it for large sites; lower it for a fast demo.
+- Pages that are the same template with a different ID (like `/order/1`, `/order/2`,
+  `/order/3`) only count twice, so a long list doesn't use up the whole budget.
 
-### 4. Checks — "Active (send payloads)"
+### 5. Checks — "Active (send payloads)"
 This is the important one.
 
 - **Ticked (Active):** the scanner sends real attack probes (for things like SQL
@@ -52,20 +65,42 @@ This is the important one.
 
 **For a real vulnerability demo on your own app: leave this ticked.**
 
-### 5. Rendering — "JS / SPA (browser)"
+### 6. Rendering — "JS / SPA (browser)"
 Whether the scanner opens a real browser to view the site.
 
-- Tick this for **modern apps** built with React, Angular, or Vue — the kind where
-  the page is drawn by JavaScript after it loads (dashboards, single-page apps).
-- Leave unticked for **older, simple websites** where the pages are plain HTML.
-- Rule of thumb: **if the scan only finds 1 page on a modern app, tick this box.**
+- It is **ticked by default** whenever the server has a browser installed (the
+  standard Docker setup does). Leave it ticked.
+- It is needed for **modern apps** built with React, Angular, or Vue — the kind where
+  the page is drawn by JavaScript after it loads. Without it, those apps look like a
+  single empty page.
+- You can untick it for **older, simple websites** made of plain HTML pages, to make
+  the scan faster.
+- If you see a note under the box saying there is no browser on the server, modern
+  apps will only scan one page until someone installs it.
 
-### 6. Authorized by
+### 7. Advanced (optional)
+Open **Advanced** only when you need it:
+
+- **Workspace** — which team the scan belongs to. Only people in that workspace (and
+  admins) can see it. Hidden if your organization has no workspaces.
+- **Rate limit** — the most requests per second the scanner may send. Leave blank for
+  the normal pace (10 per second). Lower it for fragile or production systems. The
+  scanner also slows down on its own if the site starts refusing requests.
+- **Exclude paths** — parts of the site never to touch, one per line, for example
+  `/logout` or `/admin/delete`. These are remembered for that website, so later scans
+  of it skip them too.
+
+### 8. Authorized by
 Your name or email — who is taking responsibility for this scan. It is recorded in
 the report as a record of authorization.
 
-### 7. "I confirm I am authorized to security-test this target"
+### 9. "I confirm I am authorized to security-test this target"
 You must tick this to start. See **the one rule** above.
+
+> **"This host has not been verified"?** Your organization requires proof that you
+> own a website before it can be scanned. Go to **Organization → Ownership
+> verification**, add the DNS record or file it shows you, and click **Check now**.
+> Then start the scan again.
 
 ---
 
@@ -148,13 +183,61 @@ At the top you'll see four numbers:
 | **Inputs tested** | How many form fields / parameters it probed |
 | **Authenticated** | Whether it was logged in (Yes/No) |
 
-Below that, findings are sorted by severity: **Critical → High → Medium → Low →
-Info**. You can download the full report as **PDF**, **HTML**, **JSON**, or **SARIF**
-using the buttons on the results page.
+### Coverage — what the scan could and couldn't test
+Read this box before the findings. It lists anything that limited the scan, each with
+a button to fix it:
 
-> **"Pages crawled: 1" on a modern app?** That means the scanner couldn't get past
-> the front page — usually because it's a JavaScript app. Go back, tick
-> **JS / SPA (browser)**, and if it's behind a login, set up the login tab too.
+- **"Looks like a single-page application… JavaScript rendering was off"** — click
+  **Enable JS rendering & re-run**.
+- **"No credentials were provided"** — the logged-in part of the site wasn't tested.
+  Click **Add credentials & re-run**.
+- **"answered with a Cloudflare (or other) bot-challenge page"** — a firewall blocked
+  the scanner, so the results describe the firewall, not your site. Ask whoever runs
+  the firewall to allow the scanner's address, then re-run.
+- **"The target rate-limited the scanner"** — the site pushed back. Click **Lower
+  rate limit & re-run**.
+
+A short scan with an empty findings list is **not** proof the site is safe if this
+box lists gaps.
+
+### Since last scan
+If you have scanned the same site before, this box shows what changed: **New**,
+**Regressed** (was fixed and came back), **Severity up**, and **Fixed**.
+
+### Findings
+Findings are sorted by severity: **Critical → High → Medium → Low → Info**. Click one
+to open it:
+
+- **Summary** shows the evidence. **Verified** means the scanner saw proof in the
+  site's response. **Unverified** means it is a strong suspicion, and the note says
+  how to confirm it.
+- **Request** and **Response** show exactly what was sent and what came back.
+  **Copy as cURL** gives you a command that reproduces it.
+- **Status** records your decision. Marking something **false positive** or
+  **accepted risk** asks for a short reason, which is kept for auditors.
+- **Retest** checks just that one finding again.
+- **Create ticket** sends it to Jira, GitHub, GitLab or Linear, if an admin has set
+  one up.
+
+You can download the full report as **PDF**, **HTML**, **JSON**, or **SARIF**, and
+the compliance report as **HTML**, **CSV** or **PDF**, using the buttons on the
+results page.
+
+> **"Pages crawled: 1" on a modern app?** Check the Coverage box first; it usually
+> says why. If JS rendering was off, tick **JS / SPA (browser)**. If the app is behind
+> a login, set up the login tab too.
+
+---
+
+## After the scan: the Issues page
+
+**Issues** combines findings from every scan, so the same problem found three times
+shows once. From there you can filter, pick several issues and change them together,
+assign them to someone, and see how long each has been open. An **overdue** label
+means an issue has passed its fix-by date: 7 days for critical, 30 for high, 90 for
+medium, 180 for low.
+
+**Schedules** runs a scan automatically, for example every night.
 
 ---
 
@@ -162,8 +245,8 @@ using the buttons on the results page.
 
 ### A. Quick look at a public website (safe, no login)
 - Target URL: your site
-- Active: **off** (passive) for a gentle first pass, or **on** for a real test
-- JS / SPA: tick it if the site is a modern app
+- Profile: **Light** for a gentle first pass, or **Deep** for a real test
+- JS / SPA: leave it as it is (ticked)
 - Authorized by + confirm: fill in
 - **Start scan**
 
@@ -176,7 +259,7 @@ using the buttons on the results page.
 
 ### C. A modern app / dashboard (token login)
 - Target URL: the app, e.g. `.../admin`
-- Active: **on**, and tick **JS / SPA (browser)**
+- Active: **on**, and keep **JS / SPA (browser)** ticked
 - Authenticated scan: **on** → **API token** tab
   - Paste the token from the browser's Local Storage
 - Confirm → **Start scan**

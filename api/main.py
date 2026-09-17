@@ -294,12 +294,25 @@ async def license_status() -> JSONResponse:
     return JSONResponse(check_license().to_dict())
 
 
-# CORS for the dashboard. Dev default is permissive; lock down via DAST_CORS_ORIGINS
-# (comma-separated) in production. No cookies are used, so credentials stay off.
-_cors = os.environ.get("DAST_CORS_ORIGINS", "*")
+# CORS for the dashboard. Unset, only the local dashboard origins may call the API
+# from a browser — a permissive default would let any web page drive the control
+# plane of an install that forgot to configure it. Set DAST_CORS_ORIGINS
+# (comma-separated) to the dashboard's public origin; "*" is honoured only when set
+# explicitly. No cookies are used, so credentials stay off.
+_DEFAULT_CORS_ORIGINS = ("http://localhost:45173", "http://127.0.0.1:45173")
+
+
+def _cors_origins(value: str | None) -> list[str]:
+    if value is None or not value.strip():
+        return list(_DEFAULT_CORS_ORIGINS)
+    if value.strip() == "*":
+        return ["*"]
+    return [o.strip().rstrip("/") for o in value.split(",") if o.strip()]
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"] if _cors == "*" else [o.strip() for o in _cors.split(",")],
+    allow_origins=_cors_origins(os.environ.get("DAST_CORS_ORIGINS")),
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],

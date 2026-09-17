@@ -40,6 +40,19 @@ def test_healthz(client: TestClient) -> None:
     assert isinstance(body["browser_available"], bool)
 
 
+def test_cors_default_is_not_permissive() -> None:
+    # An install that never set DAST_CORS_ORIGINS must not let any web page drive the
+    # control plane cross-origin; only the local dashboard is allowed.
+    assert "*" not in apimain._cors_origins(None)
+    assert "*" not in apimain._cors_origins("  ")
+    assert apimain._cors_origins(None) == ["http://localhost:45173", "http://127.0.0.1:45173"]
+    # Explicit configuration wins, including an explicit wildcard.
+    assert apimain._cors_origins("https://scan.example.com/, http://10.0.0.5:45173") == [
+        "https://scan.example.com", "http://10.0.0.5:45173",
+    ]
+    assert apimain._cors_origins("*") == ["*"]
+
+
 def test_scan_refused_when_target_not_authorized(client: TestClient) -> None:
     _set_scope(client)
     resp = client.post("/scans", json={"seed_url": "https://app.example.com/search"})
