@@ -85,7 +85,25 @@ class ReflectedXssCheck(ActiveCheck):
     cvss = REFLECTED_XSS
 
     def applies_to(self, inp: InjectableInput) -> bool:
-        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+        """Reflected XSS accepts query/body, path segments, JSON fields and cookies —
+        any value the app may echo into an HTML response. For HEADER inputs it accepts
+        only Referer and User-Agent: those are the headers apps commonly reflect
+        (analytics pages, "you came from" banners, error pages), whereas the
+        forwarding headers are not. The ``run`` method still requires the marker to
+        actually reflect into an HTML context before reporting, so a non-reflected
+        header simply yields nothing."""
+        if inp.location in {
+            InputLocation.QUERY,
+            InputLocation.BODY,
+            InputLocation.PATH,
+            InputLocation.JSON_POINTER,
+            InputLocation.COOKIE,
+        }:
+            return True
+        return inp.location == InputLocation.HEADER and inp.name.lower() in {
+            "referer",
+            "user-agent",
+        }
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         # 1. Probe with a benign marker and see where — and whether — it reflects.
@@ -142,6 +160,8 @@ class ReflectedXssCheck(ActiveCheck):
                 "detection_payload": primary.payload,
                 "detection_reflection": _snippet(detected.text, primary.proof),
                 "verification_payload": verifier.payload,
+                # The exact substring a replay must show verbatim (see verify.py).
+                "verification_proof": verifier.proof,
                 "verification_reflection": _snippet(confirmed.text, verifier.proof),
                 "note": (
                     f"Two independent break-outs of the {label} context survived "

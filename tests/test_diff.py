@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 import api.main as apimain
 from api.state import AppState
 from detection import Finding, Severity
-from reports import compute_diff, to_diff_json
+from reports import compute_diff, render_diff_html, to_diff_json
 
 
 def _f(check_id: str, url: str, sev: Severity = Severity.HIGH, param: str | None = None) -> Finding:
@@ -28,7 +28,10 @@ def test_diff_classifies_new_fixed_unchanged() -> None:
     assert {f.check_id for f in diff.new} == {"idor"}
     assert {f.check_id for f in diff.fixed} == {"sqli"}
     assert {f.check_id for f in diff.unchanged} == {"xss"}
-    assert diff.summary() == {"new": 1, "fixed": 1, "unchanged": 1, "total_current": 2}
+    assert diff.summary() == {
+        "new": 1, "fixed": 1, "unchanged": 1, "regressed": 0, "severity_increased": 0,
+        "total_current": 2,
+    }
 
 
 def test_no_baseline_makes_everything_new() -> None:
@@ -100,7 +103,10 @@ def test_diff_endpoint() -> None:
     assert r.status_code == 200
     doc = r.json()
     assert doc["baseline_scan_id"] == "prev"
-    assert doc["summary"] == {"new": 1, "fixed": 1, "unchanged": 1, "total_current": 2}
+    assert doc["summary"] == {
+        "new": 1, "fixed": 1, "unchanged": 1, "regressed": 0, "severity_increased": 0,
+        "total_current": 2,
+    }
     assert {f["check_id"] for f in doc["new"]} == {"idor"}
     assert {f["check_id"] for f in doc["fixed"]} == {"sqli"}
 
@@ -114,3 +120,88 @@ def test_diff_endpoint_explicit_baseline() -> None:
     client = TestClient(apimain.app)
     r = client.get("/scans/n1/report/diff", params={"baseline": "b1"})
     assert r.status_code == 200 and r.json()["summary"]["unchanged"] == 1
+
+
+# --------------------------------------------------------------- regressions
+def test_triage_fixed_finding_present_again_is_regressed_not_new() -> None:
+    came_back = _f("sqli", "https://a/1")
+    diff = compute_diff([], [came_back], current_scan_id="c", baseline_scan_id="b",
+                        previously_fixed={came_back.fingerprint})
+    assert diff.regressed == [came_back]
+    assert diff.new == []
+    assert diff.summary()["regressed"] == 1 and diff.summary()["total_current"] == 1
+
+
+def test_baseline_triage_map_marks_regressions() -> None:
+    came_back = _f("sqli", "https://a/1")
+    diff = compute_diff([], [came_back], current_scan_id="c", baseline_scan_id="b",
+                        baseline_triage={came_back.fingerprint: {"status": "fixed", "note": ""}})
+    assert [f.fingerprint for f in diff.regressed] == [came_back.fingerprint]
+    # A non-fixed triage status does not make it a regression.
+    diff2 = compute_diff([], [came_back], current_scan_id="c", baseline_scan_id="b",
+                         baseline_triage={came_back.fingerprint: {"status": "confirmed"}})
+    assert diff2.regressed == [] and diff2.new == [came_back]
+
+
+def test_triage_fixed_but_present_in_baseline_is_still_regressed() -> None:
+    """Marked fixed after the baseline scan, yet still here: that is a regression of
+    the *fix*, not an unchanged finding."""
+    f = _f("sqli", "https://a/1")
+    diff = compute_diff([f], [f], current_scan_id="c", baseline_scan_id="b",
+                        previously_fixed={f.fingerprint})
+    assert diff.regressed == [f] and diff.unchanged == []
+
+
+def test_known_from_older_scan_but_absent_in_baseline_is_regressed() -> None:
+    old = _f("xss", "https://a/2")
+    diff = compute_diff([_f("sqli", "https://a/1")], [old, _f("idor", "https://a/3")],
+                        current_scan_id="c", baseline_scan_id="b",
+                        known_fingerprints={old.fingerprint})
+    assert {f.check_id for f in diff.regressed} == {"xss"}
+    assert {f.check_id for f in diff.new} == {"idor"}
+
+
+def test_severity_increase_is_flagged() -> None:
+    before = _f("xss", "https://a/2", Severity.LOW)
+    after = _f("xss", "https://a/2", Severity.HIGH)
+    assert before.fingerprint == after.fingerprint
+    diff = compute_diff([before], [after], current_scan_id="c", baseline_scan_id="b")
+    assert diff.unchanged == [after]  # still the same finding …
+    (change,) = diff.severity_increased  # … but it got worse
+    assert change.finding is after and change.previous_severity is Severity.LOW
+    assert change.severity is Severity.HIGH
+    # A decrease is not flagged.
+    down = compute_diff([after], [before], current_scan_id="c", baseline_scan_id="b")
+    assert down.severity_increased == []
+
+
+def test_diff_json_carries_regressed_and_severity_rows() -> None:
+    before = _f("xss", "https://a/2", Severity.LOW)
+    after = _f("xss", "https://a/2", Severity.CRITICAL)
+    back = _f("sqli", "https://a/1")
+    diff = compute_diff([before], [after, back], current_scan_id="c", baseline_scan_id="b",
+                        previously_fixed={back.fingerprint})
+    doc = to_diff_json(diff)
+    assert [r["check_id"] for r in doc["regressed"]] == ["sqli"]
+    (row,) = doc["severity_increased"]
+    assert row["severity"] == "critical" and row["previous_severity"] == "low"
+    assert doc["summary"]["regressed"] == 1 and doc["summary"]["severity_increased"] == 1
+
+
+def test_render_diff_html_fragment_links_and_escapes() -> None:
+    back = _f("sqli", "https://a/1?x=<script>alert(1)</script>")
+    diff = compute_diff([_f("gone", "https://a/9")], [back, _f("idor", "https://a/3")],
+                        current_scan_id="c", baseline_scan_id="b",
+                        previously_fixed={back.fingerprint})
+    html = render_diff_html(diff)
+    assert "<!doctype" not in html.lower()  # a fragment, not a document
+    assert f'href="#finding-{back.fingerprint}"' in html
+    assert "Regressed" in html and "Fixed" in html and "New since baseline" in html
+    assert "<script>alert(1)</script>" not in html
+    assert "&lt;script&gt;" in html
+
+
+def test_render_diff_html_without_baseline() -> None:
+    html = render_diff_html(compute_diff([], [_f("a", "https://x/1")],
+                                         current_scan_id="c", baseline_scan_id=None))
+    assert "No earlier scan" in html

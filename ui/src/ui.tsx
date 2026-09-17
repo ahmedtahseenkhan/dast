@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { type KeyboardEvent, type ReactNode, useEffect, useState } from 'react'
 import { SEVERITIES } from './types'
 
 /* ------------------------------------------------------------------ icons */
@@ -14,6 +14,8 @@ export const Icon = {
   stop: () => (<svg {...S}><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>),
   trash: () => (<svg {...S}><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6"/></svg>),
   rerun: () => (<svg {...S}><path d="M3 12a9 9 0 0 1 15-6.7L21 8M21 3v5h-5M21 12a9 9 0 0 1-15 6.7L3 16M3 21v-5h5"/></svg>),
+  org: () => (<svg {...S}><rect x="9" y="3" width="6" height="5" rx="1.2"/><rect x="3" y="16" width="6" height="5" rx="1.2"/><rect x="15" y="16" width="6" height="5" rx="1.2"/><path d="M12 8v4M6 16v-2h12v2"/></svg>),
+  clock: () => (<svg {...S}><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>),
   moon: () => (<svg {...S}><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>),
   external: () => (<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>),
   refresh: () => (<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12a9 9 0 0 1 15-6.7L21 8M21 3v5h-5M21 12a9 9 0 0 1-15 6.7L3 16M3 21v-5h5"/></svg>),
@@ -62,9 +64,10 @@ export function Card({ title, right, children, pad = true }: {
   )
 }
 
-export function Notice({ error, ok }: { error?: string | null; ok?: string | null }) {
-  if (error) return <div className="notice err">{error}</div>
-  if (ok) return <div className="notice ok">{ok}</div>
+export function Notice({ error, ok, preWrap = false }: { error?: string | null; ok?: string | null; preWrap?: boolean }) {
+  const extra = preWrap ? ' pre-wrap' : ''
+  if (error) return <div className={`notice err${extra}`}>{error}</div>
+  if (ok) return <div className={`notice ok${extra}`}>{ok}</div>
   return null
 }
 
@@ -77,12 +80,21 @@ export function Empty({ children }: { children: ReactNode }) {
   )
 }
 
-/** Stacked severity bar from a {critical,high,...} count map. */
+const SEV_ABBR: Record<string, string> = { critical: 'C', high: 'H', medium: 'M', low: 'L', info: 'I' }
+
+function sevSummary(counts: Record<string, number>): string {
+  const parts = SEVERITIES.filter((s) => counts[s]).map((s) => `${counts[s]} ${s}`)
+  return parts.length ? parts.join(', ') : 'no findings'
+}
+
+/** Stacked severity bar from a {critical,high,...} count map. Exposed to assistive
+ *  tech as one labelled image; sighted users get the breakdown on hover. */
 export function SevBar({ counts, width = '100%' }: { counts: Record<string, number>; width?: string }) {
   const total = SEVERITIES.reduce((n, s) => n + (counts[s] || 0), 0)
-  if (!total) return <div className="sevbar" style={{ width }} />
+  const label = `Severity breakdown: ${sevSummary(counts)}`
+  if (!total) return <div className="sevbar" style={{ width }} role="img" aria-label={label} />
   return (
-    <div className="sevbar" style={{ width }} title={SEVERITIES.map((s) => `${s}: ${counts[s] || 0}`).join('  ')}>
+    <div className="sevbar" style={{ width }} role="img" aria-label={label} title={label}>
       {SEVERITIES.map((s) =>
         counts[s] ? (
           <span key={s} className={`sev-${s}`} style={{ width: `${(counts[s] / total) * 100}%` }} />
@@ -92,19 +104,65 @@ export function SevBar({ counts, width = '100%' }: { counts: Record<string, numb
   )
 }
 
-/** Small colored count chips per severity. */
+/** Count chips per severity. Each chip carries a letter (C/H/M/L/I) next to the
+ *  colored dot so severity is never conveyed by color alone, plus the full word
+ *  for screen readers. */
 export function SevChips({ counts }: { counts: Record<string, number> }) {
   const shown = SEVERITIES.filter((s) => counts[s])
-  if (!shown.length) return <span className="muted">—</span>
+  if (!shown.length) return <span className="muted" aria-label="no findings">—</span>
   return (
-    <span style={{ display: 'inline-flex', gap: 6 }}>
+    <span style={{ display: 'inline-flex', gap: 6 }} aria-label={sevSummary(counts)}>
       {shown.map((s) => (
-        <span key={s} className="chip" title={s}>
-          <span className={`dot sev-${s}`} /> {counts[s]}
+        <span key={s} className="chip" title={`${counts[s]} ${s}`} aria-hidden="true">
+          <span className={`dot sev-${s}`} /> <b style={{ fontSize: 10.5 }}>{SEV_ABBR[s]}</b> {counts[s]}
         </span>
       ))}
     </span>
   )
+}
+
+/** Poll `fn` every `ms` while the tab is visible; pause when hidden and refresh
+ *  once on return. Background tabs otherwise hammer the API indefinitely. */
+export function usePolling(fn: () => void | Promise<void>, ms: number, deps: unknown[] = []) {
+  useEffect(() => {
+    let stopped = false
+    let timer: number | undefined
+    const run = async () => {
+      if (stopped) return
+      if (document.visibilityState === 'visible') {
+        try { await fn() } catch { /* callers surface their own errors */ }
+      }
+      if (!stopped) timer = window.setTimeout(run, ms)
+    }
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && !stopped) {
+        window.clearTimeout(timer)
+        run()
+      }
+    }
+    run()
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      stopped = true
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, deps)
+}
+
+/** Props that make a non-button element (a table row, a list item) operable from
+ *  the keyboard: focusable, Enter/Space activate, announced as a link. */
+export function clickableProps(onActivate: () => void, label?: string) {
+  return {
+    role: 'link' as const,
+    tabIndex: 0,
+    'aria-label': label,
+    onClick: onActivate,
+    onKeyDown: (e: KeyboardEvent<HTMLElement>) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onActivate() }
+    },
+  }
 }
 
 /* ----------------------------------------------------------------- utils */
@@ -119,3 +177,64 @@ export function relTime(iso: string | null): string {
 }
 
 export const SEV_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3, info: 4 }
+
+/** Message text of anything thrown. */
+export const errText = (e: unknown): string => String(e instanceof Error ? e.message : e)
+
+/** `value`, but only after it has stopped changing for `ms`. */
+export function useDebounced<T>(value: T, ms = 300): T {
+  const [v, setV] = useState(value)
+  useEffect(() => {
+    const t = window.setTimeout(() => setV(value), ms)
+    return () => window.clearTimeout(t)
+  }, [value, ms])
+  return v
+}
+
+/** Copies `text`; confirms with a polite status message rather than a dialog. */
+export function CopyButton({ text, label = 'Copy', className = 'ghost sm' }: {
+  text: string; label?: string; className?: string
+}) {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  useEffect(() => {
+    if (state === 'idle') return
+    const t = window.setTimeout(() => setState('idle'), 2000)
+    return () => window.clearTimeout(t)
+  }, [state])
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(text); setState('copied') } catch { setState('failed') }
+  }
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+      <button type="button" className={className} onClick={copy}>{label}</button>
+      <span role="status" className="muted" style={{ fontSize: 12 }}>
+        {state === 'copied' ? 'Copied' : state === 'failed' ? 'Copy blocked by the browser' : ''}
+      </span>
+    </span>
+  )
+}
+
+/** Local date and time, for tooltips and detail panes. */
+export function fmtDateTime(iso: string | null | undefined): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString()
+}
+
+/** A <input type=date> value (YYYY-MM-DD) as the ISO datetime the API expects (end of that day, UTC). */
+export function dateToIso(d: string): string | undefined {
+  return /^\d{4}-\d{2}-\d{2}$/.test(d) ? `${d}T23:59:59Z` : undefined
+}
+
+/** A time relative to now in either direction ("in 3h", "5m ago"). */
+export function relWhen(iso: string | null | undefined): string {
+  if (!iso) return '—'
+  const t = new Date(iso).getTime()
+  if (Number.isNaN(t)) return iso
+  const diff = Math.round((t - Date.now()) / 1000)
+  if (diff <= 0) return relTime(iso)
+  if (diff < 60) return `in ${diff}s`
+  if (diff < 3600) return `in ${Math.floor(diff / 60)}m`
+  if (diff < 86400) return `in ${Math.floor(diff / 3600)}h`
+  return `in ${Math.floor(diff / 86400)}d`
+}

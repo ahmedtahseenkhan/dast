@@ -6,9 +6,13 @@ a check class looks identical to one that ran it and found nothing.
 
 from __future__ import annotations
 
+import httpx
+import respx
+
 from api.state import AppState
 from detection import Finding, Severity
 from reports import ScanReport, render_html
+from scanner.scope import ScopeConfig, ScopeRule
 
 
 def _state(oast: str = "http://localhost:8010/oast") -> AppState:
@@ -106,3 +110,49 @@ def test_healthy_scan_does_not_warn_about_session() -> None:
     state = _state()
     record = state.create_scan("https://app.example.com/", active=True)
     assert not any("session was lost" in w for w in state.coverage_warnings(record))
+
+
+def test_spa_without_rendering_gets_a_specific_warning() -> None:
+    state = _state()
+    record = state.create_scan("https://client.example.com/", active=True, dynamic=False)
+    record.spa_suspected, record.links_found = True, 0
+    warnings = state.coverage_warnings(record)
+    spa = [w for w in warnings if "single-page application" in w]
+    assert len(spa) == 1 and "crawl stopped at the seed page" in spa[0]
+    # The specific message replaces the generic rendering-off one.
+    assert not any(w.startswith("JavaScript rendering was off") for w in warnings)
+
+
+def test_waf_challenge_warns_that_results_describe_the_waf() -> None:
+    state = _state()
+    record = state.create_scan("https://client.example.com/", active=True, dynamic=True)
+    record.waf_challenge = "Cloudflare"
+    warnings = state.coverage_warnings(record)
+    assert any("Cloudflare bot-challenge page" in w for w in warnings)
+
+
+@respx.mock
+async def test_waf_challenge_withholds_http_findings() -> None:
+    """A Cloudflare interstitial as the seed: no header/path findings about it."""
+    state = _state()
+    state.set_scope_config(
+        ScopeConfig(rules=(ScopeRule(host="waf.example.com", schemes=frozenset({"https"})),))
+    )
+    state.authorize("waf.example.com", authorized_by="tester@corp")
+    respx.route(host="waf.example.com").mock(
+        return_value=httpx.Response(
+            403,
+            text="<title>Just a moment...</title><div id='cf-chl-widget'></div>",
+            headers={"content-type": "text/html", "cf-mitigated": "challenge"},
+        )
+    )
+    record = state.create_scan("https://waf.example.com/", max_depth=0)
+    await state.run_scan(record)
+    assert record.status == "completed"
+    assert record.result is not None
+    assert record.result["waf_challenge"] == "Cloudflare"
+    # The missing-security-headers findings the interstitial would have produced
+    # are withheld and counted, and the warning says so.
+    assert record.result["withheld_findings"] >= 1
+    assert not any(f.check_id.startswith("security-headers") for f in record.findings)
+    assert any("withheld" in w for w in record.result["coverage_warnings"])

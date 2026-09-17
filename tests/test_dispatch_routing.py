@@ -1,14 +1,15 @@
-"""Scans carrying non-persisted runtime state must NOT be handed to the worker.
+"""With a queue configured, every scan type goes to the worker.
 
-The worker rehydrates a scan from the DB by id, but the DB row does not store
-auth_headers (a credential), dynamic, or allow_destructive. Routing such a scan to
-the worker silently drops those fields — the exact bug behind "JS/SPA and token auth
-do nothing in the Docker deployment": every queued scan fell back to the static,
-unauthenticated crawler and returned one page. These tests pin the routing so a
-future refactor can't quietly reintroduce it.
+This used to pin the opposite: auth-header / OAuth / dynamic / destructive scans
+ran in-process because the worker could not rehydrate them. They are now persisted
+(config in the scan row, credentials encrypted per scan — see
+tests/test_api_credentials.py), so routing them in-process would only pin them to
+the API process for no reason.
 """
 
 from __future__ import annotations
+
+import pytest
 
 import api.main as apimain
 from api.state import AppState, ScanRecord
@@ -30,42 +31,24 @@ def _record(**kw) -> ScanRecord:  # type: ignore[no-untyped-def]
     return ScanRecord(**base)
 
 
-def _setup(monkeypatch) -> tuple[AppState, _SpyPool, list[str]]:  # type: ignore[no-untyped-def]
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"auth_headers": {"Authorization": "Bearer x"}},
+        {"dynamic": True},
+        {"allow_destructive": True},
+    ],
+)
+async def test_every_scan_type_goes_to_the_worker(monkeypatch, extra) -> None:  # type: ignore[no-untyped-def]
     st = AppState(audit_path=None)
     apimain.state = st
     pool = _SpyPool()
     st.queue_pool = pool
     launched: list[str] = []
     monkeypatch.setattr(st, "launch", lambda rec: launched.append(rec.id))
-    return st, pool, launched
-
-
-async def test_plain_scan_goes_to_the_worker(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    _st, pool, launched = _setup(monkeypatch)
-    await apimain._dispatch(_record(), login=None)
+    await apimain._dispatch(_record(**extra), login=None)
     assert pool.enqueued == ["s1"] and launched == []
-
-
-async def test_token_scan_runs_in_process(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    _st, pool, launched = _setup(monkeypatch)
-    await apimain._dispatch(
-        _record(auth_headers={"Authorization": "Bearer x"}), login=None
-    )
-    # NOT enqueued — the worker would lose the token and scan unauthenticated.
-    assert pool.enqueued == [] and launched == ["s1"]
-
-
-async def test_dynamic_scan_runs_in_process(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    _st, pool, launched = _setup(monkeypatch)
-    await apimain._dispatch(_record(dynamic=True), login=None)
-    # NOT enqueued — the worker would lose `dynamic` and use the static crawler.
-    assert pool.enqueued == [] and launched == ["s1"]
-
-
-async def test_destructive_scan_runs_in_process(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    _st, pool, launched = _setup(monkeypatch)
-    await apimain._dispatch(_record(allow_destructive=True), login=None)
-    assert pool.enqueued == [] and launched == ["s1"]
 
 
 async def test_without_a_queue_everything_runs_in_process(monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -74,5 +57,5 @@ async def test_without_a_queue_everything_runs_in_process(monkeypatch) -> None: 
     st.queue_pool = None
     launched: list[str] = []
     monkeypatch.setattr(st, "launch", lambda rec: launched.append(rec.id))
-    await apimain._dispatch(_record(), login=None)
+    await apimain._dispatch(_record(dynamic=True), login=None)
     assert launched == ["s1"]

@@ -65,5 +65,6 @@ class FlashContentCheck(PassiveCheck):
                     "unmaintained, unexecutable in modern browsers, and legacy "
                     "attack surface."
                 ),
+                verified=True,  # the embed is in the markup
             )
         ]

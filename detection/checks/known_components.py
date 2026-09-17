@@ -15,28 +15,16 @@ from detection.intel import default_feed, parse_version
 from scanner.transport import HttpTransaction
 
 from ..cvss import INFO_DISCLOSURE
-from ..engine import Finding, Severity
-from .base import PassiveCheck
-
-_SEVERITY_BY_NAME = {s.value: s for s in Severity}
-_SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
-
-# Which detected products are read from headers (→ location "header") vs the body.
-# Server/infrastructure software announces itself in Server / X-Powered-By; the CVE
-# data for these comes from NVD (see detection/intel/update.py).
-_HEADER_FINGERPRINTS = (
-    ("server", re.compile(r"apache/(\d[\d.]+)", re.I), "Apache httpd"),
-    ("server", re.compile(r"openssl/(\d[\d.]+)", re.I), "OpenSSL"),
-    ("server", re.compile(r"nginx/(\d[\d.]+)", re.I), "nginx"),
-    ("server", re.compile(r"(?:apache-)?coyote/.*?tomcat/(\d[\d.]+)", re.I), "Apache Tomcat"),
-    ("server", re.compile(r"tomcat/?(\d[\d.]+)", re.I), "Apache Tomcat"),
-    ("server", re.compile(r"microsoft-iis/(\d[\d.]+)", re.I), "IIS"),
-    ("x-powered-by", re.compile(r"php/(\d[\d.]+)", re.I), "PHP"),
-    ("x-powered-by", re.compile(r"express/?(\d[\d.]+)", re.I), "Express"),
-    ("x-powered-by", re.compile(r"next\.js/?(\d[\d.]+)", re.I), "Next.js"),
-    ("x-powered-by", re.compile(r"servlet/(\d[\d.]+)", re.I), "Apache Tomcat"),
-    ("x-generator", re.compile(r"drupal\s*(\d[\d.]+)", re.I), "Drupal"),
+from ..engine import Finding
+from ._components import (
+    CVE_VERIFICATION_NOTE,
+    HEADER_PRODUCTS,
+    cve_evidence,
+    cvss_for_band,
+    header_components,
+    worst_severity,
 )
+from .base import PassiveCheck
 
 # Front-end libraries, fingerprinted from <script src> filenames. CVE data for these
 # comes from OSV.dev (npm ecosystem).
@@ -70,7 +58,6 @@ _GENERATOR_FINGERPRINTS = (
 _GENERATOR_META = re.compile(
     r"<meta[^>]+name=[\"']generator[\"'][^>]+content=[\"']([^\"']+)[\"']", re.I
 )
-_HEADER_PRODUCTS = {p for _, _, p in _HEADER_FINGERPRINTS}
 
 
 class KnownComponentsCheck(PassiveCheck):
@@ -81,11 +68,7 @@ class KnownComponentsCheck(PassiveCheck):
     cvss = INFO_DISCLOSURE
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
-        detected: list[tuple[str, str]] = []
-        for header, pat, product in _HEADER_FINGERPRINTS:
-            m = pat.search(tx.response_headers.get(header, ""))
-            if m:
-                detected.append((product, m.group(1)))
+        detected: list[tuple[str, str]] = list(header_components(tx.response_headers))
         body = tx.text or ""
         for pat, product in _SCRIPT_FINGERPRINTS:
             for m in pat.finditer(body):
@@ -109,38 +92,35 @@ class KnownComponentsCheck(PassiveCheck):
         return findings
 
     def _finding(self, tx, product, version, matches, feed_version) -> Finding:  # type: ignore[no-untyped-def]
-        # Severity of the component = its worst known CVE.
-        worst = min(matches, key=lambda r: _SEVERITY_RANK.get(r.severity, 9))
-        severity = _SEVERITY_BY_NAME.get(worst.severity, Severity.MEDIUM)
-        ranked = sorted(matches, key=lambda r: (_SEVERITY_RANK.get(r.severity, 9), r.cve))
-        worst_ids = [r.cve for r in ranked if r.severity in ("critical", "high")]
+        # Severity of the component = its worst known CVE, with a band-matched CVSS
+        # preset so the vector cannot contradict the band (see _components).
+        severity = worst_severity(matches)
+        evidence = cve_evidence(matches)
+        worst_ids = evidence["critical_and_high"]
         return Finding(
             check_id=self.check_id,
             title=f"Known-vulnerable component: {product} {version}",
             severity=severity,
+            cvss=cvss_for_band(severity),
             confidence=0.8,
             cwe=self.cwe,
             target_url=tx.url,
-            location="header" if product in _HEADER_PRODUCTS else "body",
+            location="header" if product in HEADER_PRODUCTS else "body",
             method=tx.method,
             owasp=self.owasp,
             evidence={
                 "product": product,
                 "version": version,
-                "cve_count": len(matches),
-                "highest_severity": worst.severity,
-                # Full list for triage; the detail table shows the worst first.
-                "cves": [
-                    {"cve": r.cve, "severity": r.severity, "summary": r.summary}
-                    for r in ranked[:25]
-                ],
-                "critical_and_high": worst_ids[:20],
-                "references": list(ranked[0].references)[:4],
+                **evidence,
                 "feed_version": feed_version,
+                # The version string is observed; that the build is exploitable is
+                # inferred from it (distro backports patch without bumping it).
+                "verification": CVE_VERIFICATION_NOTE,
             },
             remediation=(
                 f"Upgrade {product} from {version} to a current supported release. "
                 f"{len(matches)} known CVE(s) affect this version"
                 + (f", including {', '.join(worst_ids[:3])}." if worst_ids else ".")
             ),
+            verified=False,
         )

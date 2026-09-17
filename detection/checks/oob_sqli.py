@@ -45,7 +45,18 @@ class OobSqlInjectionCheck(ActiveCheck):
         self._delay = poll_delay
 
     def applies_to(self, inp: InjectableInput) -> bool:
-        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+        """Out-of-band (blind) SQL injection accepts the same wide set as the in-band
+        SQLi check — query/body, path segments, JSON fields, cookies and headers.
+        Any of these can reach a SQL statement, and the DNS/HTTP callback oracle
+        proves the sink without needing an in-band response signal."""
+        return inp.location in {
+            InputLocation.QUERY,
+            InputLocation.BODY,
+            InputLocation.PATH,
+            InputLocation.JSON_POINTER,
+            InputLocation.COOKIE,
+            InputLocation.HEADER,
+        }
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         token, url = self._oast.new_probe()
@@ -71,6 +82,9 @@ class OobSqlInjectionCheck(ActiveCheck):
                     "collaborator URL — out-of-band proof of SQL injection.",
                 },
                 remediation=_REMEDIATION,
+                # No in-band transaction, but a callback only the scanner could
+                # have triggered is a positive signal — verified by construction.
+                verified=True,
                 # Deliberately no transaction: this is a blind finding. The proof is
                 # the collaborator callback made by the database, not any response the
                 # target returned, and we sent several payloads without knowing which

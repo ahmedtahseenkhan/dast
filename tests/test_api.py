@@ -34,7 +34,10 @@ def _set_scope(client: TestClient) -> None:
 
 
 def test_healthz(client: TestClient) -> None:
-    assert client.get("/healthz").json() == {"status": "ok"}
+    body = client.get("/healthz").json()
+    assert body["status"] == "ok"
+    # Tells the dashboard whether JS/SPA rendering can run on this deployment.
+    assert isinstance(body["browser_available"], bool)
 
 
 def test_scan_refused_when_target_not_authorized(client: TestClient) -> None:

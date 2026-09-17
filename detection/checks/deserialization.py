@@ -109,6 +109,10 @@ class DeserializationCheck(PassiveCheck):
                     "the server deserializes it, a tampered blob can reach deserialization "
                     "gadget chains."
                 ),
+                "verification": "Send a corrupted copy of the blob and look for a "
+                "deserialization error (the active deserialization check does this "
+                "for query/body parameters).",
             },
             remediation=_REMEDIATION,
+            verified=False,  # exposure is observed; that it is deserialized is not
         )

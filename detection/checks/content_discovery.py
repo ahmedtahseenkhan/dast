@@ -8,7 +8,17 @@ a bare 200.
 
 Deliberately bounded and high-precision: a fixed short list (not a fuzzing tier), and
 a path counts only when it clearly exists — a 200 whose body is not the site's soft-404,
-or an auth challenge (401/403). The per-host rate limit paces the probes.
+or an auth challenge (401/403) that the site does *not* return for every path. A host
+behind a WAF, or one that answers 403 to anything it does not serve, is baselined first:
+a 403 that a random path also gets says nothing about the admin path, so it is dropped
+rather than reported as "reachable". The per-host rate limit paces the probes.
+
+Three outcomes are reported, and the title says which — a 200 admin login, a 200 page,
+and a locked-down 401/403 are different security stories:
+
+* "Administrative login interface exposed"     — a login form answered (LOW);
+* "Administrative path reachable"              — a real 200 page (INFO);
+* "Administrative path present (access restricted)" — 401/403, exists but denied (INFO).
 """
 
 from __future__ import annotations
@@ -47,8 +57,10 @@ class ContentDiscoveryCheck(SiteCheck):
         parts = urlsplit(base_url)
         root = f"{parts.scheme}://{parts.netloc}/"
 
-        # Learn the soft-404 shape so a catch-all 200 site does not light up every path.
-        soft404 = await self._soft_404_len(root, prober)
+        # Learn the soft-404 shape so a catch-all 200 site does not light up every path,
+        # and whether the site answers 401/403 to *anything* (WAF / deny-all), in which
+        # case a 403 on an admin path is not evidence the path exists.
+        soft404, blanket_denied = await self._baseline(root, prober)
 
         findings: list[Finding] = []
         seen_paths: set[str] = set()
@@ -61,7 +73,7 @@ class ContentDiscoveryCheck(SiteCheck):
             status = tx.status_code
             is_login = response_shows_login_form(tx)
             exists = (
-                status in (401, 403)
+                (status in (401, 403) and not blanket_denied)
                 or is_login
                 or (status == 200 and self._distinct_from_soft404(tx.text, soft404))
             )
@@ -77,13 +89,17 @@ class ContentDiscoveryCheck(SiteCheck):
         return findings
 
     @staticmethod
-    async def _soft_404_len(root: str, prober: Prober) -> int | None:
-        """Body length of a definitely-absent path, or None if that itself 404s cleanly."""
+    async def _baseline(root: str, prober: Prober) -> tuple[int | None, bool]:
+        """How the site answers a definitely-absent path: (soft-404 body length or
+        None if it 404s cleanly, whether it answers 401/403 to anything)."""
         probe = urljoin(root, "dast-nope-" + "x" * 12)
         res = await prober.send(ProbeRequest("GET", probe))
-        if res.ok and res.transaction is not None and res.transaction.status_code == 200:
-            return len(res.transaction.text or "")
-        return None
+        if not res.ok or res.transaction is None:
+            return None, False
+        status = res.transaction.status_code
+        if status == 200:
+            return len(res.transaction.text or ""), False
+        return None, status in (401, 403)
 
     @staticmethod
     def _distinct_from_soft404(body: str, soft404_len: int | None) -> bool:
@@ -93,17 +109,26 @@ class ContentDiscoveryCheck(SiteCheck):
         return abs(len(body or "") - soft404_len) / max(soft404_len, 1) > 0.2
 
     def _finding(self, url: str, rel: str, status: int, is_login: bool) -> Finding:
-        detail = "presents a login form" if is_login else f"responds ({status})"
-        title = (
-            "Administrative login interface exposed"
-            if is_login
-            else "Administrative path reachable"
-        )
+        restricted = status in (401, 403) and not is_login
+        if is_login:
+            title, detail, confidence = (
+                "Administrative login interface exposed", "presents a login form", 0.7
+            )
+        elif restricted:
+            title, detail, confidence = (
+                "Administrative path present (access restricted)",
+                f"exists but denies access ({status}) — locked down, not exposed",
+                0.4,
+            )
+        else:
+            title, detail, confidence = (
+                "Administrative path reachable", f"responds ({status})", 0.5
+            )
         return Finding(
             check_id=self.check_id,
             title=title,
             severity=Severity.LOW if is_login else Severity.INFO,
-            confidence=0.7 if is_login else 0.5,
+            confidence=confidence,
             cwe=self.cwe,
             cvss=INFO_DISCLOSURE,
             target_url=url,
@@ -113,6 +138,7 @@ class ContentDiscoveryCheck(SiteCheck):
             evidence={
                 "path": rel,
                 "status": status,
+                "access": "login-form" if is_login else ("restricted" if restricted else "open"),
                 "detail": f"The path /{rel} {detail}.",
             },
             remediation=(
@@ -120,4 +146,7 @@ class ContentDiscoveryCheck(SiteCheck):
                 "strong authentication and MFA, and remove management tooling from "
                 "internet-facing hosts."
             ),
+            # All three outcomes are observed facts about the response — a login form,
+            # a real 200, or a 401/403 the site does not give to every path.
+            verified=True,
         )

@@ -134,7 +134,12 @@ class CachePoisoningCheck(SiteCheck):
                     f"response that is cacheable ({cache_reason}). A single poisoned request "
                     "can therefore be cached and served to other users."
                 ),
+                "verification": "Re-request the URL without the header from a fresh "
+                "client and confirm the marker is served back from cache.",
             },
             remediation=_REMEDIATION,
-            verified=True,
+            transaction=tx,
+            # Reflection and cacheability are observed; that the cache actually
+            # serves the poisoned copy to someone else is inferred.
+            verified=False,
         )

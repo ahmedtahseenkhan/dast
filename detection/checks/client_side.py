@@ -118,6 +118,7 @@ class ClientStorageCheck(FlowCheck):
                             "sessionStorage. Hold session tokens in HttpOnly cookies and "
                             "keep sensitive data server-side."
                         ),
+                        verified=hit.verified,  # same rule as the pattern that matched
                     )
                 )
         return findings
@@ -171,6 +172,7 @@ class PostMessageCheck(FlowCheck):
                         "message handler, and validate the message shape before acting "
                         "on it."
                     ),
+                    verified=True,  # the browser fired our sentinel
                 )
             )
         return findings

@@ -12,6 +12,21 @@ def test_candidate_names_from_domain_label() -> None:
     assert all(n.startswith("acme") for n in names)
 
 
+def test_candidate_names_use_public_suffix_list() -> None:
+    # Regression: ``easypaisa.com.pk`` used to yield ``com``, ``com-dev``, ``com-prod``
+    # — buckets owned by whoever registered them, reported as the bank's at HIGH.
+    names = _candidate_names("www.easypaisa.com.pk")
+    assert names and all(n.startswith("easypaisa") for n in names)
+    assert "com" not in names and "com-dev" not in names
+    assert all(n.startswith("acme") for n in _candidate_names("acme.co.uk"))
+
+
+def test_candidate_names_empty_for_ip_and_public_suffix() -> None:
+    assert _candidate_names("203.0.113.9") == []
+    assert _candidate_names("localhost") == []
+    assert _candidate_names("com.pk") == []
+
+
 def test_public_s3_listing_flagged() -> None:
     body = '<?xml version="1.0"?><ListBucketResult><Contents><Key>x</Key></Contents></ListBucketResult>'  # noqa: E501
     f = classify_bucket("s3", "acme", "https://acme.s3.amazonaws.com/", 200, body)

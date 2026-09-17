@@ -322,9 +322,11 @@ class RegistrationWeaknessCheck(SiteCheck):
                     "not confirmed by logging in. A throwaway account "
                     f"({username}/{email}) was likely created and may need cleanup."
                 ),
+                "verification": f"Log in as {username} with the weak password and "
+                "confirm the account exists and authenticates.",
             },
             remediation=_REG_REMEDIATION,
-            verified=True,
+            verified=False,
             transaction=tx,
             cvss=self.cvss,
         )
@@ -401,9 +403,11 @@ class PasswordPolicyCheck(SiteCheck):
                     "response, not confirmed by logging in. Throwaway accounts were "
                     f"likely created (last: {username}/{email}) and may need cleanup."
                 ),
+                "verification": f"Log in as {username} with {weakest!r} and confirm "
+                "the account exists and authenticates.",
             },
             remediation=_REG_REMEDIATION,
-            verified=True,
+            verified=False,
             transaction=tx,
             cvss=self.cvss,
         )

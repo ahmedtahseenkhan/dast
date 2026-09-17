@@ -44,7 +44,20 @@ class OpenRedirectCheck(ActiveCheck):
     cvss = REDIRECT_PHISHING
 
     def applies_to(self, inp: InjectableInput) -> bool:
-        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+        """Open redirect accepts query/body plus path segments and JSON fields — the
+        usual ``?next=`` / ``?returnUrl=`` sinks in any of those. It also accepts the
+        ``X-Forwarded-Host`` header, where an app that derives a redirect ``Location``
+        from the forwarded host is redirect-controllable. Other headers are excluded,
+        and this does not overlap ``HostHeaderCheck`` (host_validation.py), which only
+        varies the ``Host`` header for DNS-rebinding, not the redirect target."""
+        if inp.location in {
+            InputLocation.QUERY,
+            InputLocation.BODY,
+            InputLocation.PATH,
+            InputLocation.JSON_POINTER,
+        }:
+            return True
+        return inp.location == InputLocation.HEADER and inp.name.lower() == "x-forwarded-host"
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         for payload in REDIRECT_PAYLOADS:

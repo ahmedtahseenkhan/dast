@@ -31,7 +31,19 @@ class SstiCheck(ActiveCheck):
     cvss = FULL_COMPROMISE
 
     def applies_to(self, inp: InjectableInput) -> bool:
-        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+        """SSTI accepts query/body, path segments, JSON fields, cookies AND headers.
+        Templates routinely interpolate user context that arrives in any of these —
+        a greeting rendered from a cookie preference, an error page rendered with the
+        User-Agent — and the arithmetic-evaluation oracle confirms the sink regardless
+        of the input location."""
+        return inp.location in {
+            InputLocation.QUERY,
+            InputLocation.BODY,
+            InputLocation.PATH,
+            InputLocation.JSON_POINTER,
+            InputLocation.COOKIE,
+            InputLocation.HEADER,
+        }
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         detected = await self._eval(inp, prober, "191*7", "1337")
@@ -53,6 +65,7 @@ class SstiCheck(ActiveCheck):
                     "detection_result": "191*7 -> 1337",
                     "verification_payload": verify,
                     "verification_result": "193*7 -> 1351",
+                    "verification_proof": "1351",  # what a replay must show (verify.py)
                 },
                 remediation=_REMEDIATION,
                 # The verification response shows the engine-computed 1351 with the

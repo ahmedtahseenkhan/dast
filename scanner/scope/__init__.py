@@ -6,7 +6,9 @@ Public surface. Import from here rather than reaching into submodules.
 from __future__ import annotations
 
 from .audit import AuditEvent, AuditLog
+from .egress import egress_refusal, egress_refusal_resolved
 from .errors import (
+    BlockedEgressError,
     MalformedTargetError,
     OutOfScopeError,
     ScopeError,
@@ -26,6 +28,7 @@ __all__ = [
     "AuditEvent",
     "AuditLog",
     "Authorization",
+    "BlockedEgressError",
     "Decision",
     "MalformedTargetError",
     "OutOfScopeError",
@@ -35,5 +38,7 @@ __all__ = [
     "ScopeManager",
     "ScopeRule",
     "UnauthorizedTargetError",
+    "egress_refusal",
+    "egress_refusal_resolved",
     "host_of",
 ]

@@ -89,9 +89,13 @@ class BusinessLogicNumericCheck(ActiveCheck):
                             f"control) yet accepted {tampered} for a money/quantity field. "
                             "Confirm manually whether this enables refund/credit abuse or a "
                             "free/underpriced transaction.",
+                            "verification": "Complete the flow with the tampered value and "
+                            "confirm the order/credit is actually recorded at that amount.",
                         },
                         remediation=_REMEDIATION,
                         transaction=tx,
+                        # Acceptance of the value is observed; abuse is inferred.
+                        verified=False,
                     )
                 ]
         return []

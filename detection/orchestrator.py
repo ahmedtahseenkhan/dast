@@ -18,11 +18,12 @@ the Prober, so it can later be lifted out to a remote service unchanged.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import replace
 from urllib.parse import urlsplit
 
-from scanner.inputs import InjectableInput, canonical_endpoint
+from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
 from scanner.transport import Prober, ProbeRequest, ScanStopped
 
 from .checks import (
@@ -105,6 +106,50 @@ from .checks import (
     XxeCheck,
 )
 from .engine import Finding, Severity
+
+_DEFAULT_MAX_HEADER_INPUT_ENDPOINTS = 10
+
+
+def _max_header_input_endpoints() -> int:
+    """How many distinct endpoints may contribute HEADER inputs to the active pass.
+
+    The crawler emits four header inputs (User-Agent, Referer, X-Forwarded-For,
+    X-Forwarded-Host) per endpoint for up to 50 endpoints — 200 inputs that most
+    checks skip. Capping the endpoints that carry them keeps that from dominating the
+    workload (and the progress bar). Overridable via ``DAST_MAX_HEADER_INPUT_ENDPOINTS``;
+    a non-integer or negative value falls back to the default, and 0 disables header
+    input testing entirely."""
+    raw = os.environ.get("DAST_MAX_HEADER_INPUT_ENDPOINTS")
+    if raw is None:
+        return _DEFAULT_MAX_HEADER_INPUT_ENDPOINTS
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_MAX_HEADER_INPUT_ENDPOINTS
+    return value if value >= 0 else _DEFAULT_MAX_HEADER_INPUT_ENDPOINTS
+
+
+def _budgeted_inputs(inputs: list[InjectableInput]) -> list[InjectableInput]:
+    """``inputs`` with HEADER inputs kept only for the first N distinct endpoints
+    (in discovery order) that carry them; every non-header input is kept as-is.
+
+    N is :func:`_max_header_input_endpoints`. This is the single source of truth the
+    active pass and :meth:`LocalDetectionEngine.work_units` both apply, so the
+    progress total always matches the work actually done."""
+    budget = _max_header_input_endpoints()
+    header_endpoints: list[str] = []
+    for inp in inputs:
+        if inp.location == InputLocation.HEADER:
+            endpoint = canonical_endpoint(inp.url)
+            if endpoint not in header_endpoints:
+                header_endpoints.append(endpoint)
+    allowed = set(header_endpoints[:budget])
+    return [
+        inp
+        for inp in inputs
+        if inp.location != InputLocation.HEADER or canonical_endpoint(inp.url) in allowed
+    ]
+
 
 _SEVERITY_ORDER = {
     Severity.CRITICAL: 0,
@@ -215,16 +260,25 @@ class LocalDetectionEngine:
     def work_units(self, inputs: list[InjectableInput], endpoints: list[str]) -> int:
         """How many progress ticks :meth:`run` will emit for this workload.
 
-        One tick per endpoint baselined, per input probed, per flow check and per
-        host examined — the same units ``run`` counts. Callers use this to size a
+        One tick per endpoint baselined, per *applicable* (input, check) pair, per
+        flow check and per host examined — the same units ``run`` counts. Counting
+        applicable pairs (not raw inputs) makes the bar reflect real work: inputs no
+        check accepts — notably the header inputs dropped by the budget, or headers a
+        check declines — no longer inflate the total. Callers use this to size a
         progress bar *before* the pass starts, since the active pass is the longest
         stretch of a scan and reporting nothing for its duration reads as a hang.
         """
         unique_endpoints = {canonical_endpoint(url) for url in endpoints}
         hosts = {f"{urlsplit(u).scheme}://{urlsplit(u).netloc}/" for u in endpoints}
+        active_pairs = sum(
+            1
+            for inp in _budgeted_inputs(inputs)
+            for check in self._active
+            if check.applies_to(inp)
+        )
         return (
             len(unique_endpoints)
-            + len(inputs)
+            + active_pairs
             + len(self._flow)
             + (len(hosts) * len(self._site) if self._site else 0)
         )
@@ -309,11 +363,14 @@ class LocalDetectionEngine:
         self, prober: Prober, inputs: list[InjectableInput], findings: list[Finding],
         tick: _Progress = _NO_PROGRESS,
     ) -> None:
-        for inp in inputs:
+        for inp in _budgeted_inputs(inputs):
             for check in self._active:
                 if check.applies_to(inp):
                     findings.extend(self._scored(check, await check.run(inp, prober)))
-            tick.advance()
+                    # One tick per applicable pair — the unit ``work_units`` sizes the
+                    # bar with. Inputs no check accepts advance nothing (and add nothing
+                    # to the total), so the bar tracks real probing work.
+                    tick.advance()
 
     async def _flow_pass(
         self, prober: Prober, inputs: list[InjectableInput], endpoints: list[str],

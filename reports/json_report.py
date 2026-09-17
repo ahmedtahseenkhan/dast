@@ -5,19 +5,41 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from detection import Finding
 from detection.evidence import to_dict as tx_to_dict
 
+from .diff import to_diff_json
 from .model import ScanReport
+from .references import cve_ids, finding_references
 from .reproduction import curl_command, reproduction_notes
+
+#: Triage-map keys that are surfaced per finding. Anything else in the map (e.g.
+#: internal bookkeeping) is deliberately not exported.
+_TRIAGE_KEYS = (
+    "status", "note", "assignee", "first_seen", "last_seen", "updated_by", "updated_at",
+)
 
 
 def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt is not None else None
 
 
+def _jsonable(value: Any) -> Any:
+    # The repository's triage map carries aware datetimes; the JSON must not.
+    return value.isoformat() if isinstance(value, datetime) else value
+
+
+def _triage_entry(report: ScanReport, f: Finding) -> dict[str, Any] | None:
+    entry = report.triage.get(f.fingerprint) if report.triage else None
+    if not entry:
+        return None
+    return {k: _jsonable(entry.get(k)) for k in _TRIAGE_KEYS if k in entry}
+
+
 def to_json(report: ScanReport) -> dict[str, Any]:
-    return {
+    doc: dict[str, Any] = {
         "tool": {"name": report.tool_name, "version": report.tool_version},
+        "branding": report.branding(),
         "scan": {
             "id": report.scan_id,
             "target": report.target,
@@ -36,6 +58,8 @@ def to_json(report: ScanReport) -> dict[str, Any]:
         "findings": [
             {
                 "check_id": f.check_id,
+                # Stable cross-scan identity — the key triage state hangs off.
+                "fingerprint": f.fingerprint,
                 "title": f.title,
                 "severity": str(f.severity),
                 "confidence": f.confidence,
@@ -46,6 +70,8 @@ def to_json(report: ScanReport) -> dict[str, Any]:
                 # the vulnerability is harmless.
                 "cvss_score": f.cvss_score,
                 "cvss_vector": f.cvss_vector,
+                "cves": cve_ids(f.evidence),
+                "references": finding_references(f),
                 "target_url": f.target_url,
                 "param": f.param,
                 "location": f.location,
@@ -53,6 +79,8 @@ def to_json(report: ScanReport) -> dict[str, Any]:
                 "evidence": f.evidence,
                 "remediation": f.remediation,
                 "verified": f.verified,
+                # Null when the report carries no triage entry for this finding.
+                "triage": _triage_entry(report, f),
                 # The sanitised request/response pair that proved this finding.
                 # Null for blind findings, whose proof is an out-of-band callback.
                 "transaction": tx_to_dict(f.transaction),
@@ -64,3 +92,6 @@ def to_json(report: ScanReport) -> dict[str, Any]:
             for f in report.findings_sorted()
         ],
     }
+    if report.diff is not None:
+        doc["diff"] = to_diff_json(report.diff)
+    return doc

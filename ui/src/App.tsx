@@ -1,19 +1,25 @@
 import { useEffect, useState } from 'react'
-import { NavLink, Route, Routes, useLocation } from 'react-router-dom'
-import { api, AUTH_EVENT, getUsername, isAuthed, logout, type LicenseStatus } from './api'
+import { Navigate, NavLink, Route, Routes, useLocation } from 'react-router-dom'
+import { api, AUTH_EVENT, getUsername, hasRole, isAuthed, logout, type LicenseStatus } from './api'
 import { Icon } from './ui'
+import { Admin } from './views/Admin'
 import { Login } from './views/Login'
 import { Overview } from './views/Overview'
 import { NewScan } from './views/NewScan'
 import { Scans } from './views/Scans'
 import { ScanDetail } from './views/ScanDetail'
 import { Issues } from './views/Issues'
+import { Organization } from './views/Organization'
+import { Schedules } from './views/Schedules'
 
 const TITLES: Record<string, string> = {
   '/': 'Overview',
   '/new': 'New scan',
   '/scans': 'Scans',
   '/issues': 'Issues',
+  '/schedules': 'Schedules',
+  '/org': 'Organization',
+  '/admin': 'Administration',
 }
 
 function UserMenu() {
@@ -91,9 +97,12 @@ export default function App() {
         </div>
         <nav className="nav">
           <NavLink to="/" end><Icon.overview /> Overview</NavLink>
-          <NavLink to="/new"><Icon.scan /> New scan</NavLink>
+          {hasRole('operator') && <NavLink to="/new"><Icon.scan /> New scan</NavLink>}
           <NavLink to="/scans"><Icon.list /> Scans</NavLink>
           <NavLink to="/issues"><Icon.bug /> Issues</NavLink>
+          <NavLink to="/schedules"><Icon.clock /> Schedules</NavLink>
+          {hasRole('operator') && <NavLink to="/org"><Icon.org /> Organization</NavLink>}
+          {hasRole('admin') && <NavLink to="/admin"><Icon.report /> Administration</NavLink>}
         </nav>
         <div className="spacer" />
         <div className="foot">Authorized security testing only.</div>
@@ -104,17 +113,23 @@ export default function App() {
         <header className="topbar">
           <h1>{title}</h1>
           <div className="grow" />
-          <NavLink to="/new"><button className="sm"><Icon.scan /> New scan</button></NavLink>
+          {hasRole('operator') && <NavLink to="/new"><button className="sm"><Icon.scan /> New scan</button></NavLink>}
           <ThemeToggle />
           <UserMenu />
         </header>
         <div className="content">
           <Routes>
             <Route path="/" element={<Overview />} />
-            <Route path="/new" element={<NewScan />} />
+            <Route path="/new" element={hasRole('operator') ? <NewScan /> : <Navigate to="/" replace />} />
             <Route path="/scans" element={<Scans />} />
+            {/* The intuitive URL for the form. Without this it matched /scans/:id and
+                showed "scan not found". */}
+            <Route path="/scans/new" element={<Navigate to="/new" replace />} />
             <Route path="/scans/:id" element={<ScanDetail />} />
             <Route path="/issues" element={<Issues />} />
+            <Route path="/schedules" element={<Schedules />} />
+            <Route path="/org" element={hasRole('operator') ? <Organization /> : <Navigate to="/" replace />} />
+            <Route path="/admin" element={hasRole('admin') ? <Admin /> : <Navigate to="/" replace />} />
           </Routes>
         </div>
       </div>

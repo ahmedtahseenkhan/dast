@@ -32,7 +32,16 @@ class PathTraversalCheck(ActiveCheck):
     cvss = REMOTE_FILE_READ
 
     def applies_to(self, inp: InjectableInput) -> bool:
-        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+        """Path traversal accepts query/body plus path segments and JSON fields — the
+        classic ``?file=`` sink, a filename in a path segment (``/download/{name}``)
+        or a JSON ``path`` field all reach the same filesystem read. Cookies/headers
+        are excluded: they seldom name a file to open, so probing them there is noise."""
+        return inp.location in {
+            InputLocation.QUERY,
+            InputLocation.BODY,
+            InputLocation.PATH,
+            InputLocation.JSON_POINTER,
+        }
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         base = await prober.send(mutate(inp, inp.example_value or "index"))

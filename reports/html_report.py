@@ -23,7 +23,9 @@ from urllib.parse import urlsplit
 
 from detection import Finding, Severity, Stride
 
+from .diff import render_diff_html
 from .model import ScanReport
+from .references import cve_ids, cve_url, cwe_url, finding_references, owasp_url
 from .reproduction import curl_command, reproduction_notes
 
 _CRIT, _HIGH, _MED, _LOW, _INFO = (
@@ -142,6 +144,22 @@ code{background:var(--surface-2); padding:1px 6px; border-radius:5px; font-size:
 .cover .c-meta{margin-top:16px; display:flex; flex-wrap:wrap; gap:8px 26px; font-size:12.5px;
   color:rgba(255,255,255,.9);}
 .cover .c-meta b{color:#fff;}
+.cover .c-brand{display:flex; align-items:center; gap:14px; flex-wrap:wrap;}
+.cover .c-logo{max-height:44px; max-width:180px; background:#fff; border-radius:8px;
+  padding:4px 8px;}
+.cover .c-org{font-size:13px; letter-spacing:.04em; text-transform:uppercase;
+  color:rgba(255,255,255,.85); font-weight:600;}
+
+/* Partial-results banner */
+.partial{background:#fff8e8; border:1px solid #f4d98a; color:#5a4410; border-radius:11px;
+  padding:13px 16px; font-size:13.5px; margin:16px 0; line-height:1.55;}
+.partial b{color:#3d2e08;}
+@media (prefers-color-scheme: dark){
+  .partial{background:#2a2410; border-color:#544619; color:#f0dca0;}
+  .partial b{color:#fff;}
+}
+.refs{margin:6px 0 0; padding-left:18px; font-size:12.5px;}
+.refs li{margin:2px 0; word-break:break-all;}
 
 /* Executive summary */
 .exec-head{display:flex; align-items:flex-start; gap:16px; flex-wrap:wrap;}
@@ -553,7 +571,11 @@ def _stat_tiles(summary: dict[str, int], report: ScanReport, findings: list[Find
 
 
 def _compliance(summary: dict[str, int], findings: list[Finding]) -> str:
-    """PCI DSS / GDPR / OWASP ASVS pass-fail, derived from the findings."""
+    """PCI DSS / GDPR / OWASP ASVS posture, derived from the findings.
+
+    A DAST can evidence a weakness; it cannot prove a control is met. So a framework
+    with no relevant findings reads "no issues observed", never "passed" — the same
+    rule the compliance report states in its disclaimer."""
     has_real = any(summary.get(str(s), 0) for s in (_CRIT, _HIGH, _MED))
     has_high = bool(summary.get("critical") or summary.get("high"))
     exposes_data = any(
@@ -568,7 +590,7 @@ def _compliance(summary: dict[str, int], findings: list[Finding]) -> str:
     cards = "".join(
         f'<div class="comp-item"><div class="c-name">{escape(name)}</div>'
         f'<div class="c-stat {"c-pass" if ok else "c-fail"}">'
-        f'{"✔ Passed" if ok else "✖ Failed"}</div>'
+        f'{"No issues observed" if ok else "✖ Gaps found"}</div>'
         f'<div class="muted" style="font-size:11.5px;margin-top:4px">{escape(note)}</div></div>'
         for name, ok, note in items
     )
@@ -893,6 +915,46 @@ def _cvss_cell(rep: Finding, sev: Severity) -> str:
     return cell
 
 
+def _link(url: str, label: str) -> str:
+    """An outbound link; the label is escaped like every other value, and the URL is
+    escaped as an attribute (it comes from a fixed table or a check's evidence)."""
+    return f'<a href="{escape(url, quote=True)}" target="_blank" rel="noopener">{escape(label)}</a>'
+
+
+def _cwe_cell(cwe: str) -> str:
+    url = cwe_url(cwe)
+    return _link(url, cwe) if url else escape(cwe or "Not determined")
+
+
+def _owasp_cell(owasp: str) -> str:
+    url = owasp_url(owasp)
+    return _link(url, owasp) if url else "Not determined"
+
+
+def _cve_cell(f: Finding) -> str:
+    """The finding's CVEs (from its evidence) as NVD links — or an honest "none".
+
+    Most DAST findings are weakness classes with no CVE; a known-vulnerable
+    component is the exception and carries a list in its evidence."""
+    ids = cve_ids(f.evidence)
+    if not ids:
+        return '<span class="muted">Not assigned — this is a weakness class, not a ' \
+               'catalogued product vulnerability</span>'
+    shown = ids[:8]
+    links = ", ".join(_link(cve_url(c), c) for c in shown)
+    if len(ids) > len(shown):
+        links += f' <span class="muted">and {len(ids) - len(shown)} more (see evidence)</span>'
+    return links
+
+
+def _references_block(f: Finding) -> str:
+    refs = finding_references(f)
+    if not refs:
+        return ""
+    items = "".join(f"<li>{_link(u, u)}</li>" for u in refs)
+    return f'<div class="sec-h">References</div><ul class="refs">{items}</ul>'
+
+
 def _meta_table(vid: int, rep: Finding, sev: Severity) -> str:
     mitre = "".join(
         f'<span>{escape(tid)} — {escape(name)}</span><br>' for tid, name in _mitre(rep)
@@ -905,12 +967,12 @@ def _meta_table(vid: int, rep: Finding, sev: Severity) -> str:
           <td><code>{escape(rep.method)} {escape(rep.target_url)}</code></td></tr>
         <tr><th>Parameter</th>
           <td><code>{escape(rep.param or "—")}</code> ({escape(rep.location or "—")})</td></tr>
-        <tr><th>Vulnerability CWE-ID</th><td>{escape(rep.cwe)}</td></tr>
-        <tr><th>OWASP mapping</th><td>{escape(rep.owasp or "Not determined")}</td></tr>
+        <tr><th>Vulnerability CWE-ID</th><td>{_cwe_cell(rep.cwe)}</td></tr>
+        <tr><th>OWASP mapping</th><td>{_owasp_cell(rep.owasp)}</td></tr>
         <tr><th>STRIDE category</th><td>{_stride_labels(rep)}</td></tr>
         <tr><th>MITRE ATT&amp;CK® Techniques</th>
           <td class="mitre">{mitre}</td></tr>
-        <tr><th>Vulnerability CVE-ID</th><td>Not Assigned or Unknown</td></tr>
+        <tr><th>Vulnerability CVE-ID</th><td>{_cve_cell(rep)}</td></tr>
         <tr><th>CVSS v3.1 Base Score</th><td>{_cvss_cell(rep, sev)}</td></tr>
         <tr><th>Confidence</th><td>{rep.confidence:.0%}{verified}</td></tr>
         <tr><th>Risk Level <span class="muted" style="font-weight:400">(assessed)</span></th>
@@ -921,8 +983,11 @@ def _meta_table(vid: int, rep: Finding, sev: Severity) -> str:
 def _affected_block(items: list[Finding]) -> str:
     if len(items) <= 1:
         return ""
+    # Each instance gets its own fingerprint anchor so a link to any instance of a
+    # grouped finding (from the diff panel or the compliance report) resolves.
     rows = "".join(
-        f"<tr><td><code>{escape(f.method)} {escape(f.target_url)}</code></td>"
+        f'<tr id="finding-{escape(f.fingerprint)}">'
+        f"<td><code>{escape(f.method)} {escape(f.target_url)}</code></td>"
         f"<td><code>{escape(f.param or '—')}</code></td>"
         f"<td>{escape(f.location or '—')}</td></tr>"
         for f in items
@@ -939,8 +1004,11 @@ def _group_html(vid: int, rep: Finding, sev: Severity, items: list[Finding]) -> 
     ink = _SEV_BADGE_INK.get(sev, "#ffffff")
     count = len(items)
     count_chip = f'<span class="chip">×{count} instances</span>' if count > 1 else ""
+    # The card's id is the representative's fingerprint (hex only, so safe as an id);
+    # the compliance report and the diff panel link to it as #finding-<fingerprint>.
     return f"""
-    <div class="finding" data-sev="{escape(str(sev))}" data-type="{escape(rep.check_id)}"
+    <div class="finding" id="finding-{escape(rep.fingerprint)}"
+         data-sev="{escape(str(sev))}" data-type="{escape(rep.check_id)}"
          style="border-left-color:{color}">
       <h3><span class="badge" style="background:{color}; color:{ink}">{escape(str(sev))}</span>
         <span>{escape(rep.title)}</span>{count_chip}
@@ -951,6 +1019,7 @@ def _group_html(vid: int, rep: Finding, sev: Severity, items: list[Finding]) -> 
       {_affected_block(items)}
       {_http_evidence(rep)}
       {_remediation_html(rep)}
+      {_references_block(rep)}
     </div>"""
 
 
@@ -977,6 +1046,142 @@ def _findings_by_section(groups: list[tuple[Finding, Severity, list[Finding]]]) 
             vid += 1
             out.append(_group_html(vid, rep, sev, items))
     return "".join(out)
+
+
+def _partial_banner(report: ScanReport) -> str:
+    """Loud, above-the-fold notice when the scan did not run to completion. A
+    truncated scan's findings are real, but its *absence* of findings is not."""
+    stats = report.stats or {}
+    reason = stats.get("stop_reason")
+    if not reason:
+        return ""
+    return (
+        '<div class="partial" role="alert"><b>Partial results.</b> This scan stopped '
+        f"before completing (<b>{escape(str(reason))}</b>). Findings below are genuine, "
+        "but anything not yet tested when the scan stopped is absent — a clean section "
+        "here does not mean a clean target. Re-run with a larger budget or deadline for "
+        "full coverage.</div>"
+    )
+
+
+def _yes_no(value: object) -> str:
+    if value is None:
+        return "—"
+    return "yes" if value else "no"
+
+
+def _metadata_panel(report: ScanReport) -> str:
+    """Every scan-level fact the stats carry that a reader needs to judge the
+    findings: what kind of scan, whether it was authenticated, how much it sent,
+    and why it stopped. Fields absent from ``stats`` are simply not rendered."""
+    stats = report.stats or {}
+    cells: list[tuple[str, str]] = [
+        ("Seed URL", escape(report.seed_url)),
+        ("Status", escape(report.status)),
+        ("Started", _iso(report.started_at)),
+        ("Finished", _iso(report.finished_at)),
+        ("Generated", _iso(report.generated_at)),
+    ]
+    if stats.get("profile"):
+        cells.append(("Scan profile", escape(str(stats["profile"]))))
+    if "authenticated" in stats:
+        cells.append(("Authenticated", _yes_no(stats.get("authenticated"))))
+    if "active" in stats:
+        cells.append(("Active checks", _yes_no(stats.get("active"))))
+    if "dynamic" in stats:
+        cells.append(("JS rendering", _yes_no(stats.get("dynamic"))))
+    for key, label in (
+        ("pages_crawled", "Pages crawled"),
+        ("links_found", "Links found"),
+        ("injectable_inputs", "Inputs tested"),
+        ("requests_sent", "Requests sent"),
+    ):
+        if stats.get(key) is not None:
+            cells.append((label, escape(str(stats[key]))))
+    if stats.get("stop_reason"):
+        reason = escape(str(stats["stop_reason"]))
+        cells.append(("Stop reason", f'<span style="color:#d03b3b">{reason}</span>'))
+    if stats.get("waf_challenge"):
+        cells.append(("WAF challenge", escape(str(stats["waf_challenge"]))))
+    if stats.get("withheld_findings"):
+        cells.append(("Withheld findings", escape(str(stats["withheld_findings"]))))
+    if stats.get("note"):
+        cells.append(("Note", escape(str(stats["note"]))))
+    body = "".join(f"<div><span>{escape(lab)}</span><b>{val}</b></div>" for lab, val in cells)
+    return f"""
+  <div class="panel">
+    <h2 class="sec">Scan metadata</h2>
+    <div class="meta">{body}</div>
+  </div>"""
+
+
+def _diff_panel(report: ScanReport) -> str:
+    if report.diff is None:
+        return ""
+    return f"""
+  <div class="panel">
+    <h2 class="sec">Since last scan</h2>
+    {render_diff_html(report.diff)}
+  </div>"""
+
+
+def _safe_image_url(url: str) -> str:
+    """Only http(s) and data:image URLs may be used as a logo source."""
+    u = (url or "").strip()
+    lowered = u.lower()
+    if lowered.startswith(("https://", "http://", "data:image/")):
+        return u
+    return ""
+
+
+def _cover(report: ScanReport) -> str:
+    logo_url = _safe_image_url(report.org_logo_url)
+    logo = (
+        f'<img class="c-logo" src="{escape(logo_url, quote=True)}" '
+        f'alt="{escape(report.brand_name, quote=True)} logo">'
+        if logo_url
+        else ""
+    )
+    org = f'<span class="c-org">{escape(report.org_name)}</span>' if report.org_name else ""
+    brand = f'<div class="c-brand">{logo}{org}</div>' if (logo or org) else ""
+    heading = (
+        f"{escape(report.title)}" if report.org_name
+        else f"{escape(report.tool_name)} — {escape(report.title)}"
+    )
+    prepared = (
+        f"<span>Prepared for <b>{escape(report.prepared_for)}</b></span>"
+        if report.prepared_for
+        else ""
+    )
+    return f"""
+  <div class="cover">
+    <span class="tag">Confidential · Authorized testing only</span>
+    {brand}
+    <h1>{heading}</h1>
+    <div class="c-sub">Dynamic Application Security Testing report</div>
+    <div class="c-meta">
+      {prepared}
+      <span>Target <b>{escape(report.target or report.seed_url)}</b></span>
+      <span>Scan <b>{escape(report.scan_id)}</b></span>
+      <span>Status <b>{escape(report.status)}</b></span>
+      <span>Generated <b>{_iso(report.generated_at)}</b></span>
+    </div>
+  </div>"""
+
+
+def _footer(report: ScanReport) -> str:
+    if report.org_name:
+        by = (
+            f"Prepared by {escape(report.org_name)} · generated with "
+            f"{escape(report.tool_name)} v{escape(report.tool_version)}."
+        )
+    else:
+        by = f"Generated by {escape(report.tool_name)} v{escape(report.tool_version)}."
+    return f"""
+  <div class="foot">{by}
+    Authorized security testing only. CVSS v3.1 base scores are computed per finding
+    from its own metrics, independently of the Risk Level band &mdash; see the scoring
+    note above.</div>"""
 
 
 def render_html(report: ScanReport) -> str:
@@ -1038,19 +1243,10 @@ def render_html(report: ScanReport) -> str:
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NovaScan report — {escape(report.target or report.seed_url)}</title>
+<title>{escape(report.brand_name)} report — {escape(report.target or report.seed_url)}</title>
 <style>{_CSS}</style></head><body><div class="wrap">
-  <div class="cover">
-    <span class="tag">Confidential · Authorized testing only</span>
-    <h1>{escape(report.tool_name)} — Application Security Assessment</h1>
-    <div class="c-sub">Dynamic Application Security Testing report</div>
-    <div class="c-meta">
-      <span>Target <b>{escape(report.target or report.seed_url)}</b></span>
-      <span>Scan <b>{escape(report.scan_id)}</b></span>
-      <span>Status <b>{escape(report.status)}</b></span>
-      <span>Generated <b>{_iso(report.generated_at)}</b></span>
-    </div>
-  </div>
+  {_cover(report)}
+  {_partial_banner(report)}
 
   <div class="panel">
     <h2 class="sec">Executive summary</h2>
@@ -1072,6 +1268,7 @@ def render_html(report: ScanReport) -> str:
     </div>
     <div style="margin-top:16px">{strip}{legend}</div>
   </div>
+  {_diff_panel(report)}
   {breakdowns_html}
   {_network_panel(report)}
   {compliance_html}
@@ -1079,25 +1276,12 @@ def render_html(report: ScanReport) -> str:
   {filters_html}
 
   {findings_html}
-
-  <div class="panel">
-    <h2 class="sec">Scan metadata</h2>
-    <div class="meta">
-      <div><span>Seed URL</span><b>{escape(report.seed_url)}</b></div>
-      <div><span>Started</span><b>{_iso(report.started_at)}</b></div>
-      <div><span>Finished</span><b>{_iso(report.finished_at)}</b></div>
-      <div><span>Generated</span><b>{_iso(report.generated_at)}</b></div>
-    </div>
-  </div>
+  {_metadata_panel(report)}
 
   <div class="panel">
     <h2 class="sec">Authorization &amp; scope (audit attestation)</h2>
     <table style="width:100%; border-collapse:collapse">{auth_rows}</table>
     <ul style="margin:10px 0 0; padding-left:18px">{scope_html}</ul>
   </div>
-
-  <div class="foot">Generated by {escape(report.tool_name)} v{escape(report.tool_version)}.
-    Authorized security testing only. CVSS v3.1 base scores are computed per finding
-    from its own metrics, independently of the Risk Level band &mdash; see the scoring
-    note above.</div>
+  {_footer(report)}
 </div><script>{_FILTER_JS}</script></body></html>"""

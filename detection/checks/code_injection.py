@@ -36,7 +36,18 @@ class _ArithmeticCodeInjection(ActiveCheck):
     _language = ""
 
     def applies_to(self, inp: InjectableInput) -> bool:
-        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+        """Server-side code injection accepts query/body, path segments, JSON fields
+        and cookies — any value that may reach ``eval``/template compilation. HEADER
+        inputs are excluded: the arithmetic-echo oracle needs the evaluated value
+        reflected back, which header sinks rarely do (blind header-to-eval is covered
+        by the out-of-band command-injection tier instead)."""
+        return inp.location in {
+            InputLocation.QUERY,
+            InputLocation.BODY,
+            InputLocation.PATH,
+            InputLocation.JSON_POINTER,
+            InputLocation.COOKIE,
+        }
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         detected = await self._eval(inp, prober, "191*7", "1337")
@@ -59,6 +70,7 @@ class _ArithmeticCodeInjection(ActiveCheck):
                     "detection_result": "191*7 -> 1337",
                     "verification_payload": verify_payload,
                     "verification_result": "193*7 -> 1351",
+                    "verification_proof": "1351",  # what a replay must show (verify.py)
                     "note": "Two arithmetic payloads evaluated to their products with the "
                     "literal expression absent — the interpreter ran our input.",
                 },

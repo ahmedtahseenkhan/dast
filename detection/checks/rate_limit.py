@@ -70,12 +70,15 @@ class ApiRateLimitCheck(SiteCheck):
                     "throttled": throttled,
                     "note": f"{len(ok)} rapid requests all succeeded with no 429 or "
                     "rate-limit headers; brute-force and scraping are unthrottled.",
+                    "verification": "A bounded burst drew no throttle; confirm no limit "
+                    "sits above it (longer burst, or the operator's gateway config).",
                 },
                 remediation=(
                     "Apply per-client rate limiting and quotas at the edge/gateway, return "
                     "429 with Retry-After when exceeded, and add stricter limits on "
                     "authentication and OTP endpoints."
                 ),
+                verified=False,
             )
         ]
 

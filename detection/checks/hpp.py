@@ -77,21 +77,31 @@ class HttpParameterPollutionCheck(ActiveCheck):
 
         confidence = 0.8 if merged else 0.5
         behaviour = "server merged duplicate values (A,B)" if merged else "both values consumed"
+        evidence = {
+            "behaviour": behaviour,
+            "first_marker": a,
+            "second_marker": b,
+            "merged": merged,
+            "note": "Duplicate occurrences of the parameter were not collapsed to a "
+            "single canonical value; tiers that disagree on precedence enable bypass.",
+        }
+        if not merged:
+            evidence["verification"] = (
+                "Both markers surfaced separately, which a plain echo of each value "
+                "could also produce; confirm a front-end/back-end precedence split "
+                "(e.g. a WAF sees the first value, the app the second)."
+            )
         return [
             finding_for_input(
                 self,
                 inp,
                 title="HTTP Parameter Pollution — duplicate parameter is not canonicalised",
                 confidence=confidence,
-                evidence={
-                    "behaviour": behaviour,
-                    "first_marker": a,
-                    "second_marker": b,
-                    "merged": merged,
-                    "note": "Duplicate occurrences of the parameter were not collapsed to a "
-                    "single canonical value; tiers that disagree on precedence enable bypass.",
-                },
+                evidence=evidence,
                 remediation=_REMEDIATION,
                 transaction=res.transaction,
+                # The comma-merge is a positive server-side signal; "both consumed" is
+                # a weaker inference.
+                verified=merged,
             )
         ]

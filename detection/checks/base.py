@@ -106,6 +106,7 @@ def finding_for_input(
     remediation: str,
     severity: Severity | None = None,
     transaction: HttpTransaction | None = None,
+    verified: bool | None = None,
 ) -> Finding:
     """Build a Finding for an injectable input.
 
@@ -113,7 +114,16 @@ def finding_for_input(
     pass, not the initial detection probe. It is sanitised (credentials masked, body
     capped) by ``Finding.__post_init__``, so every construction path is covered — not
     just this helper.
+
+    ``verified`` follows the rule on :class:`Finding`: left as ``None`` it is True
+    exactly when a proving ``transaction`` is attached (the response carries the
+    positive signal the check keyed on). A check passes it explicitly when the
+    default is wrong for what it proved — ``True`` for an out-of-band callback that
+    has no in-band transaction, ``False`` for a heuristic that happens to carry a
+    transaction (e.g. a *potential* mail-header injection).
     """
+    if verified is None:
+        verified = transaction is not None
     return Finding(
         check_id=check.check_id,
         title=title,
@@ -127,7 +137,7 @@ def finding_for_input(
         owasp=check.owasp,
         evidence=evidence,
         remediation=remediation,
-        verified=True,
+        verified=verified,
         transaction=transaction,
         cvss=check.cvss,
     )

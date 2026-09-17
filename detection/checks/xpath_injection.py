@@ -43,7 +43,16 @@ class XPathInjectionCheck(ActiveCheck):
     cvss = INJECTION_DATA_ACCESS
 
     def applies_to(self, inp: InjectableInput) -> bool:
-        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+        """XPath injection accepts query/body plus path segments and JSON fields —
+        all reach the XPath expression the app builds. Cookies/headers are excluded:
+        they seldom feed XML document queries, so accepting them would only add
+        empty work."""
+        return inp.location in {
+            InputLocation.QUERY,
+            InputLocation.BODY,
+            InputLocation.PATH,
+            InputLocation.JSON_POINTER,
+        }
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         base_value = inp.example_value or "1"

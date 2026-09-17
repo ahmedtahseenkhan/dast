@@ -67,7 +67,20 @@ class SqlInjectionCheck(ActiveCheck):
     cvss = FULL_COMPROMISE
 
     def applies_to(self, inp: InjectableInput) -> bool:
-        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+        """SQL injection reaches the widest set of inputs: query/body, path segments
+        and JSON fields (all parsed into the same query builders), cookies (session
+        IDs and preferences routinely hit ``WHERE`` clauses), and request headers —
+        User-Agent / X-Forwarded-For / Referer are commonly logged or looked up via
+        SQL, and the error- and time-based oracles here work regardless of where the
+        value entered."""
+        return inp.location in {
+            InputLocation.QUERY,
+            InputLocation.BODY,
+            InputLocation.PATH,
+            InputLocation.JSON_POINTER,
+            InputLocation.COOKIE,
+            InputLocation.HEADER,
+        }
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         base_value = inp.example_value or "1"

@@ -136,6 +136,7 @@ class AuthorizationBypassCheck(FlowCheck):
                     "access-control decision."
                 ),
                 transaction=confirm,
+                verified=True,  # refused plainly, then reproduced 200 with content
             )
         return None
 
@@ -215,6 +216,9 @@ class VerticalPrivEscCheck(FlowCheck):
                 "privileged-looking endpoint. Confirm the endpoint is genuinely "
                 "restricted to higher privilege.",
                 "privileged_path_heuristic": urlsplit(url).path,
+                "verification": "Confirm with the application owner that this "
+                "endpoint is restricted to a higher role than the secondary "
+                "identity holds; only then is equal content an escalation.",
             },
             remediation=(
                 "Enforce function-level authorization server-side on every privileged "
@@ -222,4 +226,8 @@ class VerticalPrivEscCheck(FlowCheck):
                 "authenticated."
             ),
             transaction=b.transaction,
+            # Heuristic: "privileged" is inferred from the path, not from the app's
+            # role model. Two identities seeing the same page proves nothing if
+            # the page is public to both.
+            verified=False,
         )

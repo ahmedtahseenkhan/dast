@@ -31,3 +31,13 @@ class UnauthorizedTargetError(ScopeError):
 
 class MalformedTargetError(ScopeError):
     """The URL could not be parsed into a scheme/host we are willing to reason about."""
+
+
+class BlockedEgressError(ScopeError):
+    """The destination is an address the scanner must never contact — a cloud
+    metadata service, a link-local range, or (in strict mode) a private network.
+
+    Raised even for an in-scope, authorized host: authorization says the operator
+    may test the *application*; it does not make the scanner an SSRF pivot into the
+    machine it runs on. See :mod:`scanner.scope.egress`.
+    """

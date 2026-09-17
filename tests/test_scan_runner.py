@@ -46,6 +46,11 @@ async def test_scan_crawls_and_produces_inputs() -> None:
     assert record.status == "completed"
     assert record.result is not None
     assert record.result["injectable_inputs"] >= 3  # q, username, password
+    # OOB readiness is reported next to the coverage warnings: a remote target cannot
+    # call back to the default localhost collaborator.
+    assert record.result["oast"] == {
+        "configured": True, "reachable_by_target": False, "base_url_host": "localhost",
+    }
     names = {i.name for i in record.inputs}
     assert {"q", "username", "password"} <= names
     assert state.audit.find("scan.started")

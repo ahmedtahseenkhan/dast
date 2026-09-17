@@ -79,8 +79,12 @@ class HttpMethodsCheck(SiteCheck):
                     "dangerous_methods": dangerous,
                     "note": "Reported from the OPTIONS Allow header; the dangerous verbs "
                     "themselves were not sent.",
+                    "verification": "Send PUT/DELETE (or a WebDAV verb) to a throwaway "
+                    "path and confirm the server acts on it — destructive, so manual.",
                 },
                 remediation=_REMEDIATION,
+                # The Allow header is observed; that the verbs actually work is inferred.
+                verified=False,
             )
         ]
 

@@ -201,6 +201,14 @@ table.tbl th { text-align: left; color: var(--ink-3); font-weight: 600; font-siz
 table.tbl td { padding: 12px; border-bottom: 1px solid var(--line-2); }
 table.tbl tr.clickable { cursor: pointer; transition: background 0.12s; }
 table.tbl tr.clickable:hover td { background: var(--line-2); }
+table.tbl tr.clickable:focus-visible td, .row-link:focus-visible, .finding-h:focus-visible {
+  outline: none; background: var(--line-2);
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--focus) 60%, transparent);
+}
+.row-link { display: flex; align-items: center; gap: 10px; padding: 9px 6px; border-radius: 8px; cursor: pointer; }
+.row-link:hover { background: var(--line-2); }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 
 /* --------------------------------------------------------- severity bar */
 .sevbar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: var(--line-2); }
@@ -273,3 +281,33 @@ details.adv > summary::-webkit-details-marker { display: none; }
 .login-brand b { display: block; font-size: 16px; line-height: 1.1; }
 .login-brand span { font-size: 11.5px; color: var(--ink-3); }
 .login-foot { margin: 18px 0 0; text-align: center; font-size: 11.5px; color: var(--ink-3); }
+
+/* ------------------------------------------------ triage, org, schedules */
+.pill.overdue, .pill.regressed, .pill.unverified { background: color-mix(in srgb, var(--crit) 16%, transparent); color: var(--crit); }
+.pill.verified, .pill.enabled { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+.pill.disabled { background: var(--line-2); color: var(--ink-2); }
+.chip.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+.chip.warn { color: var(--med); border-color: color-mix(in srgb, var(--med) 40%, transparent); }
+.bulkbar { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line)); background: var(--accent-soft);
+  border-radius: var(--r-lg); margin-bottom: 14px; }
+.bulkbar label.fld { margin-top: 0; }
+table.tbl tr.expanded td { border-bottom: 0; }
+table.tbl tr.detail > td { background: color-mix(in srgb, var(--line-2) 55%, transparent); padding-top: 4px; }
+table.tbl tr.group td { background: var(--line-2); font-weight: 600; }
+table.tbl input[type='checkbox'] { accent-color: var(--accent); width: 15px; height: 15px; }
+button.disclosure { padding: 2px 6px; background: transparent; color: var(--ink-2); border: 1px solid var(--line); box-shadow: none;
+  font-size: 12px; min-width: 24px; }
+button.disclosure:hover { background: var(--line-2); color: var(--ink); filter: none; }
+.timeline { list-style: none; margin: 8px 0 0; padding: 0 0 0 14px; border-left: 2px solid var(--line); display: grid; gap: 10px; }
+.timeline li { position: relative; font-size: 13px; }
+.timeline li::before { content: ''; position: absolute; left: -19px; top: 6px; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--ink-3); }
+.timeline li.retest::before { background: var(--accent); }
+table.hdrs { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 6px; }
+table.hdrs td { padding: 4px 8px; border-bottom: 1px solid var(--line-2); vertical-align: top; word-break: break-all; }
+table.hdrs td:first-child { color: var(--ink-3); white-space: nowrap; width: 1%; word-break: normal; }
+.section-label { color: var(--ink-3); font-size: 12px; font-weight: 600; margin-top: 12px; text-transform: uppercase; letter-spacing: 0.03em; }
+input[type='date'], input[type='url'] { width: 100%; padding: 8px 11px; font: inherit; color: var(--ink);
+  background: var(--bg-elev); border: 1px solid var(--line); border-radius: var(--r); color-scheme: light dark; }
+.pre-wrap { white-space: pre-wrap; }

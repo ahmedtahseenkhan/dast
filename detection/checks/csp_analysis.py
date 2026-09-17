@@ -62,6 +62,7 @@ class CspAnalysisCheck(PassiveCheck):
                         "'unsafe-eval' and wildcard sources, and set explicit "
                         "base-uri and frame-ancestors directives."
                     ),
+                    verified=True,  # read straight off the policy header
                 )
             )
 

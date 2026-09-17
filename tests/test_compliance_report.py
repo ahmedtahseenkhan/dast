@@ -211,3 +211,221 @@ def test_every_control_cwe_is_a_real_emitted_cwe() -> None:
         for control in standard.controls:
             unknown = control.cwes - emitted
             assert not unknown, f"{standard.key}:{control.id} references unemitted {unknown}"
+
+
+# ------------------------------------------------------ coverage-aware verdicts
+from reports.compliance import Requirement, ScanCoverage, to_csv  # noqa: E402
+
+_NO_CREDS = (
+    "No credentials were provided — the authenticated-vs-unauthenticated coverage "
+    "comparison was skipped, and anything behind a login was not reached. Provide a "
+    "login or auth token to scan authenticated surface."
+)
+_PASSIVE = (
+    "Passive scan only — no payloads were sent, so injection classes (SQLi, XSS, "
+    "command injection, traversal) were not tested."
+)
+_NO_JS = (
+    "JavaScript rendering was off — routes and inputs that only exist after "
+    "client-side rendering were not discovered."
+)
+
+
+def _report_with_stats(findings, stats) -> ScanReport:  # type: ignore[no-untyped-def]
+    base = _report(findings)
+    return ScanReport(**{**base.__dict__, "stats": stats})
+
+
+def test_unauthenticated_scan_marks_access_control_not_assessed_with_reason() -> None:
+    stats = {"active": True, "authenticated": False, "coverage_warnings": [_NO_CREDS]}
+    compliance = build_compliance_report(_report_with_stats([], stats), ["pci-dss", "owasp-top10"])
+    pci = compliance.get("pci-dss")
+    access = next(c for c in pci.controls if c.control.id == "7.1")
+    assert access.status is ControlStatus.NOT_ASSESSED
+    assert access.not_assessed_reasons == [_NO_CREDS]  # the scanner's own sentence
+    # Injection was still probed (active) — it stays clean, not "not assessed".
+    injection = next(c for c in pci.controls if c.control.id == "6.2.4")
+    assert injection.status is ControlStatus.NO_ISSUES
+    a01 = next(c for c in compliance.get("owasp-top10").controls if c.control.id == "A01")
+    assert a01.status is ControlStatus.NOT_ASSESSED
+
+
+def test_passive_scan_marks_injection_controls_not_assessed() -> None:
+    stats = {"active": False, "coverage_warnings": [_PASSIVE]}
+    compliance = build_compliance_report(_report_with_stats([], stats), ["soc2"])
+    soc2 = compliance.get("soc2")
+    cc81 = next(c for c in soc2.controls if c.control.id == "CC8.1")
+    assert cc81.status is ControlStatus.NOT_ASSESSED
+    assert cc81.not_assessed_reasons == [_PASSIVE]
+    # Transport crypto is observed passively: still assessed.
+    cc66 = next(c for c in soc2.controls if c.control.id == "CC6.6")
+    assert cc66.status is ControlStatus.NO_ISSUES
+
+
+def test_stats_flag_alone_is_enough_without_a_warning() -> None:
+    compliance = build_compliance_report(_report_with_stats([], {"active": False}), ["owasp-top10"])
+    a03 = next(c for c in compliance.get("owasp-top10").controls if c.control.id == "A03")
+    assert a03.status is ControlStatus.NOT_ASSESSED
+    assert a03.not_assessed_reasons and "did not run" in a03.not_assessed_reasons[0]
+
+
+def test_gap_beats_not_assessed() -> None:
+    """A finding is evidence regardless of how partial the scan was."""
+    stats = {"active": False, "authenticated": False, "coverage_warnings": [_PASSIVE, _NO_CREDS]}
+    compliance = build_compliance_report(
+        _report_with_stats([_finding(cwe="CWE-89")], stats), ["owasp-top10"]
+    )
+    a03 = next(c for c in compliance.get("owasp-top10").controls if c.control.id == "A03")
+    assert a03.status is ControlStatus.GAP
+
+
+def test_no_coverage_information_keeps_no_issues_behaviour() -> None:
+    """Older records / campaign roll-ups carry no flags — they must not suddenly
+    report every control as not assessed."""
+    compliance = build_compliance_report(_report([]), ["pci-dss"])
+    assert all(c.status is ControlStatus.NO_ISSUES for c in compliance.get("pci-dss").controls)
+
+
+def test_dynamic_off_is_a_caveat_not_a_verdict() -> None:
+    stats = {"active": True, "dynamic": False, "coverage_warnings": [_NO_JS]}
+    compliance = build_compliance_report(_report_with_stats([], stats), ["owasp-top10"])
+    a03 = next(c for c in compliance.get("owasp-top10").controls if c.control.id == "A03")
+    assert a03.status is ControlStatus.NO_ISSUES  # SQLi etc. were still probed
+    assert a03.coverage_caveats == [_NO_JS]  # …but DOM-side XSS was not
+    html = render_compliance_html(compliance)
+    assert "Partially assessed" in html
+
+
+def test_waf_challenge_defeats_every_requirement() -> None:
+    waf = ("The target answered with a Cloudflare bot-challenge page instead of the "
+           "application — the crawl and every check ran against that interstitial.")
+    cov = ScanCoverage(active=True, authenticated=True, dynamic=True, warnings=(waf,))
+    assert cov.reason_unmet(Requirement.ACTIVE) == waf
+    assert cov.reason_unmet(Requirement.AUTHENTICATED) == waf
+    assert cov.unmet(frozenset(Requirement)) == [waf]  # one reason, not three
+
+
+def test_explicit_coverage_overrides_stats() -> None:
+    compliance = build_compliance_report(
+        _report_with_stats([], {"active": True}), ["owasp-top10"],
+        coverage=ScanCoverage(active=False),
+    )
+    a03 = next(c for c in compliance.get("owasp-top10").controls if c.control.id == "A03")
+    assert a03.status is ControlStatus.NOT_ASSESSED
+
+
+def test_summary_counts_and_clean_ratio_exclude_not_assessed() -> None:
+    stats = {"active": True, "authenticated": False, "coverage_warnings": [_NO_CREDS]}
+    compliance = build_compliance_report(_report_with_stats([], stats), ["pci-dss"])
+    pci = compliance.get("pci-dss")
+    s = pci.summary()
+    assert s["not_assessed"] == 2 and s["gaps"] == 0
+    assert s["no_issues"] == s["controls"] - 2
+    html = render_compliance_html(compliance)
+    assert f"<b>{s['no_issues']}</b>/{s['controls']} controls clean" in html
+    assert "2 not assessed" in html
+    assert "Not assessed" in html and _NO_CREDS[:40] in html
+    doc = to_compliance_json(compliance)
+    (std,) = doc["standards"]
+    assert std["summary"]["not_assessed"] == 2
+    ctl = next(c for c in std["controls"] if c["id"] == "7.1")
+    assert ctl["status"] == "not_assessed" and ctl["not_assessed_reasons"] == [_NO_CREDS]
+    assert "authenticated" in ctl["requires"]
+    assert doc["coverage"]["authenticated"] is False
+
+
+def test_every_standard_carries_a_web_surface_scope_note() -> None:
+    compliance = build_compliance_report(_report([]))
+    doc = to_compliance_json(compliance)
+    for std in doc["standards"]:
+        assert "technical web-surface controls" in std["scope_note"]
+    html = render_compliance_html(compliance)
+    assert html.count("technical web-surface controls") >= len(STANDARDS)
+
+
+def test_hipaa_scope_note_disclaims_compliance_determination() -> None:
+    assert "not a HIPAA compliance determination" in STANDARDS["hipaa"].scope_note
+
+
+# ------------------------------------------------------ evidence drill-down
+def test_control_drilldown_lists_findings_with_anchor_links() -> None:
+    from detection.cvss import INFO_DISCLOSURE
+
+    f = _finding(cwe="CWE-89", cvss=INFO_DISCLOSURE, title="SQL Injection <b>x</b>")
+    compliance = build_compliance_report(_report([f]), ["owasp-top10"])
+    html = render_compliance_html(compliance, main_report_href="report.html")
+    assert "<details" in html and "<summary>1 finding(s)" in html
+    assert f'href="report.html#finding-{f.fingerprint}"' in html
+    assert "https://app.example.com/search" in html
+    assert str(INFO_DISCLOSURE.score) in html
+    assert "<b>x</b>" not in html and "&lt;b&gt;x&lt;/b&gt;" in html
+    # Default: same-document anchor.
+    assert f'href="#finding-{f.fingerprint}"' in render_compliance_html(compliance)
+
+
+def test_main_report_cards_carry_matching_fingerprint_ids() -> None:
+    from reports import render_html
+
+    f = _finding(cwe="CWE-89")
+    assert f'id="finding-{f.fingerprint}"' in render_html(_report([f]))
+
+
+# ------------------------------------------------------------------ CSV
+def test_csv_one_row_per_control_with_expected_columns() -> None:
+    import csv
+    import io
+
+    findings = [_finding(cwe="CWE-89"), _finding(check_id="xss", title="XSS, reflected",
+                                                  cwe="CWE-79", severity=Severity.HIGH)]
+    compliance = build_compliance_report(_report(findings), ["owasp-top10", "pci-dss"])
+    rows = list(csv.DictReader(io.StringIO(to_csv(compliance))))
+    expected = sum(sr.control_count for sr in compliance.standards)
+    assert len(rows) == expected
+    assert list(rows[0].keys())[:7] == [
+        "standard", "control_id", "title", "status", "finding_count", "worst_severity",
+        "finding_titles",
+    ]
+    a03 = next(
+        r for r in rows if r["standard"] == "OWASP Top 10 (2021)" and r["control_id"] == "A03"
+    )
+    assert a03["status"] == "gap" and a03["finding_count"] == "2"
+    assert a03["worst_severity"] == "critical"
+    assert a03["finding_titles"] == "SQL Injection; XSS, reflected"  # comma survived quoting
+
+
+def test_csv_neutralises_formula_injection() -> None:
+    f = _finding(cwe="CWE-89", title="=HYPERLINK(\"http://evil\")")
+    text = to_csv(build_compliance_report(_report([f]), ["owasp-top10"]))
+    assert "'=HYPERLINK" in text
+    assert ",=HYPERLINK" not in text and '"=HYPERLINK' not in text
+
+
+def test_csv_reports_not_assessed_with_reason() -> None:
+    import csv
+    import io
+
+    stats = {"active": False, "coverage_warnings": [_PASSIVE]}
+    text = to_csv(build_compliance_report(_report_with_stats([], stats), ["owasp-top10"]))
+    a03 = next(r for r in csv.DictReader(io.StringIO(text)) if r["control_id"] == "A03")
+    assert a03["status"] == "not_assessed" and a03["not_assessed_reason"] == _PASSIVE
+
+
+# ------------------------------------------------------------------ PDF
+async def test_compliance_pdf_via_chromium() -> None:
+    from reports import pdf_report
+    from reports.compliance import render_compliance_pdf
+
+    if not pdf_report.available():
+        pytest.skip("Playwright/Chromium not installed")
+    pdf = await render_compliance_pdf(build_compliance_report(_report([_finding()]), ["pci-dss"]))
+    assert pdf[:5] == b"%PDF-" and len(pdf) > 1000
+
+
+def test_compliance_report_uses_white_label_branding() -> None:
+    base = _report([])
+    branded = ScanReport(**{**base.__dict__, "org_name": "Acme Security",
+                            "prepared_for": "Client & Co"})
+    html = render_compliance_html(build_compliance_report(branded, ["pci-dss"]))
+    assert "Acme Security — Compliance Report" in html
+    assert "Prepared by Acme Security" in html
+    assert "Client &amp; Co" in html

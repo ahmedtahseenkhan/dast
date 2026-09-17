@@ -35,7 +35,36 @@ async def test_admin_login_interface_flagged() -> None:
 
 async def test_auth_challenge_flagged() -> None:
     findings = await _run({"phpmyadmin/": (401, "Unauthorized")})
-    assert any(f.evidence["path"] == "phpmyadmin/" for f in findings)
+    hit = next(f for f in findings if f.evidence["path"] == "phpmyadmin/")
+    # A locked-down path is reported as present/restricted, never as "reachable".
+    assert hit.title == "Administrative path present (access restricted)"
+    assert hit.evidence["status"] == 401 and hit.evidence["access"] == "restricted"
+    assert hit.confidence < 0.5
+
+
+async def test_open_200_path_is_reachable() -> None:
+    findings = await _run({"console": (200, "<h1>Management console</h1>" * 20)})
+    hit = next(f for f in findings if f.evidence["path"] == "console")
+    assert hit.title == "Administrative path reachable"
+    assert hit.evidence["access"] == "open"
+
+
+async def test_blanket_403_site_yields_nothing() -> None:
+    # A WAF (or deny-all host) answers 403 to every path, including the random one —
+    # a 403 on /wp-admin/ then says nothing, and must not become 27 INFO findings.
+    class _Waf:
+        async def send(self, probe: ProbeRequest) -> ProbeResult:
+            return ProbeResult(probe, HttpTransaction("GET", probe.url, 403, {}, "blocked", 1.0))
+
+    findings = await ContentDiscoveryCheck().scan("https://app.example.com/", [], _Waf())
+    assert findings == []
+
+
+async def test_403_on_real_404_site_is_present_restricted() -> None:
+    # The site 404s unknown paths but 403s /wp-admin/: the path exists and is locked down.
+    findings = await _run({"wp-admin/": (403, "Forbidden")})
+    hit = next(f for f in findings if f.evidence["path"] == "wp-admin/")
+    assert hit.title == "Administrative path present (access restricted)"
 
 
 async def test_soft_404_site_yields_nothing() -> None:

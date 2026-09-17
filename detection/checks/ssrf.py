@@ -40,7 +40,20 @@ class SsrfCheck(ActiveCheck):
         self._delay = poll_delay
 
     def applies_to(self, inp: InjectableInput) -> bool:
-        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+        """SSRF accepts query/body plus path segments and JSON fields — any value the
+        app may turn into a URL it fetches. It also accepts the ``X-Forwarded-Host``
+        header, where an app that builds an absolute URL from the forwarded host can
+        be steered to our collaborator. Other headers are excluded, and this does not
+        duplicate ``HostHeaderCheck`` (host_validation.py), which only varies the
+        ``Host`` header to test DNS-rebinding, not an outbound fetch."""
+        if inp.location in {
+            InputLocation.QUERY,
+            InputLocation.BODY,
+            InputLocation.PATH,
+            InputLocation.JSON_POINTER,
+        }:
+            return True
+        return inp.location == InputLocation.HEADER and inp.name.lower() == "x-forwarded-host"
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         token, url = self._oast.new_probe()
@@ -69,6 +82,9 @@ class SsrfCheck(ActiveCheck):
                     "scanner knew — out-of-band proof of SSRF.",
                 },
                 remediation=_REMEDIATION,
+                # No in-band transaction, but a callback only the scanner could
+                # have triggered is a positive signal — verified by construction.
+                verified=True,
                 # Deliberately no transaction: this check is entirely blind. The proof
                 # is the collaborator callback, and the target's own response to the
                 # injected URL shows nothing of the fetch it made — attaching it would

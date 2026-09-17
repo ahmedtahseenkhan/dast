@@ -190,8 +190,11 @@ class JwtFlawsCheck(PassiveCheck):
                         Severity.MEDIUM, "CWE-347",
                         {**base_ev, "issue": f"{hdr}={header[hdr]}",
                          "note": "An attacker who controls this URL can supply their own "
-                         "verification key and forge tokens."},
-                        _REMEDIATION_KEYSRC, confidence=0.6,
+                         "verification key and forge tokens.",
+                         "verification": f"Confirm the server fetches its key from the "
+                         f"token's {hdr} rather than a pinned key set (point it at a "
+                         "collaborator URL and watch for the fetch)."},
+                        _REMEDIATION_KEYSRC, confidence=0.6, verified=False,
                     )
                 )
         kid = header.get("kid")
@@ -203,8 +206,10 @@ class JwtFlawsCheck(PassiveCheck):
                     {**base_ev, "issue": f"kid={kid}",
                      "note": "The kid is used to load a key and carries path/SQL "
                      "metacharacters — test for directory traversal / SQL injection in "
-                     "key selection."},
-                    _REMEDIATION_KEYSRC, confidence=0.5,
+                     "key selection.",
+                     "verification": "Re-sign a token with a kid pointing at a known "
+                     "file (e.g. /dev/null) or a SQL payload and confirm it is accepted."},
+                    _REMEDIATION_KEYSRC, confidence=0.5, verified=False,
                 )
             )
 
@@ -223,8 +228,10 @@ class JwtFlawsCheck(PassiveCheck):
     def _finding(
         self, tx: HttpTransaction, title: str, severity: Severity, cwe: str,
         evidence: dict, remediation: str, owasp: str | None = None,
-        confidence: float = 1.0,
+        confidence: float = 1.0, verified: bool = True,
     ) -> Finding:
+        # alg=none, a recovered HMAC secret and a missing exp are read straight out of
+        # the token — observed facts. The key-source findings are hints.
         return Finding(
             check_id=self.check_id,
             title=title,
@@ -237,4 +244,5 @@ class JwtFlawsCheck(PassiveCheck):
             owasp=owasp or self.owasp,
             evidence=evidence,
             remediation=remediation,
+            verified=verified,
         )

@@ -98,12 +98,16 @@ class OtpBruteForceCheck(SiteCheck):
                 "note": f"{sent} consecutive wrong OTP submissions were accepted with no "
                 "lockout, throttling, or CAPTCHA — a 6-digit code is brute-forceable, "
                 "which defeats the second factor.",
+                "verification": f"Absence of a control after {sent} attempts is inferred; "
+                "confirm with the operator that no lockout/back-off threshold sits "
+                "above that burst.",
             },
             remediation=(
                 "Rate-limit and lock OTP verification (e.g. 5 attempts then lockout/step-up), "
                 "expire codes quickly, invalidate on success, and add exponential backoff / "
                 "CAPTCHA. Never allow unlimited code attempts."
             ),
+            verified=False,
         )
 
     @staticmethod

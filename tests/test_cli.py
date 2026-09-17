@@ -216,3 +216,30 @@ def test_oauth_password_grant_requires_credentials() -> None:
     )
     with _pytest.raises(ValueError, match="username and password"):
         _oauth_from_opts(opts)
+
+
+def test_compliance_csv_format(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    out = tmp_path / "compliance.csv"
+    with respx.mock:
+        respx.route(host="app.example.com").mock(side_effect=_vulnerable)
+        code = main([
+            TARGET, "--authorized-by", "tester@corp", "--quiet",
+            "--compliance", str(out), "--compliance-format", "csv",
+            "--compliance-standards", "owasp-top10",
+        ])
+    assert code == 0
+    text = out.read_text()
+    assert "," in text.splitlines()[0] and not text.lstrip().startswith("<")
+
+
+def test_compliance_pdf_format_needs_chromium(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    from reports import pdf_report
+
+    monkeypatch.setattr(pdf_report, "available", lambda: False)
+    with respx.mock:
+        respx.route(host="app.example.com").mock(side_effect=_safe)
+        code = main([
+            TARGET, "--authorized-by", "tester@corp", "--quiet", "--passive",
+            "--compliance", str(tmp_path / "c.pdf"), "--compliance-format", "pdf",
+        ])
+    assert code == 2

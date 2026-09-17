@@ -52,3 +52,43 @@ class GovernedProber:
     @property
     def requests_sent(self) -> int:
         return self._count
+
+    @property
+    def backoff_events(self) -> dict[str, int]:
+        """Per-host count of rate-limit backoffs (429/503/Retry-After) the engine
+        behind this prober recorded — ``{}`` when no engine-backed prober is found.
+        Lets a scan report "the target rate-limited us N times"."""
+        engine = _find_engine(self._inner)
+        events = getattr(engine, "backoff_events", None)
+        return dict(events) if isinstance(events, dict) else {}
+
+    @property
+    def rate_limited_hosts(self) -> set[str]:
+        engine = _find_engine(self._inner)
+        hosts = getattr(engine, "rate_limited_hosts", None)
+        return set(hosts) if isinstance(hosts, set | frozenset) else set()
+
+
+_ENGINE_LINKS = ("_engine", "engine", "_inner", "inner", "_prober", "prober")
+
+
+def _find_engine(prober: object, depth: int = 8) -> object | None:
+    """Walk a chain of prober wrappers (governor → session keeper → executor) to
+    the HTTP engine, duck-typed on ``backoff_events`` so no import of the engine
+    is needed here. Returns None when the chain ends without one (test doubles)."""
+    seen: set[int] = set()
+    queue = [prober]
+    while queue and depth > 0:
+        depth -= 1
+        current = queue.pop(0)
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if hasattr(current, "backoff_events") and hasattr(current, "rate_limited_hosts"):
+            if not isinstance(current, GovernedProber):
+                return current
+        for name in _ENGINE_LINKS:
+            nxt = getattr(current, name, None)
+            if nxt is not None and nxt is not current:
+                queue.append(nxt)
+    return None

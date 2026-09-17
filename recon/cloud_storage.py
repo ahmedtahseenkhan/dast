@@ -22,7 +22,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from .email_security import apex_domain
+from .psl import organisation_label
 
 
 @dataclass(frozen=True)
@@ -41,9 +41,14 @@ _SUFFIXES = (
 
 
 def _candidate_names(host: str) -> list[str]:
-    """Bucket-name candidates from the registrable domain's first label."""
-    apex = apex_domain(host)
-    label = apex.split(".")[0] if apex else ""
+    """Bucket-name candidates from the organisation's own label.
+
+    Resolved via the Public Suffix List: ``www.easypaisa.com.pk`` yields
+    ``easypaisa``, not ``com`` — a ``com-*`` bucket belongs to someone else, and a
+    "public bucket" finding against it would be a HIGH aimed at the wrong
+    organisation. IP targets and bare hosts yield no candidates at all.
+    """
+    label = organisation_label(host)
     if not label:
         return []
     names = [f"{label}{sfx}" for sfx in _SUFFIXES]

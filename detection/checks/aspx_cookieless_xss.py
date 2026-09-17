@@ -39,10 +39,14 @@ _REMEDIATION = (
 )
 
 
+#: The exact break-out substring that must survive unencoded in the response.
+_NEEDLE = '")><svg onload=alert(1)>'
+
+
 def _breakout(marker: str) -> str:
     # Cookieless tokens are normally alphanumeric; a surviving raw quote+tag proves the
     # segment is reflected without encoding.
-    return f'{marker}abc")><svg onload=alert(1)>'
+    return f"{marker}abc{_NEEDLE}"
 
 
 def _cookieless_url(base_url: str, payload: str) -> str:
@@ -106,7 +110,7 @@ class AspxCookielessXssCheck(SiteCheck):
                 return None
             # The exact breakout substring must survive unencoded (an encoded '&quot;'
             # or '&lt;' means the app is safe).
-            needle = '")><svg onload=alert(1)>'
+            needle = _NEEDLE
             if needle in (res.transaction.text or ""):
                 confirmations.append(payload)
                 proof = res.transaction
@@ -126,9 +130,11 @@ class AspxCookielessXssCheck(SiteCheck):
             evidence={
                 "technique": "cookieless (S(...)) path segment injection",
                 "payloads": confirmations,
+                "verification_proof": _NEEDLE,  # what a replay must show (see verify.py)
                 "note": "Two independent break-outs injected into a cookieless session "
                 "path segment reflected unencoded into the response.",
             },
             remediation=_REMEDIATION,
             transaction=proof,
+            verified=True,
         )

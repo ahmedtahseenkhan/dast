@@ -37,7 +37,17 @@ class CommandInjectionCheck(ActiveCheck):
     cvss = FULL_COMPROMISE
 
     def applies_to(self, inp: InjectableInput) -> bool:
-        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+        """In-band command injection accepts query/body, path segments, JSON fields
+        and cookies — any value that may be concatenated into a shell command. HEADER
+        inputs are left to the out-of-band variant (blind shell execution from a
+        header is real but has no reliable in-band echo oracle to key on)."""
+        return inp.location in {
+            InputLocation.QUERY,
+            InputLocation.BODY,
+            InputLocation.PATH,
+            InputLocation.JSON_POINTER,
+            InputLocation.COOKIE,
+        }
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         detected = await self._echo_eval(inp, prober, 7, 7, "49")
@@ -46,8 +56,8 @@ class CommandInjectionCheck(ActiveCheck):
         verified = await self._echo_eval(inp, prober, 13, 13, "169")
         if verified is None:
             return []
-        detect, _ = detected
-        verify, proof = verified
+        detect, _, _ = detected
+        verify, proof, expected = verified
         return [
             finding_for_input(
                 self,
@@ -57,6 +67,8 @@ class CommandInjectionCheck(ActiveCheck):
                 evidence={
                     "detection_payload": detect,
                     "verification_payload": verify,
+                    # The shell-computed marker a replay must show (see verify.py).
+                    "verification_proof": expected,
                     "note": "Shell computed 7*7 and 13*13 inside unique markers "
                     "(execution, not reflection).",
                 },
@@ -75,5 +87,5 @@ class CommandInjectionCheck(ActiveCheck):
             payload = f"{sep}echo {left}$(({a}*{b})){right}"
             r = await prober.send(mutate(inp, payload))
             if r.ok and r.transaction and expected in r.transaction.text:
-                return payload, r.transaction
+                return payload, r.transaction, expected
         return None

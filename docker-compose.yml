@@ -20,10 +20,29 @@ services:
       DAST_AUDIT_LOG: /app/data/audit.jsonl
       # Public dashboard origin allowed to call this API (from .env).
       DAST_CORS_ORIGINS: "http://${PUBLIC_HOST}:45173"
-      # Auth is DISABLED for local dev — the dashboard won't ask for a token.
-      # Remove this line to re-enable auth (a bootstrap admin token is then
-      # printed once in the api logs on first start; paste it into the token field).
-      DAST_AUTH_DISABLED: "1"
+      # Auth is ON: on first start the api logs print a bootstrap admin token and a
+      # login account (username + password) once — store them, then sign in on the
+      # dashboard. For a throwaway local run only, set DAST_AUTH_DISABLED=1 in .env;
+      # never on a host reachable at PUBLIC_HOST.
+      DAST_AUTH_DISABLED: "${DAST_AUTH_DISABLED:-}"
+      # Egress policy: link-local and cloud-metadata addresses are always refused.
+      # DAST_BLOCK_PRIVATE_TARGETS=1 also refuses loopback/RFC1918 (hosted or
+      # multi-tenant deployments); DAST_ALLOW_PRIVATE_TARGETS=1 lifts every limit.
+      DAST_BLOCK_PRIVATE_TARGETS: "${DAST_BLOCK_PRIVATE_TARGETS:-}"
+      DAST_ALLOW_PRIVATE_TARGETS: "${DAST_ALLOW_PRIVATE_TARGETS:-}"
+      DAST_PUBLIC_URL: "${DAST_PUBLIC_URL:-http://${PUBLIC_HOST}:45173}"
+      DAST_REQUIRE_TARGET_VERIFICATION: "${DAST_REQUIRE_TARGET_VERIFICATION:-}"
+      DAST_DEFAULT_RPS: "${DAST_DEFAULT_RPS:-}"
+      DAST_REVERIFY: "${DAST_REVERIFY:-}"
+      DAST_REPORT_ORG_NAME: "${DAST_REPORT_ORG_NAME:-}"
+      DAST_REPORT_LOGO_URL: "${DAST_REPORT_LOGO_URL:-}"
+      DAST_REPORT_TITLE: "${DAST_REPORT_TITLE:-}"
+      DAST_REPORT_PREPARED_FOR: "${DAST_REPORT_PREPARED_FOR:-}"
+      DAST_NOTIFY_WEBHOOK: "${DAST_NOTIFY_WEBHOOK:-}"
+      DAST_NOTIFY_WEBHOOK_SECRET: "${DAST_NOTIFY_WEBHOOK_SECRET:-}"
+      DAST_NOTIFY_SLACK: "${DAST_NOTIFY_SLACK:-}"
+      DAST_NOTIFY_TEAMS: "${DAST_NOTIFY_TEAMS:-}"
+      DAST_NOTIFY_MIN_SEVERITY: "${DAST_NOTIFY_MIN_SEVERITY:-}"
       # OOB callback URL the *target* must be able to reach — public so external
       # scan targets can call back for out-of-band detection.
       DAST_OAST_BASE_URL: "http://${PUBLIC_HOST}:48000/oast"
@@ -72,6 +91,21 @@ services:
       DAST_DATABASE_URL: "postgresql+psycopg://dast:dast@postgres:5432/dast"
       DAST_REDIS_URL: "redis://redis:6379"
       DAST_HOST_GATEWAY: "host.docker.internal"
+      DAST_BLOCK_PRIVATE_TARGETS: "${DAST_BLOCK_PRIVATE_TARGETS:-}"
+      DAST_ALLOW_PRIVATE_TARGETS: "${DAST_ALLOW_PRIVATE_TARGETS:-}"
+      DAST_PUBLIC_URL: "${DAST_PUBLIC_URL:-http://${PUBLIC_HOST}:45173}"
+      DAST_REQUIRE_TARGET_VERIFICATION: "${DAST_REQUIRE_TARGET_VERIFICATION:-}"
+      DAST_DEFAULT_RPS: "${DAST_DEFAULT_RPS:-}"
+      DAST_REVERIFY: "${DAST_REVERIFY:-}"
+      DAST_REPORT_ORG_NAME: "${DAST_REPORT_ORG_NAME:-}"
+      DAST_REPORT_LOGO_URL: "${DAST_REPORT_LOGO_URL:-}"
+      DAST_REPORT_TITLE: "${DAST_REPORT_TITLE:-}"
+      DAST_REPORT_PREPARED_FOR: "${DAST_REPORT_PREPARED_FOR:-}"
+      DAST_NOTIFY_WEBHOOK: "${DAST_NOTIFY_WEBHOOK:-}"
+      DAST_NOTIFY_WEBHOOK_SECRET: "${DAST_NOTIFY_WEBHOOK_SECRET:-}"
+      DAST_NOTIFY_SLACK: "${DAST_NOTIFY_SLACK:-}"
+      DAST_NOTIFY_TEAMS: "${DAST_NOTIFY_TEAMS:-}"
+      DAST_NOTIFY_MIN_SEVERITY: "${DAST_NOTIFY_MIN_SEVERITY:-}"
       # Shared key that encrypts stored login credentials (from .env); must be
       # identical on the API and worker.
       DAST_SECRET_KEY: "${DAST_SECRET_KEY:?set DAST_SECRET_KEY in .env}"

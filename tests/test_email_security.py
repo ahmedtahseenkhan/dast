@@ -12,7 +12,17 @@ def _kinds(weaknesses) -> set[str]:
 def test_apex_domain_reduces_subdomain() -> None:
     assert apex_domain("api.staging.example.com") == "example.com"
     assert apex_domain("example.com") == "example.com"
-    assert apex_domain("localhost") == "localhost"
+    # A bare label or an IP has no organisational domain to publish SPF/DMARC at.
+    assert apex_domain("localhost") == ""
+    assert apex_domain("10.0.0.5") == ""
+
+
+def test_apex_domain_respects_public_suffix_list() -> None:
+    # ``com.pk`` is a public suffix; the organisation is ``easypaisa``. The old
+    # last-two-labels heuristic returned ``com.pk`` and looked up someone else's DMARC.
+    assert apex_domain("www.easypaisa.com.pk") == "easypaisa.com.pk"
+    assert apex_domain("shop.example.co.uk") == "example.co.uk"
+    assert apex_domain("com.pk") == ""
 
 
 def test_missing_both_flagged() -> None:

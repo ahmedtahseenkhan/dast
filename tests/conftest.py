@@ -11,6 +11,10 @@ os.environ.setdefault("DAST_AUDIT_LOG", "")
 # Control-plane auth is on by default; disable it for the general suite (a dedicated
 # test enables it explicitly). Set before importing the API app.
 os.environ.setdefault("DAST_AUTH_DISABLED", "1")
+# The suite's targets are fictional hosts behind mocked transports; skip the DNS
+# resolution step of the egress policy so no real lookups happen. tests/test_egress.py
+# exercises the resolved path with a stubbed resolver.
+os.environ.setdefault("DAST_EGRESS_RESOLVE", "0")
 
 import pytest  # noqa: E402
 

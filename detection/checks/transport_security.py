@@ -92,6 +92,7 @@ class InsecureTransportCheck(PassiveCheck):
             owasp=self.owasp,
             evidence=evidence,
             remediation=remediation,
+            verified=True,  # the scheme / markup is what it is
         )
 
 
@@ -138,5 +139,6 @@ class SecretInUrlCheck(PassiveCheck):
                     "history, proxy and server logs, and Referer headers. Use POST "
                     "bodies or Authorization headers over HTTPS."
                 ),
+                verified=True,  # the parameter is in the URL
             )
         ]

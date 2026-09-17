@@ -18,7 +18,20 @@ Endpoints:
   POST /tokens                  create an API token (secret shown once)
   GET  /tokens                  list tokens (no secrets)
   DELETE /tokens/{id}           revoke a token
-  GET  /audit                   read the append-only audit log
+  GET  /audit                   read the append-only audit log (admin; ?limit=&since=)
+  *    /workspaces, /assets, /verifications   tenancy, inventory, ownership proof
+  GET  /findings/{fp}/history   triage + retest timeline
+  POST /findings/triage/bulk    triage many issues at once
+  PATCH /schedules/{id}         edit a persisted schedule
+  GET  /scans/{id}/report/compliance.csv|pdf, /report/diff.html
+  *    /integrations              notification channels + issue trackers (admin)
+  POST /integrations/sync-tickets pull tracker status (operator)
+  POST /findings/{fp}/ticket    open a tracker ticket for an issue (operator)
+
+Tenancy: every scan/campaign/schedule records its creator (``owner``) and optional
+``workspace_id``. Admins see everything; anyone else sees what they own plus what
+belongs to a workspace they are a member of. Invisible records 404 (never 403), so
+an id's existence does not leak.
 
 Every endpoint except /healthz and /oast/{token} requires a Bearer API token when
 auth is enabled (the default; disable with DAST_AUTH_DISABLED for dev). The scan
@@ -31,19 +44,22 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import socket
+import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from urllib.parse import urlsplit, urlunsplit
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from licensing import check_license, licensing_active
 from recon import DEFAULT_PORTS, ReconGuard, discover, findings_for, scan_hosts
 from reports import ScanReport, render_html, to_json, to_sarif
+from scanner.crawler.dom_probe import available as dom_available
 from scanner.http_engine import FormLoginConfig
-from scanner.scope import ScopeConfig, ScopeError, ScopeRule, host_of
+from scanner.scope import ScopeConfig, ScopeError, ScopeRule, egress_refusal, host_of
 from storage import DEFAULT_URL
 
 from .schemas import (
@@ -56,6 +72,7 @@ from .schemas import (
     DiscoverIn,
     DiscoverOut,
     FindingOut,
+    HistoryEntryOut,
     HostScanOut,
     InjectableInputOut,
     IssueOut,
@@ -70,18 +87,26 @@ from .schemas import (
     ScanStartIn,
     ScheduleIn,
     ScheduleOut,
+    SchedulePatchIn,
     ScopeConfigIn,
     ScopeConfigOut,
     ScopeRuleOut,
     TokenCreatedOut,
     TokenCreateIn,
     TokenOut,
+    TriageBulkIn,
+    TriageBulkOut,
     TriageIn,
     TriageOut,
     UserIn,
     UserOut,
 )
-from .state import AppState, ScanRecord
+from .state import SCAN_CONFIG_KEY, AppState, ScanRecord
+
+# Identifies this process as a scheduler-lease holder. Unique per process so two
+# replicas (or two workers of one replica) never believe they share the lease.
+_PROCESS_ID = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+_SCHEDULER_LEASE_TTL_S = 60.0
 
 
 @asynccontextmanager
@@ -126,7 +151,7 @@ async def _lifespan(_app: FastAPI):  # type: ignore[no-untyped-def]
 
         state.queue_pool = await create_pool(RedisSettings.from_dsn(redis_url))
 
-    scheduler_task: asyncio.Task | None = None
+    scheduler_task: asyncio.Task[None] | None = None
     if os.environ.get("DAST_SCHEDULER_DISABLED") is None:
         scheduler_task = asyncio.create_task(_scheduler_loop())
 
@@ -151,13 +176,28 @@ async def _scheduler_loop() -> None:
     while True:
         await asyncio.sleep(interval)
         try:
-            state.run_due_schedules()
+            fired = await _scheduler_tick()
+            if fired is not None:
+                # Lease holder only: SLA-breach sweep + tracker sync, hourly.
+                await state.maintenance_tick()
         except Exception:  # noqa: BLE001 — a scheduling hiccup must not kill the loop
             pass
         try:
             state.reap_stale_scans()
         except Exception:  # noqa: BLE001 — same: never kill the loop
             pass
+
+
+async def _scheduler_tick() -> list[str] | None:
+    """Fire due schedules if this process holds the "scheduler" lease (renewed each
+    tick). Returns the fired scan ids, or None when another replica holds it."""
+    created: list[ScanRecord] = []
+    fired = state.scheduler_tick(
+        _PROCESS_ID, dispatch=created.append, ttl_seconds=_SCHEDULER_LEASE_TTL_S
+    )
+    for record in created:
+        await _dispatch(record, None)
+    return fired
 
 
 # Paths reachable without a token: liveness, docs, and the OOB callback (targets
@@ -174,7 +214,19 @@ def _is_exempt(path: str) -> bool:
 
 
 def _required_role(method: str, path: str) -> str:
-    if path.startswith("/tokens") or path.startswith("/users"):
+    if path.startswith(("/tokens", "/users", "/audit")):
+        return "admin"
+    # Integration settings hold third-party credentials: admin. Pulling ticket
+    # status is routine operator work.
+    if path.startswith("/integrations"):
+        return "operator" if path.rstrip("/") == "/integrations/sync-tickets" else "admin"
+    reading = method in ("GET", "HEAD")
+    # Workspace management is admin-only; reading (your own workspaces, a
+    # workspace's member list) is checked per-object in the route.
+    if path.startswith("/workspaces") and not reading:
+        return "admin"
+    # Revoking a proof of ownership lowers the platform's guard; admin only.
+    if path.startswith("/verifications") and method == "DELETE":
         return "admin"
     if method not in ("GET", "HEAD"):
         # writes: set scope, authorize a target, start a scan
@@ -201,6 +253,8 @@ async def _auth_middleware(request: Request, call_next):  # type: ignore[no-unty
         return JSONResponse(
             status_code=403, content={"detail": f"requires '{required}' role or higher"}
         )
+    # Routes that attribute an action (triage verdicts) read the caller off here.
+    request.state.token = token
     return await call_next(request)
 
 
@@ -295,12 +349,36 @@ def _covers(pattern: str, host: str) -> bool:
     return pattern.startswith("*.") and (host == pattern[2:] or host.endswith(pattern[1:]))
 
 
-def _build_report(record: ScanRecord) -> ScanReport:
+def _iso(dt: datetime | None) -> str | None:
+    return dt.isoformat() if dt is not None else None
+
+
+def _branding() -> dict[str, str]:
+    """White-label report branding from the environment (all optional)."""
+    return {
+        "org_name": os.environ.get("DAST_REPORT_ORG_NAME", "").strip(),
+        "org_logo_url": os.environ.get("DAST_REPORT_LOGO_URL", "").strip(),
+        "report_title": os.environ.get("DAST_REPORT_TITLE", "").strip(),
+    }
+
+
+def _build_report(record: ScanRecord, *, prepared_for: str | None = None) -> ScanReport:
     stats = {
         k: v
         for k, v in (record.result or {}).items()
-        if k not in {"findings", "findings_by_severity"}
+        if k not in {"findings", "findings_by_severity", SCAN_CONFIG_KEY}
     }
+    # What the compliance coverage and SARIF read: how the scan was configured, and
+    # when it ran.
+    stats.setdefault("active", record.active)
+    stats.setdefault("dynamic", record.dynamic)
+    stats.setdefault("profile", record.profile)
+    stats["started_at"] = _iso(record.started_at)
+    stats["finished_at"] = _iso(record.finished_at)
+    try:
+        diff = state.compute_scan_diff(record.id)
+    except Exception:  # noqa: BLE001 — a diff problem must not break the report
+        diff = None
     # A report attests only to THIS scan's target — never the whole (shared) scope
     # or every other target's authorization records.
     host = record.target or host_of(record.seed_url) or ""
@@ -327,14 +405,181 @@ def _build_report(record: ScanRecord) -> ScanReport:
             if _covers(a.target, host)
         ],
         stats=stats,
+        triage=state.triage_for(list({f.fingerprint for f in record.findings})),
+        diff=diff,
+        prepared_for=(
+            prepared_for
+            if prepared_for is not None
+            else os.environ.get("DAST_REPORT_PREPARED_FOR", "").strip()
+        ),
+        **_branding(),
     )
 
 
-def _require_scan(scan_id: str) -> ScanRecord:
+# ---------------------------------------------------------------- identity/tenancy
+_ANONYMOUS_ADMIN = {"id": "anonymous", "role": "admin", "prefix": "", "kind": "anonymous"}
+
+
+def _caller(request: Request) -> dict:
+    """Who is making this request: ``{"id", "role", "prefix", "kind"}``.
+
+    ``kind`` is "user" for a session minted by ``POST /login`` (``id`` is then the
+    stable user id, so ownership survives logging in again), "token" for an API
+    token (``id`` is the token id), and "anonymous" when auth is disabled — which
+    is a synthetic admin, matching what an auth-off deployment already allows.
+    """
+    cached = getattr(request.state, "caller", None)
+    if isinstance(cached, dict):
+        return cached
+    token = getattr(request.state, "token", None)
+    if not state.auth_enabled:
+        caller = dict(_ANONYMOUS_ADMIN)
+    elif not isinstance(token, dict):
+        caller = {"id": "anonymous", "role": "viewer", "prefix": "", "kind": "anonymous"}
+    else:
+        name = str(token.get("name") or "")
+        caller = {
+            "id": token.get("id") or "",
+            "role": token.get("role") or "viewer",
+            "prefix": token.get("prefix") or "",
+            "kind": "token",
+        }
+        if name.startswith("login:"):
+            user = state.repo.get_user_by_username(name[len("login:"):])
+            if user is not None:
+                caller.update(id=user["id"], kind="user", username=user["username"])
+    request.state.caller = caller
+    return caller
+
+
+def _is_admin(caller: dict) -> bool:
+    return caller.get("role") == "admin"
+
+
+def _caller_workspaces(caller: dict) -> set[str]:
+    if "_workspaces" not in caller:
+        caller["_workspaces"] = {
+            m["workspace_id"] for m in state.repo.workspaces_for_user(caller["id"])
+        }
+    return caller["_workspaces"]
+
+
+def _visible(caller: dict, owner: str | None, workspace_id: str | None) -> bool:
+    """Admin sees everything; otherwise owner match or workspace membership.
+
+    A record with neither an owner nor a workspace predates tenancy (an existing
+    install upgraded in place): it stays visible to every authenticated caller, as
+    it was before, rather than vanishing for everyone but admins."""
+    if _is_admin(caller):
+        return True
+    if owner is None and workspace_id is None:
+        return True
+    if owner is not None and owner == caller.get("id"):
+        return True
+    return workspace_id is not None and workspace_id in _caller_workspaces(caller)
+
+
+def _resolve_workspace(caller: dict, workspace_id: str | None) -> str | None:
+    """Validate a workspace a new record is being put in."""
+    if not workspace_id:
+        return None
+    if state.repo.get_workspace(workspace_id) is None:
+        raise HTTPException(status_code=422, detail=f"unknown workspace {workspace_id!r}")
+    if not _is_admin(caller) and workspace_id not in _caller_workspaces(caller):
+        raise HTTPException(status_code=403, detail="not a member of that workspace")
+    return workspace_id
+
+
+def _visible_scan_rows(caller: dict) -> list[dict]:
+    return [
+        d
+        for d in state.repo.list_scans()
+        if _visible(caller, d.get("owner"), d.get("workspace_id"))
+    ]
+
+
+def _require_scan(scan_id: str, request: Request | None = None) -> ScanRecord:
     record = state.load_scan(scan_id)
-    if record is None:
+    caller = _caller(request) if request is not None else _ANONYMOUS_ADMIN
+    # 404, not 403, for an invisible scan: a 403 would confirm the id exists.
+    if record is None or not _visible(caller, record.owner, record.workspace_id):
         raise HTTPException(status_code=404, detail="scan not found")
     return record
+
+
+def _fingerprint_visible(caller: dict, fingerprint: str) -> bool:
+    if _is_admin(caller):
+        return True
+    return any(
+        f.fingerprint == fingerprint
+        for d in _visible_scan_rows(caller)
+        for f in state.repo.get_findings(d["id"])
+    )
+
+
+def _require_fingerprint(request: Request, fingerprint: str) -> dict:
+    caller = _caller(request)
+    if not _fingerprint_visible(caller, fingerprint):
+        raise HTTPException(status_code=404, detail="no finding with that fingerprint")
+    return caller
+
+
+# ------------------------------------------------------ target ownership verification
+def _verification_required() -> bool:
+    return os.environ.get("DAST_REQUIRE_TARGET_VERIFICATION", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def _host_verified(host: str) -> bool:
+    """The host, or any parent domain of it (a verified apex covers subdomains)."""
+    labels = host.lower().rstrip(".").split(".")
+    return any(state.repo.is_verified(".".join(labels[i:])) for i in range(len(labels)))
+
+
+def _verification_instructions(host: str) -> str:
+    pending = state.repo.get_verification(host)
+    if pending is not None and pending.get("method") in {"dns-txt", "http-file"}:
+        token = pending["token"]
+        where = (
+            f'publish the DNS record _novascan.{host} TXT "{token}"'
+            if pending["method"] == "dns-txt"
+            else f"serve {token!r} at https://{host}/.well-known/novascan-verify.txt"
+        )
+        return f"{where}, then POST /verifications/{host}/check."
+    return (
+        f"POST /verifications with {{\"host\": \"{host}\", \"method\": \"dns-txt\"}} "
+        f"(or \"http-file\"), publish the record it returns (DNS: _novascan.{host} TXT "
+        f"\"novascan-verify=<token>\"; HTTP: https://{host}/.well-known/novascan-verify.txt), "
+        f"then POST /verifications/{host}/check."
+    )
+
+
+def _enforce_verification(host: str, caller: dict, override: bool, context: str) -> None:
+    """With DAST_REQUIRE_TARGET_VERIFICATION on, refuse unverified hosts (422, with
+    the steps to verify) unless an admin explicitly overrides (audit-logged)."""
+    if not _verification_required() or _host_verified(host):
+        return
+    if override:
+        if not _is_admin(caller):
+            raise HTTPException(
+                status_code=403, detail="override_verification requires the admin role"
+            )
+        state.audit.record(
+            "verification.overridden", target=host, actor=caller.get("id"), context=context
+        )
+        return
+    state.audit.record(
+        "scan.refused", target=host, reason="target_not_verified", actor=caller.get("id")
+    )
+    raise HTTPException(
+        status_code=422,
+        detail=(
+            f"target {host} has not been verified as yours "
+            f"(DAST_REQUIRE_TARGET_VERIFICATION is on). To verify: "
+            f"{_verification_instructions(host)}"
+        ),
+    )
 
 
 def _login_summary(record: ScanRecord) -> LoginSummaryOut | None:
@@ -377,18 +622,28 @@ def _scan_out(record: ScanRecord) -> ScanOut:
         max_pages=record.max_pages,
         active=record.active,
         dynamic=record.dynamic,
+        allow_destructive=record.allow_destructive,
+        profile=record.profile,
         started_at=record.started_at,
         finished_at=record.finished_at,
         result=record.result,
         error=record.error,
         authorized_by=authorized_by,
         login=_login_summary(record),
+        owner=record.owner,
+        workspace_id=record.workspace_id,
+        asset_id=record.asset_id,
+        rate_limit_rps=record.rate_limit_rps,
+        exclude_paths=list(record.exclude_paths or []),
     )
 
 
 @app.get("/healthz")
-async def healthz() -> dict[str, str]:
-    return {"status": "ok"}
+async def healthz() -> dict[str, object]:
+    # browser_available: whether JS/SPA rendering can run here (Playwright + Chromium
+    # installed). The dashboard uses it to default the rendering toggle on when it
+    # will actually work, instead of shipping a static crawl of every SPA.
+    return {"status": "ok", "browser_available": dom_available()}
 
 
 @app.get("/scope", response_model=ScopeConfigOut)
@@ -453,7 +708,9 @@ async def list_authorizations() -> list[AuthorizationOut]:
 
 
 @app.post("/scans", response_model=ScanOut, status_code=201)
-async def start_scan(payload: ScanStartIn) -> ScanOut:
+async def start_scan(payload: ScanStartIn, request: Request) -> ScanOut:
+    caller = _caller(request)
+    workspace_id = _resolve_workspace(caller, payload.workspace_id)
     # Reach the operator's localhost from inside the container (no-op on host).
     payload.seed_url = _apply_gateway(payload.seed_url) or payload.seed_url
     # Gate 1: URL must be in scope.
@@ -475,6 +732,9 @@ async def start_scan(payload: ScanStartIn) -> ScanOut:
             status_code=403,
             detail="target not authorized — POST /authorizations first",
         )
+    _enforce_verification(
+        host_of(payload.seed_url) or "", caller, payload.override_verification, "scan"
+    )
 
     login = _login_from(payload.login)
     oauth = _oauth_from(payload.oauth)
@@ -489,6 +749,10 @@ async def start_scan(payload: ScanStartIn) -> ScanOut:
         auth_headers=payload.auth_headers,
         login=login,
         oauth=oauth,
+        owner=caller["id"],
+        workspace_id=workspace_id,
+        rate_limit_rps=payload.rate_limit_rps,
+        exclude_paths=payload.exclude_paths,
     )
     await _dispatch(record, login)
     return _scan_out(record)
@@ -586,29 +850,34 @@ def _oauth_from(oauth_in):  # type: ignore[no-untyped-def]
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-async def _dispatch(record: ScanRecord, login) -> None:  # type: ignore[no-untyped-def]
-    # The worker rehydrates a scan from the DB by id, but the DB row only stores a
-    # subset of the config — auth_headers (a credential), dynamic, and
-    # allow_destructive are NOT persisted. Sending such a scan to the worker would
-    # silently drop them: a token scan runs unauthenticated, a JS/SPA scan falls back
-    # to the static crawler (one page on a single-page app). So any scan carrying
-    # non-persisted runtime state runs in-process — the same reason login scans do.
-    runtime_only = (
-        login is not None
-        or record.oauth is not None
-        or record.auth_headers
-        or record.dynamic
-        or record.allow_destructive
-    )
-    if state.queue_pool is not None and not runtime_only:
+async def _dispatch(record: ScanRecord, login=None) -> None:  # type: ignore[no-untyped-def]
+    # Every scan type goes to the worker when a queue is configured. The worker
+    # rehydrates the whole scan from the DB by id: dynamic / allow_destructive /
+    # profile ride in the persisted scan config, and the form login, static auth
+    # headers and OAuth client are stored encrypted per scan (see
+    # AppState.create_scan / load_scan_for_run). The worker image carries the
+    # browser, so dynamic scans are queued too. ``login`` is kept for callers only.
+    del login
+    if state.queue_pool is not None:
         await state.queue_pool.enqueue_job("run_scan_job", record.id)
     else:
         state.launch(record)
 
 
-def _scope_and_authorize(target_url: str, authorized_by: str, confirm: bool, method: str) -> str:
+def _scope_and_authorize(
+    target_url: str,
+    authorized_by: str,
+    confirm: bool,
+    method: str,
+    caller: dict | None = None,
+    override_verification: bool = False,
+    exclude_paths: list[str] | None = None,
+) -> str:
     """Validate the target, ensure it's in scope, and record the authorization.
-    Returns the (gateway-applied) target URL. Raises HTTPException on bad input."""
+    Returns the (gateway-applied) target URL. Raises HTTPException on bad input.
+
+    With DAST_REQUIRE_TARGET_VERIFICATION on, an unverified host is refused (422)
+    before anything is recorded, unless an admin passes ``override_verification``."""
     target_url = _apply_gateway(target_url) or target_url
     parts = urlsplit(target_url)
     if parts.scheme not in {"http", "https"} or not parts.hostname:
@@ -616,6 +885,16 @@ def _scope_and_authorize(target_url: str, authorized_by: str, confirm: bool, met
     if not confirm or not authorized_by.strip():
         raise HTTPException(status_code=400, detail="authorization attestation required")
     host = parts.hostname
+    # Egress policy before anything is recorded: a scan of the cloud metadata
+    # service (or, in strict mode, a private network) is refused outright rather
+    # than self-authorized and then blocked at the wire.
+    egress = egress_refusal(host)
+    if egress is not None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"target refused by egress policy ({egress}); see DAST_ALLOW_PRIVATE_TARGETS",
+        )
+    _enforce_verification(host, caller or _ANONYMOUS_ADMIN, override_verification, method)
     port = parts.port or (443 if parts.scheme == "https" else 80)
     rules = list(state.scope.config.rules)
     covered = any(
@@ -627,15 +906,23 @@ def _scope_and_authorize(target_url: str, authorized_by: str, confirm: bool, met
             ScopeRule(host=host, schemes=frozenset({parts.scheme}), ports=frozenset({port}))
         )
         state.set_scope_config(ScopeConfig(rules=tuple(rules)))
+    if exclude_paths:
+        try:
+            state.apply_exclusions(target_url, list(exclude_paths))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     state.authorize(host, authorized_by=authorized_by, method=method)
     return target_url
 
 
 @app.post("/quickscan", response_model=ScanOut, status_code=201)
-async def quickscan(payload: QuickScanIn) -> ScanOut:
+async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
     """Scope + authorize + scan in one call, deriving scope from the target URL."""
+    caller = _caller(request)
+    workspace_id = _resolve_workspace(caller, payload.workspace_id)
     target_url = _scope_and_authorize(
-        payload.target_url, payload.authorized_by, payload.confirm, "quickscan"
+        payload.target_url, payload.authorized_by, payload.confirm, "quickscan",
+        caller, payload.override_verification, payload.exclude_paths,
     )
     login = _login_from(payload.login)
     record = state.create_scan(
@@ -645,37 +932,48 @@ async def quickscan(payload: QuickScanIn) -> ScanOut:
         active=payload.active,
         dynamic=payload.dynamic,
         allow_destructive=payload.allow_destructive,
+        profile=payload.profile,
         auth_headers=payload.auth_headers,
         login=login,
+        owner=caller["id"],
+        workspace_id=workspace_id,
+        rate_limit_rps=payload.rate_limit_rps,
+        exclude_paths=payload.exclude_paths,
     )
     await _dispatch(record, login)
     return _scan_out(record)
 
 
 @app.post("/scans/{scan_id}/cancel", response_model=ScanOut)
-async def cancel_scan(scan_id: str) -> ScanOut:
+async def cancel_scan(scan_id: str, request: Request) -> ScanOut:
     """Request cancellation of a running/queued scan. The worker stops it at the
     next governance check and finalizes with partial results."""
-    _require_scan(scan_id)  # 404 if unknown
-    state.request_cancel(scan_id)
-    return _scan_out(_require_scan(scan_id))
+    _require_scan(scan_id, request)  # 404 if unknown / not visible
+    state.request_cancel(scan_id, actor=_caller(request)["id"])
+    return _scan_out(_require_scan(scan_id, request))
 
 
 @app.post("/scans/clear-failed")
-async def clear_failed_scans() -> dict:
-    """Delete every failed / refused / stopped / cancelled scan in one call."""
-    return {"deleted": state.clear_failed_scans()}
+async def clear_failed_scans(request: Request) -> dict:
+    """Delete failed / refused / stopped / cancelled scans in one call — every one
+    for an admin, otherwise only those the caller can see."""
+    caller = _caller(request)
+    if _is_admin(caller):
+        return {"deleted": state.clear_failed_scans(actor=caller["id"])}
+    ids = [d["id"] for d in _visible_scan_rows(caller)]
+    return {"deleted": state.clear_failed_scans(ids, actor=caller["id"])}
 
 
 @app.delete("/scans/{scan_id}", status_code=204)
-async def delete_scan(scan_id: str) -> Response:
-    _require_scan(scan_id)  # 404 if unknown
-    state.delete_scan(scan_id)
+async def delete_scan(scan_id: str, request: Request) -> Response:
+    _require_scan(scan_id, request)  # 404 if unknown / not visible
+    state.delete_scan(scan_id, actor=_caller(request)["id"])
     return Response(status_code=204)
 
 
 # ------------------------------------------------------------------ schedules
 def _schedule_out(sched) -> ScheduleOut:  # type: ignore[no-untyped-def]
+    cfg = sched.scan_config or {}
     return ScheduleOut(
         id=sched.id,
         seed_url=sched.seed_url,
@@ -685,22 +983,46 @@ def _schedule_out(sched) -> ScheduleOut:  # type: ignore[no-untyped-def]
         enabled=sched.enabled,
         next_run_at=sched.next_run_at,
         last_run_at=sched.last_run_at,
+        max_depth=cfg.get("max_depth", 2),
+        max_pages=cfg.get("max_pages", 50),
+        active=cfg.get("active", True),
+        dynamic=cfg.get("dynamic", False),
+        profile=cfg.get("profile") or "deep",
+        allow_destructive=bool(cfg.get("allow_destructive", False)),
+        rate_limit_rps=cfg.get("rate_limit_rps"),
+        exclude_paths=list(cfg.get("exclude_paths") or []),
+        authorized_by=getattr(sched, "authorized_by", ""),
+        owner=getattr(sched, "owner", None),
+        workspace_id=getattr(sched, "workspace_id", None),
+        created_at=getattr(sched, "created_at", None),
     )
 
 
+def _require_schedule(request: Request, schedule_id: str):  # type: ignore[no-untyped-def]
+    sched = state.get_schedule(schedule_id)
+    if sched is None or not _visible(
+        _caller(request), getattr(sched, "owner", None), getattr(sched, "workspace_id", None)
+    ):
+        raise HTTPException(status_code=404, detail="schedule not found")
+    return sched
+
+
 @app.post("/schedules", response_model=ScheduleOut, status_code=201)
-async def create_schedule(payload: ScheduleIn) -> ScheduleOut:
+async def create_schedule(payload: ScheduleIn, request: Request) -> ScheduleOut:
     """Register a recurring scan (cron or interval). Scopes + authorizes the target so
     the scan can run unattended when it fires."""
     from scheduling import ScheduleSpec
 
-    target_url = _scope_and_authorize(
-        payload.target_url, payload.authorized_by, payload.confirm, "schedule"
-    )
+    caller = _caller(request)
+    workspace_id = _resolve_workspace(caller, payload.workspace_id)
     try:
         spec = ScheduleSpec(cron=payload.cron, interval_seconds=payload.interval_seconds)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    target_url = _scope_and_authorize(
+        payload.target_url, payload.authorized_by, payload.confirm, "schedule",
+        caller, payload.override_verification, payload.exclude_paths,
+    )
     sched = state.add_schedule(
         target_url,
         spec,
@@ -709,65 +1031,128 @@ async def create_schedule(payload: ScheduleIn) -> ScheduleOut:
             "max_pages": payload.max_pages,
             "active": payload.active,
             "dynamic": payload.dynamic,
+            "profile": payload.profile,
             "allow_destructive": payload.allow_destructive,
+            "rate_limit_rps": payload.rate_limit_rps,
+            "exclude_paths": list(payload.exclude_paths),
         },
+        owner=caller["id"],
+        workspace_id=workspace_id,
+        authorized_by=payload.authorized_by,
     )
     return _schedule_out(sched)
 
 
 @app.get("/schedules", response_model=list[ScheduleOut])
-async def list_schedules() -> list[ScheduleOut]:
-    return [_schedule_out(s) for s in state.list_schedules()]
+async def list_schedules(request: Request) -> list[ScheduleOut]:
+    caller = _caller(request)
+    return [
+        _schedule_out(s)
+        for s in state.list_schedules()
+        if _visible(caller, getattr(s, "owner", None), getattr(s, "workspace_id", None))
+    ]
+
+
+@app.get("/schedules/{schedule_id}", response_model=ScheduleOut)
+async def get_schedule(schedule_id: str, request: Request) -> ScheduleOut:
+    return _schedule_out(_require_schedule(request, schedule_id))
+
+
+@app.patch("/schedules/{schedule_id}", response_model=ScheduleOut)
+async def update_schedule(
+    schedule_id: str, payload: SchedulePatchIn, request: Request
+) -> ScheduleOut:
+    from scheduling import ScheduleSpec
+
+    caller = _caller(request)
+    _require_schedule(request, schedule_id)
+    fields = payload.model_dump(exclude_unset=True)
+    spec = None
+    if "cron" in fields or "interval_seconds" in fields:
+        try:
+            spec = ScheduleSpec(cron=payload.cron, interval_seconds=payload.interval_seconds)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if "workspace_id" in fields:
+        fields["workspace_id"] = _resolve_workspace(caller, payload.workspace_id)
+    fields.pop("cron", None)
+    fields.pop("interval_seconds", None)
+    updated = state.update_schedule(schedule_id, spec=spec, actor=caller["id"], **fields)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="schedule not found")
+    return _schedule_out(updated)
 
 
 @app.delete("/schedules/{schedule_id}", status_code=204)
-async def delete_schedule(schedule_id: str) -> Response:
-    if not state.remove_schedule(schedule_id):
+async def delete_schedule(schedule_id: str, request: Request) -> Response:
+    _require_schedule(request, schedule_id)
+    if not state.remove_schedule(schedule_id, actor=_caller(request)["id"]):
         raise HTTPException(status_code=404, detail="schedule not found")
     return Response(status_code=204)
 
 
 @app.post("/schedules/run-due")
 async def run_due_schedules() -> dict:
-    """Fire every schedule that is due now. Called on a timer; exposed for manual runs."""
-    return {"fired": state.run_due_schedules()}
+    """Fire every schedule that is due now. Called on a timer; exposed for manual runs.
+    Honours the scheduler lease, so it never double-fires alongside another replica."""
+    fired = await _scheduler_tick()
+    if fired is None:
+        return {"fired": [], "skipped": "another process holds the scheduler lease"}
+    return {"fired": fired}
 
 
 @app.post("/scans/{scan_id}/rerun", response_model=ScanOut, status_code=201)
-async def rerun_scan(scan_id: str) -> ScanOut:
-    """Start a fresh scan with the same target, config, and login as an existing
-    one — so re-running an authenticated scan reproduces its results."""
-    old = _require_scan(scan_id)
+async def rerun_scan(scan_id: str, request: Request) -> ScanOut:
+    """Start a fresh scan with the same target, config, and credentials as an
+    existing one — so re-running an authenticated scan reproduces its results.
+    Destructive checks are deliberately not carried over; opt in again explicitly."""
+    caller = _caller(request)
+    _require_scan(scan_id, request)
+    old = state.load_scan_for_run(scan_id)
+    assert old is not None  # _require_scan just loaded it
     host = old.target or host_of(old.seed_url) or ""
     if not state.scope.is_authorized(host):
         raise HTTPException(status_code=403, detail="target no longer authorized — re-authorize it")
-    stored = state.repo.get_scan_login(scan_id)
-    login = FormLoginConfig(**stored) if stored else None
+    _enforce_verification(host, caller, False, "rerun")
+    login = old.login
     record = state.create_scan(
         old.seed_url,
         max_depth=old.max_depth,
         max_pages=old.max_pages,
         active=old.active,
         dynamic=old.dynamic,
+        profile=old.profile,
+        auth_headers=old.auth_headers,
         login=login,
+        oauth=old.oauth,
+        owner=caller["id"],
+        workspace_id=old.workspace_id,
+        rate_limit_rps=old.rate_limit_rps,
+        exclude_paths=old.exclude_paths,
     )
     await _dispatch(record, login)
     return _scan_out(record)
 
 
 @app.get("/scans", response_model=list[ScanOut])
-async def list_scans() -> list[ScanOut]:
-    return [_scan_out(r) for r in state.load_scans()]
+async def list_scans(request: Request, workspace_id: str | None = None) -> list[ScanOut]:
+    caller = _caller(request)
+    return [
+        _scan_out(r)
+        for r in state.load_scans()
+        if _visible(caller, r.owner, r.workspace_id)
+        and (workspace_id is None or r.workspace_id == workspace_id)
+    ]
 
 
 @app.get("/scans/{scan_id}", response_model=ScanOut)
-async def get_scan(scan_id: str) -> ScanOut:
-    return _scan_out(_require_scan(scan_id))
+async def get_scan(scan_id: str, request: Request) -> ScanOut:
+    return _scan_out(_require_scan(scan_id, request))
 
 
 @app.get("/scans/{scan_id}/inputs", response_model=list[InjectableInputOut])
-async def get_scan_inputs(scan_id: str) -> list[InjectableInputOut]:
-    record = _require_scan(scan_id)
+async def get_scan_inputs(scan_id: str, request: Request) -> list[InjectableInputOut]:
+    record = _require_scan(scan_id, request)
     return [
         InjectableInputOut(
             url=i.url,
@@ -781,36 +1166,40 @@ async def get_scan_inputs(scan_id: str) -> list[InjectableInputOut]:
 
 
 @app.get("/scans/{scan_id}/report.json")
-async def get_report_json(scan_id: str) -> JSONResponse:
-    return JSONResponse(to_json(_build_report(_require_scan(scan_id))))
+async def get_report_json(scan_id: str, request: Request) -> JSONResponse:
+    return JSONResponse(to_json(_build_report(_require_scan(scan_id, request))))
 
 
 @app.get("/scans/{scan_id}/report.sarif")
-async def get_report_sarif(scan_id: str) -> JSONResponse:
+async def get_report_sarif(scan_id: str, request: Request) -> JSONResponse:
     return JSONResponse(
-        to_sarif(_build_report(_require_scan(scan_id))),
+        to_sarif(_build_report(_require_scan(scan_id, request))),
         media_type="application/sarif+json",
     )
 
 
 @app.get("/scans/{scan_id}/report.html", response_class=HTMLResponse)
-async def get_report_html(scan_id: str) -> HTMLResponse:
-    return HTMLResponse(render_html(_build_report(_require_scan(scan_id))))
+async def get_report_html(scan_id: str, request: Request) -> HTMLResponse:
+    return HTMLResponse(render_html(_build_report(_require_scan(scan_id, request))))
 
 
 @app.get("/scans/{scan_id}/report.junit")
-async def get_report_junit(scan_id: str) -> Response:
+async def get_report_junit(scan_id: str, request: Request) -> Response:
     from reports import to_junit
 
-    xml = to_junit(_build_report(_require_scan(scan_id)))
+    xml = to_junit(_build_report(_require_scan(scan_id, request)))
     return Response(content=xml, media_type="application/xml")
 
 
 @app.get("/scans/{scan_id}/report/diff")
-async def get_report_diff(scan_id: str, baseline: str | None = None) -> JSONResponse:
+async def get_report_diff(
+    scan_id: str, request: Request, baseline: str | None = None
+) -> JSONResponse:
     from reports import to_diff_json
 
-    _require_scan(scan_id)  # 404 if unknown
+    _require_scan(scan_id, request)  # 404 if unknown / not visible
+    if baseline is not None:
+        _require_scan(baseline, request)
     diff = state.compute_scan_diff(scan_id, baseline_id=baseline)
     if diff is None:
         return JSONResponse(status_code=404, content={"detail": "scan not found"})
@@ -824,10 +1213,12 @@ def _compliance_standards_param(standards: str | None) -> list[str] | None:
 
 
 @app.get("/scans/{scan_id}/report/compliance.json")
-async def get_compliance_json(scan_id: str, standards: str | None = None) -> JSONResponse:
+async def get_compliance_json(
+    scan_id: str, request: Request, standards: str | None = None
+) -> JSONResponse:
     from reports.compliance import build_compliance_report, to_compliance_json
 
-    report = _build_report(_require_scan(scan_id))
+    report = _build_report(_require_scan(scan_id, request))
     try:
         compliance = build_compliance_report(report, _compliance_standards_param(standards))
     except ValueError as exc:
@@ -836,22 +1227,82 @@ async def get_compliance_json(scan_id: str, standards: str | None = None) -> JSO
 
 
 @app.get("/scans/{scan_id}/report/compliance.html", response_class=HTMLResponse)
-async def get_compliance_html(scan_id: str, standards: str | None = None) -> Response:
+async def get_compliance_html(
+    scan_id: str, request: Request, standards: str | None = None
+) -> Response:
     from reports.compliance import build_compliance_report, render_compliance_html
 
-    report = _build_report(_require_scan(scan_id))
+    report = _build_report(_require_scan(scan_id, request))
     try:
         compliance = build_compliance_report(report, _compliance_standards_param(standards))
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
-    return HTMLResponse(render_compliance_html(compliance))
+    return HTMLResponse(render_compliance_html(compliance, main_report_href="report.html"))
+
+
+@app.get("/scans/{scan_id}/report/compliance.csv")
+async def get_compliance_csv(
+    scan_id: str, request: Request, standards: str | None = None
+) -> Response:
+    from reports.compliance import build_compliance_report, to_csv
+
+    report = _build_report(_require_scan(scan_id, request))
+    try:
+        compliance = build_compliance_report(report, _compliance_standards_param(standards))
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    return Response(
+        content=to_csv(compliance), media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="compliance-{scan_id}.csv"'},
+    )
+
+
+@app.get("/scans/{scan_id}/report/compliance.pdf")
+async def get_compliance_pdf(
+    scan_id: str, request: Request, standards: str | None = None
+) -> Response:
+    from reports import pdf_report, render_compliance_pdf
+    from reports.compliance import build_compliance_report
+
+    report = _build_report(_require_scan(scan_id, request))  # 404s first if unknown
+    try:
+        compliance = build_compliance_report(report, _compliance_standards_param(standards))
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    if not pdf_report.available():
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Compliance PDF export requires Chromium in the server image "
+                     "(install the 'browser' extra + `playwright install chromium`). "
+                     "The HTML version is available at report/compliance.html."},
+        )
+    pdf = await render_compliance_pdf(compliance, main_report_href="report.html")
+    return Response(
+        content=pdf, media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="compliance-{scan_id}.pdf"'},
+    )
+
+
+@app.get("/scans/{scan_id}/report/diff.html", response_class=HTMLResponse)
+async def get_report_diff_html(
+    scan_id: str, request: Request, baseline: str | None = None
+) -> Response:
+    from reports import render_diff_html
+
+    _require_scan(scan_id, request)
+    if baseline is not None:
+        _require_scan(baseline, request)
+    diff = state.compute_scan_diff(scan_id, baseline_id=baseline)
+    if diff is None:
+        return JSONResponse(status_code=404, content={"detail": "scan not found"})
+    return HTMLResponse(render_diff_html(diff))
 
 
 @app.get("/scans/{scan_id}/report.pdf")
-async def get_report_pdf(scan_id: str) -> Response:
+async def get_report_pdf(scan_id: str, request: Request) -> Response:
     from reports import pdf_report
 
-    report = _build_report(_require_scan(scan_id))  # 404s first if unknown
+    report = _build_report(_require_scan(scan_id, request))  # 404s first if unknown
     if not pdf_report.available():
         return JSONResponse(
             status_code=501,
@@ -867,48 +1318,125 @@ async def get_report_pdf(scan_id: str) -> Response:
 
 
 @app.get("/scans/{scan_id}/findings", response_model=list[FindingOut])
-async def get_scan_findings(scan_id: str) -> list[FindingOut]:
-    record = _require_scan(scan_id)
+async def get_scan_findings(scan_id: str, request: Request) -> list[FindingOut]:
+    record = _require_scan(scan_id, request)
     triage = state.triage_for([f.fingerprint for f in record.findings])
-    return [
-        FindingOut(
-            check_id=f.check_id,
-            title=f.title,
-            severity=str(f.severity),
-            confidence=f.confidence,
-            cwe=f.cwe,
-            owasp=f.owasp,
-            target_url=f.target_url,
-            param=f.param,
-            location=f.location,
-            method=f.method,
-            evidence=f.evidence,
-            remediation=f.remediation,
-            verified=f.verified,
-            fingerprint=f.fingerprint,
-            status=triage.get(f.fingerprint, {}).get("status", "new"),
-        )
-        for f in record.findings
-    ]
+    return [_finding_out(f, triage=triage.get(f.fingerprint)) for f in record.findings]
+
+
+def _truthy(value: str | None) -> bool:
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 @app.get("/findings", response_model=list[IssueOut])
-async def list_issues() -> list[IssueOut]:
-    """All findings de-duplicated into issues (across scans), with triage status."""
-    return [IssueOut(**issue) for issue in state.list_issues()]
+async def list_issues(
+    request: Request,
+    severity: str | None = Query(default=None, description="Comma-separated severities."),
+    status: str | None = Query(default=None, description="Comma-separated triage statuses."),
+    target: str | None = Query(default=None, description="Substring of the host."),
+    check_id: str | None = None,
+    assignee: str | None = None,
+    workspace_id: str | None = None,
+    overdue: str | None = Query(default=None, description="true: only SLA-breached issues."),
+    q: str | None = Query(default=None, description="Free text over title / URL / check id."),
+) -> list[IssueOut]:
+    """Findings de-duplicated into issues across the scans the caller can see, with
+    triage, lifecycle dates, age and SLA state. Every filter is optional."""
+    caller = _caller(request)
+    scans = _visible_scan_rows(caller)
+    if workspace_id is not None:
+        scans = [d for d in scans if d.get("workspace_id") == workspace_id]
+    severities = {x.strip().lower() for x in (severity or "").split(",") if x.strip()}
+    statuses = {x.strip().lower() for x in (status or "").split(",") if x.strip()}
+    needle = (q or "").strip().lower()
+    want_overdue = _truthy(overdue)
+    out: list[IssueOut] = []
+    for issue in state.list_issues(scans):
+        if severities and issue["severity"].lower() not in severities:
+            continue
+        if statuses and issue["status"].lower() not in statuses:
+            continue
+        if target and target.lower() not in (host_of(issue["target_url"]) or "").lower():
+            continue
+        if check_id and issue["check_id"] != check_id:
+            continue
+        if assignee is not None and (issue["assignee"] or "") != assignee:
+            continue
+        if want_overdue and not issue["sla_breached"]:
+            continue
+        if needle and not any(
+            needle in (issue[k] or "").lower() for k in ("title", "target_url", "check_id")
+        ):
+            continue
+        out.append(IssueOut(**issue))
+    return out
+
+
+_NOTE_REQUIRED = {"false_positive", "accepted_risk"}
+
+
+def _require_note(status: str, note: str | None) -> None:
+    if status in _NOTE_REQUIRED and not (note or "").strip():
+        raise HTTPException(
+            status_code=422,
+            detail=f"a note explaining the decision is required for status '{status}'",
+        )
+
+
+@app.post("/findings/triage/bulk", response_model=TriageBulkOut)
+async def bulk_triage(payload: TriageBulkIn, request: Request) -> TriageBulkOut:
+    """Apply one verdict / assignee / due date to many issues. All-or-nothing: every
+    fingerprint is validated (visible, note rule) before any is written. Omitted
+    fields keep each issue's current value."""
+    caller = _caller(request)
+    fingerprints = list(dict.fromkeys(payload.fingerprints))
+    for fp in fingerprints:
+        if not _fingerprint_visible(caller, fp):
+            raise HTTPException(status_code=404, detail=f"no finding with fingerprint {fp}")
+    current = state.triage_for(fingerprints)
+    plans: list[tuple[str, str, str]] = []
+    for fp in fingerprints:
+        cur = current.get(fp, {})
+        status = payload.status or cur.get("status") or "new"
+        note = payload.note if payload.note is not None else (cur.get("note") or "")
+        _require_note(status, note)
+        plans.append((fp, status, note))
+    for fp, status, note in plans:
+        state.set_triage(
+            fp, status, note, caller["id"], assignee=payload.assignee, due_at=payload.due_at
+        )
+    state.audit.record(
+        "finding.triaged_bulk", count=len(plans), status=payload.status, actor=caller["id"]
+    )
+    return TriageBulkOut(updated=[fp for fp, _, _ in plans], status=payload.status)
 
 
 @app.post("/findings/{fingerprint}/triage", response_model=TriageOut)
 async def set_triage(fingerprint: str, payload: TriageIn, request: Request) -> TriageOut:
-    token = getattr(request.state, "token", None)
-    updated_by = token.get("prefix", "") if isinstance(token, dict) else ""
-    state.set_triage(fingerprint, payload.status, payload.note, updated_by)
-    return TriageOut(fingerprint=fingerprint, status=payload.status, note=payload.note)
+    caller = _require_fingerprint(request, fingerprint)
+    _require_note(payload.status, payload.note)
+    state.set_triage(
+        fingerprint, payload.status, payload.note, caller["id"],
+        assignee=payload.assignee, due_at=payload.due_at,
+    )
+    t = state.triage_for([fingerprint]).get(fingerprint, {})
+    return TriageOut(
+        fingerprint=fingerprint, status=payload.status, note=payload.note,
+        assignee=t.get("assignee"), due_at=t.get("due_at"),
+    )
+
+
+@app.get("/findings/{fingerprint}/history", response_model=list[HistoryEntryOut])
+async def finding_history(fingerprint: str, request: Request) -> list[HistoryEntryOut]:
+    """Triage verdicts and retest outcomes for one issue, newest first."""
+    _require_fingerprint(request, fingerprint)
+    return [HistoryEntryOut(**e) for e in state.finding_history(fingerprint)]
 
 
 @app.post("/findings/{fingerprint}/retest", response_model=RetestOut)
-async def retest_finding(fingerprint: str) -> RetestOut:
-    result = await state.retest_finding(fingerprint)
+async def retest_finding(fingerprint: str, request: Request) -> RetestOut:
+    caller = _require_fingerprint(request, fingerprint)
+    result = await state.retest_finding(fingerprint, actor=caller["id"])
     if result is None:
         raise HTTPException(status_code=404, detail="no finding with that fingerprint")
     return RetestOut(**result)
@@ -962,12 +1490,56 @@ async def revoke_token(token_id: str) -> None:
 
 
 # ------------------------------------------------------- recon (assets/network)
-def _finding_out(f) -> FindingOut:  # type: ignore[no-untyped-def]
+def _transaction_out(f) -> dict | None:  # type: ignore[no-untyped-def]
+    """The proving request/response, as the Finding already sanitised it."""
+    tx = getattr(f, "transaction", None)
+    if tx is None:
+        return None
+    return {
+        "request": {
+            "method": tx.method,
+            "url": tx.url,
+            "headers": dict(tx.request_headers or {}),
+            "body": tx.request_body,
+        },
+        "response": {
+            "status": tx.status_code,
+            "headers": dict(tx.response_headers or {}),
+            "body": tx.text,
+            "elapsed_ms": tx.elapsed_ms,
+        },
+    }
+
+
+def _curl_out(f) -> str | None:  # type: ignore[no-untyped-def]
+    from reports.reproduction import curl_command
+
+    try:
+        return curl_command(f) or None
+    except Exception:  # noqa: BLE001 — a reproduction hint must never 500 a listing
+        return None
+
+
+def _finding_out(  # type: ignore[no-untyped-def]
+    f, status: str | None = None, triage: dict | None = None
+) -> FindingOut:
+    """``triage`` is the fingerprint's triage-map entry, when the caller has one:
+    its status / note / assignee / due date ride along with the finding."""
+    t = triage or {}
+    status = status or t.get("status") or "new"
     return FindingOut(
         check_id=f.check_id, title=f.title, severity=str(f.severity),
         confidence=f.confidence, cwe=f.cwe, owasp=f.owasp, target_url=f.target_url,
         param=f.param, location=f.location, method=f.method, evidence=f.evidence,
         remediation=f.remediation, verified=f.verified, fingerprint=f.fingerprint,
+        status=status, cvss_score=f.cvss_score, cvss_vector=f.cvss_vector,
+        stride=[str(getattr(c, "label", c)) for c in f.stride],
+        transaction=_transaction_out(f),
+        curl=_curl_out(f),
+        references=[str(r) for r in (getattr(f, "references", None) or [])],
+        note=t.get("note") or "",
+        assignee=t.get("assignee"),
+        due_at=t.get("due_at"),
     )
 
 
@@ -1039,18 +1611,31 @@ def _campaign_out(campaign: dict) -> CampaignOut:
         authorized_by=campaign["authorized_by"], created_at=campaign["created_at"],
         scan_ids=campaign["scan_ids"], rollup=state.campaign_rollup(scans),
         scans=[_scan_out(s) for s in scans],
+        owner=campaign.get("owner"), workspace_id=campaign.get("workspace_id"),
     )
 
 
+def _require_campaign(request: Request, campaign_id: str) -> dict:
+    campaign = state.get_campaign(campaign_id)
+    if campaign is None or not _visible(
+        _caller(request), campaign.get("owner"), campaign.get("workspace_id")
+    ):
+        raise HTTPException(status_code=404, detail="campaign not found")
+    return campaign
+
+
 @app.post("/campaigns", response_model=CampaignOut, status_code=201)
-async def create_campaign(payload: CampaignIn) -> CampaignOut:
+async def create_campaign(payload: CampaignIn, request: Request) -> CampaignOut:
     """Scan many targets as one engagement. Every target is scope-checked and
     authorization-attested individually before any traffic is sent."""
+    caller = _caller(request)
+    workspace_id = _resolve_workspace(caller, payload.workspace_id)
     login = None
     scan_ids: list[str] = []
     for target in payload.targets:
         target_url = _scope_and_authorize(
-            target, payload.authorized_by, payload.confirm, "campaign"
+            target, payload.authorized_by, payload.confirm, "campaign",
+            caller, payload.override_verification,
         )
         # Resolved once the first target has put its host in scope.
         if login is None and payload.login is not None:
@@ -1063,48 +1648,58 @@ async def create_campaign(payload: CampaignIn) -> CampaignOut:
             dynamic=payload.dynamic,
             allow_destructive=payload.allow_destructive,
             login=login,
+            owner=caller["id"],
+            workspace_id=workspace_id,
+            rate_limit_rps=payload.rate_limit_rps,
         )
         await _dispatch(record, login)
         scan_ids.append(record.id)
     campaign = state.create_campaign(
-        payload.name, payload.client, payload.authorized_by, scan_ids
+        payload.name, payload.client, payload.authorized_by, scan_ids,
+        owner=caller["id"], workspace_id=workspace_id,
     )
     return _campaign_out(campaign)
 
 
 @app.get("/campaigns", response_model=list[CampaignOut])
-async def list_campaigns() -> list[CampaignOut]:
-    return [_campaign_out(c) for c in state.list_campaigns()]
+async def list_campaigns(request: Request) -> list[CampaignOut]:
+    caller = _caller(request)
+    return [
+        _campaign_out(c)
+        for c in state.list_campaigns()
+        if _visible(caller, c.get("owner"), c.get("workspace_id"))
+    ]
 
 
 @app.get("/campaigns/{campaign_id}", response_model=CampaignOut)
-async def get_campaign(campaign_id: str) -> CampaignOut:
-    campaign = state.get_campaign(campaign_id)
-    if campaign is None:
-        raise HTTPException(status_code=404, detail="campaign not found")
-    return _campaign_out(campaign)
+async def get_campaign(campaign_id: str, request: Request) -> CampaignOut:
+    return _campaign_out(_require_campaign(request, campaign_id))
 
 
 @app.delete("/campaigns/{campaign_id}", status_code=204)
-async def delete_campaign(campaign_id: str) -> None:
+async def delete_campaign(campaign_id: str, request: Request) -> None:
+    _require_campaign(request, campaign_id)
     if not state.delete_campaign(campaign_id):
         raise HTTPException(status_code=404, detail="campaign not found")
 
 
 @app.get("/campaigns/{campaign_id}/report.html")
-async def campaign_report_html(campaign_id: str) -> Response:
+async def campaign_report_html(campaign_id: str, request: Request) -> Response:
     """One client-level report covering every target in the engagement."""
+    _require_campaign(request, campaign_id)
     return Response(content=render_html(_build_campaign_report(campaign_id)),
                     media_type="text/html")
 
 
 @app.get("/campaigns/{campaign_id}/report.json")
-async def campaign_report_json(campaign_id: str) -> JSONResponse:
+async def campaign_report_json(campaign_id: str, request: Request) -> JSONResponse:
+    _require_campaign(request, campaign_id)
     return JSONResponse(to_json(_build_campaign_report(campaign_id)))
 
 
 def _build_campaign_report(campaign_id: str) -> ScanReport:
-    """Merge every member scan into a single report, reusing the scan renderer."""
+    """Merge every member scan into a single report, reusing the scan renderer.
+    Callers check visibility first (see ``_require_campaign``)."""
     campaign = state.get_campaign(campaign_id)
     if campaign is None:
         raise HTTPException(status_code=404, detail="campaign not found")
@@ -1138,7 +1733,12 @@ def _build_campaign_report(campaign_id: str) -> ScanReport:
             for a in state.scope.authorizations()
             if any(_covers(a.target, h) for h in hosts)
         ],
+        triage=state.triage_for(list({f.fingerprint for f in findings})),
+        prepared_for=campaign["client"] or os.environ.get("DAST_REPORT_PREPARED_FOR", "").strip(),
+        **_branding(),
         stats={
+            "started_at": _iso(min(starts)) if starts else None,
+            "finished_at": _iso(max(ends)) if ends and not rollup["running"] else None,
             "targets": rollup["targets"],
             "pages_crawled": sum(
                 int((r.result or {}).get("pages_crawled") or 0) for r in scans
@@ -1191,10 +1791,24 @@ async def delete_user(user_id: str) -> None:
 
 
 @app.get("/audit", response_model=list[AuditEventOut])
-async def get_audit() -> list[AuditEventOut]:
+async def get_audit(
+    limit: int = Query(default=200, ge=1, le=5000, description="Newest N events."),
+    since: datetime | None = None,
+) -> list[AuditEventOut]:
+    """Admin only. ``since`` (ISO datetime) keeps events at or after it; ``limit``
+    keeps the newest N. Oldest first within the window."""
     return [
         AuditEventOut(
             event=e.event, timestamp=e.timestamp, target=e.target, detail=dict(e.detail)
         )
-        for e in state.audit.events()
+        for e in state.audit.events(limit=limit, since=since)
     ]
+
+
+# Route groups kept in their own modules. Imported last: they reach back into this
+# module (state, _caller, visibility helpers) at request time.
+from . import routes_integrations, routes_tenancy, routes_verification  # noqa: E402
+
+app.include_router(routes_tenancy.router)
+app.include_router(routes_verification.router)
+app.include_router(routes_integrations.router)

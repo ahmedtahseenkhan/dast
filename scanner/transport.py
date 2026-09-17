@@ -53,6 +53,12 @@ class ProbeRequest:
     # Multipart file parts: name -> (filename, content, content_type). Present only
     # for upload probes; the executor forwards these to httpx as ``files=``.
     files: dict[str, Any] = field(default_factory=dict)
+    # Per-request cookie overrides (name -> value). The executor merges these OVER
+    # the engine's session cookie jar, so a COOKIE-input probe replaces just the one
+    # targeted cookie and every other authenticated-session cookie is still sent —
+    # an authenticated scan does not log itself out by clobbering the whole Cookie
+    # header. Empty for all other probes.
+    cookies: dict[str, str] = field(default_factory=dict)
     # Raw request body (e.g. an XML document for XXE). Mutually exclusive with
     # ``data``/``files``; sent verbatim with the given headers' Content-Type.
     content: str | None = None
@@ -90,7 +96,8 @@ def mutate(inp: InjectableInput, value: str, marker: str = "") -> ProbeRequest:
 
     Query params ride in the URL; form-body params ride in the form; path params
     substitute into the URL template ``{name}``; JSON-body params ride in a JSON
-    document (for API endpoints); header/cookie inputs ride in headers.
+    document (for API endpoints); cookie inputs ride in a per-request cookie override
+    merged over the session jar; header inputs ride in a single request header.
     """
     method = (inp.method or "GET").upper()
     if inp.location == InputLocation.QUERY:
@@ -112,4 +119,15 @@ def mutate(inp: InjectableInput, value: str, marker: str = "") -> ProbeRequest:
             method=method, url=inp.url, content=json.dumps(body),
             headers={"Content-Type": "application/json"}, marker=marker,
         )
+    if inp.location == InputLocation.COOKIE:
+        # Inject into a single cookie. The value rides in ``cookies`` (NOT a raw
+        # ``Cookie`` header) so the executor merges it over the engine's session jar:
+        # the target still receives every other authenticated-session cookie and the
+        # scan does not log itself out by replacing the whole Cookie header. Sending
+        # ``headers={inp.name: value}`` here — the old fall-through — was a bug: it
+        # emitted a bogus ``sid: <payload>`` header instead of ``Cookie: sid=...``.
+        return ProbeRequest(method=method, url=inp.url, cookies={inp.name: value}, marker=marker)
+    # HEADER (User-Agent, Referer, X-Forwarded-For, X-Forwarded-Host, …): set the one
+    # named request header to the injected value. Any location not handled above also
+    # lands here as a bare single-header probe.
     return ProbeRequest(method=method, url=inp.url, headers={inp.name: value}, marker=marker)

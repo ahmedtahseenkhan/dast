@@ -91,6 +91,7 @@ class SessionHygieneCheck(PassiveCheck):
                         "and enforce idle and absolute timeouts server-side. Use a separate, "
                         "revocable token for opt-in 'remember me'."
                     ),
+                    verified=True,  # the attribute is on the Set-Cookie
                 )
             )
 
@@ -123,6 +124,7 @@ class SessionHygieneCheck(PassiveCheck):
                         "authenticated or session-establishing response so it is not "
                         "retained in caches."
                     ),
+                    verified=True,
                 )
             )
         return findings

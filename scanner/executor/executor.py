@@ -10,6 +10,7 @@ is captured on the :class:`ProbeResult`; a scope violation is a bug and propagat
 from __future__ import annotations
 
 import asyncio
+from urllib.parse import urlsplit
 
 from scanner.http_engine import GuardedHttpEngine
 from scanner.scope import ScopeError
@@ -20,13 +21,41 @@ class Executor:
     def __init__(self, engine: GuardedHttpEngine) -> None:
         self._engine = engine
 
+    def _cookie_header(self, url: str, override: dict[str, str]) -> str:
+        """A ``Cookie`` header value merging ``override`` (the injected cookie) over
+        the session jar's cookies for ``url``. Override entries come first and win a
+        name clash; the remaining jar cookies (the authenticated session) follow, so
+        the target still receives them and the scan stays logged in."""
+        merged = dict(override)
+        host = (urlsplit(url).hostname or "").lower()
+        path = urlsplit(url).path or "/"
+        for cookie in self._engine.cookies.jar:
+            if cookie.name in merged:
+                continue
+            domain = (cookie.domain or "").lstrip(".").lower()
+            if domain and not (host == domain or host.endswith("." + domain)):
+                continue
+            if not path.startswith(cookie.path or "/"):
+                continue
+            merged[cookie.name] = cookie.value or ""
+        return "; ".join(f"{name}={value}" for name, value in merged.items())
+
     async def send(self, probe: ProbeRequest) -> ProbeResult:
         url = merge_query(probe.url, probe.params)
         kwargs: dict[str, object] = {}
         if probe.data:
             kwargs["data"] = probe.data
-        if probe.headers:
-            kwargs["headers"] = probe.headers
+        headers = dict(probe.headers)
+        if probe.cookies:
+            # COOKIE-input probe: build one ``Cookie`` header carrying the injected
+            # cookie AND the session jar's other cookies for this URL, so an
+            # authenticated scan does not log itself out by replacing the whole
+            # header. The injected values win on a name clash. Set explicitly (rather
+            # than via httpx's deprecated per-request ``cookies=``): httpx sends a
+            # manual Cookie header verbatim without re-deriving it from the jar.
+            headers["Cookie"] = self._cookie_header(url, probe.cookies)
+        if headers:
+            kwargs["headers"] = headers
         if probe.files:
             kwargs["files"] = probe.files
         if probe.content is not None:

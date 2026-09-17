@@ -163,8 +163,11 @@ and automatically sets *fixed* or *confirmed*.
 
 | Capability | Detail |
 |---|---|
-| Static crawl | Links, forms, depth- and page-bounded (`max_depth` ≤ 10, `max_pages` ≤ 2000) |
-| Dynamic crawl (SPA) | Headless Playwright Chromium; discovers client-side routes and XHR/fetch endpoints. **Scope is enforced by request interception** — the browser aborts any out-of-scope request, including subresources |
+| Static crawl | Links, forms, depth- and page-bounded (`max_depth` ≤ 10, `max_pages` ≤ 2000). Also seeds from `robots.txt` and `sitemap.xml` (including sitemap indexes), mines same-origin JavaScript bundles for API paths, and walks JSON responses for URLs |
+| URL templating | Numeric, UUID, hash and token path segments collapse to one template (`/user/{id}`); after two concrete URLs of a template, further matches do not consume page budget. Templated segments become path injection points |
+| Injection points | Query, form body, file upload, path segments, JSON body fields, selected request headers, and cookies the target sets. Header points are tested on the first 10 endpoints (`DAST_MAX_HEADER_INPUT_ENDPOINTS`) |
+| Seed-page signals | A single-page-app shell fetched without a browser, or a WAF bot-challenge page (Cloudflare, Akamai, Imperva, AWS WAF, DataDome, PerimeterX), is detected and reported as a coverage warning. Behind a challenge page, HTTP-derived findings are withheld because they would describe the WAF |
+| Dynamic crawl (SPA) | Headless Playwright Chromium; discovers client-side routes, XHR/fetch endpoints, and JSON and form POST bodies. **Scope is enforced by request interception** — the browser aborts any out-of-scope request, including subresources. The dashboard enables it by default when the server has a browser |
 | Traffic import | HAR files, OpenAPI/Swagger specs (every operation fuzzed), Postman collections |
 | Authenticated scanning | Form login with success assertion; session cookie reused across the crawl. Multi-identity mode supplies a second credential set for access-control differential testing |
 | Auth coverage differential | Compares authenticated vs unauthenticated reachable surface and reports the delta |
@@ -212,6 +215,17 @@ Verification techniques by class:
 | Out-of-band callback receipt | SSRF, blind command injection, blind SQLi, RFI, OOB XXE — **near-certain proof**, since the callback can only originate from the target executing our payload |
 | Live-sink error confirmation | Active deserialization |
 | Second-request confirmation | Stored XSS, session fixation, cache poisoning |
+
+Every finding also carries a `verified` flag with a strict meaning: **true only when a
+reproducible positive signal backs it** — a proving response showing the marker,
+error or difference the check keyed on, an out-of-band callback, a replay that
+confirmed it, or a fact read directly off a response (a missing header, a disclosed
+version). Findings that rest on inference (a privileged path that merely looks
+restricted, a version-derived CVE, a rate limit that was not observed) are reported with
+`verified=false` and an `evidence.verification` note saying what would confirm them.
+
+After the scan, **HIGH and CRITICAL findings are replayed once** (up to 50 per scan)
+and marked `evidence.reverified`. `DAST_REVERIFY=0` turns this off.
 
 ### 6.3 Scan profiles
 
@@ -320,17 +334,24 @@ coverage of classes it does not test.
 
 ## 9. Safety, non-disruption, and legal defensibility
 
-### 9.1 The two gates
+### 9.1 The gates
 
-Every outbound request must pass **both** gates. Neither can be bypassed by a check,
-because both are enforced inside `ScopeManager.guard()` — a single chokepoint called
+Every outbound request must pass **all three** gates. None can be bypassed by a check,
+because all are enforced inside `ScopeManager.guard()` — a single chokepoint called
 by the HTTP engine before every request **and re-checked at the wire** via an httpx
 event hook, so even a followed redirect is gated.
 
 | Gate | Rule |
 |---|---|
-| **Scope** | The URL must match configured allow rules (host / scheme / port / path). Exclusions win. **Deny by default** |
+| **Scope** | The URL must match configured allow rules (host / scheme / port / path). Exclusions win. **Deny by default**. Scans can add per-host exclude-path regexes |
 | **Authorization** | The target host must have an explicit, human-confirmed authorization record before any request is sent. A scan of an unauthorized target is refused with HTTP 403 |
+| **Egress** | The scanner never contacts link-local ranges or cloud-metadata endpoints (`169.254.169.254`, `fd00:ec2::254`, `168.63.129.16`, `100.100.100.200`, `metadata.google.internal`), whether named directly or reached through DNS. The hostname is resolved once, judged, and the connection is **pinned** to that address, so DNS rebinding cannot swap in a blocked address. `DAST_BLOCK_PRIVATE_TARGETS=1` also refuses loopback and RFC 1918 (hosted deployments); `DAST_ALLOW_PRIVATE_TARGETS=1` lifts the policy |
+
+**Ownership verification.** With `DAST_REQUIRE_TARGET_VERIFICATION=1`, a host must
+first prove ownership — a DNS TXT record at `_novascan.<host>` or a file at
+`/.well-known/novascan-verify.txt` — before any scan of it is accepted. A verified
+apex covers its subdomains. Admins can override per scan, and the override is
+audit-logged.
 
 In dynamic (browser) mode, scope is additionally enforced by **request interception**
 inside Chromium — the browser aborts out-of-scope requests, including subresources
@@ -341,7 +362,8 @@ such as images, fonts, and third-party scripts.
 | Control | Default |
 |---|---|
 | Max concurrent requests | 5 |
-| Per-host minimum request interval | 100 ms |
+| Per-host request rate | 10 requests/second; per scan via `rate_limit_rps` (max 100) or globally via `DAST_DEFAULT_RPS` |
+| Adaptive backoff | On 429/503 or `Retry-After`, that host backs off (Retry-After honoured up to 60 s, otherwise 1 s doubling to 30 s) and recovers on success. Rate-limited hosts are reported as a coverage warning |
 | Crawl depth cap | 2 (max 10) |
 | Page cap | 50–80 (max 2000) |
 | Scan time budget | Configurable deadline; scan ends cleanly as a partial result |
@@ -357,10 +379,16 @@ running indefinitely.
 ### 9.3 Evidence handling and report safety
 
 - **Credential redaction at a single chokepoint.** Every `Finding` sanitises its
-  proving transaction on construction — credentials masked, bodies capped. This was
-  deliberately centralised: redaction previously lived in one helper, and a check that
-  constructed a finding directly leaked live tokens into reports. Placing it in the
-  constructor makes that bypass impossible.
+  proving transaction on construction — credentials masked in headers, request and
+  response bodies, and every string in the evidence (JWTs, bearer/basic values,
+  password/token/API-key pairs in form and JSON form, AWS key ids, private-key blocks,
+  session cookies), with bodies capped at 32 KiB. This was deliberately centralised:
+  redaction previously lived in one helper, and a check that constructed a finding
+  directly leaked live tokens into reports. Placing it in the constructor makes that
+  bypass impossible.
+- **Operator secrets travel over verified TLS.** Target certificates are not verified
+  (test and staging targets routinely use self-signed certificates), but requests to
+  the login, verification and OAuth token URLs are.
 - **The HTML report cannot self-XSS.** Every payload is HTML-escaped on render, so
   opening a report containing a stored-XSS payload is safe.
 - **Reproduction commands are shell-safe.** Our payloads *are* command-injection
@@ -371,9 +399,11 @@ running indefinitely.
 ### 9.4 Audit trail
 
 An **append-only** audit log records every contact, every refusal, every authorization
-grant, and every scan start and stop. This is the evidence trail that demonstrates the
-scanner only ever touched authorized targets — available via the API and retained with
-the scan record.
+grant, every scan start and stop, triage decisions, verification overrides and
+notification failures, each with the acting user or token. This is the evidence trail
+that demonstrates the scanner only ever touched authorized targets. `GET /audit`
+(admin) reads the full on-disk history, including the worker's events, with `limit`
+and `since` filters; the dashboard shows it under Administration.
 
 ---
 
@@ -381,9 +411,12 @@ the scan record.
 
 | Control | Implementation |
 |---|---|
-| API authentication | Bearer API tokens on every control-plane endpoint; tokens stored **hashed**. Only `/healthz` and the OAST callback path are unauthenticated |
-| Role-based access control | **viewer** (read only) → **operator** (+ configure scope, authorize targets, run scans) → **admin** (+ manage tokens and users). Enforced least-privilege on every request |
-| Token lifecycle | Create, list, revoke via `/tokens`; a bootstrap token is emitted once on first start |
+| API authentication | Bearer API tokens on every control-plane endpoint; tokens stored **hashed**. Only `/healthz` and the OAST callback path are unauthenticated. **On in the shipped compose file**; `DAST_AUTH_DISABLED=1` is for throwaway local runs only |
+| Role-based access control | **viewer** (read only) → **operator** (+ configure scope, authorize targets, run scans, triage) → **admin** (+ manage users, tokens, workspaces, integrations, audit). Enforced least-privilege on every request; the dashboard hides actions a role cannot take |
+| Object-level authorization | Scans, campaigns and schedules record their owner and optional **workspace**. Non-admins see only their own records and their workspaces' records; anything else returns 404, so existence does not leak. Records created before ownership existed stay visible to all signed-in users |
+| Workspaces and assets | Workspaces group members (with per-workspace roles), scans and an **asset inventory** (host, environment, owner, criticality, tags). Scans link to their asset automatically |
+| Token lifecycle | Create, list, revoke via `/tokens` or the dashboard; a bootstrap token is emitted once on first start |
+| Stored secrets | Login credentials, auth headers, OAuth config and integration secrets are Fernet-encrypted with a key derived from `DAST_SECRET_KEY` by PBKDF2-HMAC-SHA256 (200,000 iterations). Integration secrets are never returned by the API |
 | Audit | Append-only JSONL, separate from the application database |
 | Data at rest | PostgreSQL; standard disk/volume encryption applies at the customer's infrastructure layer |
 | Data in transit | HTTPS termination at the customer's ingress; internal service traffic stays inside the compose network |
@@ -400,21 +433,35 @@ the scan record.
 | JSON | `/scans/{id}/report.json` | Lossless, machine-readable — the integration format |
 | HTML | `/scans/{id}/report.html` | Self-contained styled report for human review |
 | PDF | `/scans/{id}/report.pdf` | Formal deliverable / archival |
-| SARIF 2.1.0 | `/scans/{id}/report.sarif` | GitHub code scanning and other SARIF consumers |
+| SARIF 2.1.0 | `/scans/{id}/report.sarif` | GitHub code scanning and other SARIF consumers. Carries `partialFingerprints` for cross-run alert tracking, rule help text, invocations with coverage notifications, and a curl reproduction per result |
 | JUnit XML | `/scans/{id}/report.junit` | Pipeline test-result reporting |
-| Compliance | `/scans/{id}/report/compliance.{json,html}` | Control-by-control mapping |
-| Diff | `/scans/{id}/report/diff` | New / fixed / persisting versus a previous scan |
+| Compliance | `/scans/{id}/report/compliance.{json,html,csv,pdf}` | Control-by-control mapping; each control drills down to its findings |
+| Diff | `/scans/{id}/report/diff` and `diff.html` | New, regressed, severity-increased, fixed and unchanged versus a previous scan |
 | Campaign | `/campaigns/{id}/report.{html,json}` | Roll-up across multiple targets |
+
+Every HTML and PDF report states the scan profile, coverage warnings, stop reason and
+request count, links CWE, OWASP and CVE identifiers to their references, and includes a
+"Since last scan" section. Reports can be branded with `DAST_REPORT_ORG_NAME`,
+`DAST_REPORT_LOGO_URL`, `DAST_REPORT_TITLE` and `DAST_REPORT_PREPARED_FOR` (campaign
+reports use the campaign client).
 
 ### 11.2 Compliance mapping
 
 Findings are folded into control results for six frameworks: **PCI DSS**, **HIPAA**,
-**SOC 2**, **GDPR**, **OWASP Top 10**, and **OWASP API Top 10**.
+**SOC 2**, **GDPR**, **OWASP Top 10**, and **OWASP API Top 10**. Each framework's scope is
+labelled **technical web-surface controls**, not a compliance determination.
 
-Each control resolves to `gap` (a finding was observed against it) or
-`no_issues_observed` (nothing was observed) — deliberately **never "compliant"**, because
-a DAST scan cannot certify a control. Findings whose CWE maps to no control in a given
-framework are surfaced separately rather than silently dropped.
+Each control resolves to one of three states — deliberately **never "compliant"**,
+because a DAST scan cannot certify a control:
+
+| State | Meaning |
+|---|---|
+| `gap` | A finding was observed against the control |
+| `no_issues_observed` | The control's requirements were tested and nothing was observed |
+| `not_assessed` | The scan could not test it — for example access-control controls on an unauthenticated scan, or injection controls on a passive scan. The reason is the scan's own coverage warning |
+
+Findings whose CWE maps to no control in a given framework are surfaced separately
+rather than silently dropped.
 
 ### 11.3 Pipeline and workflow integration
 
@@ -424,9 +471,17 @@ framework are surfaced separately rather than silently dropped.
   authorization attestation is mandatory on the CLI as well.
 - **GitHub Action** — drop-in workflow that runs on every PR and uploads SARIF to code
   scanning.
-- **Notifications** — scan-completion delivery to generic webhooks and Slack, with a
-  severity gate. Delivery is best-effort and can never delay or fail a scan.
-- **Scheduling** — recurring scan schedules with due-run execution.
+- **Notifications** — rules per channel (Slack, Microsoft Teams, webhook, email) for
+  `scan.completed`, `scan.failed`, `finding.new_high`, `finding.regressed` and
+  `sla.breached`, each with a severity threshold and optional workspace. Webhooks are
+  HMAC-SHA256 signed (`X-NovaScan-Signature`) and retried on 5xx. Configured under
+  Administration → Integrations or via `DAST_NOTIFY_*`. Delivery is best-effort and
+  can never delay or fail a scan.
+- **Issue trackers** — Jira, GitHub, GitLab and Linear. "Create ticket" pushes a finding
+  with severity, CVSS, evidence, remediation, a curl reproduction and a backlink. An
+  hourly sync marks a finding fixed when its ticket closes and triggers a retest.
+- **Scheduling** — recurring cron or interval schedules, stored in the database and run
+  by exactly one API replica at a time (database lease).
 - **Campaigns** — grouped multi-target scans with a consolidated report.
 
 ### 11.4 Finding lifecycle API
@@ -439,11 +494,17 @@ framework are surfaced separately rather than silently dropped.
 | `accepted_risk` | Genuine, but formally accepted by the risk owner |
 | `fixed` | Remediated and verified by retest |
 
-`GET /findings` returns the deduplicated cross-scan issues view.
-`POST /findings/{fingerprint}/triage` sets status.
-`POST /findings/{fingerprint}/retest` reconstructs the finding's input, re-runs its
-exact check through the scope and authorization gates, and automatically sets *fixed*
-or *confirmed*.
+| Endpoint | Behaviour |
+|---|---|
+| `GET /findings` | Deduplicated cross-scan issues with first/last seen, age, assignee, due date, SLA breach and ticket link. Filters: severity, status, target, check, assignee, workspace, overdue, free text |
+| `POST /findings/{fingerprint}/triage` | Sets status, note, assignee and due date. **A note is required** for `false_positive` and `accepted_risk`; an accepted risk can carry an expiry |
+| `POST /findings/triage/bulk` | The same, for many issues at once, all or nothing |
+| `GET /findings/{fingerprint}/history` | Every status change (who, when, why) and every retest outcome |
+| `POST /findings/{fingerprint}/retest` | Re-runs the finding's exact check through all gates, records the outcome, sets *fixed* when absent, and flags a **regression** when a fixed finding is back |
+| `POST /findings/{fingerprint}/ticket` | Opens a tracker ticket for the finding |
+
+SLA defaults from first seen: critical 7 days, high 30, medium 90, low 180. A breach
+triggers one `sla.breached` notification per issue.
 
 ---
 

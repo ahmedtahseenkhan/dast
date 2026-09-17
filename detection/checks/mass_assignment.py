@@ -110,7 +110,10 @@ class MassAssignmentCheck(FlowCheck):
                 "sentinel": marker,
                 "note": "The response echoed a privileged field the client injected, so the "
                 "endpoint binds unlisted body fields. Confirm the field persists server-side.",
+                "verification": "Re-fetch the object and confirm the injected role value "
+                "was persisted, not merely echoed from the request.",
             },
             remediation=_REMEDIATION,
             transaction=res.transaction,
+            verified=False,  # an echo is observed; binding/persistence is inferred
         )

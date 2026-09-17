@@ -85,6 +85,7 @@ class ExcessiveDataExposureCheck(PassiveCheck):
                     "note": "The JSON response includes property names that should be "
                     "stripped server-side before serialization.",
                 },
+                verified=True,  # the property names are in the response body
                 remediation=(
                     "Serialize an explicit response schema per consumer; never return the "
                     "whole model. Strip secrets, hashes, tokens, and internal flags at the "

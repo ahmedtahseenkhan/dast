@@ -14,8 +14,10 @@ def _iso(dt: datetime | None) -> str | None:
 
 def to_compliance_json(report: ComplianceReport) -> dict[str, Any]:
     scan = report.scan
+    cov = report.coverage
     return {
         "tool": {"name": scan.tool_name, "version": scan.tool_version},
+        "branding": scan.branding(),
         "scan": {
             "id": scan.scan_id,
             "target": scan.target,
@@ -27,8 +29,16 @@ def to_compliance_json(report: ComplianceReport) -> dict[str, Any]:
         },
         "disclaimer": (
             "Advisory mapping. DAST evidences weaknesses; a control with no findings is "
-            "'no issues observed', not proof of compliance."
+            "'no issues observed', not proof of compliance. A control the scan could not "
+            "test is 'not_assessed', not clean."
         ),
+        "coverage": {
+            "active": cov.active,
+            "authenticated": cov.authenticated,
+            "dynamic": cov.dynamic,
+            "profile": cov.profile,
+            "warnings": list(cov.warnings),
+        },
         "attestation": {
             "scope_rules": scan.scope_rules,
             "authorizations": scan.authorizations,
@@ -38,18 +48,23 @@ def to_compliance_json(report: ComplianceReport) -> dict[str, Any]:
                 "key": sr.standard.key,
                 "name": sr.standard.name,
                 "note": sr.standard.note,
+                "scope_note": sr.standard.scope_note,
                 "summary": sr.summary(),
                 "controls": [
                     {
                         "id": cr.control.id,
                         "title": cr.control.title,
                         "status": str(cr.status),
+                        "requires": sorted(str(r) for r in cr.control.requires),
+                        "not_assessed_reasons": list(cr.not_assessed_reasons),
+                        "coverage_caveats": list(cr.coverage_caveats),
                         "worst_severity": (
                             str(cr.worst_severity) if cr.worst_severity else None
                         ),
                         "findings": [
                             {
                                 "check_id": f.check_id,
+                                "fingerprint": f.fingerprint,
                                 "title": f.title,
                                 "severity": str(f.severity),
                                 "cvss_score": f.cvss_score,

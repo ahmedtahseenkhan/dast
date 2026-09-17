@@ -72,9 +72,12 @@ class MailHeaderInjectionCheck(ActiveCheck):
                     "note": "The email-shaped field reflected a CRLF-plus-header payload "
                     "with the newline intact and unencoded, so it does not sanitise CRLF. "
                     "Confirm the field is used in an email header (out-of-band, over SMTP).",
+                    "verification": "Inject a Bcc: pointing at a mailbox you control and "
+                    "confirm the message arrives there.",
                 },
                 remediation=_REMEDIATION,
                 transaction=tx,
+                verified=False,  # a *potential*: the SMTP side is unobservable here
             )
         ]
 

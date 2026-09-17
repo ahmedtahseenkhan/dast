@@ -12,6 +12,8 @@ from datetime import datetime
 
 from detection import Finding, Severity
 
+from .diff import ScanDiff
+
 _SEVERITY_ORDER = [
     Severity.CRITICAL,
     Severity.HIGH,
@@ -20,7 +22,12 @@ _SEVERITY_ORDER = [
     Severity.INFO,
 ]
 
-# Rough CVSS-like numeric used by SARIF consumers (e.g. GitHub code scanning).
+# LEGACY severity-band → CVSS-like number. Findings now carry real per-check CVSS
+# v3.1 metrics (``Finding.cvss``, see detection/cvss.py) and every renderer uses
+# those. This table survives for exactly one purpose: the SARIF ``security-severity``
+# property must be a number, and a finding that is *unscored* (``cvss is None``)
+# would otherwise be ranked 0.0 by GitHub code scanning — i.e. hidden. Do not use it
+# for anything else, and do not read it as a score of the vulnerability.
 SECURITY_SEVERITY = {
     Severity.CRITICAL: 9.5,
     Severity.HIGH: 7.5,
@@ -45,6 +52,23 @@ class ScanReport:
     stats: dict = field(default_factory=dict)
     tool_name: str = "NovaScan"
     tool_version: str = "0.1.0"
+    # --- white-label branding (all optional; renderers fall back to the tool name)
+    #: The organisation issuing the report (e.g. the consultancy). Shown on the HTML
+    #: cover/footer and the PDF footer in place of the tool name.
+    org_name: str = ""
+    #: ``http(s)`` or ``data:image`` URL of that organisation's logo, for the cover.
+    org_logo_url: str = ""
+    #: Overrides the cover title ("Application Security Assessment").
+    report_title: str = ""
+    #: The client the report was prepared for, shown on the cover.
+    prepared_for: str = ""
+    #: Triage state keyed by finding fingerprint, as the repository's triage map
+    #: returns it (``status``, ``note``, optionally ``assignee``, ``first_seen``,
+    #: ``last_seen``). Empty when the caller has no triage store.
+    triage: dict[str, dict] = field(default_factory=dict)
+    #: The since-last-scan diff, when the caller computed one. Renders as a "Since
+    #: last scan" panel in the HTML report and a ``diff`` block in the JSON.
+    diff: ScanDiff | None = None
 
     def summary(self) -> dict[str, int]:
         counts = {str(s): 0 for s in _SEVERITY_ORDER}
@@ -59,3 +83,20 @@ class ScanReport:
             self.findings,
             key=lambda f: (order.get(f.severity, 9), -f.confidence),
         )
+
+    @property
+    def brand_name(self) -> str:
+        """Who the report is issued by: the white-label org, else the tool."""
+        return self.org_name or self.tool_name
+
+    @property
+    def title(self) -> str:
+        return self.report_title or "Application Security Assessment"
+
+    def branding(self) -> dict[str, str]:
+        return {
+            "org_name": self.org_name,
+            "org_logo_url": self.org_logo_url,
+            "report_title": self.report_title,
+            "prepared_for": self.prepared_for,
+        }

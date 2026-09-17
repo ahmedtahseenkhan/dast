@@ -46,7 +46,17 @@ class CrlfInjectionCheck(ActiveCheck):
     cvss = RESPONSE_SPLITTING
 
     def applies_to(self, inp: InjectableInput) -> bool:
-        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+        """CRLF / response-header injection accepts query/body plus path segments and
+        JSON fields — any value the app copies into a response header (a redirect
+        Location, a Set-Cookie, a cache key) can carry the newline. Cookies/headers as
+        the *source* are excluded: a value already arriving in a header is not the
+        reflected-into-a-response-header pattern this check proves."""
+        return inp.location in {
+            InputLocation.QUERY,
+            InputLocation.BODY,
+            InputLocation.PATH,
+            InputLocation.JSON_POINTER,
+        }
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         hit = await self._inject(inp, prober)

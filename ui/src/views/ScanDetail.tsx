@@ -1,13 +1,37 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
-import { api } from '../api'
-import type { ComplianceReport, ComplianceStandard, Finding, Scan } from '../types'
+import { Fragment, type KeyboardEvent, useCallback, useEffect, useMemo, useState } from 'react'
+import { Link, useNavigate, useParams } from 'react-router-dom'
+import { api, hasRole } from '../api'
+import type { ComplianceReport, ComplianceStandard, DiffRow, Finding, Scan, ScanDiff } from '../types'
 import { TRIAGE_STATUSES } from '../types'
 import {
-  Card, Empty, Icon, Notice, SevBar, SeverityBadge, StatusPill, SEV_RANK, friendlyError,
+  Card, CopyButton, Empty, Icon, Notice, SevBar, SeverityBadge, StatusPill, SEV_RANK, friendlyError,
 } from '../ui'
+import { TicketControl, useTrackers } from './Tickets'
+import type { Integration } from '../types'
 
 const TERMINAL = new Set(['completed', 'failed', 'refused', 'stopped', 'cancelled'])
+
+function fmtDuration(start: string | null, end: string | null): string {
+  if (!start || !end) return '—'
+  const ms = new Date(end).getTime() - new Date(start).getTime()
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  const s = Math.round(ms / 1000)
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  return m < 60 ? `${m}m ${s % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`
+}
+
+/** The HTTP status of the response that proved a finding, when the check recorded one. */
+function httpStatus(f: Finding): number | null {
+  const e = f.evidence || {}
+  const v = e.status ?? e.status_code ?? e.response_status
+  return typeof v === 'number' ? v : null
+}
+
+function cweUrl(cwe: string): string | null {
+  const n = (cwe || '').toUpperCase().replace('CWE-', '').trim()
+  return /^\d+$/.test(n) ? `https://cwe.mitre.org/data/definitions/${n}.html` : null
+}
 // Each phase owns a band of the bar rather than a single value. A scan spends
 // nearly all its time in `crawling` and `testing`, so a one-value-per-phase bar
 // parks on 45 and then 80 for minutes at a stretch and reads as a hang. Progress
@@ -35,6 +59,13 @@ export function ScanDetail() {
   const [scan, setScan] = useState<Scan | null>(null)
   const [findings, setFindings] = useState<Finding[]>([])
   const [err, setErr] = useState<string | null>(null)
+  // Failures of one-off actions (re-run, delete, cancel, downloads) show inline
+  // instead of a browser alert() dialog.
+  const [actionErr, setActionErr] = useState<string | null>(null)
+  const fail = (e: unknown) => setActionErr(String(e instanceof Error ? e.message : e))
+  const canOperate = hasRole('operator')
+  const [workspaceName, setWorkspaceName] = useState<string | null>(null)
+  const [assetHost, setAssetHost] = useState<string | null>(null)
 
   const loadFindings = useCallback(async () => {
     try { setFindings(await api.getFindings(id)) } catch { /* ignore */ }
@@ -58,6 +89,21 @@ export function ScanDetail() {
     return () => { stop = true; if (timer) window.clearTimeout(timer) }
   }, [id, loadFindings])
 
+  const wsId = scan?.workspace_id ?? null
+  const assetId = scan?.asset_id ?? null
+  useEffect(() => {
+    if (!wsId) { setWorkspaceName(null); return }
+    let stop = false
+    api.getWorkspace(wsId).then((w) => { if (!stop) setWorkspaceName(w.name) }).catch(() => { if (!stop) setWorkspaceName(null) })
+    return () => { stop = true }
+  }, [wsId])
+  useEffect(() => {
+    if (!assetId) { setAssetHost(null); return }
+    let stop = false
+    api.getAsset(assetId).then((a) => { if (!stop) setAssetHost(a.host) }).catch(() => { if (!stop) setAssetHost(null) })
+    return () => { stop = true }
+  }, [assetId])
+
   if (err) return <Notice error={err} />
   if (!scan) return <p className="muted"><span className="spinner" /> Loading…</p>
 
@@ -71,26 +117,39 @@ export function ScanDetail() {
         <div style={{ flex: 1 }}>
           <h2 style={{ marginBottom: 6 }}>{scan.target ?? scan.seed_url}</h2>
           <p className="mono" style={{ fontSize: 13 }}>{scan.seed_url}</p>
+          {(scan.workspace_id || scan.asset_id) && (
+            <p style={{ fontSize: 12.5, marginTop: 6, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {scan.workspace_id && (
+                <Link to="/org" className="chip" title="Workspace">Workspace: {workspaceName ?? scan.workspace_id.slice(0, 8)}</Link>
+              )}
+              {scan.asset_id && (
+                <Link to="/org?tab=assets" className="chip" title="Asset inventory entry">Asset: {assetHost ?? scan.asset_id.slice(0, 8)}</Link>
+              )}
+              {scan.rate_limit_rps != null && <span className="chip" title="Per-scan request-rate ceiling">{scan.rate_limit_rps} req/s</span>}
+            </p>
+          )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           {running
             ? <span className="pill running"><span className="spinner" style={{ marginRight: 6, verticalAlign: -2 }} />{r?.phase ?? scan.status}</span>
             : <StatusPill status={scan.status} />}
-          {!running && (
+          {!running && canOperate && (
             <>
               <button className="ghost sm" title="Open New Scan pre-filled with this config (add a login, tweak, re-run)"
                 onClick={() => nav('/new', { state: { prefill: {
                   url: scan.seed_url, depth: scan.max_depth, pages: scan.max_pages,
-                  active: scan.active, dynamic: scan.dynamic,
-                  authorized_by: scan.authorized_by, login: scan.login } } })}>
+                  active: scan.active, dynamic: scan.dynamic, profile: scan.profile,
+                  authorized_by: scan.authorized_by, login: scan.login,
+                  workspace_id: scan.workspace_id, rate_limit_rps: scan.rate_limit_rps,
+                  exclude_paths: scan.exclude_paths } } })}>
                 <Icon.scan /> Edit &amp; re-run
               </button>
               <button className="ghost sm" title="Run this exact scan again"
-                onClick={() => api.rerunScan(id).then((n) => nav(`/scans/${n.id}`)).catch((e) => alert(String(e?.message ?? e)))}>
+                onClick={() => api.rerunScan(id).then((n) => nav(`/scans/${n.id}`)).catch(fail)}>
                 <Icon.rerun /> Re-run
               </button>
               <button className="ghost sm" title="Delete this scan"
-                onClick={() => { if (confirm('Delete this scan and its findings?')) api.deleteScan(id).then(() => nav('/scans')).catch((e) => alert(String(e?.message ?? e))) }}>
+                onClick={() => { if (confirm('Delete this scan and its findings?')) api.deleteScan(id).then(() => nav('/scans')).catch(fail) }}>
                 <Icon.trash /> Delete
               </button>
             </>
@@ -98,6 +157,7 @@ export function ScanDetail() {
         </div>
       </div>
 
+      <Notice error={actionErr} />
       {scan.error && <Notice error={friendlyError(scan.error)} />}
       {!running && r?.stop_reason && (
         <Notice error={`Scan ended early — ${r.stop_reason}. Results are partial.`} />
@@ -112,16 +172,14 @@ export function ScanDetail() {
               <span className="muted" style={{ fontSize: 12 }}>
                 <span className="spinner" style={{ marginRight: 6, verticalAlign: -2 }} />Cancelling…
               </span>
-            ) : (
+            ) : canOperate ? (
               <button
                 className="ghost sm"
-                onClick={() =>
-                  api.cancelScan(id).then(setScan).catch((e) => alert(String(e?.message ?? e)))
-                }
+                onClick={() => api.cancelScan(id).then(setScan).catch(fail)}
               >
                 <Icon.stop /> Cancel scan
               </button>
-            )
+            ) : null
           }
         >
           <div className="progress-track">
@@ -137,11 +195,15 @@ export function ScanDetail() {
       ) : (
         <div className="grid g-4" style={{ marginBottom: 16 }}>
           <Card pad={false}><div className="kpi"><div className="l">Findings</div><div className="n">{r?.findings ?? findings.length}</div></div></Card>
-          <Card pad={false}><div className="kpi"><div className="l">Pages crawled</div><div className="n">{r?.pages_crawled ?? '—'}</div></div></Card>
+          <Card pad={false}><div className="kpi"><div className="l">Pages crawled</div><div className="n">{r?.pages_crawled ?? '—'}</div>
+            <div className="hint">{r?.links_found != null ? `${r.links_found} link${r.links_found === 1 ? '' : 's'} found` : ''}{r?.requests_sent != null ? ` · ${r.requests_sent} requests` : ''}</div></div></Card>
           <Card pad={false}><div className="kpi"><div className="l">Inputs tested</div><div className="n">{r?.injectable_inputs ?? '—'}</div></div></Card>
-          <Card pad={false}><div className="kpi"><div className="l">Authenticated</div><div className="n">{r?.authenticated ? 'Yes' : 'No'}</div></div></Card>
+          <Card pad={false}><div className="kpi"><div className="l">Authenticated</div><div className="n">{r?.authenticated ? 'Yes' : 'No'}</div>
+            <div className="hint">{fmtDuration(scan.started_at, scan.finished_at)} · {scan.dynamic ? 'JS rendering on' : 'JS rendering off'}</div></div></Card>
         </div>
       )}
+
+      {!running && <CoveragePanel scan={scan} />}
 
       {!running && (
         <>
@@ -152,7 +214,7 @@ export function ScanDetail() {
                   key={f}
                   className="ghost sm"
                   title={`Download ${f.toUpperCase()} report`}
-                  onClick={() => api.downloadReport(scan.id, f).catch((e) => alert(e.message))}
+                  onClick={() => api.downloadReport(scan.id, f).catch(fail)}
                 >
                   <Icon.download /> {f.toUpperCase()}
                 </button>
@@ -160,7 +222,7 @@ export function ScanDetail() {
               <button
                 className="subtle sm"
                 title="Open a print-ready report and save it as PDF"
-                onClick={() => api.printPdf(scan.id).catch((e) => alert(e.message))}
+                onClick={() => api.printPdf(scan.id).catch(fail)}
               >
                 <Icon.report /> PDF
               </button>
@@ -177,12 +239,229 @@ export function ScanDetail() {
           </Card>
 
           <div style={{ height: 16 }} />
-          <FindingsPanel findings={findings} onChange={loadFindings} />
+          <DiffPanel scanId={scan.id} />
+
+          <FindingsPanel findings={findings} onChange={loadFindings} canTriage={canOperate} />
 
           <div style={{ height: 16 }} />
           <CompliancePanel scanId={scan.id} />
         </>
       )}
+    </>
+  )
+}
+
+/** What this scan could and could not test — and the one-click way to test more.
+ *  A "1 page crawled" with no explanation reads as broken; the backend already
+ *  knows why (an SPA without a browser, no credentials, an unreachable OAST
+ *  collaborator, a WAF interstitial) and says so here. */
+function CoveragePanel({ scan }: { scan: Scan }) {
+  const nav = useNavigate()
+  const r = scan.result
+  const warnings = r?.coverage_warnings ?? []
+  const prefill = (over: Record<string, unknown>) => ({
+    url: scan.seed_url, depth: scan.max_depth, pages: scan.max_pages,
+    active: scan.active, dynamic: scan.dynamic, profile: scan.profile,
+    authorized_by: scan.authorized_by, login: scan.login,
+    workspace_id: scan.workspace_id, rate_limit_rps: scan.rate_limit_rps, exclude_paths: scan.exclude_paths,
+    ...over,
+  })
+  const rerunWith = (over: Record<string, unknown>) => nav('/new', { state: { prefill: prefill(over) } })
+
+  const remedy = (w: string) => {
+    const t = w.toLowerCase()
+    if (t.startsWith('the target rate-limited the scanner')) {
+      // Half the current ceiling (or a conservative 2 req/s when none was set).
+      const lower = scan.rate_limit_rps ? Math.max(0.5, Math.round(scan.rate_limit_rps * 5) / 10) : 2
+      return <button className="ghost sm" onClick={() => rerunWith({ rate_limit_rps: lower })}><Icon.rerun /> Lower rate limit &amp; re-run</button>
+    }
+    if (t.includes('javascript rendering') || t.includes('single-page application'))
+      return <button className="ghost sm" onClick={() => rerunWith({ dynamic: true })}><Icon.rerun /> Enable JS rendering &amp; re-run</button>
+    if (t.includes('no credentials'))
+      return <button className="ghost sm" onClick={() => rerunWith({})}><Icon.scan /> Add credentials &amp; re-run</button>
+    if (t.includes('passive scan only'))
+      return <button className="ghost sm" onClick={() => rerunWith({ active: true })}><Icon.rerun /> Run active checks</button>
+    if (t.includes('session was lost'))
+      return <button className="ghost sm" onClick={() => rerunWith({})}><Icon.scan /> Re-run with fresh credentials</button>
+    if (t.includes('out-of-band'))
+      return <span className="hint">Server setting: DAST_OAST_BASE_URL</span>
+    return null
+  }
+  const automated = warnings.filter((w) => !/manual/i.test(w))
+  const manual = warnings.filter((w) => /manual/i.test(w))
+  const profileLine = [
+    `${r?.profile ?? scan.profile ?? 'deep'} profile`,
+    `depth ${scan.max_depth ?? '—'}`,
+    `up to ${scan.max_pages ?? '—'} pages`,
+    scan.active ? 'active checks' : 'passive only',
+    scan.dynamic ? 'JS rendering on' : 'JS rendering off',
+  ].join(' · ')
+
+  return (
+    <>
+      <Card title="Coverage" right={<span className="muted" style={{ fontSize: 12 }}>{profileLine}</span>}>
+        {r?.waf_challenge && (
+          <Notice error={`The target answered with a ${r.waf_challenge} bot-challenge page instead of the application. These results describe the WAF, not the target — allow-list the scanner at the WAF and re-run.`} />
+        )}
+        {automated.length === 0 && !r?.waf_challenge && (
+          <p className="muted" style={{ margin: 0 }}>No configuration gaps — every automated check class ran.</p>
+        )}
+        {automated.length > 0 && (
+          <ul style={{ margin: 0, paddingLeft: 0, listStyle: 'none', display: 'grid', gap: 10 }}>
+            {automated.map((w) => (
+              <li key={w} style={{ display: 'flex', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+                <span style={{ flex: '1 1 420px', fontSize: 13 }}>{w}</span>
+                {remedy(w)}
+              </li>
+            ))}
+          </ul>
+        )}
+        <ScanHealth scan={scan} />
+        {manual.length > 0 && (
+          <details style={{ marginTop: 12 }}>
+            <summary className="muted" style={{ cursor: 'pointer', fontSize: 12.5 }}>
+              {manual.length} categor{manual.length === 1 ? 'y' : 'ies'} need a manual tester
+            </summary>
+            <ul style={{ margin: '8px 0 0', paddingLeft: 18, fontSize: 12.5 }} className="muted">
+              {manual.map((w) => <li key={w}>{w}</li>)}
+            </ul>
+          </details>
+        )}
+      </Card>
+      <div style={{ height: 16 }} />
+    </>
+  )
+}
+
+/** OAST reachability, rate limiting and re-verification: facts about how the scan
+ *  ran that change how far its "nothing found" can be trusted. */
+function ScanHealth({ scan }: { scan: Scan }) {
+  const r = scan.result
+  const oast = r?.oast
+  const backoff = r?.backoff_events ?? {}
+  const limited = [...new Set([...(r?.rate_limited_hosts ?? []), ...Object.keys(backoff)])]
+  const rv = r?.reverified
+  if (!oast && limited.length === 0 && !rv) return null
+
+  let oastLine: string | null = null
+  if (oast) {
+    if (!oast.configured) oastLine = 'Off: no out-of-band collaborator is configured (DAST_OAST_BASE_URL), so blind SSRF / injection callbacks cannot be detected.'
+    else if (!oast.reachable_by_target) oastLine = `Configured${oast.base_url_host ? ` at ${oast.base_url_host}` : ''}, but not reachable from the target, so blind callbacks cannot arrive.`
+    else oastLine = `Enabled and reachable by the target${oast.base_url_host ? ` (${oast.base_url_host})` : ''}.`
+  }
+  return (
+    <dl className="kv" style={{ marginBottom: 0, borderTop: '1px solid var(--line-2)', paddingTop: 12, marginTop: 12 }}>
+      {oastLine && (
+        <>
+          <dt>Out-of-band (OAST)</dt>
+          <dd>
+            <span className={`chip ${oast?.configured && oast.reachable_by_target ? 'ok' : 'warn'}`} style={{ marginRight: 8 }}>
+              {oast?.configured && oast.reachable_by_target ? 'on' : 'off'}
+            </span>
+            {oastLine}
+          </dd>
+        </>
+      )}
+      {limited.length > 0 && (
+        <>
+          <dt>Rate limited</dt>
+          <dd>
+            <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {limited.map((h) => (
+                <span key={h} className="chip mono" title="The target answered 429/503 and the scanner slowed down">
+                  {h}{backoff[h] ? ` · backed off ${backoff[h]}×` : ''}
+                </span>
+              ))}
+            </span>
+            <span className="hint" style={{ display: 'block' }}>Slowed-down hosts may have been tested less deeply within the time budget.</span>
+          </dd>
+        </>
+      )}
+      {rv && (
+        <>
+          <dt>Re-verification</dt>
+          <dd>{rv.confirmed} of {rv.attempted} high/critical finding{rv.attempted === 1 ? '' : 's'} re-verified</dd>
+        </>
+      )}
+    </dl>
+  )
+}
+
+const DIFF_GROUPS: { key: 'regressed' | 'new' | 'severity_increased' | 'fixed'; label: string; hint: string }[] = [
+  { key: 'regressed', label: 'Regressed', hint: 'was fixed, or seen in an earlier scan, and is back' },
+  { key: 'new', label: 'New', hint: 'first time seen on this target' },
+  { key: 'severity_increased', label: 'Severity up', hint: 'present before, now rated higher' },
+  { key: 'fixed', label: 'Fixed', hint: 'in the previous scan, not in this one' },
+]
+
+/** This scan against the previous scan of the same target: what changed. Hidden
+ *  entirely for a first scan, where there is nothing to compare against. */
+function DiffPanel({ scanId }: { scanId: string }) {
+  const [diff, setDiff] = useState<ScanDiff | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const [open, setOpen] = useState<string | null>(null)
+
+  useEffect(() => {
+    let stop = false
+    api.getDiff(scanId)
+      .then((d) => { if (!stop) setDiff(d) })
+      .catch((e) => { if (!stop) setErr(String(e instanceof Error ? e.message : e)) })
+    return () => { stop = true }
+  }, [scanId])
+
+  if (err) return <><Notice error={`Comparison unavailable: ${err}`} /><div style={{ height: 16 }} /></>
+  if (!diff || !diff.has_baseline) return null
+
+  const s = diff.summary
+  const changed = s.new + s.regressed + s.fixed + s.severity_increased
+  return (
+    <>
+      <Card title="Since last scan" right={
+        <span style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+          {diff.baseline_scan_id && (
+            <Link to={`/scans/${diff.baseline_scan_id}`} className="muted" style={{ fontSize: 12 }}>
+              Compared with previous scan →
+            </Link>
+          )}
+          <button className="ghost sm" title="Open the scan-to-scan comparison as a report"
+            onClick={() => api.openDiffHtml(scanId, diff.baseline_scan_id ?? undefined).catch((e) => setErr(String(e instanceof Error ? e.message : e)))}>
+            <Icon.external /> Diff (HTML)
+          </button>
+        </span>
+      }>
+        {changed === 0 ? (
+          <p className="muted" style={{ margin: 0 }}>No change: the same {s.unchanged} finding{s.unchanged === 1 ? '' : 's'} as the previous scan.</p>
+        ) : (
+          <>
+            <div className="grid g-4">
+              {DIFF_GROUPS.map((g) => (
+                <button key={g.key} type="button" className={`ghost ${open === g.key ? 'on' : ''}`}
+                  aria-expanded={open === g.key} disabled={s[g.key] === 0}
+                  onClick={() => setOpen(open === g.key ? null : g.key)}
+                  style={{ display: 'block', textAlign: 'left', padding: '10px 12px', height: 'auto' }}
+                  title={g.hint}>
+                  <div className="muted" style={{ fontSize: 11.5, fontWeight: 600, textTransform: 'uppercase' }}>{g.label}</div>
+                  <div style={{ fontSize: 22, fontWeight: 700 }}>{s[g.key]}</div>
+                </button>
+              ))}
+            </div>
+            <p className="hint" style={{ marginTop: 8 }}>{s.unchanged} unchanged.</p>
+            {open && (
+              <ul style={{ listStyle: 'none', padding: 0, margin: '10px 0 0', display: 'grid', gap: 6 }}>
+                {(diff[open as (typeof DIFF_GROUPS)[number]['key']] as DiffRow[]).map((row) => (
+                  <li key={`${row.fingerprint}|${row.param ?? ''}`} style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <SeverityBadge severity={row.severity} />
+                    {row.previous_severity && <span className="muted" style={{ fontSize: 12 }}>was {row.previous_severity}</span>}
+                    <span style={{ fontWeight: 600 }}>{row.title}</span>
+                    <span className="muted mono" style={{ fontSize: 12 }}>{row.target_url.replace(/^https?:\/\//, '')}{row.param ? ` · ${row.param}` : ''}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        )}
+      </Card>
+      <div style={{ height: 16 }} />
     </>
   )
 }
@@ -213,13 +492,29 @@ function CompliancePanel({ scanId }: { scanId: string }) {
       title="Compliance"
       right={
         report && (
-          <button
-            className="ghost sm"
-            title="Open the full compliance report (control-mapped, with attestation)"
-            onClick={() => api.openComplianceHtml(scanId).catch((e) => alert(e.message))}
-          >
-            <Icon.external /> Full report
-          </button>
+          <span style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              className="ghost sm"
+              title="Download the control mapping as CSV"
+              onClick={() => { setErr(null); api.downloadComplianceCsv(scanId).catch((e) => setErr(String(e instanceof Error ? e.message : e))) }}
+            >
+              <Icon.download /> CSV
+            </button>
+            <button
+              className="ghost sm"
+              title="Download the compliance report as PDF"
+              onClick={() => { setErr(null); api.downloadCompliancePdf(scanId).catch((e) => setErr(String(e instanceof Error ? e.message : e))) }}
+            >
+              <Icon.download /> PDF
+            </button>
+            <button
+              className="ghost sm"
+              title="Open the full compliance report (control-mapped, with attestation)"
+              onClick={() => api.openComplianceHtml(scanId).catch((e) => setErr(String(e instanceof Error ? e.message : e)))}
+            >
+              <Icon.external /> Full report
+            </button>
+          </span>
         )
       }
     >
@@ -268,9 +563,12 @@ function StandardTile({ s }: { s: ComplianceStandard }) {
   )
 }
 
-function FindingsPanel({ findings, onChange }: { findings: Finding[]; onChange: () => void }) {
+function FindingsPanel({ findings, onChange, canTriage }: {
+  findings: Finding[]; onChange: () => void; canTriage: boolean
+}) {
   const [q, setQ] = useState('')
   const [sevFilter, setSevFilter] = useState('all')
+  const trackers = useTrackers()
 
   const shown = useMemo(() => {
     return findings
@@ -297,56 +595,338 @@ function FindingsPanel({ findings, onChange }: { findings: Finding[]; onChange: 
       <div style={{ padding: 14 }}>
         {shown.length === 0
           ? <Empty>No findings match.</Empty>
-          : shown.map((f) => <FindingRow key={f.fingerprint + f.target_url} f={f} onChange={onChange} />)}
+          : shown.map((f, i) => (
+            // fingerprint alone repeats across instances of one issue; param and
+            // position keep keys unique so expand state stays on the right row.
+            <FindingRow key={`${f.fingerprint}|${f.target_url}|${f.param ?? ''}|${i}`} f={f}
+              onChange={onChange} canTriage={canTriage} trackers={trackers} />
+          ))}
       </div>
     </Card>
   )
 }
 
-function FindingRow({ f, onChange }: { f: Finding; onChange: () => void }) {
+/** Statuses that record a risk decision: an audit trail needs the reason. */
+const NEEDS_NOTE = new Set(['false_positive', 'accepted_risk'])
+
+function FindingRow({ f, onChange, canTriage, trackers }: {
+  f: Finding; onChange: () => void; canTriage: boolean; trackers: Integration[]
+}) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const [pending, setPending] = useState<string | null>(null) // status awaiting a note
+  const [note, setNote] = useState('')
+  const [retestMsg, setRetestMsg] = useState<string | null>(null)
+  const [regressed, setRegressed] = useState(false)
+  const [assignee, setAssignee] = useState(f.assignee ?? '')
+  const [savedAssignee, setSavedAssignee] = useState(f.assignee ?? '')
+  // Follow the server's value after a reload, unless the user has unsaved edits.
+  const serverAssignee = f.assignee ?? ''
+  const [lastServerAssignee, setLastServerAssignee] = useState(serverAssignee)
+  if (serverAssignee !== lastServerAssignee) {
+    // Render-time sync (React's documented pattern for derived state).
+    setLastServerAssignee(serverAssignee)
+    if (assignee === savedAssignee) setAssignee(serverAssignee)
+    setSavedAssignee(serverAssignee)
+  }
+  const [assigneeMsg, setAssigneeMsg] = useState<string | null>(null)
+  const bodyId = `finding-body-${f.fingerprint}-${f.param ?? ''}`
 
-  const retest = async () => {
-    setBusy('retest'); try { await api.retest(f.fingerprint); onChange() } finally { setBusy(null) }
+  const run = async (kind: string, fn: () => Promise<unknown>) => {
+    setBusy(kind); setErr(null)
+    try { await fn(); onChange() }
+    catch (e) { setErr(String(e instanceof Error ? e.message : e)) }
+    finally { setBusy(null) }
   }
-  const triage = async (status: string) => {
-    setBusy('triage'); try { await api.setTriage(f.fingerprint, status); onChange() } finally { setBusy(null) }
+  const retest = () => run('retest', async () => {
+    const r = await api.retest(f.fingerprint)
+    setRegressed(Boolean(r.regressed))
+    setRetestMsg(
+      !r.retested ? `Retest not run: ${r.reason ?? 'unavailable'}`
+        : r.still_present ? 'Retest: still present.' : 'Retest: no longer observed.',
+    )
+  })
+  const triage = (status: string) => {
+    if (NEEDS_NOTE.has(status)) { setPending(status); setNote(''); return }
+    run('triage', () => api.setTriage(f.fingerprint, status))
   }
+  const confirmNote = () => {
+    if (!pending || !note.trim()) return
+    const status = pending
+    run('triage', () => api.setTriage(f.fingerprint, status, note.trim())).then(() => setPending(null))
+  }
+  // The bulk endpoint keeps the current status and note, so changing the owner never
+  // trips the "note required" rule for a false positive / accepted risk.
+  const saveAssignee = () => run('assignee', async () => {
+    setAssigneeMsg(null)
+    const value = assignee.trim()
+    await api.bulkTriage({ fingerprints: [f.fingerprint], assignee: value })
+    setSavedAssignee(value)
+    setAssigneeMsg(value ? `Assigned to ${value}.` : 'Assignee cleared.')
+  })
+
+  const status = httpStatus(f)
+  const cwe = cweUrl(f.cwe)
+  const score = f.cvss_score ?? 0
 
   return (
     <div className={`finding ${f.severity}`}>
-      <div className="finding-h" onClick={() => setOpen((o) => !o)}>
+      <div className="finding-h" role="button" tabIndex={0} aria-expanded={open} aria-controls={bodyId}
+        onClick={() => setOpen((o) => !o)}
+        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setOpen((o) => !o) } }}>
         <SeverityBadge severity={f.severity} />
         <span className="t">{f.title}</span>
         <span className="grow" />
-        <code style={{ fontSize: 12 }}>{f.cwe}</code>
+        {status != null && (
+          <span className="chip" title="HTTP status of the response that produced this finding">HTTP {status}</span>
+        )}
+        {score > 0 && <span className="chip" title={f.cvss_vector || 'CVSS v3.1 base score'}>CVSS {score.toFixed(1)}</span>}
+        {cwe
+          ? <a href={cwe} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}><code style={{ fontSize: 12 }}>{f.cwe}</code></a>
+          : <code style={{ fontSize: 12 }}>{f.cwe}</code>}
         {f.param && <span className="chip">{f.param}</span>}
       </div>
       {open && (
-        <div className="finding-b" onClick={(e) => e.stopPropagation()}>
+        <div className="finding-b" id={bodyId} onClick={(e) => e.stopPropagation()}>
           <dl className="kv">
             <dt>Location</dt><dd className="mono">{f.method} {f.target_url}{f.param ? `  ·  ${f.param} (${f.location})` : ''}</dd>
             <dt>Confidence</dt><dd>{(f.confidence * 100).toFixed(0)}%{f.owasp ? `  ·  ${f.owasp}` : ''}</dd>
+            {score > 0 && <><dt>CVSS v3.1</dt><dd className="mono">{score.toFixed(1)}  ·  {f.cvss_vector}</dd></>}
+            {(f.stride?.length ?? 0) > 0 && <><dt>STRIDE</dt><dd>{f.stride!.join(', ')}</dd></>}
+            <dt>Fingerprint</dt><dd className="mono" style={{ fontSize: 12 }} title="Stable identity of this finding across scans">{f.fingerprint}</dd>
+            {f.note && <><dt>Triage note</dt><dd className="pre-wrap">{f.note}</dd></>}
+            {f.due_at && <><dt>{f.status === 'accepted_risk' ? 'Acceptance expires' : 'Due'}</dt><dd>{new Date(f.due_at).toLocaleString()}</dd></>}
           </dl>
-          {Object.keys(f.evidence || {}).length > 0 && (
-            <>
-              <div className="muted" style={{ fontSize: 12, fontWeight: 600, marginTop: 8 }}>EVIDENCE</div>
-              <pre className="code">{JSON.stringify(f.evidence, null, 2)}</pre>
-            </>
-          )}
-          {f.remediation && <div className="rem"><b>Remediation.</b> {f.remediation}</div>}
 
-          <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginTop: 14 }}>
-            <span className="muted" style={{ fontSize: 12 }}>Status</span>
-            <select value={f.status} disabled={busy !== null}
+          <FindingTabs f={f} idBase={bodyId} />
+
+          {f.remediation && <div className="rem"><b>Remediation.</b> {f.remediation}</div>}
+          <FindingLinks f={f} />
+
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginTop: 14, flexWrap: 'wrap' }}>
+            <label className="muted" style={{ fontSize: 12 }} htmlFor={`${bodyId}-status`}>Status</label>
+            <select id={`${bodyId}-status`} value={pending ?? f.status} disabled={busy !== null || !canTriage}
               style={{ width: 'auto' }} onChange={(e) => triage(e.target.value)}>
               {TRIAGE_STATUSES.map((s) => <option key={s} value={s}>{s.replace('_', ' ')}</option>)}
             </select>
-            <button className="ghost sm" onClick={retest} disabled={busy !== null}>
-              {busy === 'retest' ? <span className="spinner" /> : <Icon.refresh />} Retest
-            </button>
+            {canTriage && (
+              <>
+                <label className="muted" style={{ fontSize: 12 }} htmlFor={`${bodyId}-assignee`}>Assignee</label>
+                <input id={`${bodyId}-assignee`} type="text" value={assignee} placeholder="owner of the fix"
+                  style={{ width: 170 }} disabled={busy !== null}
+                  onChange={(e) => { setAssignee(e.target.value); setAssigneeMsg(null) }}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && assignee.trim() !== savedAssignee) saveAssignee() }} />
+                <button className="ghost sm" disabled={busy !== null || assignee.trim() === savedAssignee} onClick={saveAssignee}>
+                  {busy === 'assignee' ? <span className="spinner" /> : null} Save assignee
+                </button>
+                <button className="ghost sm" onClick={retest} disabled={busy !== null}>
+                  {busy === 'retest' ? <span className="spinner" /> : <Icon.refresh />} Retest
+                </button>
+              </>
+            )}
+            <span className="muted" style={{ fontSize: 12 }} role="status">
+              {assigneeMsg}{assigneeMsg && retestMsg ? ' ' : ''}{retestMsg}
+              {regressed && <span className="pill regressed" style={{ marginLeft: 6 }}>regressed</span>}
+            </span>
           </div>
+          {canTriage && trackers.length > 0 && (
+            <div style={{ marginTop: 10 }}>
+              <TicketControl fingerprint={f.fingerprint} trackers={trackers} />
+            </div>
+          )}
+          {pending && (
+            <div style={{ marginTop: 10 }}>
+              <label className="fld" htmlFor={`${bodyId}-note`}>
+                Why is this {pending.replace('_', ' ')}? (required, kept in the audit trail)
+              </label>
+              <textarea id={`${bodyId}-note`} rows={2} value={note} autoFocus
+                onChange={(e) => setNote(e.target.value)} style={{ width: '100%' }} />
+              <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+                <button className="sm" disabled={!note.trim() || busy !== null} onClick={confirmNote}>Save</button>
+                <button className="ghost sm" onClick={() => setPending(null)}>Cancel</button>
+              </div>
+            </div>
+          )}
+          <Notice error={err} />
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Evidence keys rendered elsewhere (chips, links) rather than in the summary list. */
+const EVIDENCE_SHOWN_ELSEWHERE = new Set(['verification', 'reverified', 'cves'])
+
+type FindingTab = 'summary' | 'request' | 'response'
+const FINDING_TABS: { key: FindingTab; label: string }[] = [
+  { key: 'summary', label: 'Summary' },
+  { key: 'request', label: 'Request' },
+  { key: 'response', label: 'Response' },
+]
+
+function evidenceValue(v: unknown): string {
+  if (typeof v === 'string') return v
+  if (v === null || v === undefined) return '—'
+  return JSON.stringify(v, null, 2)
+}
+
+function HeadersTable({ headers, caption }: { headers: Record<string, string>; caption: string }) {
+  const entries = Object.entries(headers || {})
+  if (!entries.length) return <p className="muted" style={{ fontSize: 12.5, margin: '6px 0 0' }}>No headers recorded.</p>
+  return (
+    <table className="hdrs">
+      <caption className="sr-only">{caption}</caption>
+      <tbody>
+        {entries.map(([k, v]) => <tr key={k}><td className="mono">{k}</td><td className="mono">{v}</td></tr>)}
+      </tbody>
+    </table>
+  )
+}
+
+function FindingTabs({ f, idBase }: { f: Finding; idBase: string }) {
+  const [tab, setTab] = useState<FindingTab>('summary')
+  const ev = f.evidence || {}
+  const verificationText = typeof ev.verification === 'string' ? ev.verification : null
+  const reverified = ev.reverified === true
+  const tx = f.transaction ?? null
+  const summaryKeys = Object.keys(ev).filter((k) => !EVIDENCE_SHOWN_ELSEWHERE.has(k))
+
+  const onKey = (e: KeyboardEvent<HTMLButtonElement>) => {
+    const i = FINDING_TABS.findIndex((t) => t.key === tab)
+    let next = -1
+    if (e.key === 'ArrowRight') next = (i + 1) % FINDING_TABS.length
+    else if (e.key === 'ArrowLeft') next = (i - 1 + FINDING_TABS.length) % FINDING_TABS.length
+    else if (e.key === 'Home') next = 0
+    else if (e.key === 'End') next = FINDING_TABS.length - 1
+    if (next < 0) return
+    e.preventDefault()
+    setTab(FINDING_TABS[next].key)
+    document.getElementById(`${idBase}-tab-${FINDING_TABS[next].key}`)?.focus()
+  }
+  const noTx = (
+    <p className="muted" style={{ fontSize: 13, margin: '10px 0 0' }}>
+      No proving exchange was recorded for this finding (blind or out-of-band detection).
+    </p>
+  )
+
+  return (
+    <div style={{ marginTop: 8 }}>
+      <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+        <div className="seg" role="tablist" aria-label="Finding evidence">
+          {FINDING_TABS.map((t) => (
+            <button key={t.key} type="button" role="tab" id={`${idBase}-tab-${t.key}`}
+              aria-selected={tab === t.key} aria-controls={`${idBase}-panel-${t.key}`}
+              tabIndex={tab === t.key ? 0 : -1} className={tab === t.key ? 'on' : ''}
+              onClick={() => setTab(t.key)} onKeyDown={onKey}>
+              {t.label}
+            </button>
+          ))}
+        </div>
+        <span className="grow" style={{ flex: 1 }} />
+        {f.curl && <CopyButton text={f.curl} label="Copy as cURL" />}
+      </div>
+
+      <div role="tabpanel" id={`${idBase}-panel-${tab}`} aria-labelledby={`${idBase}-tab-${tab}`}>
+        {tab === 'summary' && (
+          <>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+              {f.verified
+                ? <span className="chip ok" title="Backed by a reproducible positive signal">Verified</span>
+                : <span className="chip warn" title="Heuristic signal; confirm before reporting">Unverified</span>}
+              {reverified && <span className="chip ok" title="Replayed after the scan and the signal reproduced">Re-verified</span>}
+            </div>
+            {!f.verified && verificationText && (
+              <p style={{ fontSize: 13, margin: '8px 0 0' }}><b>To confirm:</b> {verificationText}</p>
+            )}
+            {summaryKeys.length === 0 ? (
+              <p className="muted" style={{ fontSize: 13, margin: '10px 0 0' }}>No additional evidence recorded.</p>
+            ) : (
+              <dl className="kv">
+                {summaryKeys.map((k) => {
+                  const text = evidenceValue(ev[k])
+                  const multiline = typeof ev[k] !== 'string' && text.includes('\n')
+                  return (
+                    <Fragment key={k}>
+                      <dt className="mono" style={{ fontSize: 12 }}>{k}</dt>
+                      <dd>{multiline ? <pre className="code" style={{ marginTop: 0 }}>{text}</pre> : <span className="mono" style={{ fontSize: 12.5 }}>{text}</span>}</dd>
+                    </Fragment>
+                  )
+                })}
+              </dl>
+            )}
+          </>
+        )}
+        {tab === 'request' && (tx ? (
+          <>
+            <p className="mono" style={{ fontSize: 13, margin: '10px 0 0', wordBreak: 'break-all' }}>
+              <b>{tx.request.method}</b> {tx.request.url}
+            </p>
+            <div className="section-label">Headers</div>
+            <HeadersTable headers={tx.request.headers} caption="Request headers" />
+            <div className="section-label">Body</div>
+            {tx.request.body ? <pre className="code">{tx.request.body}</pre> : <p className="muted" style={{ fontSize: 12.5, margin: '6px 0 0' }}>Empty body.</p>}
+          </>
+        ) : noTx)}
+        {tab === 'response' && (tx ? (
+          <>
+            <p style={{ fontSize: 13, margin: '10px 0 0' }}>
+              <b>HTTP {tx.response.status}</b>
+              {tx.response.elapsed_ms != null && <span className="muted"> · {Math.round(tx.response.elapsed_ms)} ms</span>}
+            </p>
+            <div className="section-label">Headers</div>
+            <HeadersTable headers={tx.response.headers} caption="Response headers" />
+            <div className="section-label">Body</div>
+            {tx.response.body ? <pre className="code" style={{ maxHeight: 360 }}>{tx.response.body}</pre> : <p className="muted" style={{ fontSize: 12.5, margin: '6px 0 0' }}>Empty body.</p>}
+          </>
+        ) : noTx)}
+      </div>
+    </div>
+  )
+}
+
+/** CVE ids from evidence.cves: strings, or objects carrying a `cve`/`id` key. */
+function cveIds(ev: Record<string, unknown>): string[] {
+  const raw = ev.cves
+  if (!Array.isArray(raw)) return []
+  const ids = raw.map((c) => {
+    if (typeof c === 'string') return c
+    if (c && typeof c === 'object') {
+      const o = c as Record<string, unknown>
+      const v = o.cve ?? o.id
+      return typeof v === 'string' ? v : null
+    }
+    return null
+  }).filter((x): x is string => Boolean(x && /^CVE-\d{4}-\d+$/i.test(x)))
+  return [...new Set(ids.map((x) => x.toUpperCase()))]
+}
+
+function FindingLinks({ f }: { f: Finding }) {
+  const refs = (f.references ?? []).filter((r) => /^https?:\/\//i.test(r))
+  const cves = cveIds(f.evidence || {})
+  if (!refs.length && !cves.length) return null
+  return (
+    <div className="grid g-2" style={{ marginTop: 12, gap: 12 }}>
+      {cves.length > 0 && (
+        <div>
+          <div className="section-label" style={{ marginTop: 0 }}>CVEs</div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
+            {cves.map((id) => (
+              <a key={id} className="chip mono" href={`https://nvd.nist.gov/vuln/detail/${id}`} target="_blank" rel="noreferrer">
+                {id} <Icon.external />
+              </a>
+            ))}
+          </div>
+        </div>
+      )}
+      {refs.length > 0 && (
+        <div>
+          <div className="section-label" style={{ marginTop: 0 }}>References</div>
+          <ul style={{ margin: '6px 0 0', paddingLeft: 18, fontSize: 12.5 }}>
+            {refs.map((r) => (
+              <li key={r} style={{ wordBreak: 'break-all' }}><a href={r} target="_blank" rel="noreferrer">{r}</a></li>
+            ))}
+          </ul>
         </div>
       )}
     </div>

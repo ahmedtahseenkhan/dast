@@ -19,6 +19,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -56,6 +57,25 @@ class ScanRow(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Ownership. All nullable: scans created before tenancy existed have no owner,
+    # and a single-operator deployment never sets a workspace at all. Nullable is
+    # also what lets the create_all reconciler add these to an existing table.
+    owner: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    workspace_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    asset_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Per-scan request-rate ceiling; None means "the engine's default".
+    rate_limit_rps: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Scan configuration that used to ride in ``result["scan_config"]``. Nullable so
+    # the create_all reconciler can add them to an existing table; a null means "a
+    # row written before these columns existed" and readers fall back to the JSON.
+    dynamic: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=False)
+    allow_destructive: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True, default=False
+    )
+    profile: Mapped[str | None] = mapped_column(String(32), nullable=True, default="deep")
+    # Regex path exclusions requested for this scan (merged into the host's scope
+    # rule), kept so a re-run reapplies them.
+    exclude_paths: Mapped[list | None] = mapped_column(JSON, nullable=True)
 
 
 class ScanLoginRow(Base):
@@ -106,6 +126,8 @@ class CampaignRow(Base):
     authorized_by: Mapped[str] = mapped_column(String(255), default="")
     scan_ids: Mapped[str] = mapped_column(Text, default="[]")  # JSON list
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    workspace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class UserRow(Base):
@@ -148,6 +170,52 @@ class FindingTriageRow(Base):
     note: Mapped[str] = mapped_column(Text, default="")
     updated_by: Mapped[str] = mapped_column(String(255), default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # Lifecycle. ``first_seen``/``last_seen`` are maintained by ``save_findings``
+    # (not by triage actions), so a row here may exist for a finding nobody has
+    # triaged yet — its status is then "new". Nullable because rows written before
+    # these columns existed have no history to backfill from.
+    assignee: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    first_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # When the SLA-breach notification went out for this fingerprint (once each).
+    sla_notified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # The issue-tracker ticket opened for this finding, if any.
+    ticket_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ticket_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    ticket_integration_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class FindingTriageHistoryRow(Base):
+    """One row per triage write, so "who set this to accepted-risk, and when" is
+    answerable after the fact. Append-only by contract; ``finding_triage`` holds the
+    current state and this holds how it got there."""
+
+    __tablename__ = "finding_triage_history"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    fingerprint: Mapped[str] = mapped_column(String(32), index=True)
+    status: Mapped[str] = mapped_column(String(24))
+    note: Mapped[str] = mapped_column(Text, default="")
+    assignee: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    actor: Mapped[str] = mapped_column(String(255), default="")
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class RetestOutcomeRow(Base):
+    """The result of re-probing one finding: still there, gone, or the probe itself
+    failed. Keyed by fingerprint (not finding id) so the trail survives the scan
+    that produced the original finding being deleted — ``scan_id`` is informational
+    and deliberately not a foreign key for that reason."""
+
+    __tablename__ = "retest_outcomes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    fingerprint: Mapped[str] = mapped_column(String(32), index=True)
+    scan_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    outcome: Mapped[str] = mapped_column(String(16))  # still_present|absent|error
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    detail: Mapped[str] = mapped_column(Text, default="")
 
 
 class FindingRow(Base):
@@ -179,3 +247,128 @@ class FindingRow(Base):
     # that already exist, so without this the column cannot be added NOT NULL to a
     # populated table — by ALTER, by migration, or by the reconciler in db.py.
     cvss_vector: Mapped[str] = mapped_column(String(64), default="", server_default="")
+
+
+class WorkspaceRow(Base):
+    """A tenancy boundary. Scans, campaigns, assets and schedules can belong to a
+    workspace; membership (below) decides who may see them."""
+
+    __tablename__ = "workspaces"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class WorkspaceMemberRow(Base):
+    __tablename__ = "workspace_members"
+    workspace_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("workspaces.id"), primary_key=True
+    )
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    role: Mapped[str] = mapped_column(String(16), default="viewer")  # viewer|operator|admin
+
+
+class AssetRow(Base):
+    """A host the organisation owns, with the context (environment, owner,
+    criticality) that turns a finding into a prioritised ticket. Unique per host
+    within a workspace; note SQL treats NULLs as distinct, so the constraint does
+    not de-duplicate workspace-less assets — the repository checks that itself."""
+
+    __tablename__ = "assets"
+    __table_args__ = (UniqueConstraint("workspace_id", "host", name="uq_assets_workspace_host"),)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    workspace_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("workspaces.id"), nullable=True, index=True
+    )
+    host: Mapped[str] = mapped_column(String(255))
+    environment: Mapped[str] = mapped_column(String(16), default="other")  # prod|staging|dev|other
+    owner: Mapped[str] = mapped_column(String(255), default="")
+    criticality: Mapped[str] = mapped_column(String(16), default="medium")  # low..critical
+    tags: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ScheduleRow(Base):
+    """A recurring scan definition. ``spec`` is the cron or interval expression as
+    the user typed it; the scheduler parses it and writes ``next_run_at`` back, so
+    picking due work is one indexed range query rather than re-evaluating every
+    spec on each tick."""
+
+    __tablename__ = "schedules"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    seed_url: Mapped[str] = mapped_column(Text)
+    spec: Mapped[str] = mapped_column(String(255))
+    kind: Mapped[str] = mapped_column(String(16), default="cron")  # cron|interval
+    max_depth: Mapped[int] = mapped_column(Integer, default=2)
+    max_pages: Mapped[int] = mapped_column(Integer, default=50)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    dynamic: Mapped[bool] = mapped_column(Boolean, default=False)
+    profile: Mapped[str] = mapped_column(String(32), default="")
+    authorized_by: Mapped[str] = mapped_column(String(255), default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    next_run_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    workspace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Carried into every scan the schedule fires. Nullable for the reconciler; a
+    # null ``allow_destructive`` reads as False.
+    allow_destructive: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True, default=False
+    )
+    rate_limit_rps: Mapped[float | None] = mapped_column(Float, nullable=True)
+    exclude_paths: Mapped[list | None] = mapped_column(JSON, nullable=True)
+
+
+class SchedulerLeaseRow(Base):
+    """A time-limited mutex in the database, so with several API replicas exactly
+    one runs the scheduler loop. The holder renews before ``expires_at``; if it
+    dies, the lease lapses and another replica takes over — no coordinator needed."""
+
+    __tablename__ = "scheduler_leases"
+    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    holder: Mapped[str] = mapped_column(String(255))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ScanCredentialsRow(Base):
+    """Non-form credentials for a queued scan (static auth headers, an OAuth
+    client), encrypted exactly like ``scan_logins`` so the worker that picks the
+    job up can authenticate without the API re-sending secrets over the queue."""
+
+    __tablename__ = "scan_credentials"
+    scan_id: Mapped[str] = mapped_column(String(64), ForeignKey("scans.id"), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32))  # auth_headers|oauth
+    ciphertext: Mapped[str] = mapped_column(Text)
+
+
+class IntegrationSettingRow(Base):
+    """An outbound notification target. ``config`` (webhook URLs, API tokens) is
+    encrypted at rest; ``rules`` (which events, minimum severity, workspace) is
+    plain JSON because it is not secret and the dispatcher filters on it."""
+
+    __tablename__ = "integration_settings"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), index=True)  # see INTEGRATION_KINDS
+    name: Mapped[str] = mapped_column(String(255), default="")
+    config_ciphertext: Mapped[str] = mapped_column(Text)
+    rules: Mapped[dict] = mapped_column(JSON, default=dict)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class TargetVerificationRow(Base):
+    """Proof that whoever is scanning a host controls it: a token we issued, which
+    they publish in DNS or at a well-known path and we check. Complements (does
+    not replace) the operator's written authorization in ``authorizations``."""
+
+    __tablename__ = "target_verifications"
+    host: Mapped[str] = mapped_column(String(255), primary_key=True)
+    token: Mapped[str] = mapped_column(String(128))
+    method: Mapped[str] = mapped_column(String(16))  # dns-txt|http-file|manual
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    verified_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

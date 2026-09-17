@@ -9,10 +9,11 @@ so nothing above this layer imports the ORM.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 
 from detection import Finding, Severity
 from detection.cvss import from_vector as cvss_from_vector
@@ -23,18 +24,41 @@ from scanner.inputs import InjectableInput, InputLocation
 from .db import Database
 from .models import (
     ApiTokenRow,
+    AssetRow,
     AuthorizationRow,
     CampaignRow,
     FindingRow,
+    FindingTriageHistoryRow,
     FindingTriageRow,
     InputRow,
+    IntegrationSettingRow,
     OastInteractionRow,
+    RetestOutcomeRow,
+    ScanCredentialsRow,
     ScanLoginRow,
     ScanRow,
+    SchedulerLeaseRow,
+    ScheduleRow,
     ScopeConfigRow,
+    TargetVerificationRow,
     UserRow,
+    WorkspaceMemberRow,
+    WorkspaceRow,
 )
 from .secrets import decrypt_json, encrypt_json
+
+WORKSPACE_ROLES = ("viewer", "operator", "admin")
+ASSET_ENVIRONMENTS = ("prod", "staging", "dev", "other")
+ASSET_CRITICALITIES = ("low", "medium", "high", "critical")
+RETEST_OUTCOMES = ("still_present", "absent", "error")
+SCAN_CREDENTIAL_KINDS = ("auth_headers", "oauth")
+INTEGRATION_KINDS = (
+    "slack", "webhook", "teams", "email",  # notification channels
+    "jira", "github", "gitlab", "linear",  # issue trackers
+)
+CHANNEL_INTEGRATION_KINDS = ("slack", "webhook", "teams", "email")
+TRACKER_INTEGRATION_KINDS = ("jira", "github", "gitlab", "linear")
+VERIFICATION_METHODS = ("dns-txt", "http-file", "manual")
 
 
 def _aware(dt: datetime | None) -> datetime | None:
@@ -42,6 +66,19 @@ def _aware(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _check(value: str, allowed: tuple[str, ...], what: str) -> str:
+    """Enum-ish string columns are validated here, not by a DB CHECK constraint, so
+    the error is a plain ValueError the API can turn into a 4xx — and so the set
+    can grow without a migration."""
+    if value not in allowed:
+        raise ValueError(f"invalid {what} {value!r}; expected one of {', '.join(allowed)}")
+    return value
 
 
 class Repository:
@@ -126,7 +163,18 @@ class Repository:
                 for i in inputs
             )
 
-    def save_findings(self, scan_id: str, findings: list[Finding]) -> None:
+    def save_findings(
+        self, scan_id: str, findings: list[Finding], seen_at: datetime | None = None
+    ) -> None:
+        """Replace a scan's findings and stamp each fingerprint's lifecycle.
+
+        Besides the ``findings`` rows this touches ``finding_triage``: ``last_seen``
+        is set to ``seen_at`` (now) for every fingerprint in the batch and
+        ``first_seen`` only where it is still null. A fingerprint with no triage row
+        yet gets one with status "new" — that is bookkeeping, not a triage action,
+        so it does *not* append to ``finding_triage_history``.
+        """
+        seen_at = seen_at or _utcnow()
         with self._db.Session() as s, s.begin():
             s.execute(delete(FindingRow).where(FindingRow.scan_id == scan_id))
             s.add_all(
@@ -150,10 +198,48 @@ class Repository:
                 )
                 for f in findings
             )
+            fingerprints = {f.fingerprint for f in findings}
+            if not fingerprints:
+                return
+            existing = {
+                r.fingerprint: r
+                for r in s.scalars(
+                    select(FindingTriageRow).where(
+                        FindingTriageRow.fingerprint.in_(list(fingerprints))
+                    )
+                ).all()
+            }
+            for fp in fingerprints:
+                row = existing.get(fp)
+                if row is None:
+                    s.add(
+                        FindingTriageRow(
+                            fingerprint=fp,
+                            status="new",
+                            note="",
+                            updated_by="",
+                            updated_at=seen_at,
+                            first_seen=seen_at,
+                            last_seen=seen_at,
+                        )
+                    )
+                    continue
+                if row.first_seen is None:
+                    row.first_seen = seen_at
+                row.last_seen = seen_at
 
-    def list_scans(self) -> list[dict]:
+    def list_scans(
+        self, workspace_id: str | None = None, owner: str | None = None
+    ) -> list[dict]:
+        """All scans, oldest first. ``workspace_id``/``owner`` narrow to one tenant
+        or one creator; both None (the default) is the pre-tenancy "everything"."""
         with self._db.Session() as s:
-            rows = s.scalars(select(ScanRow).order_by(ScanRow.created_at)).all()
+            stmt = select(ScanRow).order_by(ScanRow.created_at)
+            if workspace_id is not None:
+                stmt = stmt.where(ScanRow.workspace_id == workspace_id)
+            if owner is not None:
+                stmt = stmt.where(ScanRow.owner == owner)
+            rows = s.scalars(stmt).all()
             return [self._scan_dict(r) for r in rows]
 
     def get_scan(self, scan_id: str) -> dict | None:
@@ -162,8 +248,9 @@ class Repository:
             return self._scan_dict(row) if row else None
 
     def delete_scan(self, scan_id: str) -> bool:
-        """Delete a scan and its findings/inputs/login. Triage state (keyed by
-        fingerprint, shared across scans) is intentionally left intact."""
+        """Delete a scan and its findings/inputs/login/credentials. Triage state and
+        retest outcomes (keyed by fingerprint, shared across scans) are intentionally
+        left intact."""
         with self._db.Session() as s, s.begin():
             row = s.get(ScanRow, scan_id)
             if row is None:
@@ -171,6 +258,7 @@ class Repository:
             s.execute(delete(FindingRow).where(FindingRow.scan_id == scan_id))
             s.execute(delete(InputRow).where(InputRow.scan_id == scan_id))
             s.execute(delete(ScanLoginRow).where(ScanLoginRow.scan_id == scan_id))
+            s.execute(delete(ScanCredentialsRow).where(ScanCredentialsRow.scan_id == scan_id))
             s.delete(row)
             return True
 
@@ -182,6 +270,7 @@ class Repository:
             s.execute(delete(FindingRow).where(FindingRow.scan_id.in_(ids)))
             s.execute(delete(InputRow).where(InputRow.scan_id.in_(ids)))
             s.execute(delete(ScanLoginRow).where(ScanLoginRow.scan_id.in_(ids)))
+            s.execute(delete(ScanCredentialsRow).where(ScanCredentialsRow.scan_id.in_(ids)))
             s.execute(delete(ScanRow).where(ScanRow.id.in_(ids)))
             return len(ids)
 
@@ -199,6 +288,40 @@ class Repository:
         with self._db.Session() as s:
             row = s.get(ScanLoginRow, scan_id)
             return decrypt_json(row.ciphertext) if row else None
+
+    def save_scan_credentials(self, scan_id: str, kind: str, payload: dict) -> None:
+        """Store non-form credentials (static auth headers / an OAuth client) for a
+        scan, encrypted at rest exactly like the form login. One row per scan: a
+        second save replaces the first."""
+        _check(kind, SCAN_CREDENTIAL_KINDS, "credential kind")
+        ct = encrypt_json(payload)
+        with self._db.Session() as s, s.begin():
+            row = s.get(ScanCredentialsRow, scan_id)
+            if row is None:
+                s.add(ScanCredentialsRow(scan_id=scan_id, kind=kind, ciphertext=ct))
+            else:
+                row.kind = kind
+                row.ciphertext = ct
+
+    def get_scan_credentials(self, scan_id: str) -> dict | None:
+        """``{"kind": ..., "payload": {...}}`` or None (no row, or undecryptable —
+        a rotated key is treated as "no stored credentials", like the login)."""
+        with self._db.Session() as s:
+            row = s.get(ScanCredentialsRow, scan_id)
+            if row is None:
+                return None
+            payload = decrypt_json(row.ciphertext)
+            if payload is None:
+                return None
+            return {"kind": row.kind, "payload": payload}
+
+    def delete_scan_credentials(self, scan_id: str) -> bool:
+        with self._db.Session() as s, s.begin():
+            row = s.get(ScanCredentialsRow, scan_id)
+            if row is None:
+                return False
+            s.delete(row)
+            return True
 
     def get_inputs(self, scan_id: str) -> list[InjectableInput]:
         with self._db.Session() as s:
@@ -280,11 +403,13 @@ class Repository:
     def create_campaign(
         self, campaign_id: str, name: str, client: str, authorized_by: str,
         scan_ids: list[str], created_at: datetime,
+        owner: str | None = None, workspace_id: str | None = None,
     ) -> None:
         with self._db.Session() as s, s.begin():
             s.add(CampaignRow(
                 id=campaign_id, name=name, client=client, authorized_by=authorized_by,
                 scan_ids=json.dumps(scan_ids), created_at=created_at,
+                owner=owner, workspace_id=workspace_id,
             ))
 
     @staticmethod
@@ -295,16 +420,24 @@ class Repository:
             scan_ids = []
         return {"id": row.id, "name": row.name, "client": row.client,
                 "authorized_by": row.authorized_by, "scan_ids": scan_ids,
-                "created_at": row.created_at}
+                "created_at": row.created_at,
+                "owner": row.owner, "workspace_id": row.workspace_id}
 
     def get_campaign(self, campaign_id: str) -> dict | None:
         with self._db.Session() as s:
             row = s.get(CampaignRow, campaign_id)
             return self._campaign_dict(row) if row is not None else None
 
-    def list_campaigns(self) -> list[dict]:
+    def list_campaigns(
+        self, workspace_id: str | None = None, owner: str | None = None
+    ) -> list[dict]:
         with self._db.Session() as s:
-            return [self._campaign_dict(r) for r in s.scalars(select(CampaignRow)).all()]
+            stmt = select(CampaignRow)
+            if workspace_id is not None:
+                stmt = stmt.where(CampaignRow.workspace_id == workspace_id)
+            if owner is not None:
+                stmt = stmt.where(CampaignRow.owner == owner)
+            return [self._campaign_dict(r) for r in s.scalars(stmt).all()]
 
     def delete_campaign(self, campaign_id: str) -> bool:
         with self._db.Session() as s, s.begin():
@@ -427,25 +560,102 @@ class Repository:
 
     # -------------------------------------------------------------- triage
     def set_triage(
-        self, fingerprint: str, status: str, note: str, updated_by: str, updated_at: datetime
+        self,
+        fingerprint: str,
+        status: str,
+        note: str,
+        updated_by: str,
+        updated_at: datetime,
+        assignee: str | None = None,
+        due_at: datetime | None = None,
     ) -> None:
+        """Record a triage verdict and append it to the history.
+
+        ``assignee``/``due_at`` are *unchanged* when None (the pre-lifecycle callers
+        never pass them); pass ``""`` to clear the assignee. Every call appends a
+        history row — a verdict re-affirmed with the same values is still a thing
+        someone did, and the history is the record of who did what, not a diff.
+        """
         with self._db.Session() as s, s.begin():
             row = s.get(FindingTriageRow, fingerprint)
             if row is None:
-                s.add(
-                    FindingTriageRow(
-                        fingerprint=fingerprint,
-                        status=status,
-                        note=note,
-                        updated_by=updated_by,
-                        updated_at=updated_at,
-                    )
+                row = FindingTriageRow(
+                    fingerprint=fingerprint,
+                    status=status,
+                    note=note,
+                    updated_by=updated_by,
+                    updated_at=updated_at,
+                    assignee=assignee or None,
+                    due_at=due_at,
                 )
+                s.add(row)
             else:
                 row.status = status
                 row.note = note
                 row.updated_by = updated_by
                 row.updated_at = updated_at
+                if assignee is not None:
+                    row.assignee = assignee or None
+                if due_at is not None:
+                    row.due_at = due_at
+            s.add(
+                FindingTriageHistoryRow(
+                    fingerprint=fingerprint,
+                    status=status,
+                    note=note,
+                    assignee=row.assignee,
+                    actor=updated_by,
+                    at=updated_at,
+                )
+            )
+
+    def append_triage_history(
+        self,
+        fingerprint: str,
+        status: str,
+        note: str = "",
+        assignee: str | None = None,
+        actor: str = "",
+        at: datetime | None = None,
+    ) -> int:
+        """Append a history row without touching the current triage state — for
+        events that are worth recording but are not a verdict (e.g. an automated
+        re-open). Returns the new row id."""
+        with self._db.Session() as s, s.begin():
+            row = FindingTriageHistoryRow(
+                fingerprint=fingerprint,
+                status=status,
+                note=note,
+                assignee=assignee,
+                actor=actor,
+                at=at or _utcnow(),
+            )
+            s.add(row)
+            s.flush()
+            return int(row.id)
+
+    def triage_history(self, fingerprint: str, limit: int | None = None) -> list[dict]:
+        """History rows for one fingerprint, newest first."""
+        with self._db.Session() as s:
+            stmt = (
+                select(FindingTriageHistoryRow)
+                .where(FindingTriageHistoryRow.fingerprint == fingerprint)
+                .order_by(FindingTriageHistoryRow.at.desc(), FindingTriageHistoryRow.id.desc())
+            )
+            if limit is not None:
+                stmt = stmt.limit(limit)
+            return [
+                {
+                    "id": r.id,
+                    "fingerprint": r.fingerprint,
+                    "status": r.status,
+                    "note": r.note,
+                    "assignee": r.assignee,
+                    "actor": r.actor,
+                    "at": _aware(r.at),
+                }
+                for r in s.scalars(stmt).all()
+            ]
 
     def get_triage_map(self, fingerprints: list[str] | None = None) -> dict[str, dict]:
         with self._db.Session() as s:
@@ -459,9 +669,109 @@ class Repository:
                     "note": r.note,
                     "updated_by": r.updated_by,
                     "updated_at": _aware(r.updated_at),
+                    "assignee": r.assignee,
+                    "due_at": _aware(r.due_at),
+                    "first_seen": _aware(r.first_seen),
+                    "last_seen": _aware(r.last_seen),
+                    "sla_notified_at": _aware(r.sla_notified_at),
+                    "ticket_url": r.ticket_url,
+                    "ticket_key": r.ticket_key,
+                    "ticket_integration_id": r.ticket_integration_id,
                 }
                 for r in rows
             }
+
+    def set_triage_ticket(
+        self,
+        fingerprint: str,
+        url: str | None,
+        key: str | None,
+        integration_id: str | None,
+        at: datetime | None = None,
+    ) -> None:
+        """Attach (or, with all None, clear) the tracker ticket for a fingerprint.
+        Creates a "new" triage row if the fingerprint has none yet."""
+        at = at or _utcnow()
+        with self._db.Session() as s, s.begin():
+            row = s.get(FindingTriageRow, fingerprint)
+            if row is None:
+                row = FindingTriageRow(
+                    fingerprint=fingerprint, status="new", note="", updated_by="",
+                    updated_at=at,
+                )
+                s.add(row)
+            row.ticket_url = url
+            row.ticket_key = key
+            row.ticket_integration_id = integration_id
+
+    def mark_sla_notified(self, fingerprint: str, at: datetime | None = None) -> bool:
+        with self._db.Session() as s, s.begin():
+            row = s.get(FindingTriageRow, fingerprint)
+            if row is None:
+                return False
+            row.sla_notified_at = at or _utcnow()
+            return True
+
+    def ticketed_triage(self) -> list[dict]:
+        """Triage rows that carry a tracker ticket, with the ticket fields."""
+        with self._db.Session() as s:
+            rows = s.scalars(
+                select(FindingTriageRow).where(FindingTriageRow.ticket_key.is_not(None))
+            ).all()
+            return [
+                {
+                    "fingerprint": r.fingerprint,
+                    "status": r.status,
+                    "ticket_url": r.ticket_url,
+                    "ticket_key": r.ticket_key,
+                    "ticket_integration_id": r.ticket_integration_id,
+                }
+                for r in rows
+            ]
+
+    # ------------------------------------------------------------- retests
+    def append_retest_outcome(
+        self,
+        fingerprint: str,
+        outcome: str,
+        scan_id: str | None = None,
+        detail: str = "",
+        at: datetime | None = None,
+    ) -> int:
+        _check(outcome, RETEST_OUTCOMES, "retest outcome")
+        with self._db.Session() as s, s.begin():
+            row = RetestOutcomeRow(
+                fingerprint=fingerprint,
+                scan_id=scan_id,
+                outcome=outcome,
+                at=at or _utcnow(),
+                detail=detail,
+            )
+            s.add(row)
+            s.flush()
+            return int(row.id)
+
+    def list_retest_outcomes(self, fingerprint: str, limit: int | None = None) -> list[dict]:
+        """Retest outcomes for one fingerprint, newest first."""
+        with self._db.Session() as s:
+            stmt = (
+                select(RetestOutcomeRow)
+                .where(RetestOutcomeRow.fingerprint == fingerprint)
+                .order_by(RetestOutcomeRow.at.desc(), RetestOutcomeRow.id.desc())
+            )
+            if limit is not None:
+                stmt = stmt.limit(limit)
+            return [
+                {
+                    "id": r.id,
+                    "fingerprint": r.fingerprint,
+                    "scan_id": r.scan_id,
+                    "outcome": r.outcome,
+                    "at": _aware(r.at),
+                    "detail": r.detail,
+                }
+                for r in s.scalars(stmt).all()
+            ]
 
     @staticmethod
     def _scan_dict(r: ScanRow) -> dict:
@@ -478,4 +788,570 @@ class Repository:
             "finished_at": _aware(r.finished_at),
             "result": dict(r.result) if r.result else None,
             "error": r.error,
+            "owner": r.owner,
+            "workspace_id": r.workspace_id,
+            "asset_id": r.asset_id,
+            "rate_limit_rps": r.rate_limit_rps,
+            # None = a row from before these columns (see the scan_config fallback).
+            "dynamic": r.dynamic,
+            "allow_destructive": r.allow_destructive,
+            "profile": r.profile,
+            "exclude_paths": list(r.exclude_paths) if r.exclude_paths is not None else None,
         }
+
+    # ---------------------------------------------------------- workspaces
+    def create_workspace(
+        self, workspace_id: str, name: str, created_at: datetime | None = None
+    ) -> dict:
+        with self._db.Session() as s, s.begin():
+            row = WorkspaceRow(id=workspace_id, name=name, created_at=created_at or _utcnow())
+            s.add(row)
+            return self._workspace_dict(row)
+
+    @staticmethod
+    def _workspace_dict(r: WorkspaceRow) -> dict:
+        return {"id": r.id, "name": r.name, "created_at": _aware(r.created_at)}
+
+    def get_workspace(self, workspace_id: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.get(WorkspaceRow, workspace_id)
+            return self._workspace_dict(row) if row else None
+
+    def list_workspaces(self) -> list[dict]:
+        with self._db.Session() as s:
+            rows = s.scalars(select(WorkspaceRow).order_by(WorkspaceRow.created_at)).all()
+            return [self._workspace_dict(r) for r in rows]
+
+    def update_workspace(self, workspace_id: str, name: str) -> bool:
+        with self._db.Session() as s, s.begin():
+            row = s.get(WorkspaceRow, workspace_id)
+            if row is None:
+                return False
+            row.name = name
+            return True
+
+    def delete_workspace(self, workspace_id: str) -> bool:
+        """Delete a workspace and its memberships. Scans, campaigns, assets and
+        schedules that referenced it keep their ``workspace_id`` (a dangling id is
+        harmless — it filters like any other — and silently deleting a tenant's
+        scans is not something a DELETE on a workspace should do)."""
+        with self._db.Session() as s, s.begin():
+            row = s.get(WorkspaceRow, workspace_id)
+            if row is None:
+                return False
+            s.execute(
+                delete(WorkspaceMemberRow).where(WorkspaceMemberRow.workspace_id == workspace_id)
+            )
+            s.execute(
+                update(AssetRow)
+                .where(AssetRow.workspace_id == workspace_id)
+                .values(workspace_id=None)
+            )
+            s.delete(row)
+            return True
+
+    def set_workspace_member(self, workspace_id: str, user_id: str, role: str) -> None:
+        """Add a member or change their role (idempotent upsert)."""
+        _check(role, WORKSPACE_ROLES, "workspace role")
+        with self._db.Session() as s, s.begin():
+            row = s.get(WorkspaceMemberRow, (workspace_id, user_id))
+            if row is None:
+                s.add(WorkspaceMemberRow(workspace_id=workspace_id, user_id=user_id, role=role))
+            else:
+                row.role = role
+
+    def remove_workspace_member(self, workspace_id: str, user_id: str) -> bool:
+        with self._db.Session() as s, s.begin():
+            row = s.get(WorkspaceMemberRow, (workspace_id, user_id))
+            if row is None:
+                return False
+            s.delete(row)
+            return True
+
+    def list_workspace_members(self, workspace_id: str) -> list[dict]:
+        with self._db.Session() as s:
+            rows = s.scalars(
+                select(WorkspaceMemberRow)
+                .where(WorkspaceMemberRow.workspace_id == workspace_id)
+                .order_by(WorkspaceMemberRow.user_id)
+            ).all()
+            return [
+                {"workspace_id": r.workspace_id, "user_id": r.user_id, "role": r.role}
+                for r in rows
+            ]
+
+    def workspaces_for_user(self, user_id: str) -> list[dict]:
+        """Memberships of one user — what the API needs to scope a listing."""
+        with self._db.Session() as s:
+            rows = s.scalars(
+                select(WorkspaceMemberRow).where(WorkspaceMemberRow.user_id == user_id)
+            ).all()
+            return [
+                {"workspace_id": r.workspace_id, "user_id": r.user_id, "role": r.role}
+                for r in rows
+            ]
+
+    # -------------------------------------------------------------- assets
+    def create_asset(
+        self,
+        asset_id: str,
+        host: str,
+        workspace_id: str | None = None,
+        environment: str = "other",
+        owner: str = "",
+        criticality: str = "medium",
+        tags: list[str] | None = None,
+        created_at: datetime | None = None,
+    ) -> dict:
+        """Register a host. Raises ValueError if (workspace, host) already exists —
+        including the workspace-less case, which the SQL UNIQUE cannot police
+        because NULLs never compare equal."""
+        _check(environment, ASSET_ENVIRONMENTS, "asset environment")
+        _check(criticality, ASSET_CRITICALITIES, "asset criticality")
+        with self._db.Session() as s, s.begin():
+            same_ws = (
+                AssetRow.workspace_id.is_(None)
+                if workspace_id is None
+                else AssetRow.workspace_id == workspace_id
+            )
+            dup = s.scalars(select(AssetRow.id).where(AssetRow.host == host, same_ws)).first()
+            if dup is not None:
+                raise ValueError(f"asset {host!r} already exists in this workspace")
+            row = AssetRow(
+                id=asset_id,
+                workspace_id=workspace_id,
+                host=host,
+                environment=environment,
+                owner=owner,
+                criticality=criticality,
+                tags=list(tags or []),
+                created_at=created_at or _utcnow(),
+            )
+            s.add(row)
+            try:
+                s.flush()
+            except IntegrityError as exc:
+                raise ValueError(f"asset {host!r} already exists in this workspace") from exc
+            return self._asset_dict(row)
+
+    @staticmethod
+    def _asset_dict(r: AssetRow) -> dict:
+        return {
+            "id": r.id,
+            "workspace_id": r.workspace_id,
+            "host": r.host,
+            "environment": r.environment,
+            "owner": r.owner,
+            "criticality": r.criticality,
+            "tags": list(r.tags or []),
+            "created_at": _aware(r.created_at),
+        }
+
+    def get_asset(self, asset_id: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.get(AssetRow, asset_id)
+            return self._asset_dict(row) if row else None
+
+    def find_asset(self, host: str, workspace_id: str | None = None) -> dict | None:
+        with self._db.Session() as s:
+            stmt = select(AssetRow).where(AssetRow.host == host)
+            stmt = stmt.where(
+                AssetRow.workspace_id.is_(None) if workspace_id is None
+                else AssetRow.workspace_id == workspace_id
+            )
+            row = s.scalars(stmt).first()
+            return self._asset_dict(row) if row else None
+
+    def list_assets(self, workspace_id: str | None = None) -> list[dict]:
+        """All assets, or only one workspace's when ``workspace_id`` is given."""
+        with self._db.Session() as s:
+            stmt = select(AssetRow).order_by(AssetRow.host)
+            if workspace_id is not None:
+                stmt = stmt.where(AssetRow.workspace_id == workspace_id)
+            return [self._asset_dict(r) for r in s.scalars(stmt).all()]
+
+    def update_asset(self, asset_id: str, **fields: Any) -> bool:
+        """Update any of environment/owner/criticality/tags/host/workspace_id."""
+        if "environment" in fields:
+            _check(fields["environment"], ASSET_ENVIRONMENTS, "asset environment")
+        if "criticality" in fields:
+            _check(fields["criticality"], ASSET_CRITICALITIES, "asset criticality")
+        allowed = {"environment", "owner", "criticality", "tags", "host", "workspace_id"}
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"cannot update asset field(s): {', '.join(sorted(unknown))}")
+        with self._db.Session() as s, s.begin():
+            row = s.get(AssetRow, asset_id)
+            if row is None:
+                return False
+            for k, v in fields.items():
+                setattr(row, k, list(v) if k == "tags" else v)
+            return True
+
+    def delete_asset(self, asset_id: str) -> bool:
+        with self._db.Session() as s, s.begin():
+            row = s.get(AssetRow, asset_id)
+            if row is None:
+                return False
+            s.delete(row)
+            return True
+
+    # ----------------------------------------------------------- schedules
+    def create_schedule(
+        self,
+        schedule_id: str,
+        seed_url: str,
+        spec: str,
+        kind: str = "cron",
+        max_depth: int = 2,
+        max_pages: int = 50,
+        active: bool = True,
+        dynamic: bool = False,
+        profile: str = "",
+        authorized_by: str = "",
+        enabled: bool = True,
+        next_run_at: datetime | None = None,
+        created_at: datetime | None = None,
+        owner: str | None = None,
+        workspace_id: str | None = None,
+        allow_destructive: bool = False,
+        rate_limit_rps: float | None = None,
+        exclude_paths: list[str] | None = None,
+    ) -> dict:
+        with self._db.Session() as s, s.begin():
+            row = ScheduleRow(
+                id=schedule_id,
+                seed_url=seed_url,
+                spec=spec,
+                kind=kind,
+                max_depth=max_depth,
+                max_pages=max_pages,
+                active=active,
+                dynamic=dynamic,
+                profile=profile,
+                authorized_by=authorized_by,
+                enabled=enabled,
+                next_run_at=next_run_at,
+                last_run_at=None,
+                created_at=created_at or _utcnow(),
+                owner=owner,
+                workspace_id=workspace_id,
+                allow_destructive=allow_destructive,
+                rate_limit_rps=rate_limit_rps,
+                exclude_paths=list(exclude_paths) if exclude_paths else None,
+            )
+            s.add(row)
+            return self._schedule_dict(row)
+
+    @staticmethod
+    def _schedule_dict(r: ScheduleRow) -> dict:
+        return {
+            "id": r.id,
+            "seed_url": r.seed_url,
+            "spec": r.spec,
+            "kind": r.kind,
+            "max_depth": r.max_depth,
+            "max_pages": r.max_pages,
+            "active": r.active,
+            "dynamic": r.dynamic,
+            "profile": r.profile,
+            "authorized_by": r.authorized_by,
+            "enabled": r.enabled,
+            "next_run_at": _aware(r.next_run_at),
+            "last_run_at": _aware(r.last_run_at),
+            "created_at": _aware(r.created_at),
+            "owner": r.owner,
+            "workspace_id": r.workspace_id,
+            "allow_destructive": bool(r.allow_destructive),
+            "rate_limit_rps": r.rate_limit_rps,
+            "exclude_paths": list(r.exclude_paths or []),
+        }
+
+    def get_schedule(self, schedule_id: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.get(ScheduleRow, schedule_id)
+            return self._schedule_dict(row) if row else None
+
+    def list_schedules(
+        self,
+        workspace_id: str | None = None,
+        owner: str | None = None,
+        enabled: bool | None = None,
+    ) -> list[dict]:
+        with self._db.Session() as s:
+            stmt = select(ScheduleRow).order_by(ScheduleRow.created_at)
+            if workspace_id is not None:
+                stmt = stmt.where(ScheduleRow.workspace_id == workspace_id)
+            if owner is not None:
+                stmt = stmt.where(ScheduleRow.owner == owner)
+            if enabled is not None:
+                stmt = stmt.where(ScheduleRow.enabled.is_(enabled))
+            return [self._schedule_dict(r) for r in s.scalars(stmt).all()]
+
+    def update_schedule(self, schedule_id: str, **fields: Any) -> bool:
+        """Set any column except ``id``/``created_at`` — the scheduler uses this to
+        write ``next_run_at``/``last_run_at`` after each tick."""
+        fields.pop("id", None)
+        fields.pop("created_at", None)
+        with self._db.Session() as s, s.begin():
+            row = s.get(ScheduleRow, schedule_id)
+            if row is None:
+                return False
+            for k, v in fields.items():
+                if not hasattr(row, k):
+                    raise ValueError(f"unknown schedule field {k!r}")
+                setattr(row, k, v)
+            return True
+
+    def delete_schedule(self, schedule_id: str) -> bool:
+        with self._db.Session() as s, s.begin():
+            row = s.get(ScheduleRow, schedule_id)
+            if row is None:
+                return False
+            s.delete(row)
+            return True
+
+    def due_schedules(self, now: datetime | None = None) -> list[dict]:
+        """Enabled schedules whose ``next_run_at`` is at or before ``now``, soonest
+        first. A schedule with no ``next_run_at`` is never due: the scheduler must
+        compute one first, so a bad spec cannot fire on every tick."""
+        now = now or _utcnow()
+        with self._db.Session() as s:
+            stmt = (
+                select(ScheduleRow)
+                .where(
+                    ScheduleRow.enabled.is_(True),
+                    ScheduleRow.next_run_at.is_not(None),
+                    ScheduleRow.next_run_at <= now,
+                )
+                .order_by(ScheduleRow.next_run_at)
+            )
+            return [self._schedule_dict(r) for r in s.scalars(stmt).all()]
+
+    # -------------------------------------------------------------- leases
+    def acquire_lease(
+        self, name: str, holder: str, ttl_seconds: float, now: datetime | None = None
+    ) -> bool:
+        """Take (or renew) the named lease for ``holder`` until now+ttl.
+
+        True if ``holder`` now holds it. False if someone else holds an unexpired
+        one. Each path is a single conditional statement (INSERT that fails on the
+        PK, or UPDATE ... WHERE expired-or-mine), so two replicas racing on the same
+        tick cannot both win: the database decides, not a read-then-write.
+        """
+        now = now or _utcnow()
+        expires = now + timedelta(seconds=ttl_seconds)
+        with self._db.Session() as s, s.begin():
+            result = s.execute(
+                update(SchedulerLeaseRow)
+                .where(
+                    SchedulerLeaseRow.name == name,
+                    (SchedulerLeaseRow.holder == holder) | (SchedulerLeaseRow.expires_at <= now),
+                )
+                .values(holder=holder, expires_at=expires)
+            )
+            if result.rowcount == 1:  # type: ignore[attr-defined]
+                return True
+            if s.get(SchedulerLeaseRow, name) is not None:
+                return False  # someone else holds it and it has not expired
+            try:
+                with s.begin_nested():
+                    s.add(SchedulerLeaseRow(name=name, holder=holder, expires_at=expires))
+                    s.flush()
+            except IntegrityError:
+                return False  # lost the insert race
+            return True
+
+    def release_lease(self, name: str, holder: str) -> bool:
+        """Give the lease up early (clean shutdown). Only the holder can."""
+        with self._db.Session() as s, s.begin():
+            result = s.execute(
+                delete(SchedulerLeaseRow).where(
+                    SchedulerLeaseRow.name == name, SchedulerLeaseRow.holder == holder
+                )
+            )
+            return result.rowcount == 1  # type: ignore[attr-defined]
+
+    def get_lease(self, name: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.get(SchedulerLeaseRow, name)
+            if row is None:
+                return None
+            return {"name": row.name, "holder": row.holder, "expires_at": _aware(row.expires_at)}
+
+    # -------------------------------------------------------- integrations
+    def create_integration(
+        self,
+        integration_id: str,
+        kind: str,
+        name: str,
+        config: dict,
+        rules: dict | None = None,
+        enabled: bool = True,
+        created_at: datetime | None = None,
+    ) -> dict:
+        """``config`` (URLs, tokens) is encrypted at rest; ``rules`` is stored as
+        plain JSON so the dispatcher can filter without decrypting anything."""
+        _check(kind, INTEGRATION_KINDS, "integration kind")
+        now = created_at or _utcnow()
+        with self._db.Session() as s, s.begin():
+            row = IntegrationSettingRow(
+                id=integration_id,
+                kind=kind,
+                name=name,
+                config_ciphertext=encrypt_json(config),
+                rules=dict(rules or {}),
+                enabled=enabled,
+                created_at=now,
+                updated_at=now,
+            )
+            s.add(row)
+            return self._integration_dict(row, config)
+
+    @staticmethod
+    def _integration_dict(r: IntegrationSettingRow, config: dict | None) -> dict:
+        return {
+            "id": r.id,
+            "kind": r.kind,
+            "name": r.name,
+            "config": dict(config) if config is not None else None,
+            "rules": dict(r.rules or {}),
+            "enabled": r.enabled,
+            "created_at": _aware(r.created_at),
+            "updated_at": _aware(r.updated_at),
+        }
+
+    def get_integration(self, integration_id: str) -> dict | None:
+        """Returns the decrypted ``config``; ``config`` is None if the key has
+        rotated and the ciphertext no longer decrypts (the row itself survives so
+        the operator can re-enter it)."""
+        with self._db.Session() as s:
+            row = s.get(IntegrationSettingRow, integration_id)
+            if row is None:
+                return None
+            return self._integration_dict(row, decrypt_json(row.config_ciphertext))
+
+    def list_integrations(
+        self, kind: str | None = None, enabled: bool | None = None
+    ) -> list[dict]:
+        with self._db.Session() as s:
+            stmt = select(IntegrationSettingRow).order_by(IntegrationSettingRow.created_at)
+            if kind is not None:
+                stmt = stmt.where(IntegrationSettingRow.kind == kind)
+            if enabled is not None:
+                stmt = stmt.where(IntegrationSettingRow.enabled.is_(enabled))
+            return [
+                self._integration_dict(r, decrypt_json(r.config_ciphertext))
+                for r in s.scalars(stmt).all()
+            ]
+
+    def update_integration(
+        self,
+        integration_id: str,
+        name: str | None = None,
+        config: dict | None = None,
+        rules: dict | None = None,
+        enabled: bool | None = None,
+        updated_at: datetime | None = None,
+    ) -> bool:
+        """Partial update: None leaves a field alone. ``kind`` is immutable — a
+        Slack config is meaningless to the Jira sender, so change it by replacing
+        the integration."""
+        with self._db.Session() as s, s.begin():
+            row = s.get(IntegrationSettingRow, integration_id)
+            if row is None:
+                return False
+            if name is not None:
+                row.name = name
+            if config is not None:
+                row.config_ciphertext = encrypt_json(config)
+            if rules is not None:
+                row.rules = dict(rules)
+            if enabled is not None:
+                row.enabled = enabled
+            row.updated_at = updated_at or _utcnow()
+            return True
+
+    def delete_integration(self, integration_id: str) -> bool:
+        with self._db.Session() as s, s.begin():
+            row = s.get(IntegrationSettingRow, integration_id)
+            if row is None:
+                return False
+            s.delete(row)
+            return True
+
+    # ------------------------------------------------- target verification
+    def issue_verification(
+        self, host: str, token: str, method: str, created_at: datetime | None = None
+    ) -> dict:
+        """Issue (or re-issue) a proof-of-control token for a host. Re-issuing
+        clears any earlier verification: a new token means the old proof no
+        longer says anything about who controls the host now."""
+        _check(method, VERIFICATION_METHODS, "verification method")
+        with self._db.Session() as s, s.begin():
+            row = s.get(TargetVerificationRow, host)
+            if row is None:
+                row = TargetVerificationRow(
+                    host=host,
+                    token=token,
+                    method=method,
+                    verified_at=None,
+                    verified_by=None,
+                    created_at=created_at or _utcnow(),
+                )
+                s.add(row)
+            else:
+                row.token = token
+                row.method = method
+                row.verified_at = None
+                row.verified_by = None
+                row.created_at = created_at or _utcnow()
+            return self._verification_dict(row)
+
+    @staticmethod
+    def _verification_dict(r: TargetVerificationRow) -> dict:
+        return {
+            "host": r.host,
+            "token": r.token,
+            "method": r.method,
+            "verified_at": _aware(r.verified_at),
+            "verified_by": r.verified_by,
+            "created_at": _aware(r.created_at),
+            "verified": r.verified_at is not None,
+        }
+
+    def mark_verified(self, host: str, by: str, at: datetime | None = None) -> bool:
+        """False if no token was ever issued for the host — verification without
+        an issued token is exactly the bypass this table exists to prevent."""
+        with self._db.Session() as s, s.begin():
+            row = s.get(TargetVerificationRow, host)
+            if row is None:
+                return False
+            row.verified_at = at or _utcnow()
+            row.verified_by = by
+            return True
+
+    def get_verification(self, host: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.get(TargetVerificationRow, host)
+            return self._verification_dict(row) if row else None
+
+    def is_verified(self, host: str) -> bool:
+        with self._db.Session() as s:
+            row = s.get(TargetVerificationRow, host)
+            return row is not None and row.verified_at is not None
+
+    def list_verifications(self) -> list[dict]:
+        with self._db.Session() as s:
+            rows = s.scalars(
+                select(TargetVerificationRow).order_by(TargetVerificationRow.host)
+            ).all()
+            return [self._verification_dict(r) for r in rows]
+
+    def delete_verification(self, host: str) -> bool:
+        with self._db.Session() as s, s.begin():
+            row = s.get(TargetVerificationRow, host)
+            if row is None:
+                return False
+            s.delete(row)
+            return True

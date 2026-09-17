@@ -72,12 +72,15 @@ class CsrfCheck(PassiveCheck):
                         "Passive read: a token delivered via header/JS or a SameSite "
                         "cookie defense would not be visible here. Confirm manually."
                     ),
+                    "verification": "Submit the form from a foreign origin without any "
+                    "token and confirm the server accepts the state change.",
                 },
                 remediation=(
                     "Protect state-changing requests with a per-session, per-request "
                     "anti-CSRF token validated server-side, and/or set SameSite=Lax|Strict "
                     "on session cookies."
                 ),
+                verified=False,  # absence of a field is not absence of a defense
             )
         ]
 
@@ -153,4 +156,6 @@ class CsrfTokenStrengthCheck(SiteCheck):
                 "request), bind it to the user session, and validate it server-side on "
                 "every state-changing request."
             ),
+            transaction=second.transaction,
+            verified=True,  # the identical token value was observed twice
         )

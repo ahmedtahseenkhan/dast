@@ -107,7 +107,10 @@ class WeakLockoutCheck(SiteCheck):
                     "same response with no lockout, throttling, or CAPTCHA — brute-force "
                     "and credential-stuffing are unimpeded."
                 ),
+                "verification": f"No lockout within {attempts} attempts is inferred to "
+                "mean none exists; confirm the policy threshold with the operator or "
+                "a longer (destructive) burst.",
             },
             remediation=_REMEDIATION,
-            verified=True,
+            verified=False,
         )

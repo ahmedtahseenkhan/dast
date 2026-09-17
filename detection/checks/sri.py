@@ -98,4 +98,5 @@ class SriCheck(PassiveCheck):
                 "crossorigin to external <script>/<link> tags so a tampered resource "
                 "is rejected by the browser."
             ),
+            verified=True,  # the tags without integrity= are in the markup
         )

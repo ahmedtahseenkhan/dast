@@ -20,16 +20,52 @@ access-control *and* GDPR confidentiality) — that fan-out is intentional.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import StrEnum
+
+
+class Requirement(StrEnum):
+    """Scan coverage a control needs before "no findings" means anything.
+
+    A control whose requirement was not met in this scan is reported as
+    *not assessed* rather than *no issues observed* — see ``model.py``.
+    """
+
+    #: The scan sent payloads (active checks ran). Injection, SSRF, access-control
+    #: and authentication weaknesses are only ever found by probing.
+    ACTIVE = "active"
+    #: The scan had a working session. Anything behind a login — access control,
+    #: session handling, authentication logic — is untested without one.
+    AUTHENTICATED = "authenticated"
+    #: JavaScript rendering was on. DOM-side weaknesses (DOM XSS, client-side
+    #: integrity, WebSocket use) only exist once the client has executed.
+    DYNAMIC = "dynamic"
 
 
 @dataclass(frozen=True)
 class Control:
-    """One requirement/criterion within a framework."""
+    """One requirement/criterion within a framework.
+
+    ``requires`` — coverage that must have been present for a clean result to be
+    reported as "no issues observed"; any unmet entry makes the control *not
+    assessed*. ``partial`` — coverage that widens the assessment but is not needed
+    to assess the control at all; an unmet entry is rendered as a caveat only.
+    """
 
     id: str
     title: str
     cwes: frozenset[str]
+    requires: frozenset[Requirement] = field(default_factory=frozenset)
+    partial: frozenset[Requirement] = field(default_factory=frozenset)
+
+
+#: Every framework here is assessed the same way: a DAST scan of the web surface.
+#: The wording is deliberate — a clean HIPAA table is not HIPAA compliance.
+DEFAULT_SCOPE_NOTE = (
+    "Scope: technical web-surface controls only, as observable by dynamic testing. "
+    "Not an assessment of policy, process, physical or organisational controls, and "
+    "not a compliance determination."
+)
 
 
 @dataclass(frozen=True)
@@ -38,6 +74,7 @@ class Standard:
     name: str
     note: str
     controls: tuple[Control, ...]
+    scope_note: str = DEFAULT_SCOPE_NOTE
 
     def control_for_cwe(self, cwe: str) -> list[Control]:
         return [c for c in self.controls if cwe in c.cwes]
@@ -50,8 +87,31 @@ class Standard:
         return frozenset(out)
 
 
-def _c(id_: str, title: str, *cwes: str) -> Control:
-    return Control(id=id_, title=title, cwes=frozenset(cwes))
+# CWEs whose weakness lives in the client: only observable with JavaScript rendered.
+_CLIENT_SIDE_CWES = frozenset({"CWE-79", "CWE-353", "CWE-1021", "CWE-346"})
+
+
+def _c(
+    id_: str,
+    title: str,
+    *cwes: str,
+    requires: tuple[Requirement, ...] = (),
+) -> Control:
+    cwe_set = frozenset(cwes)
+    partial: set[Requirement] = set()
+    # A control that touches client-side CWEs is only fully assessed with JS
+    # rendering; it is still *assessed* without it (its server-side CWEs were
+    # tested), so this is a caveat, not a hard requirement.
+    if cwe_set & _CLIENT_SIDE_CWES:
+        partial.add(Requirement.DYNAMIC)
+    # Likewise a control mixing passive and probed CWEs is partially assessed by a
+    # passive-only scan.
+    if cwe_set & _ACTIVE_CWES and Requirement.ACTIVE not in requires:
+        partial.add(Requirement.ACTIVE)
+    return Control(
+        id=id_, title=title, cwes=cwe_set,
+        requires=frozenset(requires), partial=frozenset(partial - set(requires)),
+    )
 
 
 # --- CWE groupings reused across frameworks (defined once, referenced below) ----
@@ -100,6 +160,14 @@ _DESERIALIZE = ("CWE-502",)  # insecure deserialization / serialized object expo
 # session fixation.
 _AUTH = ("CWE-347", "CWE-613", "CWE-204", "CWE-1392", "CWE-307", "CWE-384")
 
+# CWEs that are only ever found by sending payloads (active checks).
+_ACTIVE_CWES = frozenset(
+    (*_INJECTION, *_ACCESS_CONTROL, *_SSRF_REDIRECT, *_UPLOAD, *_DESERIALIZE, *_AUTH)
+)
+# Requirement shorthands for the tables below.
+_ACT = (Requirement.ACTIVE,)
+_ACT_AUTH = (Requirement.ACTIVE, Requirement.AUTHENTICATED)
+
 
 # ---------------------------------------------------------------- PCI DSS 4.0 ---
 PCI_DSS = Standard(
@@ -107,11 +175,18 @@ PCI_DSS = Standard(
     name="PCI DSS 4.0",
     note="Payment Card Industry Data Security Standard v4.0. Requirement mapping is "
     "advisory; a passing scan does not by itself establish PCI compliance.",
+    scope_note=(
+        "Scope: technical web-surface controls only, as observable by dynamic "
+        "testing. A clean table is not a PCI DSS compliance determination — policy, "
+        "process and organisational controls are out of scope of a scan."
+    ),
     controls=(
         _c("6.2.4", "Software engineering techniques to prevent injection & scripting attacks",
-           *_INJECTION, *_DESERIALIZE),
+           *_INJECTION, *_DESERIALIZE,
+           requires=_ACT),
         _c("6.4.2", "Protection of public-facing web applications against request forgery",
-           *_SSRF_REDIRECT, "CWE-444"),
+           *_SSRF_REDIRECT, "CWE-444",
+           requires=_ACT),
         _c("4.2.1", "Strong cryptography during transmission of cardholder data",
            *_CRYPTO_TRANSIT),
         _c("2.2", "Secure configuration of system components",
@@ -119,9 +194,11 @@ PCI_DSS = Standard(
         _c("6.3.1", "Identify and manage vulnerabilities in bespoke and third-party software",
            *_COMPONENTS),
         _c("7.1", "Restrict access to system components and data by business need-to-know",
-           *_ACCESS_CONTROL),
+           *_ACCESS_CONTROL,
+           requires=_ACT_AUTH),
         _c("8.3", "Strong authentication for users and administrators",
-           *_AUTH),
+           *_AUTH,
+           requires=_ACT_AUTH),
         _c("3.1", "Prevent unintended exposure of stored/returned account data",
            *_INFO_EXPOSURE, *_UPLOAD),
     ),
@@ -133,15 +210,23 @@ HIPAA = Standard(
     name="HIPAA Security Rule",
     note="45 CFR Part 164 Subpart C. Technical-safeguard mapping is advisory and "
     "addresses ePHI exposure risks a web scan can observe.",
+    scope_note=(
+        "Scope: technical web-surface controls only, as observable by dynamic "
+        "testing. A clean table is not a HIPAA compliance determination — policy, "
+        "process and organisational controls are out of scope of a scan."
+    ),
     controls=(
         _c("164.312(a)(1)", "Access control — restrict ePHI to authorized users",
-           *_ACCESS_CONTROL),
+           *_ACCESS_CONTROL,
+           requires=_ACT_AUTH),
         _c("164.312(e)(1)", "Transmission security — guard ePHI in transit",
            *_CRYPTO_TRANSIT, "CWE-942", "CWE-1021", "CWE-350"),
         _c("164.312(c)(1)", "Integrity — protect ePHI from improper alteration",
-           *_INJECTION, *_SSRF_REDIRECT, "CWE-353", *_UPLOAD, *_DESERIALIZE),
+           *_INJECTION, *_SSRF_REDIRECT, "CWE-353", *_UPLOAD, *_DESERIALIZE,
+           requires=_ACT),
         _c("164.312(d)", "Person or entity authentication — verify who is requesting access",
-           *_AUTH),
+           *_AUTH,
+           requires=_ACT_AUTH),
         _c("164.308(a)(1)", "Security management — risk analysis of exposure & misconfig",
            *_INFO_EXPOSURE, "CWE-16", "CWE-693", *_COMPONENTS),
     ),
@@ -153,9 +238,15 @@ SOC2 = Standard(
     name="SOC 2 (Trust Services Criteria)",
     note="AICPA TSC 2017 (rev.). Findings are mapped to common-criteria references; "
     "SOC 2 attestation additionally requires operating-effectiveness evidence.",
+    scope_note=(
+        "Scope: technical web-surface controls only, as observable by dynamic "
+        "testing. A clean table is not a SOC 2 compliance determination — policy, "
+        "process and organisational controls are out of scope of a scan."
+    ),
     controls=(
         _c("CC6.1", "Logical access controls restrict unauthorized access",
-           *_ACCESS_CONTROL, *_AUTH),
+           *_ACCESS_CONTROL, *_AUTH,
+           requires=_ACT_AUTH),
         _c("CC6.6", "Boundary protection & secure transmission of data",
            *_CRYPTO_TRANSIT, *_SSRF_REDIRECT, "CWE-942", "CWE-1021", "CWE-350"),
         _c("CC6.7", "Prevent unauthorized disclosure of information",
@@ -163,7 +254,8 @@ SOC2 = Standard(
         _c("CC7.1", "Detect configuration vulnerabilities & vulnerable components",
            "CWE-16", "CWE-693", "CWE-353", *_COMPONENTS),
         _c("CC8.1", "Application input handling prevents injection & scripting",
-           *_INJECTION, *_DESERIALIZE),
+           *_INJECTION, *_DESERIALIZE,
+           requires=_ACT),
     ),
 )
 
@@ -173,11 +265,17 @@ GDPR = Standard(
     name="GDPR (Art. 32)",
     note="EU 2016/679 Article 32 — security of processing. Findings indicate risks to "
     "the confidentiality/integrity of personal data; not a lawful-basis assessment.",
+    scope_note=(
+        "Scope: technical web-surface controls only, as observable by dynamic "
+        "testing. A clean table is not a GDPR compliance determination — policy, "
+        "process and organisational controls are out of scope of a scan."
+    ),
     controls=(
         _c("Art.32(1)(a)", "Encryption of personal data in transit",
            *_CRYPTO_TRANSIT),
         _c("Art.32(1)(b)-C", "Ensure ongoing confidentiality of processing systems",
-           *_INJECTION, *_SSRF_REDIRECT, *_ACCESS_CONTROL, *_INFO_EXPOSURE, *_UPLOAD),
+           *_INJECTION, *_SSRF_REDIRECT, *_ACCESS_CONTROL, *_INFO_EXPOSURE, *_UPLOAD,
+           requires=_ACT),
         _c("Art.32(1)(b)-I", "Ensure ongoing integrity of processing systems",
            "CWE-352", "CWE-353", "CWE-113", "CWE-1336", "CWE-942", "CWE-350",
            "CWE-1021", "CWE-614", *_AUTH, *_DESERIALIZE),
@@ -191,22 +289,33 @@ OWASP_TOP10 = Standard(
     key="owasp-top10",
     name="OWASP Top 10 (2021)",
     note="Findings grouped by OWASP Top 10 2021 category via CWE mapping.",
+    scope_note=(
+        "Scope: technical web-surface controls only, as observable by dynamic "
+        "testing. A clean table is not a OWASP Top 10 compliance determination — policy, "
+        "process and organisational controls are out of scope of a scan."
+    ),
     controls=(
         _c("A01", "Broken Access Control",
            "CWE-639", "CWE-352", "CWE-22", "CWE-601", "CWE-538", "CWE-598",
-           "CWE-942", "CWE-350"),
+           "CWE-942", "CWE-350",
+           requires=_ACT_AUTH),
         _c("A02", "Cryptographic Failures", "CWE-319", "CWE-614", "CWE-347", "CWE-327"),
         _c("A03", "Injection",
            "CWE-89", "CWE-79", "CWE-78", "CWE-90", "CWE-643", "CWE-943",
-           "CWE-1336", "CWE-113", "CWE-611"),
-        _c("A04", "Insecure Design", "CWE-434"),
+           "CWE-1336", "CWE-113", "CWE-611",
+           requires=_ACT),
+        _c("A04", "Insecure Design", "CWE-434",
+           requires=_ACT),
         _c("A05", "Security Misconfiguration",
            "CWE-16", "CWE-693", "CWE-1021", "CWE-209", "CWE-444"),
         _c("A06", "Vulnerable and Outdated Components", "CWE-1035"),
         _c("A07", "Identification and Authentication Failures",
-           "CWE-613", "CWE-204", "CWE-1392", "CWE-307", "CWE-384"),
-        _c("A08", "Software and Data Integrity Failures", "CWE-353", *_DESERIALIZE),
-        _c("A10", "Server-Side Request Forgery", "CWE-918"),
+           "CWE-613", "CWE-204", "CWE-1392", "CWE-307", "CWE-384",
+           requires=_ACT_AUTH),
+        _c("A08", "Software and Data Integrity Failures", "CWE-353", *_DESERIALIZE,
+           requires=_ACT),
+        _c("A10", "Server-Side Request Forgery", "CWE-918",
+           requires=_ACT),
     ),
 )
 
@@ -216,19 +325,29 @@ OWASP_API_TOP10 = Standard(
     name="OWASP API Security Top 10 (2023)",
     note="API-oriented grouping; most relevant where the scan covered API endpoints "
     "(e.g. via the OpenAPI importer).",
+    scope_note=(
+        "Scope: technical web-surface controls only, as observable by dynamic "
+        "testing. A clean table is not a OWASP API Top 10 compliance determination — policy, "
+        "process and organisational controls are out of scope of a scan."
+    ),
     controls=(
-        _c("API1", "Broken Object Level Authorization", "CWE-639"),
-        _c("API2", "Broken Authentication", *_AUTH),
+        _c("API1", "Broken Object Level Authorization", "CWE-639",
+           requires=_ACT_AUTH),
+        _c("API2", "Broken Authentication", *_AUTH,
+           requires=_ACT_AUTH),
         _c("API3", "Broken Object Property Level Authorization", "CWE-200", "CWE-598"),
         _c("API4", "Unrestricted Resource Consumption", "CWE-770"),
-        _c("API5", "Broken Function Level Authorization", "CWE-639", "CWE-352"),
-        _c("API7", "Server-Side Request Forgery", "CWE-918"),
+        _c("API5", "Broken Function Level Authorization", "CWE-639", "CWE-352",
+           requires=_ACT_AUTH),
+        _c("API7", "Server-Side Request Forgery", "CWE-918",
+           requires=_ACT),
         _c("API8", "Security Misconfiguration",
            "CWE-16", "CWE-693", "CWE-942", "CWE-319", "CWE-1021", "CWE-614",
            "CWE-353", "CWE-209", "CWE-611", "CWE-79", "CWE-350"),
         _c("API10", "Unsafe Consumption / injection at integration boundaries",
            "CWE-89", "CWE-78", "CWE-943", "CWE-90", "CWE-643", "CWE-113",
-           "CWE-1336", "CWE-434", "CWE-22", "CWE-601", *_DESERIALIZE),
+           "CWE-1336", "CWE-434", "CWE-22", "CWE-601", *_DESERIALIZE,
+           requires=_ACT),
     ),
 )
 

@@ -1,9 +1,11 @@
-import type { MouseEvent } from 'react'
-import { useEffect, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { api } from '../api'
+import type { KeyboardEvent, MouseEvent } from 'react'
+import { useState } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
+import { api, hasRole } from '../api'
 import type { Scan } from '../types'
-import { Card, Empty, Icon, Notice, SevChips, StatusPill, friendlyError, relTime } from '../ui'
+import {
+  Card, Empty, Icon, Notice, SevChips, StatusPill, clickableProps, friendlyError, relTime, usePolling,
+} from '../ui'
 
 const RUNNING = new Set(['queued', 'running', 'cancelling'])
 const FAILED = new Set(['failed', 'refused', 'stopped', 'cancelled'])
@@ -26,13 +28,8 @@ export function Scans() {
     }
   }
 
-  useEffect(() => {
-    let stopped = false
-    const tick = async () => { if (!stopped) await load() }
-    tick()
-    const t = setInterval(tick, 2500)
-    return () => { stopped = true; clearInterval(t) }
-  }, [])
+  usePolling(load, 2500)
+  const canOperate = hasRole('operator')
 
   const act = async (id: string, fn: () => Promise<unknown>) => {
     setBusy(id); setActionErr(null)
@@ -43,7 +40,8 @@ export function Scans() {
 
   const failedCount = scans.filter((s) => FAILED.has(s.status)).length
   const ordered = [...scans].reverse()
-  const stopClick = (e: MouseEvent) => e.stopPropagation()
+  // Keep clicks and key presses on the action buttons from also opening the row.
+  const stopClick = (e: MouseEvent | KeyboardEvent) => e.stopPropagation()
 
   return (
     <>
@@ -52,7 +50,7 @@ export function Scans() {
           <h2>Scans</h2>
           <p>Every scan you've run, newest first.</p>
         </div>
-        {failedCount > 0 && (
+        {canOperate && failedCount > 0 && (
           <button className="ghost sm" disabled={busy === '*'}
             onClick={() => act('*', () => api.clearFailedScans())}>
             <Icon.trash /> Clear failed ({failedCount})
@@ -63,7 +61,7 @@ export function Scans() {
       <Notice error={actionErr} />
       <Card pad={false}>
         {loaded && ordered.length === 0 ? (
-          <Empty>No scans yet. <a href="/new">Start one →</a></Empty>
+          <Empty>No scans yet. {canOperate && <Link to="/new">Start one →</Link>}</Empty>
         ) : (
           <table className="tbl">
             <thead>
@@ -74,7 +72,8 @@ export function Scans() {
                 const running = RUNNING.has(s.status)
                 const reason = friendlyError(s.error) || friendlyError(s.result?.stop_reason)
                 return (
-                  <tr key={s.id} className="clickable" onClick={() => nav(`/scans/${s.id}`)}>
+                  <tr key={s.id} className="clickable"
+                    {...clickableProps(() => nav(`/scans/${s.id}`), `Open scan of ${s.target ?? s.seed_url}`)}>
                     <td>
                       <div style={{ fontWeight: 600 }}>{s.target ?? s.seed_url}</div>
                       <div className="muted mono" style={{ fontSize: 12 }}>{s.seed_url}</div>
@@ -91,19 +90,21 @@ export function Scans() {
                       ? <SevChips counts={s.result.findings_by_severity} />
                       : <span className="muted">—</span>}</td>
                     <td className="muted">{relTime(s.started_at)}</td>
-                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }} onClick={stopClick}>
-                      {running ? (
-                        <button className="icon sm" title="Cancel scan" disabled={busy === s.id}
+                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }} onClick={stopClick} onKeyDown={stopClick}>
+                      {canOperate && (running ? (
+                        <button className="icon sm" title="Cancel scan" aria-label="Cancel scan" disabled={busy === s.id}
                           onClick={() => act(s.id, () => api.cancelScan(s.id))}><Icon.stop /></button>
                       ) : (
-                        <button className="icon sm" title="Re-run this scan" disabled={busy === s.id}
+                        <button className="icon sm" title="Re-run this scan" aria-label="Re-run this scan" disabled={busy === s.id}
                           onClick={() => act(s.id, () => api.rerunScan(s.id).then((r) => nav(`/scans/${r.id}`)))}><Icon.rerun /></button>
+                      ))}
+                      {canOperate && (
+                        <button className="icon sm" title="Delete scan" aria-label="Delete scan" disabled={busy === s.id}
+                          style={{ marginLeft: 6 }}
+                          onClick={() => { if (confirm('Delete this scan and its findings?')) act(s.id, () => api.deleteScan(s.id)) }}>
+                          <Icon.trash />
+                        </button>
                       )}
-                      <button className="icon sm" title="Delete scan" disabled={busy === s.id}
-                        style={{ marginLeft: 6 }}
-                        onClick={() => { if (confirm('Delete this scan and its findings?')) act(s.id, () => api.deleteScan(s.id)) }}>
-                        <Icon.trash />
-                      </button>
                     </td>
                   </tr>
                 )

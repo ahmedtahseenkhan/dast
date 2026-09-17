@@ -13,19 +13,147 @@ Phase 2 additions:
     host must not be hammered because another is idle);
   * a ``scope`` accessor so higher layers (crawler, authenticator) share the gate.
 
+Hardening additions:
+  * **Resolved-IP pinning** (:class:`PinnedTransport`): the egress policy judges the
+    addresses a hostname resolves to, and the transport then connects to *that*
+    address rather than letting the connect phase resolve again — a rebinding DNS
+    server cannot swap in a blocked address between the check and the connect.
+  * **Adaptive backoff**: a 429/503 or a ``Retry-After`` slows the pacing for that
+    host only (honouring Retry-After, otherwise exponential 1 s → 30 s, decaying
+    on success). ``backoff_events`` and ``rate_limited_hosts`` let a scan report
+    "the target rate-limited us N times".
+  * **Per-scan rate**: ``requests_per_second`` (or ``DAST_DEFAULT_RPS``) sets the
+    per-host pacing; ``from_settings`` is the API-facing constructor.
+  * **Verified TLS for operator credentials** (``verify_hosts``): scanners skip
+    target certificate verification by necessity, but the operator's own secrets —
+    an OAuth client secret sent to the token endpoint, a form-login password —
+    must not travel over an unverified TLS session, or a network attacker between
+    the scanner and the IdP can read them. Requests to hosts named in
+    ``verify_hosts`` go through a second client with ``verify=True`` that shares the
+    cookie jar and default headers; the target itself stays unverified.
+
 Rate limiting and concurrency caps remain ON by default — a safeguard, not a knob.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 from collections import defaultdict
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from types import TracebackType
 from urllib.parse import urlsplit
 
 import httpx
 
-from scanner.scope import ScopeManager
+from scanner.scope import BlockedEgressError, ScopeManager
+from scanner.scope import egress as egress_policy
+
+DEFAULT_PER_HOST_INTERVAL = 0.1  # 10 rps per host
+MAX_REQUESTS_PER_SECOND = 100.0
+BACKOFF_INITIAL_SECONDS = 1.0
+BACKOFF_MAX_SECONDS = 30.0
+RETRY_AFTER_CAP_SECONDS = 60.0
+_RATE_LIMIT_STATUSES = frozenset({429, 503})
+
+
+def _default_interval() -> float:
+    """The base per-host interval: ``DAST_DEFAULT_RPS`` when set and valid, else
+    :data:`DEFAULT_PER_HOST_INTERVAL`. A bad value falls back rather than failing."""
+    raw = os.environ.get("DAST_DEFAULT_RPS", "").strip()
+    if raw:
+        try:
+            return interval_for_rps(float(raw))
+        except ValueError:
+            pass
+    return DEFAULT_PER_HOST_INTERVAL
+
+
+def interval_for_rps(rps: float) -> float:
+    """Validate a requests-per-second setting and convert it to a per-host interval.
+    Only values in (0, 100] are accepted: 0 or negative means "never send", and
+    above 100 rps a scanner is a load test."""
+    try:
+        value = float(rps)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"requests_per_second must be a number, got {rps!r}") from exc
+    if value != value or not 0 < value <= MAX_REQUESTS_PER_SECOND:
+        raise ValueError(
+            f"requests_per_second must be in (0, {MAX_REQUESTS_PER_SECOND:g}], got {rps!r}"
+        )
+    return 1.0 / value
+
+
+def parse_retry_after(value: str | None, *, now: datetime | None = None) -> float | None:
+    """Seconds to wait per a ``Retry-After`` header (delta-seconds or an HTTP date),
+    capped at :data:`RETRY_AFTER_CAP_SECONDS`. None when absent or unparseable."""
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    seconds: float | None = None
+    if text.isdigit():
+        seconds = float(text)
+    else:
+        try:
+            when = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        seconds = (when - (now or datetime.now(UTC))).total_seconds()
+    return max(0.0, min(seconds, RETRY_AFTER_CAP_SECONDS))
+
+
+class PinnedTransport(httpx.AsyncHTTPTransport):
+    """An ``AsyncHTTPTransport`` that connects to the address the egress policy
+    already judged (DNS rebinding defence).
+
+    For a request whose host is a name, the host is resolved through the egress
+    module's cached resolver — the same cache the scope guard used, so there is one
+    resolution per host per process — every address is judged, and the request is
+    rewritten to the chosen IP literal. The original ``Host`` header and the TLS
+    SNI (``request.extensions["sni_hostname"]``) are preserved, so the server sees
+    the name it expects and certificate verification (where enabled) still checks
+    the hostname. The rewrite happens only here, inside the transport: cookies,
+    redirects and scope checks at the client layer keep seeing the original URL.
+
+    Pinning is skipped for IP-literal hosts, when ``DAST_EGRESS_RESOLVE=0``, and
+    when the resolver returns nothing (mocked transports, NXDOMAIN); the request
+    then passes through unchanged to the underlying connection pool, which is what
+    respx intercepts.
+    """
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        host = (request.url.host or "").lower()
+        pinned = await self._pin(host)
+        if pinned is None:
+            return await super().handle_async_request(request)
+        headers = httpx.Headers(request.headers)
+        headers["Host"] = request.url.netloc.decode("ascii")
+        extensions = dict(request.extensions)
+        if request.url.scheme == "https":
+            extensions["sni_hostname"] = host
+        rewritten = httpx.Request(
+            request.method,
+            request.url.copy_with(host=pinned),
+            headers=headers,
+            stream=request.stream,
+            extensions=extensions,
+        )
+        return await super().handle_async_request(rewritten)
+
+    @staticmethod
+    async def _pin(host: str) -> str | None:
+        if not host or egress_policy.is_ip_literal(host) or not egress_policy.resolution_enabled():
+            return None
+        refusal = await egress_policy.egress_refusal_resolved(host)
+        if refusal is not None:
+            raise BlockedEgressError(host, refusal)
+        return await egress_policy.pinned_address(host)
 
 
 class GuardedHttpEngine:
@@ -34,17 +162,40 @@ class GuardedHttpEngine:
         scope: ScopeManager,
         *,
         max_concurrency: int = 5,
-        per_host_interval_seconds: float = 0.1,
+        per_host_interval_seconds: float | None = None,
+        requests_per_second: float | None = None,
         timeout: float = 15.0,
         follow_redirects: bool = False,
         headers: dict[str, str] | None = None,
         verify_tls: bool = False,
+        verify_hosts: Iterable[str] | None = None,
     ) -> None:
+        """
+        ``requests_per_second`` (validated, in (0, 100]) takes precedence over
+        ``per_host_interval_seconds``; with neither, ``DAST_DEFAULT_RPS`` or the
+        built-in default applies. ``verify_hosts`` names hosts (case-insensitive,
+        optionally ``host:port``) whose TLS certificates *must* verify — the
+        operator's IdP / login hosts — while the scan target stays unverified.
+        """
         self._scope = scope
         self._semaphore = asyncio.Semaphore(max_concurrency)
-        self._per_host_interval = per_host_interval_seconds
+        self._max_concurrency = max_concurrency
+        if requests_per_second is not None:
+            self._per_host_interval = interval_for_rps(requests_per_second)
+        elif per_host_interval_seconds is not None:
+            self._per_host_interval = max(0.0, float(per_host_interval_seconds))
+        else:
+            self._per_host_interval = _default_interval()
         self._host_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._host_last_sent: dict[str, float] = {}
+        # Adaptive backoff state, per host: the current extra interval (exponential
+        # ladder) and the earliest loop time the next request may be sent.
+        self._host_backoff: dict[str, float] = {}
+        self._host_not_before: dict[str, float] = {}
+        self.backoff_events: dict[str, int] = {}
+        self.rate_limited_hosts: set[str] = set()
+        self._sleep = asyncio.sleep  # patched by tests to avoid real waits
+        self._verify_hosts = frozenset(_normalise_host(h) for h in (verify_hosts or ()) if h)
         # TLS verification is OFF by default: scan targets (test/staging/appliances)
         # routinely present self-signed, expired, or hostname-mismatched certificates,
         # and a scanner that refuses them cannot do its job — Burp, ZAP, Nikto and
@@ -54,9 +205,52 @@ class GuardedHttpEngine:
             timeout=timeout,
             follow_redirects=follow_redirects,
             headers=headers or {},
-            verify=verify_tls,
+            transport=PinnedTransport(verify=verify_tls),
             event_hooks={"request": [self._on_request]},
         )
+        # Operator credentials (OAuth client secrets, login passwords) must not
+        # travel over unverified TLS: hosts in ``verify_hosts`` use this client.
+        # Same cookie jar (a login there must populate the scan session), same
+        # default headers, same wire-level scope hook.
+        self._verified_client: httpx.AsyncClient | None = None
+        if self._verify_hosts and not verify_tls:
+            self._verified_client = httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=follow_redirects,
+                headers=headers or {},
+                transport=PinnedTransport(verify=True),
+                event_hooks={"request": [self._on_request]},
+            )
+            self._verified_client.cookies.jar = self._client.cookies.jar
+
+    @classmethod
+    def from_settings(
+        cls,
+        scope: ScopeManager,
+        *,
+        rate_limit_rps: float | None = None,
+        max_concurrency: int | None = None,
+        verify_hosts: Iterable[str] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+        follow_redirects: bool = False,
+        verify_tls: bool = False,
+    ) -> GuardedHttpEngine:
+        """Build an engine from per-scan settings as the API holds them: ``None``
+        means "use the default". ``rate_limit_rps`` outside (0, 100] raises
+        ``ValueError`` so the API can turn it into a 422."""
+        kwargs: dict[str, object] = {
+            "requests_per_second": rate_limit_rps,
+            "verify_hosts": verify_hosts,
+            "headers": headers,
+            "follow_redirects": follow_redirects,
+            "verify_tls": verify_tls,
+        }
+        if max_concurrency is not None:
+            kwargs["max_concurrency"] = max_concurrency
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        return cls(scope, **kwargs)  # type: ignore[arg-type]
 
     @property
     def scope(self) -> ScopeManager:
@@ -67,6 +261,23 @@ class GuardedHttpEngine:
         """The live session cookie jar (populated by login, reused on later requests)."""
         return self._client.cookies
 
+    @property
+    def per_host_interval(self) -> float:
+        """Base seconds between requests to one host (before any backoff)."""
+        return self._per_host_interval
+
+    @property
+    def requests_per_second(self) -> float | None:
+        return 1.0 / self._per_host_interval if self._per_host_interval > 0 else None
+
+    @property
+    def max_concurrency(self) -> int:
+        return self._max_concurrency
+
+    @property
+    def verify_hosts(self) -> frozenset[str]:
+        return self._verify_hosts
+
     def set_default_header(self, name: str, value: str) -> None:
         """Set a default header sent on every subsequent request.
 
@@ -75,29 +286,96 @@ class GuardedHttpEngine:
         without threading it through each call site.
         """
         self._client.headers[name] = value
+        if self._verified_client is not None:
+            self._verified_client.headers[name] = value
+
+    def requires_verified_tls(self, url: str) -> bool:
+        """Whether ``url`` is on a host whose certificate must verify."""
+        if not self._verify_hosts:
+            return False
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower().rstrip(".")
+        if not host:
+            return False
+        if host in self._verify_hosts:
+            return True
+        return parts.port is not None and f"{host}:{parts.port}" in self._verify_hosts
 
     async def _on_request(self, request: httpx.Request) -> None:
         # Wire-level gate: fires for the initial request AND any redirect httpx
-        # follows. Raising here aborts the send before bytes leave.
-        self._scope.guard(str(request.url))
+        # follows. Raising here aborts the send before bytes leave. The resolved
+        # form also judges the addresses the hostname maps to (egress policy).
+        await self._scope.guard_resolved(str(request.url))
+
+    # ------------------------------------------------------------------ pacing
+    def pending_delay(self, host: str) -> float:
+        """Seconds the next request to ``host`` would wait right now (pacing plus
+        any active backoff). Diagnostic; the throttle computes the same thing."""
+        host = host.lower()
+        now = asyncio.get_event_loop().time()
+        interval = max(self._per_host_interval, self._host_backoff.get(host, 0.0))
+        paced = interval - (now - self._host_last_sent.get(host, -float("inf")))
+        held = self._host_not_before.get(host, 0.0) - now
+        return max(0.0, paced, held)
+
+    def current_backoff(self, host: str) -> float:
+        """The host's current extra interval on the exponential ladder (0 = none)."""
+        return self._host_backoff.get(host.lower(), 0.0)
 
     async def _throttle(self, host: str) -> None:
         # One clock per host so hosts don't interfere with each other's pacing.
         async with self._host_locks[host]:
             loop = asyncio.get_event_loop()
-            last = self._host_last_sent.get(host, 0.0)
-            wait = self._per_host_interval - (loop.time() - last)
+            last = self._host_last_sent.get(host)
+            interval = max(self._per_host_interval, self._host_backoff.get(host, 0.0))
+            wait = 0.0 if last is None else interval - (loop.time() - last)
+            wait = max(wait, self._host_not_before.get(host, 0.0) - loop.time())
             if wait > 0:
-                await asyncio.sleep(wait)
+                await self._sleep(wait)
+            self._host_not_before.pop(host, None)  # the one-shot hold is consumed
             self._host_last_sent[host] = loop.time()
 
+    def _record_response(self, host: str, response: httpx.Response) -> None:
+        retry_after = parse_retry_after(response.headers.get("Retry-After"))
+        limited = response.status_code in _RATE_LIMIT_STATUSES or retry_after is not None
+        if not limited:
+            # Decay: halve the ladder on each success until it is below the base.
+            current = self._host_backoff.get(host)
+            if current is not None:
+                current /= 2
+                if current < max(self._per_host_interval, BACKOFF_INITIAL_SECONDS / 2):
+                    self._host_backoff.pop(host, None)
+                else:
+                    self._host_backoff[host] = current
+            return
+        previous = self._host_backoff.get(host, 0.0)
+        ladder = (
+            BACKOFF_INITIAL_SECONDS if previous <= 0 else min(previous * 2, BACKOFF_MAX_SECONDS)
+        )
+        self._host_backoff[host] = ladder
+        delay = retry_after if retry_after is not None else ladder
+        self._host_not_before[host] = asyncio.get_event_loop().time() + delay
+        self.backoff_events[host] = self.backoff_events.get(host, 0) + 1
+        self.rate_limited_hosts.add(host)
+
+    # ---------------------------------------------------------------- requests
     async def request(self, method: str, url: str, **kwargs: object) -> httpx.Response:
         # Pre-flight gate: refuse before acquiring a slot or building a request.
-        self._scope.guard(url)
+        await self._scope.guard_resolved(url)
         host = (urlsplit(url).hostname or "").lower()
+        # Pace before taking a slot: a host in long backoff must not park its
+        # waiting requests in the concurrency slots other hosts need.
+        await self._throttle(host)
         async with self._semaphore:
-            await self._throttle(host)
-            return await self._client.request(method, url, **kwargs)  # type: ignore[arg-type]
+            if self._verified_client is not None and self.requires_verified_tls(url):
+                # Built by the main client (its default headers + shared cookies),
+                # sent by the verifying one.
+                built = self._client.build_request(method, url, **kwargs)  # type: ignore[arg-type]
+                response = await self._verified_client.send(built)
+            else:
+                response = await self._client.request(method, url, **kwargs)  # type: ignore[arg-type]
+        self._record_response(host, response)
+        return response
 
     async def get(self, url: str, **kwargs: object) -> httpx.Response:
         return await self.request("GET", url, **kwargs)
@@ -110,6 +388,8 @@ class GuardedHttpEngine:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+        if self._verified_client is not None:
+            await self._verified_client.aclose()
 
     async def __aenter__(self) -> GuardedHttpEngine:
         return self
@@ -121,3 +401,13 @@ class GuardedHttpEngine:
         tb: TracebackType | None,
     ) -> None:
         await self.aclose()
+
+
+def _normalise_host(value: str) -> str:
+    """``verify_hosts`` entries may be a bare host, ``host:port`` or a full URL."""
+    text = value.strip().lower()
+    if "://" in text:
+        parts = urlsplit(text)
+        host = (parts.hostname or "").rstrip(".")
+        return f"{host}:{parts.port}" if parts.port else host
+    return text.rstrip(".")

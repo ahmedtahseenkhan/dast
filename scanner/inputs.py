@@ -9,6 +9,7 @@ zero dependency on any detection logic.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from urllib.parse import urlsplit, urlunsplit
@@ -56,3 +57,114 @@ class InjectableInput:
     @property
     def key(self) -> tuple[str, str, str, str]:
         return (self.method.upper(), canonical_endpoint(self.url), str(self.location), self.name)
+
+
+# ------------------------------------------------------------ URL templating
+#
+# Crawled URLs repeat the same route with different identifiers (``/users/42``,
+# ``/users/43``, …). Collapsing those to one template keeps the page budget for new
+# routes, and the placeholder marks the segment as a PATH input. Placeholders use
+# the OpenAPI ``{name}`` style so ``transport.mutate`` substitutes them exactly as it
+# does for spec-imported inputs.
+
+_NUMERIC_RE = re.compile(r"^\d+$")
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_HEX_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-+=]{20,}$")
+_EXTENSION_RE = re.compile(r"^(?P<stem>.+?)(?P<ext>\.[A-Za-z0-9]{1,5})$")
+
+
+def _split_extension(segment: str) -> tuple[str, str]:
+    """``("123", ".html")`` for ``123.html``; ``("1.5", "")`` when the "extension"
+    is numeric (a version-like segment, not a file suffix)."""
+    m = _EXTENSION_RE.match(segment)
+    if m and not _NUMERIC_RE.match(m.group("ext")[1:]):
+        return m.group("stem"), m.group("ext")
+    return segment, ""
+
+
+def classify_segment(segment: str) -> str | None:
+    """The placeholder kind (``id``/``uuid``/``hash``/``token``) for one path
+    segment, or None when it is a literal route word. A short file extension
+    (``123.html``) is ignored for classification."""
+    stem, _ = _split_extension(segment)
+    if _NUMERIC_RE.match(stem):
+        return "id"
+    if _UUID_RE.match(stem):
+        return "uuid"
+    if _HEX_RE.match(stem):
+        return "hash"
+    if _TOKEN_RE.match(stem):
+        # Base64-ish: opaque tokens mix digits and letters (or carry base64/url-safe
+        # punctuation); a long plain word like "internationalization" is a route.
+        has_digit = any(c.isdigit() for c in stem)
+        has_alpha = any(c.isalpha() for c in stem)
+        mixed_case = any(c.isupper() for c in stem) and any(c.islower() for c in stem)
+        punct = any(c in "_-+=" for c in stem)
+        if has_digit and has_alpha and (mixed_case or punct):
+            return "token"
+    return None
+
+
+def path_placeholders(url: str) -> list[tuple[int, str, str]]:
+    """``(segment_index, kind, concrete_value)`` for each path segment of ``url``
+    that looks like an identifier, in path order. ``concrete_value`` excludes a
+    trailing file extension."""
+    segments = urlsplit(url).path.split("/")
+    out: list[tuple[int, str, str]] = []
+    for index, segment in enumerate(segments):
+        kind = classify_segment(segment)
+        if kind is not None:
+            out.append((index, kind, _split_extension(segment)[0]))
+    return out
+
+
+def _placeholder_segment(segment: str, name: str) -> str:
+    return "{" + name + "}" + _split_extension(segment)[1]
+
+
+def template_url(url: str) -> str:
+    """Replace identifier-looking path segments with ``{id}``, ``{uuid}``,
+    ``{hash}`` (hex, >= 16 chars) or ``{token}`` (base64-ish, >= 20 chars).
+
+    Pure; the query string and fragment are left untouched, so callers wanting an
+    endpoint identity should pass ``canonical_endpoint(url)``.
+    """
+    parts = urlsplit(url)
+    segments = parts.path.split("/")
+    for index, kind, _ in path_placeholders(url):
+        segments[index] = _placeholder_segment(segments[index], kind)
+    return urlunsplit((parts.scheme, parts.netloc, "/".join(segments), parts.query, parts.fragment))
+
+
+def path_inputs(url: str, method: str = "GET") -> list[InjectableInput]:
+    """One PATH input per identifier segment of ``url``, following the OpenAPI
+    importer's convention: the input's URL keeps ``{name}`` for the probed segment
+    only, every other identifier stays concrete, and ``example_value`` is the
+    observed segment. Names repeat their kind with a suffix from the second
+    occurrence on (``id``, ``id2``) so two ids in one route stay distinguishable."""
+    endpoint = canonical_endpoint(url)
+    placeholders = path_placeholders(endpoint)
+    if not placeholders:
+        return []
+    parts = urlsplit(endpoint)
+    segments = parts.path.split("/")
+    counts: dict[str, int] = {}
+    out: list[InjectableInput] = []
+    for index, kind, concrete in placeholders:
+        counts[kind] = counts.get(kind, 0) + 1
+        name = kind if counts[kind] == 1 else f"{kind}{counts[kind]}"
+        templated = list(segments)
+        templated[index] = _placeholder_segment(segments[index], name)
+        out.append(
+            InjectableInput(
+                url=urlunsplit((parts.scheme, parts.netloc, "/".join(templated), "", "")),
+                method=method.upper(),
+                location=InputLocation.PATH,
+                name=name,
+                example_value=concrete,
+            )
+        )
+    return out

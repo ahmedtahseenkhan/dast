@@ -76,4 +76,5 @@ class LegacyHeadersCheck(PassiveCheck):
             owasp=self.owasp,
             evidence={"note": "Deprecated header; absence is informational, not a risk."},
             remediation=remediation,
+            verified=True,  # observed absence
         )

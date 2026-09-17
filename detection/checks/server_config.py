@@ -110,6 +110,7 @@ class ServerConfigCheck(SiteCheck):
                     "in it; protect them with authentication/authorization instead."
                 ),
                 transaction=tx,
+                verified=True,
             )
         ]
 
@@ -149,6 +150,7 @@ class ServerConfigCheck(SiteCheck):
                         "file entirely if no Flash/Silverlight client needs it."
                     ),
                     transaction=tx,
+                    verified=True,
                 )
             )
         return findings
@@ -191,6 +193,7 @@ class ServerConfigCheck(SiteCheck):
                         "file or a 403/404."
                     ),
                     transaction=tx,
+                    verified=True,
                 )
             )
         return findings
@@ -228,6 +231,7 @@ class ServerConfigCheck(SiteCheck):
                             "(Apache: 'TraceEnable off'; deny TRACE/TRACK at the WAF)."
                         ),
                         transaction=tx,
+                        verified=True,
                     )
                 )
         return findings
@@ -264,5 +268,6 @@ class ServerConfigCheck(SiteCheck):
                     "Publish a security.txt at /.well-known/security.txt with at least a "
                     "Contact field (see RFC 9116) so researchers can report issues."
                 ),
+                verified=True,  # observed: both well-known locations were probed
             )
         ]

@@ -71,6 +71,13 @@ def test_sarif_report_levels_and_rules() -> None:
     levels = {r["ruleId"]: r["level"] for r in run["results"]}
     assert levels["reflected-xss"] == "error"
     assert levels["security-headers"] == "warning"
+    # Cross-run alert identity for GitHub/Azure code scanning, and real help text.
+    for r in run["results"]:
+        assert r["partialFingerprints"]["novascan/v1"]
+    rule = next(r for r in run["tool"]["driver"]["rules"] if r["id"] == "reflected-xss")
+    assert rule["helpUri"] == "https://cwe.mitre.org/data/definitions/79.html"
+    assert rule["help"]["text"]
+    assert "example.com" not in run["tool"]["driver"]["informationUri"]
     # Rules are de-duplicated by check id.
     assert len(run["tool"]["driver"]["rules"]) == 2
 

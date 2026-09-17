@@ -9,7 +9,7 @@ from .auth import (
     basic_auth_header,
     bearer_auth_header,
 )
-from .engine import GuardedHttpEngine
+from .engine import GuardedHttpEngine, PinnedTransport, interval_for_rps, parse_retry_after
 from .oauth import OAuth2Authenticator, OAuth2Config
 from .session import FormLoginReauthenticator, Reauthenticator, SessionKeeper
 
@@ -21,8 +21,11 @@ __all__ = [
     "GuardedHttpEngine",
     "OAuth2Authenticator",
     "OAuth2Config",
+    "PinnedTransport",
     "Reauthenticator",
     "SessionKeeper",
     "basic_auth_header",
     "bearer_auth_header",
+    "interval_for_rps",
+    "parse_retry_after",
 ]

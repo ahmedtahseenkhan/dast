@@ -5,6 +5,15 @@ BeautifulSoup parse, and extract the **injectable inputs** (query params + form
 fields) that the detection layer will later probe. JS-rendered content is out of
 scope here — that's the Playwright tier (Phase 7).
 
+Beyond anchors and forms, the crawl pulls candidate URLs from four more sources,
+every one of them behind the same scope/exclusion gates as a link:
+  * ``/robots.txt`` (``Sitemap:`` and ``Disallow:`` lines) and ``/sitemap.xml``
+    (with sitemap-index recursion), seeded once after the seed page;
+  * same-origin ``<script src>`` bundles, regex-mined for API-looking paths;
+  * JSON responses, walked for same-origin URLs / root-relative paths;
+  * identifier-bearing paths (``/users/42``), which become PATH inputs and are
+    collapsed to a template so the page budget is not spent on ``/users/43…``.
+
 Two invariants:
   * **Scope is respected on every discovered URL.** A link is only fetched if the
     ScopeManager would allow AND the host is authorized. Out-of-scope links are
@@ -15,7 +24,9 @@ Two invariants:
     per-host rate limit paces it. ``crawl()`` also takes a ``should_stop`` predicate
     so a wall-clock deadline or a user cancel can end it — the page budget alone is
     not a time bound, since a slow target can spend the per-request timeout on every
-    one of them.
+    one of them. ``should_stop`` is polled exactly once per queued page; the
+    auxiliary fetches a page triggers (its scripts, the sitemaps) are bounded by
+    fixed counts instead and stop with the page that triggered them.
 """
 
 from __future__ import annotations
@@ -25,13 +36,25 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, urldefrag, urljoin, urlsplit
 
+import httpx
 from bs4 import BeautifulSoup
 
 from scanner.http_engine import GuardedHttpEngine
-from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
+from scanner.inputs import (
+    InjectableInput,
+    InputLocation,
+    canonical_endpoint,
+    path_inputs,
+    template_url,
+)
+
+from . import discovery
+from .page_signals import detect_challenge, looks_like_spa
 
 _FETCHABLE_SCHEMES = {"http", "https"}
 _NON_INJECTABLE_INPUT_TYPES = {"submit", "button", "image", "reset"}
+#: How many concrete URLs of one template are fetched before the rest are collapsed.
+_TEMPLATE_SAMPLES = 2
 
 
 @dataclass
@@ -49,6 +72,13 @@ class CrawlConfig:
         "log-off",
         "logoff",
     )
+    # Auxiliary discovery sources. Each is bounded on its own (see discovery.py) and
+    # can be switched off for a minimal crawl.
+    seed_from_robots_and_sitemaps: bool = True
+    mine_javascript: bool = True
+    walk_json: bool = True
+    collapse_templates: bool = True
+    emit_header_and_cookie_inputs: bool = True
 
 
 @dataclass
@@ -61,9 +91,49 @@ class CrawlResult:
     # WebSocket endpoints the page opened during a dynamic (browser) crawl. Empty for
     # the static crawler, which cannot observe client-side socket connections.
     websockets: list[str] = field(default_factory=list)
+    # Coverage context read off the seed page, so a one-page crawl can be explained
+    # instead of just reported: how many distinct links the crawl discovered (fetched
+    # or not), whether the seed looks like a client-rendered SPA shell (a static crawl
+    # then has nothing to follow), and which WAF's bot-challenge page — if any — was
+    # served instead of the application.
+    links_found: int = 0
+    seed_status: int | None = None
+    spa_suspected: bool = False
+    challenge: str | None = None
+    # In-scope endpoint URLs mined from JavaScript bundles (deduplicated, in discovery
+    # order). They are also queued like links; this list is the audit trail.
+    endpoints_from_js: list[str] = field(default_factory=list)
+    # Distinct URL templates (``/users/{id}``) that had at least one concrete instance
+    # skipped because enough samples of the route had already been fetched.
+    templates_collapsed: int = 0
 
     def input_count(self) -> int:
         return len(self.inputs)
+
+
+@dataclass
+class _CrawlState:
+    """Everything one ``crawl()`` call accumulates. Kept off the Crawler instance so
+    a crawler can be reused and a crawl never leaks into the next."""
+
+    result: CrawlResult
+    should_stop: Callable[[], bool] | None
+    queue: deque[tuple[str, int]]
+    seen_inputs: set[tuple[str, str, str, str]] = field(default_factory=set)
+    visited: set[str] = field(default_factory=set)
+    discovered: set[str] = field(default_factory=set)
+    # template -> concrete URLs fetched; templates that hit the cap are recorded once.
+    template_fetches: dict[str, int] = field(default_factory=dict)
+    collapsed_templates: set[str] = field(default_factory=set)
+    scripts_fetched: set[str] = field(default_factory=set)
+    endpoints_from_js: set[str] = field(default_factory=set)
+    cookies_set: dict[str, str] = field(default_factory=dict)
+    fetched_endpoints: list[str] = field(default_factory=list)
+
+    def add_input(self, inp: InjectableInput) -> None:
+        if inp.key not in self.seen_inputs:
+            self.seen_inputs.add(inp.key)
+            self.result.inputs.append(inp)
 
 
 class Crawler:
@@ -104,47 +174,213 @@ class Crawler:
         ``should_stop`` is polled once per page — returning True ends the crawl
         early and returns what was found so far.
         """
-        result = CrawlResult(seed_url=seed_url)
-        seen_inputs: set[tuple[str, str, str, str]] = set()
-        visited: set[str] = set()
-        queue: deque[tuple[str, int]] = deque([(urldefrag(seed_url).url, 0)])
+        seed = urldefrag(seed_url).url
+        state = _CrawlState(
+            result=CrawlResult(seed_url=seed_url),
+            should_stop=should_stop,
+            queue=deque([(seed, 0)]),
+        )
+        result = state.result
 
-        def add_input(inp: InjectableInput) -> None:
-            if inp.key not in seen_inputs:
-                seen_inputs.add(inp.key)
-                result.inputs.append(inp)
-
-        while queue and result.pages_crawled < self._config.max_pages:
+        seeded = False
+        while state.queue and result.pages_crawled < self._config.max_pages:
             if should_stop is not None and should_stop():
                 break
-            url, depth = queue.popleft()
-            if url in visited:
-                continue
-            visited.add(url)
+            url, depth = state.queue.popleft()
+            await self._process_url(url, depth, state, on_page)
+            if not seeded:
+                # The seed page is processed first, so its own links lead the queue;
+                # robots/sitemap candidates follow at depth 1.
+                seeded = True
+                if self._config.seed_from_robots_and_sitemaps:
+                    await self._seed_from_robots_and_sitemaps(seed, state)
 
-            if not self._allowed(url):
-                result.skipped_out_of_scope += 1
-                continue
-
-            try:
-                resp = await self._engine.get(url)
-            except Exception:  # noqa: BLE001 — a dead link must not kill the crawl
-                continue
-
-            result.pages_crawled += 1
-            result.urls_visited.append(url)
-            if on_page is not None:
-                on_page(result.pages_crawled, self._config.max_pages)
-            self._capture_query_params(url, "GET", add_input)
-
-            if "html" not in resp.headers.get("content-type", "").lower():
-                continue
-
-            soup = self._parse(resp.text)
-            self._extract_forms(url, soup, add_input)
-            self._process_links(url, soup, depth, visited, queue, result, add_input)
-
+        if self._config.emit_header_and_cookie_inputs:
+            self._emit_header_and_cookie_inputs(state)
+        result.endpoints_from_js = sorted(state.endpoints_from_js)
+        result.templates_collapsed = len(state.collapsed_templates)
         return result
+
+    # ------------------------------------------------------------ one page
+
+    async def _process_url(
+        self,
+        url: str,
+        depth: int,
+        state: _CrawlState,
+        on_page: Callable[[int, int], None] | None,
+    ) -> None:
+        result = state.result
+        if url in state.visited:
+            return
+        state.visited.add(url)
+
+        if not self._allowed(url):
+            result.skipped_out_of_scope += 1
+            return
+
+        # The seed and sitemap/robots URLs reach here without passing _consider();
+        # their query params and identifier segments are inputs regardless.
+        self._capture_query_params(url, "GET", state.add_input)
+        self._capture_path_inputs(url, state)
+
+        endpoint = canonical_endpoint(url)
+        template = template_url(endpoint)
+        templated = self._config.collapse_templates and template != endpoint
+        if templated and state.template_fetches.get(template, 0) >= _TEMPLATE_SAMPLES:
+            # Enough samples of this route already fetched: skip the request (it
+            # does not spend page budget) but keep the inputs captured above.
+            state.collapsed_templates.add(template)
+            return
+
+        try:
+            resp = await self._engine.get(url)
+        except Exception:  # noqa: BLE001 — a dead link must not kill the crawl
+            return
+
+        if templated:
+            state.template_fetches[template] = state.template_fetches.get(template, 0) + 1
+
+        result.pages_crawled += 1
+        result.urls_visited.append(url)
+        if on_page is not None:
+            on_page(result.pages_crawled, self._config.max_pages)
+        self._record_cookies(resp, state)
+        if endpoint not in state.fetched_endpoints:
+            state.fetched_endpoints.append(endpoint)
+
+        content_type = resp.headers.get("content-type", "").lower()
+        is_html = "html" in content_type
+        if result.pages_crawled == 1:
+            # The seed decides whether the rest of the crawl can exist at all.
+            result.seed_status = resp.status_code
+            result.challenge = detect_challenge(resp.status_code, resp.headers, resp.text)
+            result.spa_suspected = is_html and looks_like_spa(resp.text)
+
+        if "json" in content_type and self._config.walk_json:
+            self._walk_json(url, resp, depth, state)
+            return
+        if not is_html:
+            return
+
+        soup = self._parse(resp.text)
+        self._extract_forms(url, soup, state.add_input)
+        self._process_links(url, soup, depth, state)
+        if self._config.mine_javascript:
+            await self._mine_scripts(url, soup, depth, state)
+
+    # --------------------------------------------------------- candidates
+
+    def _consider(self, target: str, depth: int, state: _CrawlState) -> bool:
+        """Run one discovered URL through every gate. Counts it in ``links_found``
+        (once), records out-of-scope/excluded ones as skipped, captures the query
+        and path inputs of in-scope ones, and queues them at ``depth + 1`` when the
+        depth budget allows. Returns True when the URL was in scope."""
+        result = state.result
+        target = urldefrag(target).url
+        if urlsplit(target).scheme not in _FETCHABLE_SCHEMES:
+            return False
+        if target not in state.discovered:
+            state.discovered.add(target)
+            result.links_found += 1
+        if self._excluded(target) or not self._allowed(target):
+            # Discovered but deliberately not fetched: session-destroying (excluded
+            # pattern) or out of bounds. Count it, never fetch it.
+            if target not in state.visited:
+                result.skipped_out_of_scope += 1
+                state.visited.add(target)
+            return False
+        # Same-origin, in-scope: its query params and identifier segments are
+        # injectable even if the depth/page budget stops us fetching the link itself.
+        self._capture_query_params(target, "GET", state.add_input)
+        self._capture_path_inputs(target, state)
+        if depth < self._config.max_depth and target not in state.visited:
+            state.queue.append((target, depth + 1))
+        return True
+
+    def _process_links(
+        self, base_url: str, soup: BeautifulSoup, depth: int, state: _CrawlState
+    ) -> None:
+        for a in soup.find_all("a", href=True):
+            self._consider(urljoin(base_url, a["href"]), depth, state)
+
+    async def _mine_scripts(
+        self, page_url: str, soup: BeautifulSoup, depth: int, state: _CrawlState
+    ) -> None:
+        page_origin = _origin(page_url)
+        for script in soup.find_all("script", src=True):
+            if len(state.scripts_fetched) >= discovery.MAX_SCRIPTS:
+                return
+            src = urldefrag(urljoin(page_url, script["src"])).url
+            if src in state.scripts_fetched or _origin(src) != page_origin:
+                continue
+            if not self._allowed(src) or self._excluded(src):
+                continue
+            state.scripts_fetched.add(src)
+            try:
+                resp = await self._engine.get(src)
+            except Exception:  # noqa: BLE001
+                continue
+            if resp.status_code != 200:
+                continue
+            body = resp.content[: discovery.MAX_SCRIPT_BYTES].decode("utf-8", errors="replace")
+            for endpoint in discovery.mine_js_endpoints(body, page_url):
+                if self._consider(endpoint, depth, state):
+                    state.endpoints_from_js.add(urldefrag(endpoint).url)
+
+    def _walk_json(self, url: str, resp: httpx.Response, depth: int, state: _CrawlState) -> None:
+        try:
+            doc = resp.json()
+        except Exception:  # noqa: BLE001 — mislabelled or truncated JSON
+            return
+        for candidate in discovery.walk_json_urls(doc, url):
+            self._consider(candidate, depth, state)
+
+    async def _seed_from_robots_and_sitemaps(self, seed: str, state: _CrawlState) -> None:
+        """Queue in-scope URLs from robots.txt and the sitemap(s) at depth 1.
+        Every fetch goes through the guarded engine; a 404, a soft-404 HTML page
+        or a non-XML body simply contributes nothing."""
+        origin = _origin(seed)
+        sitemaps: list[str] = [urljoin(origin + "/", "sitemap.xml")]
+        robots_url = urljoin(origin + "/", "robots.txt")
+        if self._allowed(robots_url):
+            text = await self._fetch_text(robots_url)
+            robots_sitemaps, disallows = discovery.parse_robots(text, origin)
+            sitemaps = [s for s in robots_sitemaps if s not in sitemaps] + sitemaps
+            for url in disallows:
+                self._consider(url, 0, state)
+
+        urls_seen = 0
+        files = 0
+        pending = deque(sitemaps)
+        fetched: set[str] = set()
+        while pending and files < discovery.MAX_SITEMAP_FILES:
+            sitemap = pending.popleft()
+            if sitemap in fetched or not self._allowed(sitemap) or self._excluded(sitemap):
+                continue
+            fetched.add(sitemap)
+            files += 1
+            text = await self._fetch_text(sitemap, binary=True)
+            children, pages = discovery.parse_sitemap(text)
+            pending.extend(children)
+            for url in pages:
+                if urls_seen >= discovery.MAX_SITEMAP_URLS:
+                    return
+                urls_seen += 1
+                self._consider(url, 0, state)
+
+    async def _fetch_text(self, url: str, *, binary: bool = False) -> str:
+        try:
+            resp = await self._engine.get(url)
+        except Exception:  # noqa: BLE001
+            return ""
+        if resp.status_code != 200:
+            return ""
+        if binary:
+            return discovery.decode_sitemap_body(resp.content[: discovery.MAX_SCRIPT_BYTES])
+        return resp.text[: discovery.MAX_SCRIPT_BYTES]
+
+    # -------------------------------------------------------------- inputs
 
     def _capture_query_params(
         self, url: str, method: str, add_input: Callable[[InjectableInput], None]
@@ -160,37 +396,28 @@ class Crawler:
                 )
             )
 
-    def _process_links(
-        self,
-        base_url: str,
-        soup: BeautifulSoup,
-        depth: int,
-        visited: set[str],
-        queue: deque[tuple[str, int]],
-        result: CrawlResult,
-        add_input: Callable[[InjectableInput], None],
-    ) -> None:
-        for a in soup.find_all("a", href=True):
-            target = urldefrag(urljoin(base_url, a["href"])).url
-            if urlsplit(target).scheme not in _FETCHABLE_SCHEMES:
-                continue
-            if self._excluded(target):
-                # Discovered but deliberately not fetched (session-destroying link).
-                if target not in visited:
-                    result.skipped_out_of_scope += 1
-                    visited.add(target)
-                continue
-            if not self._allowed(target):
-                # Discovered but out of bounds — count it, never fetch it.
-                if target not in visited:
-                    result.skipped_out_of_scope += 1
-                    visited.add(target)
-                continue
-            # Same-origin, in-scope: its query params are injectable even if the
-            # depth/page budget stops us fetching the link itself.
-            self._capture_query_params(target, "GET", add_input)
-            if depth < self._config.max_depth and target not in visited:
-                queue.append((target, depth + 1))
+    def _capture_path_inputs(self, url: str, state: _CrawlState) -> None:
+        for inp in path_inputs(url, "GET"):
+            state.add_input(inp)
+
+    def _record_cookies(self, resp: httpx.Response, state: _CrawlState) -> None:
+        try:
+            headers = resp.headers.get_list("set-cookie")
+        except Exception:  # noqa: BLE001
+            return
+        for name, value in discovery.set_cookie_pairs(headers).items():
+            state.cookies_set.setdefault(name, value)
+
+    def _emit_header_and_cookie_inputs(self, state: _CrawlState) -> None:
+        """Header inputs for the first N fetched endpoints, cookie inputs for every
+        cookie the target set. Emitted after the crawl so the cookie set is complete
+        and the input list stays ordered: discovered inputs first, synthesized last."""
+        seed = state.result.seed_url
+        for endpoint in state.fetched_endpoints[: discovery.MAX_HEADER_ENDPOINTS]:
+            for inp in discovery.header_inputs(endpoint, seed):
+                state.add_input(inp)
+            for inp in discovery.cookie_inputs(endpoint, state.cookies_set):
+                state.add_input(inp)
 
     def _extract_forms(
         self, base_url: str, soup: BeautifulSoup, add_input: Callable[[InjectableInput], None]
@@ -204,7 +431,8 @@ class Crawler:
 
             # All named non-file fields (incl. submit buttons, hidden fields) with
             # their defaults — the "form context" sent alongside whichever field we
-            # inject. File fields are tracked separately (they ride as multipart).
+            # inject. Many apps only run a handler when its submit button / hidden
+            # fields are present. File fields are tracked separately (multipart).
             all_fields: dict[str, str] = {}
             injectable: list[str] = []
             file_fields: list[str] = []
@@ -244,3 +472,8 @@ class Crawler:
                         siblings=dict(all_fields),
                     )
                 )
+
+
+def _origin(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}"

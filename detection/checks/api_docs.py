@@ -100,4 +100,5 @@ class ApiDocsExposureCheck(SiteCheck):
                 "behind authentication. Keep them to internal/staging environments."
             ),
             transaction=tx,
+            verified=True,  # the spec/UI signature is in the fetched body
         )

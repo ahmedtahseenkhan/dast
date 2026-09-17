@@ -1,7 +1,7 @@
-import { type ChangeEvent, useState } from 'react'
+import { type ChangeEvent, useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { api } from '../api'
-import type { LoginConfig, ScanPrefill } from '../types'
+import { api, hasRole } from '../api'
+import type { LoginConfig, QuickScanBody, ScanPrefill, Workspace } from '../types'
 import { Card, Icon, Notice } from '../ui'
 
 const LOCAL = /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i
@@ -18,6 +18,20 @@ export function NewScan() {
   const [pages, setPages] = useState(pre?.pages ?? 50)
   const [active, setActive] = useState(pre?.active ?? true)
   const [dynamic, setDynamic] = useState(pre?.dynamic ?? false)
+  const [profile, setProfile] = useState<'light' | 'deep'>(pre?.profile === 'light' ? 'light' : 'deep')
+  const [browserAvailable, setBrowserAvailable] = useState<boolean | null>(null)
+
+  // JS/SPA rendering defaults ON wherever the server can actually do it. Off by
+  // default, a single-page app crawls as one page and every active check has
+  // nothing to test — the scan looks finished and is empty.
+  useEffect(() => {
+    api.health().then((h) => {
+      const ok = Boolean(h.browser_available)
+      setBrowserAvailable(ok)
+      if (ok && pre?.dynamic === undefined) setDynamic(true)
+    }).catch(() => setBrowserAvailable(null))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const preLogin = pre?.login ?? null
   const [useLogin, setUseLogin] = useState(Boolean(preLogin))
@@ -43,6 +57,20 @@ export function NewScan() {
 
   const [err, setErr] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+
+  // Advanced: tenancy, pacing, exclusions, and the admin verification override.
+  const isAdmin = hasRole('admin')
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([])
+  const [workspaceId, setWorkspaceId] = useState(pre?.workspace_id ?? '')
+  const [rateLimit, setRateLimit] = useState(pre?.rate_limit_rps != null ? String(pre.rate_limit_rps) : '')
+  const [excludeText, setExcludeText] = useState((pre?.exclude_paths ?? []).join('\n'))
+  const advancedPrefilled = Boolean(pre?.workspace_id || pre?.rate_limit_rps != null || pre?.exclude_paths?.length)
+  const [verifyDetail, setVerifyDetail] = useState<string | null>(null)
+  const [overrideVerification, setOverrideVerification] = useState(false)
+  useEffect(() => {
+    api.listWorkspaces().then(setWorkspaces).catch(() => setWorkspaces([]))
+  }, [])
+  const excludePaths = excludeText.split('\n').map((l) => l.trim()).filter(Boolean)
 
   function parseKv(s: string): Record<string, string> {
     const out: Record<string, string> = {}
@@ -72,11 +100,16 @@ export function NewScan() {
     if (!authBy.trim()) { setErr('Enter who is authorizing this scan.'); return }
     const tokenMode = useLogin && authMode === 'token'
     if (tokenMode && !headerValue.trim()) { setErr('Paste the API token to send.'); return }
+    let rps: number | undefined
+    if (rateLimit.trim()) {
+      rps = Number(rateLimit)
+      if (!Number.isFinite(rps) || rps <= 0 || rps > 100) { setErr('Rate limit must be a number above 0 and at most 100 requests/second.'); return }
+    }
     setBusy(true)
     try {
-      const body = {
+      const body: QuickScanBody = {
         target_url: url.trim(), authorized_by: authBy.trim(), confirm,
-        max_depth: depth, max_pages: pages, active, dynamic,
+        max_depth: depth, max_pages: pages, active, dynamic, profile,
         auth_headers: tokenMode ? authHeader() : null,
         // Token auth needs no login step — the header alone authenticates every request.
         login: !useLogin || tokenMode
@@ -96,11 +129,23 @@ export function NewScan() {
                 cookies: parseKv(cookiesStr),
                 extra_fields: parseKv(extraStr),
               },
+        ...(workspaceId ? { workspace_id: workspaceId } : {}),
+        ...(rps !== undefined ? { rate_limit_rps: rps } : {}),
+        ...(excludePaths.length ? { exclude_paths: excludePaths } : {}),
+        ...(isAdmin && verifyDetail && overrideVerification ? { override_verification: true } : {}),
       }
       const scan = await api.quickscan(body)
       nav(`/scans/${scan.id}`)
     } catch (e) {
-      setErr(String(e instanceof Error ? e.message : e))
+      const msg = String(e instanceof Error ? e.message : e)
+      // 422 from DAST_REQUIRE_TARGET_VERIFICATION: keep the steps readable and, for
+      // admins, offer the audited override.
+      if (/has not been verified|REQUIRE_TARGET_VERIFICATION/i.test(msg)) {
+        setVerifyDetail(msg.replace(/\. To verify: /, '.\n\nTo verify: ').replace(/, then POST/, ',\nthen POST'))
+      } else {
+        setVerifyDetail(null)
+        setErr(msg)
+      }
     } finally {
       setBusy(false)
     }
@@ -122,11 +167,24 @@ export function NewScan() {
         <Card title="Target">
           <label className="fld">Target URL</label>
           <input type="text" value={url} placeholder="https://staging.example.com/"
-            onChange={(e) => setUrl(e.target.value)} />
+            onChange={(e) => { setUrl(e.target.value); setVerifyDetail(null); setOverrideVerification(false) }} />
           {LOCAL.test(url.trim()) && (
             <p className="hint">Running in Docker: <code>localhost</code> is mapped to your
               machine automatically, so this reaches a service on your host.</p>
           )}
+
+          <div style={{ marginTop: 14 }}>
+            <label className="fld">Profile</label>
+            <div className="seg" style={{ display: 'inline-flex' }}>
+              <button type="button" className={profile === 'deep' ? 'on' : ''} onClick={() => setProfile('deep')}>Deep</button>
+              <button type="button" className={profile === 'light' ? 'on' : ''} onClick={() => setProfile('light')}>Light</button>
+            </div>
+            <div className="hint">
+              {profile === 'deep'
+                ? 'Full check catalog: crawl, input discovery, active injection and authorization tests.'
+                : 'Recon, configuration and passive disclosure only — fast and non-intrusive.'}
+            </div>
+          </div>
 
           <div className="row" style={{ marginTop: 14 }}>
             <div>
@@ -152,6 +210,9 @@ export function NewScan() {
                 <input type="checkbox" checked={dynamic} onChange={(e) => setDynamic(e.target.checked)} />
                 JS / SPA (browser)
               </label>
+              {browserAvailable === false && (
+                <div className="hint">No browser on this server — SPAs will crawl as one page. Install the browser extra to enable.</div>
+              )}
             </div>
           </div>
         </Card>
@@ -281,6 +342,41 @@ export function NewScan() {
           )}
         </Card>
 
+        <Card title="Advanced">
+          <details className="adv" open={advancedPrefilled || undefined}>
+            <summary>Workspace, rate limit and excluded paths</summary>
+            {workspaces.length > 0 && (
+              <>
+                <label className="fld" htmlFor="scan-workspace">Workspace</label>
+                <select id="scan-workspace" value={workspaceId} onChange={(e) => setWorkspaceId(e.target.value)}>
+                  <option value="">No workspace (personal)</option>
+                  {workspaces.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+                </select>
+              </>
+            )}
+            <label className="fld" htmlFor="scan-rps">Rate limit (requests/second)</label>
+            <input id="scan-rps" type="number" min={0.1} max={100} step="any" value={rateLimit}
+              placeholder="blank = server default" onChange={(e) => setRateLimit(e.target.value)} style={{ maxWidth: 240 }} />
+            <label className="fld" htmlFor="scan-exclude">Exclude paths (one regex per line)</label>
+            <textarea id="scan-exclude" rows={3} value={excludeText} placeholder={'^/logout\n^/admin/delete'}
+              style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
+              onChange={(e) => setExcludeText(e.target.value)} />
+            <p className="hint">Matched against the URL path. They are saved to this host's scope, so later scans of the host skip them too.</p>
+          </details>
+        </Card>
+
+        {verifyDetail && (
+          <div role="alert">
+            <Notice error={verifyDetail} preWrap />
+            <p className="hint">Verify the host under <a href="/org?tab=verification" onClick={(e) => { e.preventDefault(); nav('/org?tab=verification') }}>Organization → Ownership verification</a>, then start the scan again.</p>
+            {isAdmin && (
+              <label className="check" style={{ marginTop: 6 }}>
+                <input type="checkbox" checked={overrideVerification} onChange={(e) => setOverrideVerification(e.target.checked)} />
+                Override ownership verification for this scan (admin; recorded in the audit log)
+              </label>
+            )}
+          </div>
+        )}
         <Notice error={err} />
         <div>
           <button onClick={start} disabled={busy}>

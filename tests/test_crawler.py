@@ -170,3 +170,52 @@ async def test_crawler_will_not_fetch_unauthorized_in_scope_host(manager: ScopeM
 
     assert api_route.called is False
     assert result.skipped_out_of_scope >= 1
+
+
+@respx.mock
+async def test_seed_signals_explain_a_one_page_crawl(manager: ScopeManager) -> None:
+    """An SPA shell fetched without a browser yields one page — and says why."""
+    _authorized_manager(manager)
+    shell = """<html><head><script src="/static/js/main.abc123.js"></script></head>
+               <body><div id="root"></div></body></html>"""
+    respx.get(host="app.example.com", path="/").mock(return_value=_html(shell))
+
+    async with GuardedHttpEngine(manager) as engine:
+        result = await Crawler(engine, CrawlConfig(max_depth=2, max_pages=50)).crawl(
+            "https://app.example.com/"
+        )
+
+    assert result.pages_crawled == 1
+    assert result.links_found == 0
+    assert result.spa_suspected is True
+    assert result.challenge is None
+    assert result.seed_status == 200
+
+
+@respx.mock
+async def test_seed_signals_flag_a_waf_challenge_page(manager: ScopeManager) -> None:
+    _authorized_manager(manager)
+    respx.get(host="app.example.com", path="/").mock(
+        return_value=httpx.Response(
+            403,
+            text="<title>Just a moment...</title>",
+            headers={"content-type": "text/html", "cf-mitigated": "challenge"},
+        )
+    )
+    async with GuardedHttpEngine(manager) as engine:
+        result = await Crawler(engine, CrawlConfig()).crawl("https://app.example.com/")
+    assert result.challenge == "Cloudflare"
+    assert result.spa_suspected is False
+
+
+@respx.mock
+async def test_links_found_counts_every_distinct_link(manager: ScopeManager) -> None:
+    _mock_site()
+    _authorized_manager(manager)
+    async with GuardedHttpEngine(manager) as engine:
+        result = await Crawler(engine, CrawlConfig(max_depth=2, max_pages=50)).crawl(
+            "https://app.example.com/"
+        )
+    # The seed lists 8 http(s) links (mailto excluded); fetched or not, all count.
+    assert result.links_found == 8
+    assert not result.spa_suspected

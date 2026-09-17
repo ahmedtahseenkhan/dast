@@ -19,7 +19,13 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from .audit import AuditLog
-from .errors import MalformedTargetError, OutOfScopeError, UnauthorizedTargetError
+from .egress import egress_refusal, egress_refusal_resolved
+from .errors import (
+    BlockedEgressError,
+    MalformedTargetError,
+    OutOfScopeError,
+    UnauthorizedTargetError,
+)
 from .models import Authorization, ScopeConfig, ScopeDecision, host_of
 
 
@@ -115,5 +121,24 @@ class ScopeManager:
             )
             raise UnauthorizedTargetError(url, "target_not_authorized")
 
+        # Third gate: never an SSRF pivot. Authorization covers the application, not
+        # the scanner's own host or its cloud metadata service.
+        egress = egress_refusal(host or "")
+        if egress is not None:
+            self._audit.record("request.blocked", target=host, url=url, reason=egress)
+            raise BlockedEgressError(url, egress)
+
         self._audit.record("request.allowed", target=host, url=url)
+        return decision
+
+    async def guard_resolved(self, url: str) -> ScopeDecision:
+        """:meth:`guard`, plus the egress judgement on what the hostname resolves
+        to — the wire-level form used by the HTTP engine, so a public name pointing
+        at a metadata address is refused before connecting."""
+        decision = self.guard(url)
+        host = host_of(url) or ""
+        egress = await egress_refusal_resolved(host)
+        if egress is not None:
+            self._audit.record("request.blocked", target=host, url=url, reason=egress)
+            raise BlockedEgressError(url, egress)
         return decision

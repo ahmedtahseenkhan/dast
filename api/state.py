@@ -25,10 +25,10 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-from detection import Finding, cvss
+from detection import Finding, cvss, reverify
 from detection.engine import Severity
 from detection.orchestrator import LocalDetectionEngine, build_default_engine
-from integrations import Notifier
+from integrations import NotificationRule, Notifier, finding_to_dict
 from oast import DbCollaborator
 from recon.cloud_storage import probe_cloud_storage
 from recon.email_security import probe_email_security
@@ -65,6 +65,18 @@ from scanner.transport import Prober, ProbeRequest
 from scanner.websocket import probe_origin_validation, unencrypted_ws
 from scheduling import Schedule, ScheduleSpec
 from storage import Database, Repository
+
+# Legacy home of dynamic / allow_destructive / profile: the scan's ``result`` JSON
+# under this key. The ``scans`` table now has columns for them and nothing writes
+# this key any more; it is read only as a fallback for rows whose columns are null
+# (a database from before the columns, reconciled by create_all).
+SCAN_CONFIG_KEY = "scan_config"
+
+# How often the scheduler loop may run the SLA sweep and tracker sync (seconds).
+_MAINTENANCE_INTERVAL_S = 3600.0
+
+# Hosts a remote target cannot reach: an OAST collaborator here is useless to it.
+_LOCAL_OAST_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal"}
 
 
 def _utcnow() -> datetime:
@@ -136,19 +148,36 @@ _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
 def _notifier_from_env() -> Notifier:
-    """Build the scan-completion notifier from environment configuration.
+    """The environment-configured notifier (``DAST_NOTIFY_WEBHOOK`` / ``_SLACK`` /
+    ``_TEAMS``, ``DAST_NOTIFY_MIN_SEVERITY``, ``DAST_NOTIFY_EVENTS`` …)."""
+    return Notifier.from_env()
 
-    ``DAST_NOTIFY_WEBHOOK`` / ``DAST_NOTIFY_SLACK`` are comma-separated URL lists;
-    ``DAST_NOTIFY_MIN_SEVERITY`` optionally gates delivery (e.g. ``high``).
-    """
-    def _urls(name: str) -> list[str]:
-        return [u.strip() for u in os.environ.get(name, "").split(",") if u.strip()]
 
-    return Notifier(
-        webhook_urls=_urls("DAST_NOTIFY_WEBHOOK"),
-        slack_urls=_urls("DAST_NOTIFY_SLACK"),
-        min_severity=os.environ.get("DAST_NOTIFY_MIN_SEVERITY") or None,
-    )
+def channel_rule_from_integration(row: dict) -> NotificationRule:
+    """A notification rule from an ``integration_settings`` row of a channel kind.
+
+    ``rules`` holds the routing (``events``, ``min_severity``, ``workspace_id``);
+    ``config`` holds the channel config. Raises ValueError for an invalid one."""
+    rules = dict(row.get("rules") or {})
+    return NotificationRule.from_dict({
+        "channel": row["kind"],
+        "config": dict(row.get("config") or {}),
+        "events": rules.get("events") or ["scan.completed"],
+        "min_severity": rules.get("min_severity"),
+        "workspace_id": rules.get("workspace_id"),
+        "name": row.get("name") or f"integration:{row.get('id', '')}",
+        "enabled": bool(row.get("enabled", True)),
+    })
+
+
+def public_scan_url(scan_id: str) -> str | None:
+    """``DAST_PUBLIC_URL`` + ``/scans/{id}``, or None when it is not set."""
+    base = (os.environ.get("DAST_PUBLIC_URL") or "").strip().rstrip("/")
+    return f"{base}/scans/{scan_id}" if base else None
+
+
+def url_host(url: str | None) -> str | None:
+    return urlsplit(url).hostname if url else None
 
 # Cookie names that denote a session identifier — used by the session-fixation probe.
 _SESSION_COOKIE_NAMES = re.compile(
@@ -267,6 +296,30 @@ class ScanRecord:
     # WebSocket endpoints the dynamic crawler observed the app open. Runtime only;
     # feeds the WebSocket security findings. Empty unless dynamic mode ran.
     discovered_websockets: list[str] = field(default_factory=list)
+    # Seed-page signals from the crawl (runtime only): the target looked like a
+    # client-rendered SPA fetched without a browser, and/or a WAF served its bot
+    # challenge instead of the application. Both make a one-page crawl explainable.
+    spa_suspected: bool = False
+    waf_challenge: str | None = None
+    links_found: int = 0
+    # HTTP-derived findings dropped because the seed was a WAF challenge page.
+    withheld_findings: int = 0
+    # Tenancy: who created the scan (caller id) and the workspace it belongs to.
+    owner: str | None = None
+    workspace_id: str | None = None
+    # The registered asset this scan's host matched at creation, if any.
+    asset_id: str | None = None
+    # Per-scan request-rate ceiling, applied by the HTTP engine (None = default).
+    rate_limit_rps: float | None = None
+    # Regex path exclusions merged into the host's scope rule; persisted so a
+    # re-run or a scheduled scan reapplies them.
+    exclude_paths: list[str] | None = None
+    # Rate-limit backoffs the engine recorded this run (runtime only).
+    backoff_events: dict[str, int] = field(default_factory=dict)
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 class AppState:
@@ -282,9 +335,11 @@ class AppState:
         # Shared (DB-backed) so OOB callbacks are visible across API/worker processes.
         self.oast_base_url = oast_base_url
         self.oast = DbCollaborator(oast_base_url, self.repo)
-        # Control-plane auth is on unless explicitly disabled (DAST_AUTH_DISABLED).
+        # Control-plane auth is on unless explicitly disabled (DAST_AUTH_DISABLED=1).
+        # Only a truthy value disables it: compose passes the variable through from
+        # .env, so an unset/empty value must keep auth ON.
         self.auth_enabled = (
-            os.environ.get("DAST_AUTH_DISABLED") is None if auth_enabled is None else auth_enabled
+            not _env_flag("DAST_AUTH_DISABLED") if auth_enabled is None else auth_enabled
         )
         self.scans: dict[str, ScanRecord] = {}
         self.scope = self._hydrate_scope()
@@ -293,8 +348,14 @@ class AppState:
         # Set by the API lifespan when DAST_REDIS_URL is configured; when present,
         # scans are enqueued to a real worker instead of an in-process task.
         self.queue_pool = None
-        self.notifier = _notifier_from_env()
-        # Recurring-scan schedules (in-memory; a persisted table is a later step).
+        # Env rules + enabled channel integrations; rebuilt when the integrations
+        # change (see current_notifier) so a worker picks up API-side edits too.
+        self._notifier_signature: tuple | None = None
+        self.notifier = self.rebuild_notifier()
+        self._last_maintenance: datetime | None = None
+        # Schedules live in the ``schedules`` table. This maps ids to the Schedule
+        # objects *this process* handed out, so a caller holding one sees its
+        # next/last run advance when the schedule fires; the DB stays the truth.
         self.schedules: dict[str, Schedule] = {}
 
     # -------------------------------------------------------------- hydration
@@ -314,6 +375,14 @@ class AppState:
         return manager
 
     def _record_from_dict(self, d: dict) -> ScanRecord:
+        config = (d.get("result") or {}).get(SCAN_CONFIG_KEY) or {}
+
+        def pick(key: str, default: Any) -> Any:
+            value = d.get(key)
+            if value is None:  # pre-column row: fall back to the legacy JSON
+                value = config.get(key)
+            return default if value is None else value
+
         return ScanRecord(
             id=d["id"],
             seed_url=d["seed_url"],
@@ -321,6 +390,14 @@ class AppState:
             max_depth=d["max_depth"],
             max_pages=d["max_pages"],
             active=d["active"],
+            dynamic=bool(pick("dynamic", False)),
+            allow_destructive=bool(pick("allow_destructive", False)),
+            profile=str(pick("profile", "deep") or "deep"),
+            exclude_paths=d.get("exclude_paths"),
+            owner=d.get("owner"),
+            workspace_id=d.get("workspace_id"),
+            asset_id=d.get("asset_id"),
+            rate_limit_rps=d.get("rate_limit_rps"),
             status=d["status"],
             created_at=d["created_at"],
             started_at=d["started_at"],
@@ -528,7 +605,18 @@ class AppState:
         oauth: OAuth2Config | None = None,
         imported_inputs: list[InjectableInput] | None = None,
         imported_endpoints: list[str] | None = None,
+        owner: str | None = None,
+        workspace_id: str | None = None,
+        rate_limit_rps: float | None = None,
+        exclude_paths: list[str] | None = None,
     ) -> ScanRecord:
+        target = host_of(seed_url)
+        exclude_paths = list(dict.fromkeys(exclude_paths or [])) or None
+        if exclude_paths:
+            self.apply_exclusions(seed_url, exclude_paths)
+        # Auto-link to a registered asset: the scan's workspace inventory, or the
+        # global (workspace-less) inventory when the scan has no workspace.
+        asset = self.repo.find_asset(target, workspace_id) if target else None
         record = ScanRecord(
             id=uuid.uuid4().hex,
             seed_url=seed_url,
@@ -546,6 +634,11 @@ class AppState:
             imported_inputs=imported_inputs,
             imported_endpoints=imported_endpoints,
             created_at=_utcnow(),
+            owner=owner,
+            workspace_id=workspace_id,
+            asset_id=asset["id"] if asset else None,
+            rate_limit_rps=rate_limit_rps,
+            exclude_paths=exclude_paths,
         )
         self.scans[record.id] = record
         self.repo.create_scan(
@@ -558,39 +651,162 @@ class AppState:
                 "max_pages": record.max_pages,
                 "active": record.active,
                 "created_at": record.created_at,
+                "result": record.result,
+                "owner": owner,
+                "workspace_id": workspace_id,
+                "asset_id": record.asset_id,
+                "rate_limit_rps": rate_limit_rps,
+                "dynamic": record.dynamic,
+                "allow_destructive": record.allow_destructive,
+                "profile": record.profile,
+                "exclude_paths": exclude_paths,
             }
         )
-        # Persist the login (encrypted) so this scan can be re-run / worker-resumed
-        # authenticated, without re-entering credentials.
+        # Persist the login and any static/OAuth credentials (encrypted) so this
+        # scan can be re-run, or picked up by a worker, authenticated — without
+        # re-entering or queueing secrets.
         if login is not None:
             self.repo.save_scan_login(record.id, asdict(login))
+        if record.auth_headers or oauth is not None:
+            payload: dict[str, Any] = {}
+            if record.auth_headers:
+                payload["auth_headers"] = dict(record.auth_headers)
+            if oauth is not None:
+                payload["oauth"] = asdict(oauth)
+            kind = "oauth" if oauth is not None else "auth_headers"
+            self.repo.save_scan_credentials(record.id, kind, payload)
+        return record
+
+    def apply_exclusions(self, url: str, patterns: list[str]) -> bool:
+        """Merge regex path exclusions into the scope rule(s) covering ``url``'s host,
+        scheme and port. Scope is global per host, so the exclusions apply to every
+        later scan of that host too (exclusions always win over inclusions). Returns
+        True if the scope changed. Raises ValueError for a pattern that does not
+        compile (ScopeRule validates)."""
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if not host or not patterns:
+            return False
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        changed = False
+        rules: list[ScopeRule] = []
+        for rule in self.scope.config.rules:
+            if (
+                rule.host_matches(host)
+                and parts.scheme in rule.schemes
+                and port in rule.effective_ports()
+            ):
+                merged = tuple(dict.fromkeys((*rule.exclude_paths, *patterns)))
+                if merged != tuple(rule.exclude_paths):
+                    rule = ScopeRule(
+                        host=rule.host, schemes=rule.schemes, ports=rule.ports,
+                        include_paths=rule.include_paths, exclude_paths=merged,
+                    )
+                    changed = True
+            rules.append(rule)
+        if changed:
+            self.set_scope_config(ScopeConfig(rules=tuple(rules)))
+            self.audit.record("scope.exclusions_added", target=host, patterns=list(patterns))
+        return changed
+
+    def load_scan_for_run(self, scan_id: str) -> ScanRecord | None:
+        """A persisted scan with its encrypted credentials reattached — the form
+        login, static auth headers and OAuth client — exactly as the API accepted it.
+        What a worker (or any fresh process) needs to run the scan authenticated."""
+        d = self.repo.get_scan(scan_id)
+        if d is None:
+            return None
+        record = self._record_from_dict(d)
+        login_dict = self.stored_login(scan_id)
+        if login_dict is not None:
+            record.login = FormLoginConfig(**login_dict)
+        creds = self.repo.get_scan_credentials(scan_id)
+        if creds is not None:
+            payload = creds.get("payload") or {}
+            if payload.get("auth_headers"):
+                record.auth_headers = dict(payload["auth_headers"])
+            if payload.get("oauth"):
+                record.oauth = OAuth2Config(**payload["oauth"])
         return record
 
     # ----------------------------------------------------------------- triage
     def set_triage(
-        self, fingerprint: str, status: str, note: str = "", updated_by: str = ""
+        self,
+        fingerprint: str,
+        status: str,
+        note: str = "",
+        updated_by: str = "",
+        assignee: str | None = None,
+        due_at: datetime | None = None,
     ) -> None:
-        self.repo.set_triage(fingerprint, status, note, updated_by, _utcnow())
+        self.repo.set_triage(
+            fingerprint, status, note, updated_by, _utcnow(), assignee=assignee, due_at=due_at
+        )
 
     def triage_for(self, fingerprints: list[str]) -> dict[str, dict]:
         return self.repo.get_triage_map(fingerprints)
 
-    def list_issues(self) -> list[dict]:
-        """Findings de-duplicated by fingerprint across all scans, each with its
-        triage status and how many times it has been seen."""
+    def finding_history(self, fingerprint: str) -> list[dict]:
+        """Triage verdicts and retest outcomes for one fingerprint, merged newest
+        first. Each entry carries ``kind`` = "triage" | "retest"."""
+        entries: list[dict] = []
+        for h in self.repo.triage_history(fingerprint):
+            entries.append({
+                "kind": "triage", "at": h["at"], "status": h["status"], "note": h["note"],
+                "assignee": h["assignee"], "actor": h["actor"] or "",
+            })
+        for r in self.repo.list_retest_outcomes(fingerprint):
+            entries.append({
+                "kind": "retest", "at": r["at"], "outcome": r["outcome"],
+                "detail": r["detail"] or "", "scan_id": r["scan_id"],
+            })
+        entries.sort(key=lambda e: e["at"] or datetime.min.replace(tzinfo=UTC), reverse=True)
+        return entries
+
+    def list_issues(
+        self,
+        scans: list[dict] | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> list[dict]:
+        """Findings de-duplicated by fingerprint across ``scans`` (all scans when
+        None), each with its triage state, lifecycle dates, age and SLA state.
+
+        Filtering is the caller's job (see the API's ``GET /findings``); this
+        returns every issue so the filters compose in one place.
+        """
+        from integrations.sla import due_date, is_breached
+
+        now = now or _utcnow()
         by_fp: dict[str, dict] = {}
-        for f in self.repo.list_all_findings():
-            entry = by_fp.setdefault(f.fingerprint, {"finding": f, "count": 0})
-            entry["count"] += 1
-            if _SEVERITY_ORDER.get(str(f.severity), 9) < _SEVERITY_ORDER.get(
-                str(entry["finding"].severity), 9
-            ):
-                entry["finding"] = f  # keep the most severe representative
-        triage = self.repo.get_triage_map(list(by_fp.keys()))
+        scan_rows = scans if scans is not None else self.repo.list_scans()
+        for scan in scan_rows:
+            for f in self.repo.get_findings(scan["id"]):
+                entry = by_fp.setdefault(
+                    f.fingerprint,
+                    {"finding": f, "count": 0, "scan_ids": [], "workspaces": set()},
+                )
+                entry["count"] += 1
+                if scan["id"] not in entry["scan_ids"]:
+                    entry["scan_ids"].append(scan["id"])
+                if scan.get("workspace_id"):
+                    entry["workspaces"].add(scan["workspace_id"])
+                if _SEVERITY_ORDER.get(str(f.severity), 9) < _SEVERITY_ORDER.get(
+                    str(entry["finding"].severity), 9
+                ):
+                    entry["finding"] = f  # keep the most severe representative
+        triage = self.repo.get_triage_map(list(by_fp.keys())) if by_fp else {}
         issues = []
         for fp, entry in by_fp.items():
             f = entry["finding"]
             t = triage.get(fp, {})
+            status = t.get("status", "new")
+            first_seen = t.get("first_seen")
+            due = t.get("due_at") or (
+                due_date(str(f.severity), first_seen) if first_seen else None
+            )
+            # Closed verdicts are not "overdue": the SLA only runs while it is open.
+            open_ = status in {"new", "confirmed"}
             issues.append(
                 {
                     "fingerprint": fp,
@@ -601,14 +817,65 @@ class AppState:
                     "target_url": f.target_url,
                     "param": f.param,
                     "occurrences": entry["count"],
-                    "status": t.get("status", "new"),
+                    "status": status,
                     "note": t.get("note", ""),
+                    "assignee": t.get("assignee"),
+                    "due_at": t.get("due_at"),
+                    "first_seen": first_seen,
+                    "last_seen": t.get("last_seen"),
+                    "age_days": (now - first_seen).days if first_seen else None,
+                    "sla_due": due,
+                    "sla_breached": bool(open_ and is_breached(due, now)),
+                    "updated_by": t.get("updated_by") or "",
+                    "updated_at": t.get("updated_at"),
+                    "scan_ids": entry["scan_ids"],
+                    "workspace_ids": sorted(entry["workspaces"]),
+                    "ticket_url": t.get("ticket_url"),
+                    "ticket_key": t.get("ticket_key"),
                 }
             )
         issues.sort(key=lambda i: (_SEVERITY_ORDER.get(i["severity"], 9), -i["occurrences"]))
         return issues
 
     # --------------------------------------------------------- scheduling
+    @staticmethod
+    def _spec_to_row(spec: ScheduleSpec) -> tuple[str, str]:
+        if spec.cron:
+            return spec.cron, "cron"
+        return str(spec.interval_seconds), "interval"
+
+    @staticmethod
+    def spec_from_row(d: dict) -> ScheduleSpec:
+        if d.get("kind") == "interval":
+            return ScheduleSpec(interval_seconds=int(d["spec"]))
+        return ScheduleSpec(cron=d["spec"])
+
+    def _schedule_from_row(self, d: dict) -> Schedule:
+        sched = Schedule(
+            id=d["id"],
+            seed_url=d["seed_url"],
+            spec=self.spec_from_row(d),
+            scan_config={
+                "max_depth": d["max_depth"],
+                "max_pages": d["max_pages"],
+                "active": d["active"],
+                "dynamic": d["dynamic"],
+                "profile": d.get("profile") or "deep",
+                "allow_destructive": bool(d.get("allow_destructive")),
+                "rate_limit_rps": d.get("rate_limit_rps"),
+                "exclude_paths": list(d.get("exclude_paths") or []),
+            },
+            enabled=d["enabled"],
+            next_run_at=d["next_run_at"],
+            last_run_at=d["last_run_at"],
+        )
+        # Row-only attributes the API exposes; not part of the engine dataclass.
+        sched.owner = d.get("owner")  # type: ignore[attr-defined]
+        sched.workspace_id = d.get("workspace_id")  # type: ignore[attr-defined]
+        sched.authorized_by = d.get("authorized_by") or ""  # type: ignore[attr-defined]
+        sched.created_at = d.get("created_at")  # type: ignore[attr-defined]
+        return sched
+
     def add_schedule(
         self,
         seed_url: str,
@@ -616,48 +883,167 @@ class AppState:
         scan_config: dict | None = None,
         *,
         now: datetime | None = None,
+        owner: str | None = None,
+        workspace_id: str | None = None,
+        authorized_by: str = "",
     ) -> Schedule:
-        """Register a recurring scan. Its first fire time is computed from ``now``."""
-        sched = Schedule(
-            id=uuid.uuid4().hex,
-            seed_url=seed_url,
-            spec=spec,
-            scan_config=scan_config or {},
+        """Register (persist) a recurring scan. Its first fire time is computed from
+        ``now``."""
+        cfg = dict(scan_config or {})
+        spec_str, kind = self._spec_to_row(spec)
+        row = self.repo.create_schedule(
+            uuid.uuid4().hex,
+            seed_url,
+            spec_str,
+            kind=kind,
+            max_depth=int(cfg.get("max_depth", 2)),
+            max_pages=int(cfg.get("max_pages", 50)),
+            active=bool(cfg.get("active", True)),
+            dynamic=bool(cfg.get("dynamic", False)),
+            profile=str(cfg.get("profile") or "deep"),
+            authorized_by=authorized_by,
+            next_run_at=spec.next_after(now or _utcnow()),
+            owner=owner,
+            workspace_id=workspace_id,
+            allow_destructive=bool(cfg.get("allow_destructive", False)),
+            rate_limit_rps=cfg.get("rate_limit_rps"),
+            exclude_paths=list(cfg.get("exclude_paths") or []) or None,
         )
-        sched.schedule_from(now or _utcnow())
+        sched = self._schedule_from_row(self.repo.get_schedule(row["id"]) or row)
         self.schedules[sched.id] = sched
         self.audit.record(
             "schedule.created", schedule_id=sched.id, target=host_of(seed_url),
             next_run_at=sched.next_run_at.isoformat() if sched.next_run_at else None,
+            actor=owner, allow_destructive=bool(cfg.get("allow_destructive", False)),
         )
+        if cfg.get("allow_destructive"):
+            # An unattended destructive scan is a deliberate, recorded decision.
+            self.audit.record(
+                "schedule.destructive_enabled", schedule_id=sched.id,
+                target=host_of(seed_url), actor=owner,
+            )
         return sched
 
     def list_schedules(self) -> list[Schedule]:
-        return list(self.schedules.values())
+        return [self._schedule_from_row(d) for d in self.repo.list_schedules()]
 
     def get_schedule(self, schedule_id: str) -> Schedule | None:
-        return self.schedules.get(schedule_id)
+        d = self.repo.get_schedule(schedule_id)
+        return self._schedule_from_row(d) if d else None
 
-    def remove_schedule(self, schedule_id: str) -> bool:
-        existed = self.schedules.pop(schedule_id, None) is not None
+    def update_schedule(
+        self, schedule_id: str, *, now: datetime | None = None, **fields: Any
+    ) -> Schedule | None:
+        """Partial update. ``spec`` (a ScheduleSpec) replaces the cron/interval and
+        recomputes the next run from ``now``; so does re-enabling, so a schedule
+        switched off for a week does not fire the moment it is switched back on."""
+        d = self.repo.get_schedule(schedule_id)
+        if d is None:
+            return None
+        now = now or _utcnow()
+        updates: dict[str, Any] = {}
+        spec: ScheduleSpec | None = fields.pop("spec", None)
+        if spec is not None:
+            updates["spec"], updates["kind"] = self._spec_to_row(spec)
+            updates["next_run_at"] = spec.next_after(now)
+        enabled = fields.pop("enabled", None)
+        if enabled is not None:
+            updates["enabled"] = bool(enabled)
+            if enabled and not d["enabled"] and "next_run_at" not in updates:
+                updates["next_run_at"] = (spec or self.spec_from_row(d)).next_after(now)
+        for key in (
+            "max_depth", "max_pages", "active", "dynamic", "profile", "workspace_id",
+            "allow_destructive",
+        ):
+            if key in fields and fields[key] is not None:
+                updates[key] = fields[key]
+        # Nullable settings: an explicit null clears them.
+        if "rate_limit_rps" in fields:
+            updates["rate_limit_rps"] = fields["rate_limit_rps"]
+        if "exclude_paths" in fields:
+            updates["exclude_paths"] = list(fields["exclude_paths"] or []) or None
+        if updates:
+            self.repo.update_schedule(schedule_id, **updates)
+            self.audit.record(
+                "schedule.updated", schedule_id=schedule_id, target=host_of(d["seed_url"]),
+                fields=sorted(updates), actor=fields.get("actor"),
+            )
+            if updates.get("allow_destructive") and not d.get("allow_destructive"):
+                self.audit.record(
+                    "schedule.destructive_enabled", schedule_id=schedule_id,
+                    target=host_of(d["seed_url"]), actor=fields.get("actor"),
+                )
+        return self.get_schedule(schedule_id)
+
+    def remove_schedule(self, schedule_id: str, actor: str | None = None) -> bool:
+        existed = self.repo.delete_schedule(schedule_id)
+        self.schedules.pop(schedule_id, None)
         if existed:
-            self.audit.record("schedule.deleted", schedule_id=schedule_id)
+            self.audit.record("schedule.deleted", schedule_id=schedule_id, actor=actor)
         return existed
 
-    def run_due_schedules(self, now: datetime | None = None) -> list[str]:
+    def run_due_schedules(
+        self,
+        now: datetime | None = None,
+        dispatch: Callable[[ScanRecord], None] | None = None,
+    ) -> list[str]:
         """Fire every due schedule as a scan and advance its next run. Returns the
-        created scan ids. Called on a timer by the control plane."""
+        created scan ids.
+
+        ``dispatch`` receives each created scan (default: run it in-process). The
+        API passes a collector and then enqueues them, since enqueueing is async.
+        Multi-replica safety is the caller's: see :meth:`scheduler_tick`.
+        """
         now = now or _utcnow()
+        run = dispatch or self.launch
         fired: list[str] = []
-        for sched in list(self.schedules.values()):
-            if not sched.due(now):
-                continue
-            record = self.create_scan(sched.seed_url, **sched.scan_config)
-            self.launch(record)
-            sched.mark_fired(now)
-            self.audit.record("schedule.fired", schedule_id=sched.id, scan_id=record.id)
+        for d in self.repo.due_schedules(now):
+            spec = self.spec_from_row(d)
+            next_run = spec.next_after(now)
+            # Advance first: if creating the scan fails, the schedule still moves on
+            # instead of retrying (and failing) on every tick.
+            self.repo.update_schedule(d["id"], last_run_at=now, next_run_at=next_run)
+            cached = self.schedules.get(d["id"])
+            if cached is not None:
+                cached.last_run_at, cached.next_run_at = now, next_run
+            record = self.create_scan(
+                d["seed_url"],
+                max_depth=d["max_depth"],
+                max_pages=d["max_pages"],
+                active=d["active"],
+                dynamic=d["dynamic"],
+                profile=d.get("profile") or "deep",
+                allow_destructive=bool(d.get("allow_destructive")),
+                rate_limit_rps=d.get("rate_limit_rps"),
+                exclude_paths=d.get("exclude_paths") or None,
+                owner=d.get("owner"),
+                workspace_id=d.get("workspace_id"),
+            )
+            run(record)
+            self.audit.record(
+                "schedule.fired", schedule_id=d["id"], scan_id=record.id,
+                target=record.target,
+            )
             fired.append(record.id)
         return fired
+
+    def scheduler_tick(
+        self,
+        holder: str,
+        now: datetime | None = None,
+        dispatch: Callable[[ScanRecord], None] | None = None,
+        ttl_seconds: float = 60.0,
+    ) -> list[str] | None:
+        """One scheduler tick, guarded by the DB lease "scheduler".
+
+        With several API replicas on one database only the lease holder fires
+        schedules; the rest return None (skipped). The holder renews on each tick;
+        if it dies the lease lapses after ``ttl_seconds`` and another takes over.
+        """
+        now = now or _utcnow()
+        if not self.repo.acquire_lease("scheduler", holder, ttl_seconds, now):
+            return None
+        return self.run_due_schedules(now=now, dispatch=dispatch)
 
     def stored_login(self, scan_id: str) -> dict | None:
         """The persisted (encrypted-at-rest) login config for a scan, as a dict.
@@ -679,6 +1065,13 @@ class AppState:
         nothing. These say which coverage was unavailable and why.
         """
         warnings: list[str] = []
+        backoffs = sum(int(n) for n in (record.backoff_events or {}).values())
+        if backoffs:
+            warnings.append(
+                f"The target rate-limited the scanner {backoffs} times (429/503); some "
+                "probes were delayed and results may be incomplete. Lower the rate "
+                "limit and re-run."
+            )
         if not record.active:
             warnings.append(
                 "Passive scan only — no payloads were sent, so injection classes "
@@ -695,17 +1088,37 @@ class AppState:
                 "longer-lived credentials — or a form login the scanner can refresh."
             )
 
-        target_host = (host_of(record.seed_url) or "").lower()
-        oast_host = (host_of(self.oast_base_url) or "").lower()
-        local = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal"}
-        if target_host not in local and oast_host in local:
+        if record.waf_challenge:
+            withheld = (
+                f" {record.withheld_findings} finding(s) about that interstitial were "
+                "withheld; only transport and DNS-layer findings are reported."
+                if record.withheld_findings
+                else ""
+            )
+            warnings.append(
+                f"The target answered with a {record.waf_challenge} bot-challenge page "
+                "instead of the application — the crawl and every check ran against "
+                f"that interstitial, so HTTP results would describe the WAF, not the "
+                f"target.{withheld} Allow-list the scanner's address at the WAF (or "
+                "supply a bypass cookie/header) and re-run."
+            )
+
+        if not self.oast_status(record)["reachable_by_target"]:
             warnings.append(
                 "Out-of-band checks (blind SSRF, blind RCE, blind SQLi) could not run: "
                 "the target is remote but the OAST collaborator is "
                 f"'{self.oast_base_url}', which the target cannot reach. Set "
                 "DAST_OAST_BASE_URL to a publicly reachable URL to enable them."
             )
-        if not record.dynamic:
+        if not record.dynamic and record.spa_suspected:
+            warnings.append(
+                "The target looks like a single-page application (a JavaScript mount "
+                f"point and only {record.links_found} link(s) in the raw HTML) and "
+                "JavaScript rendering was off — the crawl stopped at the seed page, so "
+                "no routes, forms or inputs were discovered and active checks had "
+                "nothing to test. Enable JS/SPA rendering and re-run."
+            )
+        elif not record.dynamic:
             warnings.append(
                 "JavaScript rendering was off — routes and inputs that only exist "
                 "after client-side rendering were not discovered. Enable JS/SPA "
@@ -724,18 +1137,36 @@ class AppState:
         warnings.extend(_MANUAL_ONLY_COVERAGE)
         return warnings
 
+    def oast_status(self, record: ScanRecord) -> dict[str, Any]:
+        """Whether out-of-band checks can work for this scan: a collaborator is
+        configured, and the target can reach it (a remote target cannot call back
+        to a localhost collaborator)."""
+        target_host = (host_of(record.seed_url) or "").lower()
+        oast_host = (host_of(self.oast_base_url) or "").lower()
+        configured = bool(self.oast_base_url and oast_host)
+        reachable = configured and not (
+            target_host not in _LOCAL_OAST_HOSTS and oast_host in _LOCAL_OAST_HOSTS
+        )
+        return {
+            "configured": configured,
+            "reachable_by_target": reachable,
+            "base_url_host": oast_host,
+        }
+
     # -------------------------------------------------------------- campaigns
     def create_campaign(
-        self, name: str, client: str, authorized_by: str, scan_ids: list[str]
+        self, name: str, client: str, authorized_by: str, scan_ids: list[str],
+        owner: str | None = None, workspace_id: str | None = None,
     ) -> dict:
         """Group already-created scans into one named client engagement."""
         campaign_id = uuid.uuid4().hex
         self.repo.create_campaign(
-            campaign_id, name, client, authorized_by, scan_ids, _utcnow()
+            campaign_id, name, client, authorized_by, scan_ids, _utcnow(),
+            owner=owner, workspace_id=workspace_id,
         )
         self.audit.record(
             "campaign.created", target=client or None, campaign_id=campaign_id,
-            name=name, scan_count=len(scan_ids), authorized_by=authorized_by,
+            name=name, scan_count=len(scan_ids), authorized_by=authorized_by, actor=owner,
         )
         return self.get_campaign(campaign_id) or {}
 
@@ -800,11 +1231,35 @@ class AppState:
             baseline_id = self._auto_baseline(current)
         baseline_findings = self.repo.get_findings(baseline_id) if baseline_id else []
         current_findings = self.repo.get_findings(scan_id)
+        current_fps = list({f.fingerprint for f in current_findings})
+        # A fingerprint closed as fixed *before this scan ran* that shows up again
+        # has regressed. A verdict written after the scan says nothing about it.
+        cur_time = current.get("started_at") or current.get("created_at")
+        previously_fixed: set[str] = set()
+        for fp, t in (self.repo.get_triage_map(current_fps) if current_fps else {}).items():
+            if t.get("status") != "fixed":
+                continue
+            updated = t.get("updated_at")
+            if cur_time is None or updated is None or updated <= cur_time:
+                previously_fixed.add(fp)
+        # Fingerprints seen in any earlier scan of this target (other than the
+        # baseline): one missing from the baseline but known before came back.
+        known: set[str] = set()
+        created = current.get("created_at")
+        for s in self.repo.list_scans():
+            if s["id"] in {scan_id, baseline_id} or s.get("target") != current.get("target"):
+                continue
+            t = s.get("created_at")
+            if created is not None and t is not None and t >= created:
+                continue
+            known.update(f.fingerprint for f in self.repo.get_findings(s["id"]))
         return compute_diff(
             baseline_findings,
             current_findings,
             current_scan_id=scan_id,
             baseline_scan_id=baseline_id,
+            previously_fixed=previously_fixed,
+            known_fingerprints=known,
         )
 
     def _auto_baseline(self, current: dict) -> str | None:
@@ -825,7 +1280,7 @@ class AppState:
                 best_id, best_time = s["id"], t
         return best_id
 
-    async def retest_finding(self, fingerprint: str) -> dict | None:
+    async def retest_finding(self, fingerprint: str, actor: str = "") -> dict | None:
         """Re-run the exact check for a finding and update its status: 'fixed' if it
         no longer reproduces, 'confirmed' if it does. Returns None if unknown.
 
@@ -837,6 +1292,7 @@ class AppState:
         )
         if target is None:
             return None
+        previous = self.repo.get_triage_map([fingerprint]).get(fingerprint, {})
         host = host_of(target.target_url)
         if not self.scope.evaluate(target.target_url).allowed or not self.scope.is_authorized(
             host or ""
@@ -867,16 +1323,34 @@ class AppState:
                         for check in engine.passive_checks:
                             results += check.inspect(res.transaction)
         except ScopeError as exc:
+            self.repo.append_retest_outcome(fingerprint, "error", detail=exc.reason)
             return {"fingerprint": fingerprint, "retested": False, "reason": exc.reason}
+        except Exception as exc:  # noqa: BLE001 — record the failed probe, then surface it
+            self.repo.append_retest_outcome(
+                fingerprint, "error", detail=f"{type(exc).__name__}: {exc}"
+            )
+            raise
 
         still_present = any(f.fingerprint == fingerprint for f in results)
+        self.repo.append_retest_outcome(
+            fingerprint, "still_present" if still_present else "absent"
+        )
+        # A finding that was closed as fixed and comes back is a regression: re-open
+        # it loudly rather than as a routine "confirmed".
+        regressed = still_present and previous.get("status") == "fixed"
         status = "confirmed" if still_present else "fixed"
-        self.set_triage(fingerprint, status, note="auto-retest", updated_by="retest")
+        note = "regression: reappeared on retest" if regressed else "auto-retest"
+        self.set_triage(fingerprint, status, note=note, updated_by=actor or "retest")
+        if regressed:
+            self.audit.record(
+                "finding.regressed", target=host, fingerprint=fingerprint, actor=actor
+            )
         return {
             "fingerprint": fingerprint,
             "retested": True,
             "still_present": still_present,
             "status": status,
+            "regressed": regressed,
         }
 
     def _set_phase(self, record: ScanRecord, phase: str, **extra: Any) -> None:
@@ -916,8 +1390,8 @@ class AppState:
         """Worker entry point: load a persisted scan and run it.
 
         Refreshes scope + authorizations from the DB first, since another process
-        may have changed them since this worker started. (Login config is not
-        persisted, so queued scans run unauthenticated — a documented limitation.)
+        may have changed them since this worker started. Credentials come back
+        from the encrypted per-scan store (DAST_SECRET_KEY must match the API's).
         """
         d = self.repo.get_scan(scan_id)
         if d is None:
@@ -928,11 +1402,11 @@ class AppState:
         if d.get("status") in {"completed", "failed", "refused", "stopped", "cancelled"}:
             return
         self.scope = self._hydrate_scope()
-        record = self._record_from_dict(d)
-        # Reattach the stored (encrypted) login so a worker runs it authenticated.
-        login_dict = self.repo.get_scan_login(scan_id)
-        if login_dict is not None:
-            record.login = FormLoginConfig(**login_dict)
+        # Reattach the stored (encrypted) login, auth headers and OAuth client so
+        # a worker runs the scan exactly as authenticated as the API accepted it.
+        record = self.load_scan_for_run(scan_id)
+        if record is None:
+            return
         await self.run_scan(record)
 
     def _make_cancel_check(self, scan_id: str) -> Callable[[], bool]:
@@ -952,20 +1426,36 @@ class AppState:
 
         return check
 
-    def delete_scan(self, scan_id: str) -> bool:
-        ok = self.repo.delete_scan(scan_id)
+    def delete_scan(self, scan_id: str, actor: str | None = None) -> bool:
+        ok = self.repo.delete_scan(scan_id)  # also removes login + credentials
         self.scans.pop(scan_id, None)
         if ok:
-            self.audit.record("scan.deleted", scan_id=scan_id)
+            self.audit.record("scan.deleted", scan_id=scan_id, actor=actor)
         return ok
 
-    def clear_failed_scans(self) -> int:
-        n = self.repo.delete_scans_by_status(["failed", "refused", "stopped", "cancelled"])
+    FAILED_STATUSES = ("failed", "refused", "stopped", "cancelled")
+
+    def clear_failed_scans(
+        self, scan_ids: list[str] | None = None, actor: str | None = None
+    ) -> int:
+        """Delete failed/refused/stopped/cancelled scans — all of them, or only
+        those among ``scan_ids`` (the caller's visible scans)."""
+        if scan_ids is None:
+            n = self.repo.delete_scans_by_status(list(self.FAILED_STATUSES))
+        else:
+            n = 0
+            for scan_id in scan_ids:
+                d = self.repo.get_scan(scan_id)
+                if d and d.get("status") in self.FAILED_STATUSES and self.repo.delete_scan(
+                    scan_id
+                ):
+                    self.scans.pop(scan_id, None)
+                    n += 1
         if n:
-            self.audit.record("scans.cleared_failed", count=n)
+            self.audit.record("scans.cleared_failed", count=n, actor=actor)
         return n
 
-    def request_cancel(self, scan_id: str) -> str | None:
+    def request_cancel(self, scan_id: str, actor: str | None = None) -> str | None:
         """Flag a running/queued scan for cancellation. Returns the new status, or
         None if the scan is unknown. Terminal scans are left as-is."""
         rec = self.repo.get_scan(scan_id)
@@ -973,7 +1463,9 @@ class AppState:
             return None
         if rec.get("status") in {"queued", "running"}:
             self.repo.update_scan(scan_id, status="cancelling")
-            self.audit.record("scan.cancel_requested", target=rec.get("target"), scan_id=scan_id)
+            self.audit.record(
+                "scan.cancel_requested", target=rec.get("target"), scan_id=scan_id, actor=actor
+            )
             return "cancelling"
         return rec.get("status")
 
@@ -984,7 +1476,7 @@ class AppState:
         Its engine is scoped to the same authorization gate as everything else."""
         if not record.active or record.secondary_login is None:
             return None
-        engine = await stack.enter_async_context(GuardedHttpEngine(self.scope))
+        engine = await stack.enter_async_context(self._engine_for(record))
         auth = await FormLoginAuthenticator(record.secondary_login).authenticate(engine)
         if not auth.success:
             return None
@@ -1081,7 +1573,7 @@ class AppState:
         if not login.verify_url:
             return None  # can't judge auth state without a protected page to check
         try:
-            async with GuardedHttpEngine(self.scope) as engine:
+            async with self._engine_for(record) as engine:
                 auth = await FormLoginAuthenticator(login).authenticate(engine)
                 if not auth.success:
                     return None
@@ -1167,7 +1659,7 @@ class AppState:
             return None
         login = record.login
         try:
-            async with GuardedHttpEngine(self.scope) as engine:
+            async with self._engine_for(record) as engine:
                 if login.cookies:
                     host = urlsplit(login.login_url).hostname or ""
                     for name, value in login.cookies.items():
@@ -1477,7 +1969,7 @@ class AppState:
         protected: list[str] = []
         public = 0
         try:
-            async with GuardedHttpEngine(self.scope) as anon:  # no auth carried
+            async with self._engine_for(record) as anon:  # no auth carried
                 for url in sample:
                     try:
                         resp = await anon.get(url)
@@ -1550,7 +2042,57 @@ class AppState:
             )
         return None
 
+    @staticmethod
+    def _verify_hosts(record: ScanRecord) -> list[str]:
+        """Hosts whose TLS certificate must verify: the identity provider / login
+        endpoints credentials are sent to. The scan target itself stays unverified
+        (staging targets routinely use self-signed certs, reported as a finding), so
+        a login form on the target's own host does not make the target strict."""
+        urls: list[str | None] = []
+        for login in (record.login, record.secondary_login):
+            if login is not None:
+                urls += [login.login_url, login.verify_url]
+        if record.oauth is not None:
+            urls.append(record.oauth.token_url)
+        target = (host_of(record.seed_url) or "").lower()
+        hosts = {(url_host(u) or "").lower() for u in urls}
+        return sorted(h for h in hosts if h and h != target)
+
+    def _engine_for(self, record: ScanRecord, **kwargs: Any) -> GuardedHttpEngine:
+        """An HTTP engine carrying this scan's rate limit and TLS-verify hosts."""
+        return GuardedHttpEngine.from_settings(
+            self.scope,
+            rate_limit_rps=record.rate_limit_rps,
+            verify_hosts=self._verify_hosts(record),
+            **kwargs,
+        )
+
+    async def _reverify_findings(
+        self, record: ScanRecord, findings: list[Finding], prober: Prober
+    ) -> tuple[list[Finding], dict[str, int]]:
+        """Replay HIGH/CRITICAL findings once to confirm them. Never fails a scan:
+        any error leaves the findings as they were."""
+        stats = {"attempted": 0, "confirmed": 0}
+        try:
+            out = await reverify(findings, prober)
+        except Exception as exc:  # noqa: BLE001 — re-verification is best-effort
+            self.audit.record(
+                "scan.reverify_failed", target=record.target, scan_id=record.id,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return findings, stats
+        for before, after in zip(findings, out, strict=False):
+            prior = before.evidence or {}
+            ev = after.evidence or {}
+            replayed = any(k in ev and k not in prior for k in ("reverified", "reverify_error"))
+            if replayed:
+                stats["attempted"] += 1
+                if ev.get("reverified") is True:
+                    stats["confirmed"] += 1
+        return out, stats
+
     async def run_scan(self, record: ScanRecord) -> None:
+        pre_triage: dict[str, dict] | None = None
         record.status = "running"
         record.started_at = _utcnow()
         self.repo.update_scan(record.id, status="running", started_at=record.started_at)
@@ -1563,7 +2105,7 @@ class AppState:
             # Why the crawl ended early, if it did — folded into the scan's stop
             # reason below so a truncated crawl reports as partial, not clean.
             crawl_stop: dict[str, str | None] = {"reason": None}
-            async with GuardedHttpEngine(self.scope, headers=record.auth_headers or None) as engine:
+            async with self._engine_for(record, headers=record.auth_headers or None) as engine:
                 authenticated = None
                 oauth_auth: OAuth2Authenticator | None = None
                 if record.oauth is not None:
@@ -1656,6 +2198,9 @@ class AppState:
                     scan_endpoints = crawl.urls_visited
                     pages_seen, skipped = crawl.pages_crawled, crawl.skipped_out_of_scope
                     record.discovered_websockets = list(getattr(crawl, "websockets", []))
+                    record.spa_suspected = bool(getattr(crawl, "spa_suspected", False))
+                    record.waf_challenge = getattr(crawl, "challenge", None)
+                    record.links_found = int(getattr(crawl, "links_found", 0))
                 record.inputs = scan_inputs
 
                 testing_extra = {
@@ -1734,23 +2279,42 @@ class AppState:
                     except TimeoutError:
                         findings = []
                         governed.stopped_reason = "time limit reached (hard stop)"
+                reverified = {"attempted": 0, "confirmed": 0}
+                if (
+                    record.active
+                    and not record.waf_challenge
+                    and findings
+                    and os.environ.get("DAST_REVERIFY", "1").strip() != "0"
+                ):
+                    findings, reverified = await self._reverify_findings(
+                        record, findings, governed
+                    )
+                if record.waf_challenge:
+                    # Every HTTP-derived finding describes the WAF's interstitial, not
+                    # the application: withhold them (counted, so the report can say
+                    # so) and keep only the transport/DNS-layer findings below.
+                    record.withheld_findings = len(findings)
+                    findings = []
                 if tls_finding is not None:
                     findings = [tls_finding, *findings]
-                fixation_finding = await self._session_fixation_finding(record)
-                if fixation_finding is not None:
-                    findings = [fixation_finding, *findings]
-                logout_finding = await self._logout_invalidation_finding(record)
-                if logout_finding is not None:
-                    findings = [logout_finding, *findings]
+                if not record.waf_challenge:
+                    fixation_finding = await self._session_fixation_finding(record)
+                    if fixation_finding is not None:
+                        findings = [fixation_finding, *findings]
+                    logout_finding = await self._logout_invalidation_finding(record)
+                    if logout_finding is not None:
+                        findings = [logout_finding, *findings]
                 findings = [*await self._tls_config_findings(record.seed_url), *findings]
-                findings = [*await self._smuggling_findings(record), *findings]
+                if not record.waf_challenge:
+                    findings = [*await self._smuggling_findings(record), *findings]
                 findings = [*await self._email_security_findings(record), *findings]
                 findings = [*await self._cloud_storage_findings(record), *findings]
                 findings = [*await self._websocket_findings(record), *findings]
-                findings = [
-                    *await self._auth_coverage_finding(record, scan_endpoints),
-                    *findings,
-                ]
+                if not record.waf_challenge:
+                    findings = [
+                        *await self._auth_coverage_finding(record, scan_endpoints),
+                        *findings,
+                    ]
                 record.findings = findings
                 # If the authenticated session was lost mid-pass and could not be
                 # restored, everything probed after that point tested a logged-out
@@ -1762,6 +2326,7 @@ class AppState:
             # as a probing limit does, so it must surface the same way — otherwise a
             # half-crawled target reports as a clean, complete scan.
             stop_reason = governed.stopped_reason or crawl_stop["reason"]
+            record.backoff_events = governed.backoff_events
             unreachable = (
                 pages_seen == 0 and record.imported_inputs is None and stop_reason is None
             )
@@ -1770,14 +2335,25 @@ class AppState:
                 "pages_crawled": pages_seen,
                 "injectable_inputs": len(scan_inputs),
                 "skipped_out_of_scope": skipped,
+                "links_found": record.links_found,
                 "requests_sent": governed.requests_sent,
                 "stop_reason": stop_reason,
+                # The scan profile and seed-page signals travel with the result so a
+                # report can say what kind of scan this was and why a crawl was short.
+                "profile": record.profile,
+                "spa_suspected": record.spa_suspected,
+                "waf_challenge": record.waf_challenge,
+                "withheld_findings": record.withheld_findings,
                 "note": (
                     "Target appears unreachable — 0 pages were crawled. Check the URL is "
                     "reachable from the scanner (inside Docker, localhost is the container; "
                     "use your host's address)." if unreachable else None
                 ),
                 "coverage_warnings": self.coverage_warnings(record),
+                "oast": self.oast_status(record),
+                "reverified": reverified,
+                "backoff_events": dict(record.backoff_events),
+                "rate_limited_hosts": sorted(governed.rate_limited_hosts),
                 "findings": len(findings),
                 "findings_by_severity": _severity_counts(findings),
             }
@@ -1788,6 +2364,10 @@ class AppState:
             else:
                 record.status = "stopped"
             self.repo.save_inputs(record.id, record.inputs)
+            # Triage as it stood before this scan: which fingerprints are new, and
+            # what a regressed one was closed as. Read for the notifications below.
+            fps = list({f.fingerprint for f in record.findings})
+            pre_triage = self.repo.get_triage_map(fps) if fps else {}
             self.repo.save_findings(record.id, record.findings)
         except ScopeError as exc:
             record.status = "refused"
@@ -1830,21 +2410,249 @@ class AppState:
                 status=record.status,
                 error=record.error,
             )
-            await self._notify_complete(record)
+            await self._notify_lifecycle(record, pre_triage)
 
-    async def _notify_complete(self, record: ScanRecord) -> None:
-        """Best-effort scan-completion notification. Never affects scan outcome."""
-        if not self.notifier.enabled:
-            return
+    # ------------------------------------------------------------ notifications
+    def _channel_integrations(self) -> list[dict]:
+        from storage.repository import CHANNEL_INTEGRATION_KINDS
+
         try:
-            scan = self.repo.get_scan(record.id) or {
-                "id": record.id, "target": record.target, "seed_url": record.seed_url,
-                "status": record.status, "finished_at": record.finished_at,
-            }
-            report = await self.notifier.notify_scan_complete(scan, record.findings)
-            if report.get("errors"):
+            rows = self.repo.list_integrations(enabled=True)
+        except Exception:  # noqa: BLE001 — a DB hiccup must not take notifications down
+            return []
+        return [r for r in rows if r["kind"] in CHANNEL_INTEGRATION_KINDS]
+
+    @staticmethod
+    def _integration_signature(rows: list[dict]) -> tuple:
+        return tuple((r["id"], r.get("updated_at"), r.get("enabled")) for r in rows)
+
+    def rebuild_notifier(self) -> Notifier:
+        """Env rules plus one rule per enabled channel integration. An integration
+        whose stored config no longer validates (or no longer decrypts) is skipped
+        and audit-logged rather than breaking every other channel."""
+        rows = self._channel_integrations()
+        rules = list(_notifier_from_env().rules)
+        for row in rows:
+            if row.get("config") is None:
+                continue
+            try:
+                rules.append(channel_rule_from_integration(row))
+            except (ValueError, KeyError, TypeError) as exc:
                 self.audit.record(
-                    "notify.errors", scan_id=record.id, errors=report["errors"]
+                    "notification.invalid_integration", integration_id=row["id"],
+                    error=str(exc),
                 )
-        except Exception:  # noqa: BLE001 — notification must never break a scan
-            pass
+        self._notifier_signature = self._integration_signature(rows)
+        self.notifier = Notifier(rules=rules)
+        return self.notifier
+
+    def current_notifier(self) -> Notifier:
+        """The notifier, rebuilt if the channel integrations changed since it was
+        built (possibly by another process sharing the database)."""
+        rows = self._channel_integrations()
+        if self._integration_signature(rows) != self._notifier_signature:
+            return self.rebuild_notifier()
+        return self.notifier
+
+    async def _emit(self, notifier: Notifier, event: str, payload: dict[str, Any]) -> dict:
+        """Deliver one event. Never raises; failures go to the audit log."""
+        try:
+            report = await notifier.notify(event, payload)
+        except Exception as exc:  # noqa: BLE001 — notification must never break a scan
+            report = {"sent": 0, "skipped": False, "errors": [f"{type(exc).__name__}: {exc}"]}
+        if report.get("errors"):
+            scan = payload.get("scan") or {}
+            self.audit.record(
+                "notification.failed", notification_event=event, scan_id=scan.get("id"),
+                target=scan.get("target"), errors=list(report["errors"]),
+            )
+        return report
+
+    def _scan_payload(self, record: ScanRecord) -> dict[str, Any]:
+        """The scan as the API shows it (ScanOut), JSON-safe, without the login."""
+        from .schemas import ScanOut
+
+        return ScanOut(
+            id=record.id, target=record.target, seed_url=record.seed_url,
+            status=record.status, max_depth=record.max_depth, max_pages=record.max_pages,
+            active=record.active, dynamic=record.dynamic,
+            allow_destructive=record.allow_destructive, profile=record.profile,
+            started_at=record.started_at, finished_at=record.finished_at,
+            result=record.result, error=record.error, owner=record.owner,
+            workspace_id=record.workspace_id, asset_id=record.asset_id,
+            rate_limit_rps=record.rate_limit_rps, exclude_paths=record.exclude_paths or [],
+        ).model_dump(mode="json", exclude={"login"})
+
+    async def _notify_lifecycle(
+        self, record: ScanRecord, pre_triage: dict[str, dict] | None
+    ) -> None:
+        """scan.completed / scan.failed, then finding.new_high for fingerprints first
+        seen in this scan and finding.regressed for those the diff marks regressed.
+        Best-effort: nothing here can change the scan's outcome."""
+        try:
+            notifier = self.current_notifier()
+            if not notifier.enabled or (record.error or "").startswith("interrupted"):
+                return
+            base: dict[str, Any] = {"scan": self._scan_payload(record)}
+            scan_url = public_scan_url(record.id)
+            if scan_url:
+                base["scan_url"] = scan_url
+            if record.workspace_id:
+                base["workspace_id"] = record.workspace_id
+            if record.status in {"failed", "refused"}:
+                await self._emit(
+                    notifier, "scan.failed", {**base, "error": record.error or record.status}
+                )
+                return
+            if record.status not in {"completed", "stopped"}:
+                return  # cancelled by the operator: nothing to announce
+            await self._emit(notifier, "scan.completed", {**base, "findings": record.findings})
+            if pre_triage is None:
+                return
+            seen: set[str] = set()
+            for f in record.findings:
+                fp = f.fingerprint
+                if fp in seen or str(f.severity) not in {"high", "critical"}:
+                    continue
+                seen.add(fp)
+                if (pre_triage.get(fp) or {}).get("first_seen") is not None:
+                    continue  # seen by an earlier scan: not new
+                await self._emit(
+                    notifier, "finding.new_high",
+                    {**base, "finding": {**finding_to_dict(f), "status": "new"}},
+                )
+            try:
+                diff = self.compute_scan_diff(record.id)
+            except Exception:  # noqa: BLE001 — no diff, no regression events
+                diff = None
+            for f in (diff.regressed if diff is not None else []):
+                previous = (pre_triage.get(f.fingerprint) or {}).get("status")
+                payload = {**base, "finding": finding_to_dict(f)}
+                if previous:
+                    payload["previous_status"] = previous
+                await self._emit(notifier, "finding.regressed", payload)
+        except Exception as exc:  # noqa: BLE001 — notification must never break a scan
+            self.audit.record(
+                "notification.failed", scan_id=record.id, target=record.target,
+                errors=[f"{type(exc).__name__}: {exc}"],
+            )
+
+    # -------------------------------------------------------------- SLA / tickets
+    async def sweep_sla_breaches(self, now: datetime | None = None) -> list[str]:
+        """Emit ``sla.breached`` once per open issue (new/confirmed) whose SLA due
+        date has passed and that has not been notified since that due date. Records
+        ``sla_notified_at`` so the next sweep skips it. Returns the fingerprints."""
+        now = now or _utcnow()
+        triage = self.repo.get_triage_map()
+        notifier = self.current_notifier()
+        breached: list[str] = []
+        for issue in self.list_issues(now=now):
+            if not issue["sla_breached"]:
+                continue
+            fp = issue["fingerprint"]
+            due = issue.get("sla_due")
+            notified = (triage.get(fp) or {}).get("sla_notified_at")
+            if notified is not None and (due is None or notified >= due):
+                continue
+            finding = {
+                k: issue.get(k)
+                for k in ("fingerprint", "check_id", "title", "severity", "cwe",
+                          "target_url", "param", "status", "assignee")
+            }
+            payload: dict[str, Any] = {
+                "finding": finding, "due": due.isoformat() if due else None,
+            }
+            if issue["scan_ids"]:
+                latest = self.repo.get_scan(issue["scan_ids"][-1])
+                if latest is not None:
+                    payload["scan"] = {
+                        "id": latest["id"], "target": latest.get("target"),
+                        "seed_url": latest.get("seed_url"),
+                        "workspace_id": latest.get("workspace_id"),
+                    }
+                    url = public_scan_url(latest["id"])
+                    if url:
+                        payload["scan_url"] = url
+            if len(issue.get("workspace_ids") or []) == 1:
+                payload["workspace_id"] = issue["workspace_ids"][0]
+            if notifier.enabled:
+                await self._emit(notifier, "sla.breached", payload)
+            self.repo.mark_sla_notified(fp, now)
+            self.audit.record(
+                "finding.sla_breached", target=host_of(issue["target_url"]), fingerprint=fp,
+                due=payload["due"],
+            )
+            breached.append(fp)
+        return breached
+
+    def tracker_for_integration(self, integration_id: str | None) -> Any:
+        """A tracker client for a stored tracker integration, or None."""
+        from integrations import tracker_from_config
+        from storage.repository import TRACKER_INTEGRATION_KINDS
+
+        row = self.repo.get_integration(integration_id) if integration_id else None
+        if row is None or row["kind"] not in TRACKER_INTEGRATION_KINDS or row["config"] is None:
+            return None
+        try:
+            return tracker_from_config({**row["config"], "provider": row["kind"]})
+        except ValueError:
+            return None
+
+    async def sync_tickets(self, actor: str = "tracker-sync", retest: bool = True) -> dict:
+        """Pull tracker status for every ticketed finding. A ticket closed in the
+        tracker marks a still-open finding fixed ("closed in tracker <key>") and
+        triggers a best-effort retest, which re-opens it if it still reproduces."""
+        from integrations import is_closed_status
+
+        out: dict[str, Any] = {"checked": 0, "closed": [], "errors": []}
+        clients: dict[str | None, Any] = {}
+        for row in self.repo.ticketed_triage():
+            fp, key, iid = row["fingerprint"], row["ticket_key"], row["ticket_integration_id"]
+            if iid not in clients:
+                clients[iid] = self.tracker_for_integration(iid)
+            client = clients[iid]
+            if client is None:
+                out["errors"].append(f"{fp}: tracker integration {iid!r} unavailable")
+                continue
+            try:
+                status = await client.issue_status(key)
+            except Exception as exc:  # noqa: BLE001 — one bad ticket must not stop the sync
+                out["errors"].append(f"{fp}: {type(exc).__name__}: {exc}")
+                continue
+            out["checked"] += 1
+            if not is_closed_status(status) or row["status"] == "fixed":
+                continue
+            note = f"closed in tracker {key}"
+            self.set_triage(fp, "fixed", note=note, updated_by=actor)
+            self.audit.record("finding.ticket_closed", fingerprint=fp, ticket_key=key,
+                              actor=actor)
+            out["closed"].append(fp)
+            if retest:
+                try:
+                    await self.retest_finding(fp, actor=actor)
+                except Exception as exc:  # noqa: BLE001 — the retest is best-effort
+                    out["errors"].append(f"{fp}: retest failed: {type(exc).__name__}: {exc}")
+        return out
+
+    async def maintenance_tick(
+        self, now: datetime | None = None, *, force: bool = False
+    ) -> dict | None:
+        """SLA sweep + tracker sync, at most once per hour per process. The caller
+        runs it only while holding the scheduler lease. None when skipped."""
+        now = now or _utcnow()
+        last = self._last_maintenance
+        if not force and last is not None and (now - last).total_seconds() < (
+            _MAINTENANCE_INTERVAL_S
+        ):
+            return None
+        self._last_maintenance = now
+        result: dict[str, Any] = {}
+        try:
+            result["sla_breached"] = await self.sweep_sla_breaches(now)
+        except Exception as exc:  # noqa: BLE001 — maintenance must not kill the loop
+            result["sla_error"] = f"{type(exc).__name__}: {exc}"
+        try:
+            result["tickets"] = await self.sync_tickets()
+        except Exception as exc:  # noqa: BLE001
+            result["tickets_error"] = f"{type(exc).__name__}: {exc}"
+        return result

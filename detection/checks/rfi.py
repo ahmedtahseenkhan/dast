@@ -45,7 +45,20 @@ class RemoteFileInclusionCheck(ActiveCheck):
         self._delay = poll_delay
 
     def applies_to(self, inp: InjectableInput) -> bool:
-        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+        """Remote file inclusion accepts query/body plus path segments and JSON
+        fields — any value that may reach an ``include``/``require`` of a remote URL.
+        It also accepts the ``X-Forwarded-Host`` header, where an app that builds an
+        include path from the forwarded host can be pointed at our collaborator. Other
+        headers are excluded, and this does not duplicate ``HostHeaderCheck``
+        (host_validation.py), which only varies the ``Host`` header for DNS-rebinding."""
+        if inp.location in {
+            InputLocation.QUERY,
+            InputLocation.BODY,
+            InputLocation.PATH,
+            InputLocation.JSON_POINTER,
+        }:
+            return True
+        return inp.location == InputLocation.HEADER and inp.name.lower() == "x-forwarded-host"
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         token, url = self._oast.new_probe()
@@ -77,6 +90,9 @@ class RemoteFileInclusionCheck(ActiveCheck):
                     "knew — out-of-band proof of remote file inclusion.",
                 },
                 remediation=_REMEDIATION,
+                # No in-band transaction, but a callback only the scanner could
+                # have triggered is a positive signal — verified by construction.
+                verified=True,
             )
         ]
 

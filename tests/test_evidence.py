@@ -196,7 +196,7 @@ def test_replace_does_not_double_truncate() -> None:
     once = big.transaction.text
     twice = replace(big, cvss=FULL_COMPROMISE).transaction.text
     assert once == twice
-    assert once.count("truncated (") == 1
+    assert once.count("[truncated ") == 1
 
 
 def _report(findings) -> ScanReport:  # type: ignore[no-untyped-def]

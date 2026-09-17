@@ -92,7 +92,12 @@ class SubdomainTakeoverCheck(SiteCheck):
                     f"attacker who re-registers it on {provider} can serve content on this "
                     "domain. Confirm the dangling record before remediation."
                 ),
+                "verification": "Confirm the DNS CNAME/ALIAS points at a resource on "
+                f"{provider} that is unclaimed and can be registered by a third party.",
             },
             remediation=_REMEDIATION,
-            verified=True,
+            transaction=tx,
+            # The provider's "unclaimed" page is observed; that the record is
+            # claimable by an attacker is inferred — hence "potential".
+            verified=False,
         )

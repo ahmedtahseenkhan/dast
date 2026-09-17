@@ -46,7 +46,15 @@ class LdapInjectionCheck(ActiveCheck):
     cvss = INJECTION_DATA_ACCESS
 
     def applies_to(self, inp: InjectableInput) -> bool:
-        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+        """LDAP injection accepts query/body plus path segments and JSON fields —
+        all reach the LDAP filter the app assembles. Cookies/headers are excluded:
+        they rarely become directory-filter operands, so testing them there is noise."""
+        return inp.location in {
+            InputLocation.QUERY,
+            InputLocation.BODY,
+            InputLocation.PATH,
+            InputLocation.JSON_POINTER,
+        }
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         base_value = inp.example_value or "a"

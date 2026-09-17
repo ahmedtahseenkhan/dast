@@ -316,6 +316,8 @@ class PasswordResetAbuseCheck(SiteCheck):
                         "(delivered out-of-band over SMTP) to verify the link points "
                         "at the attacker host — reported here as a potential only."
                     ),
+                    "verification": "Trigger a reset for a mailbox you control with the "
+                    "forged Host and confirm the emailed link carries the attacker host.",
                 },
                 remediation=_REMEDIATION_HOST,
                 verified=False,
@@ -362,9 +364,12 @@ class PasswordResetAbuseCheck(SiteCheck):
                         "lockout — the endpoint can be used to spam users and to "
                         "brute-force reset tokens unimpeded."
                     ),
+                    "verification": f"No throttle within {len(responses)} requests is "
+                    "inferred to mean none exists; confirm the limit with the operator "
+                    "or a longer burst.",
                 },
                 remediation=_REMEDIATION_RATE,
-                verified=True,
+                verified=False,
             )
         ]
 

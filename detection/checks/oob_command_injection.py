@@ -54,7 +54,19 @@ class OobCommandInjectionCheck(ActiveCheck):
         self._delay = poll_delay
 
     def applies_to(self, inp: InjectableInput) -> bool:
-        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+        """Out-of-band command injection accepts query/body, path segments, JSON
+        fields, cookies AND headers. It keys on an external DNS/HTTP callback rather
+        than an in-band echo, so it works for blind sinks reached from a logged
+        header (User-Agent, X-Forwarded-For) as well as from body/path/cookie
+        values — the header case the in-band variant deliberately skips."""
+        return inp.location in {
+            InputLocation.QUERY,
+            InputLocation.BODY,
+            InputLocation.PATH,
+            InputLocation.JSON_POINTER,
+            InputLocation.COOKIE,
+            InputLocation.HEADER,
+        }
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         token, url = self._oast.new_probe()
@@ -80,6 +92,9 @@ class OobCommandInjectionCheck(ActiveCheck):
                     "(out-of-band proof of command execution).",
                 },
                 remediation=_REMEDIATION,
+                # No in-band transaction, but a callback only the scanner could
+                # have triggered is a positive signal — verified by construction.
+                verified=True,
                 # Deliberately no transaction: this is a blind finding. The proof is
                 # the collaborator callback, not any response the target returned,
                 # and we sent several payloads without knowing which one fired. A

@@ -66,20 +66,35 @@ class Candidate:
 
 @dataclass(frozen=True)
 class Finding:
-    """A verified vulnerability with evidence, confidence, and classification.
+    """A vulnerability with evidence, confidence, and classification.
 
-    A Finding only exists once a check's verification pass has succeeded — a
-    suspected-but-unconfirmed issue stays a :class:`Candidate` and is never
-    surfaced. ``confidence`` and ``evidence`` are always populated so a reviewer can
-    reproduce the proof. ``owasp`` maps to the OWASP Top 10 category.
+    ``confidence`` and ``evidence`` are always populated so a reviewer can reproduce
+    the proof. ``owasp`` maps to the OWASP Top 10 category.
+
+    **The ``verified`` rule.** ``verified=True`` means *backed by a reproducible
+    positive signal*: a proving ``transaction`` whose response shows the marker,
+    error string or differential the check keyed on; a check that replayed its probe
+    and confirmed; an out-of-band callback only the scanner could have triggered; or
+    a fact directly observable in the response (a missing header, a 403 on an admin
+    path, a version string in ``Server``). It defaults to **False** and a check must
+    opt in — so a finding that is inferential or heuristic (a privileged-looking path
+    the second identity could read, a burst that drew no lockout, a *potential* link
+    poisoning, a CVE inferred from a version number) stays unverified and says in
+    ``evidence["verification"]`` what would confirm it. The reporting layer counts on
+    this: "N% carry reproducible, verified evidence" is only honest if False is the
+    default. :func:`detection.verify.reverify` can later replay marker-based proofs
+    and flip the flag on live evidence.
 
     ``transaction`` is the exact request/response pair that proved the finding —
     what a reviewer replays to confirm it, and what the report renders. It is
-    sanitised (credentials masked, body capped) in ``__post_init__`` — the single
-    choke point every Finding passes through, whichever check built it. That
-    centralisation is deliberate: redaction used to live only in
-    ``finding_for_input``, and a check that constructed ``Finding`` directly leaked
-    live tokens into reports. Doing it here makes that bypass impossible.
+    sanitised (credentials masked in headers *and* bodies, body capped) in
+    ``__post_init__`` — the single choke point every Finding passes through,
+    whichever check built it. Every string in ``evidence`` goes through the same
+    secret masking there. That centralisation is deliberate: redaction used to live
+    only in ``finding_for_input``, and a check that constructed ``Finding`` directly
+    leaked live tokens into reports. Doing it here makes that bypass impossible.
+    Checks compare markers against the raw in-flight response *before* this point,
+    so masking never interferes with detection.
     """
 
     check_id: str
@@ -94,7 +109,8 @@ class Finding:
     owasp: str = ""
     evidence: dict[str, Any] = field(default_factory=dict)
     remediation: str = ""
-    verified: bool = True
+    #: See the class docstring for the rule. False unless the check proves it.
+    verified: bool = False
     transaction: HttpTransaction | None = None
     #: CVSS v3.1 base metrics for this vulnerability class, declared by the check.
     #: The metrics are the source of truth; score and vector are derived from them
@@ -102,14 +118,26 @@ class Finding:
     cvss: CvssMetrics | None = None
 
     def __post_init__(self) -> None:
-        # Sanitise the proving transaction at the one point every Finding must pass
-        # through — credentials masked, body capped — no matter which check built it
-        # or how. capture() is idempotent, so re-running it (e.g. dataclasses.replace
-        # when CVSS is stamped on) is a no-op. Frozen dataclass, hence setattr.
-        if self.transaction is not None:
-            from .evidence import capture
+        # Sanitise the proving transaction and the evidence at the one point every
+        # Finding must pass through — credentials masked, body capped — no matter
+        # which check built it or how. Both operations are idempotent, so re-running
+        # them (e.g. dataclasses.replace when CVSS is stamped on) is a no-op. Frozen
+        # dataclass, hence setattr.
+        from .evidence import capture, redact_evidence
 
+        if self.transaction is not None:
             object.__setattr__(self, "transaction", capture(self.transaction))
+        if self.evidence:
+            object.__setattr__(self, "evidence", redact_evidence(self.evidence))
+
+    @property
+    def references(self) -> list[str]:
+        """Curated links for the report: the CWE definition page, the OWASP category
+        page, an NVD page per CVE in the evidence, then any URL the check attached
+        under ``evidence["references"]``. De-duplicated, in that order."""
+        from .references import references_for
+
+        return references_for(self.cwe, self.owasp, self.evidence)
 
     @property
     def stride(self) -> tuple[Stride, ...]:

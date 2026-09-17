@@ -14,6 +14,14 @@ from scanner.transport import HttpTransaction
 
 from ..cvss import CLIENT_SCOPED_KEY, INFO_DISCLOSURE, REMOTE_FILE_READ, CvssMetrics
 from ..engine import Finding, Severity
+from ._components import (
+    CVE_VERIFICATION_NOTE,
+    cve_evidence,
+    cve_matches,
+    cvss_for_band,
+    header_components,
+    worst_severity,
+)
 from .base import PassiveCheck
 
 # High-signal framework / language error and stack-trace markers.
@@ -76,6 +84,7 @@ class ErrorMessageDisclosureCheck(PassiveCheck):
                     "Return generic error pages to clients and log details server-side. "
                     "Disable framework debug/verbose error output in production."
                 ),
+                verified=True,  # the error text is in the response — an observed fact
             )
         ]
 
@@ -113,6 +122,7 @@ class PathDisclosureCheck(PassiveCheck):
                 "Suppress absolute filesystem paths in responses and error output; "
                 "they reveal the server layout and aid path-traversal/LFI attacks."
             ),
+            verified=True,
         )
 
 
@@ -143,6 +153,7 @@ class InternalIpDisclosureCheck(PassiveCheck):
                     "Avoid leaking internal/private IP addresses in responses, headers, "
                     "or error pages; they disclose internal network topology."
                 ),
+                verified=True,
             )
         ]
 
@@ -193,11 +204,17 @@ class HtmlCommentDisclosureCheck(PassiveCheck):
                 location="body",
                 method=tx.method,
                 owasp=self.owasp,
-                evidence={"comments": flagged, "count": len(flagged)},
+                evidence={
+                    "comments": flagged,
+                    "count": len(flagged),
+                    "verification": "Keyword match only — review the flagged comments "
+                    "for an actual credential, internal URL or exploitable hint.",
+                },
                 remediation=(
                     "Strip developer comments from production markup during the build. "
                     "Never leave credentials, internal URLs, or TODOs in client-served HTML."
                 ),
+                verified=False,
             )
         ]
 
@@ -374,7 +391,13 @@ class SensitiveDataExposureCheck(PassiveCheck):
             findings.append(
                 self._pii_finding(
                     tx, "Possible card number exposure",
-                    {"count": len(cards), "note": "Luhn-valid PAN-shaped digit sequences."},
+                    {
+                        "count": len(cards),
+                        "note": "Luhn-valid PAN-shaped digit sequences.",
+                        "verification": "Confirm the digit runs are cardholder data, not "
+                        "order/asset identifiers that happen to pass Luhn.",
+                    },
+                    verified=False,
                 )
             )
         return findings
@@ -391,8 +414,17 @@ class SensitiveDataExposureCheck(PassiveCheck):
         note: str | None = None,
     ) -> Finding:
         evidence: dict[str, Any] = {"secret_type": label, "occurrences": count}
+        # A provider-prefixed key, PEM armour or JWT in the body is an observed fact;
+        # a Firebase web key is public by design, so what is *reported* — that it may
+        # be unrestricted — is inferred and needs the console to confirm.
+        verified = cvss is not CLIENT_SCOPED_KEY
         if note:
             evidence["note"] = note
+        if not verified:
+            evidence["verification"] = (
+                "Confirm in the Google Cloud console that the key is restricted by "
+                "referrer and API, and that Security Rules/App Check guard the data."
+            )
         return Finding(
             check_id=self.check_id,
             title=f"{label} exposed in response",
@@ -412,9 +444,12 @@ class SensitiveDataExposureCheck(PassiveCheck):
                 "immediately, remove it from the response, and move secrets to a server-"
                 "side secret store."
             ),
+            verified=verified,
         )
 
-    def _pii_finding(self, tx: HttpTransaction, title: str, evidence: dict) -> Finding:
+    def _pii_finding(
+        self, tx: HttpTransaction, title: str, evidence: dict, *, verified: bool = True
+    ) -> Finding:
         return Finding(
             check_id=self.check_id,
             title=title,
@@ -431,10 +466,18 @@ class SensitiveDataExposureCheck(PassiveCheck):
                 "Do not return bulk PII to unauthenticated or over-broad clients. Apply "
                 "authorization and field-level minimization on data endpoints."
             ),
+            verified=verified,
         )
 
 
 class ServerBannerCheck(PassiveCheck):
+    """``Server`` / ``X-Powered-By`` / ``X-AspNet-Version`` disclose a product and
+    version. The disclosure itself is Low; but when the disclosed version matches the
+    intelligence feed, the CVE ids ride along in the evidence and the finding is
+    raised to the worst CVE's band (the same rule ``KnownComponentsCheck`` applies),
+    so a banner that names a known-exploitable build is not buried as hygiene.
+    """
+
     check_id = "server-version-disclosure"
     name = "Server / technology version disclosure"
     cwe = "CWE-200"
@@ -452,22 +495,49 @@ class ServerBannerCheck(PassiveCheck):
         }
         if not disclosed:
             return []
+
+        evidence: dict[str, Any] = {"headers": disclosed}
+        severity = Severity.LOW
+        cvss = self.cvss
+        matches = []
+        components = header_components(disclosed)
+        for product, version in components:
+            matches.extend(cve_matches(product, version))
+        if matches:
+            severity = worst_severity(matches)
+            cvss = cvss_for_band(severity)
+            evidence["components"] = [f"{p} {v}" for p, v in components]
+            evidence.update(cve_evidence(matches))
+            evidence["verification"] = CVE_VERIFICATION_NOTE
+        remediation = (
+            "Strip version details from Server / X-Powered-By and similar headers so "
+            "attackers cannot map known-CVE versions."
+        )
+        if matches:
+            top = evidence["critical_and_high"][:3] or evidence["cves"][:3]
+            remediation += (
+                f" The disclosed version matches {len(matches)} known CVE(s)"
+                + (f", including {', '.join(top)}" if top else "")
+                + " — upgrade to a current supported release."
+            )
         return [
             Finding(
                 check_id=self.check_id,
                 title="Server version disclosure",
-                severity=Severity.LOW,
+                severity=severity,
+                cvss=cvss,
                 confidence=0.85,
                 cwe=self.cwe,
                 target_url=tx.url,
                 location="header",
                 method=tx.method,
                 owasp=self.owasp,
-                evidence={"headers": disclosed},
-                remediation=(
-                    "Strip version details from Server / X-Powered-By and similar "
-                    "headers so attackers cannot map known-CVE versions."
-                ),
+                evidence=evidence,
+                remediation=remediation,
+                # The version string in the header is an observed fact. (Whether the
+                # matched CVEs are exploitable on this build is not — see
+                # evidence["verification"] when CVEs are attached.)
+                verified=True,
             )
         ]
 
@@ -533,5 +603,6 @@ class PhpInfoDisclosureCheck(PassiveCheck):
                     "Remove phpinfo() pages from production. They expose full PHP "
                     "configuration, loaded modules, paths, and environment variables."
                 ),
+                verified=True,
             )
         ]

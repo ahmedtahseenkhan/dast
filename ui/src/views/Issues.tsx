@@ -1,84 +1,521 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { api } from '../api'
-import type { Issue } from '../types'
-import { TRIAGE_STATUSES } from '../types'
-import { Card, Empty, Icon, Notice, SeverityBadge, SEV_RANK } from '../ui'
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
+import { api, hasRole } from '../api'
+import type { HistoryEntry, Issue, IssueFilters, RetestResult, TriageStatus, Workspace } from '../types'
+import { SEVERITIES, TRIAGE_STATUSES } from '../types'
+import {
+  Card, Empty, Icon, Notice, SeverityBadge, SEV_RANK, dateToIso, errText, fmtDateTime, relTime, useDebounced,
+} from '../ui'
+import { SyncTicketsButton, TicketControl, TicketLink, useTrackers } from './Tickets'
+
+/** Statuses that record a risk decision: the API refuses them without a note. */
+const NEEDS_NOTE = new Set<string>(['false_positive', 'accepted_risk'])
+const label = (s: string) => s.replace('_', ' ')
+
+const bySeverity = (a: Issue, b: Issue) =>
+  (SEV_RANK[a.severity] - SEV_RANK[b.severity]) || b.occurrences - a.occurrences
+
+type RetestState = { result?: RetestResult; error?: string }
 
 export function Issues() {
-  const [issues, setIssues] = useState<Issue[]>([])
-  const [err, setErr] = useState<string | null>(null)
+  const canWrite = hasRole('operator')
+  const trackers = useTrackers()
+
+  // ---- filters (server side)
+  const [sev, setSev] = useState<string[]>([])
+  const [status, setStatus] = useState('')
+  const [target, setTarget] = useState('')
+  const [assignee, setAssignee] = useState('')
+  const [overdue, setOverdue] = useState(false)
   const [q, setQ] = useState('')
-  const [sevFilter, setSevFilter] = useState('all')
-  const [statusFilter, setStatusFilter] = useState('all')
-  const [busy, setBusy] = useState<string | null>(null)
+  const [workspace, setWorkspace] = useState('')
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([])
+
+  const filters = useMemo<IssueFilters>(() => ({
+    severity: sev, status: status ? [status] : [], target, assignee, overdue, q, workspace_id: workspace || undefined,
+  }), [sev, status, target, assignee, overdue, q, workspace])
+  const debounced = useDebounced(filters, 300)
+
+  const [issues, setIssues] = useState<Issue[]>([])
+  const [loaded, setLoaded] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [err, setErr] = useState<string | null>(null)
+  const [actionErr, setActionErr] = useState<string | null>(null)
+  const [bulkOk, setBulkOk] = useState<string | null>(null)
 
   const load = useCallback(async () => {
-    try { setIssues(await api.listIssues()); setErr(null) }
-    catch (e) { setErr(String(e instanceof Error ? e.message : e)) }
-  }, [])
+    setLoading(true)
+    try { setIssues(await api.listIssues(debounced)); setErr(null) }
+    catch (e) { setErr(errText(e)) }
+    finally { setLoading(false); setLoaded(true) }
+  }, [debounced])
   useEffect(() => { load() }, [load])
 
-  const triage = async (fp: string, status: string) => {
-    setBusy(fp); try { await api.setTriage(fp, status); await load() } finally { setBusy(null) }
-  }
-  const retest = async (fp: string) => {
-    setBusy(fp); try { await api.retest(fp); await load() } finally { setBusy(null) }
+  useEffect(() => {
+    api.listWorkspaces().then(setWorkspaces).catch(() => setWorkspaces([]))
+  }, [])
+
+  // ---- selection, grouping, expansion
+  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [grouped, setGrouped] = useState(false)
+  const [openGroups, setOpenGroups] = useState<Set<string>>(new Set())
+  const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const [history, setHistory] = useState<Record<string, HistoryEntry[] | string>>({})
+  const [retests, setRetests] = useState<Record<string, RetestState>>({})
+  const [busy, setBusy] = useState<string | null>(null)
+  // A per-row status change that needs a note before it can be saved.
+  const [pending, setPending] = useState<{ fp: string; status: TriageStatus; note: string; due: string } | null>(null)
+
+  const shown = useMemo(() => [...issues].sort(bySeverity), [issues])
+  // Drop selections that the current filter no longer shows.
+  useEffect(() => {
+    setSelected((cur) => {
+      const visible = new Set(issues.map((i) => i.fingerprint))
+      const next = new Set([...cur].filter((fp) => visible.has(fp)))
+      return next.size === cur.size ? cur : next
+    })
+  }, [issues])
+
+  const groups = useMemo(() => {
+    const m = new Map<string, Issue[]>()
+    for (const i of shown) m.set(i.check_id, [...(m.get(i.check_id) ?? []), i])
+    return [...m.entries()]
+      .map(([check, rows]) => ({ check, rows }))
+      .sort((a, b) => bySeverity(a.rows[0], b.rows[0]))
+  }, [shown])
+
+  const toggleIn = (set: Set<string>, key: string) => {
+    const next = new Set(set)
+    if (next.has(key)) next.delete(key)
+    else next.add(key)
+    return next
   }
 
-  const shown = useMemo(() => issues
-    .filter((i) => sevFilter === 'all' || i.severity === sevFilter)
-    .filter((i) => statusFilter === 'all' || i.status === statusFilter)
-    .filter((i) => !q.trim() || (i.title + i.target_url + i.check_id + (i.param || '')).toLowerCase().includes(q.toLowerCase()))
-    .sort((a, b) => (SEV_RANK[a.severity] - SEV_RANK[b.severity]) || b.occurrences - a.occurrences),
-  [issues, q, sevFilter, statusFilter])
+  const loadHistory = async (fp: string) => {
+    try {
+      const h = await api.findingHistory(fp)
+      setHistory((cur) => ({ ...cur, [fp]: h }))
+    } catch (e) {
+      setHistory((cur) => ({ ...cur, [fp]: errText(e) }))
+    }
+  }
+  const toggleExpand = (fp: string) => {
+    const opening = !expanded.has(fp)
+    setExpanded(toggleIn(expanded, fp))
+    if (opening) loadHistory(fp)
+  }
+
+  const triage = async (i: Issue, next: TriageStatus) => {
+    if (NEEDS_NOTE.has(next)) {
+      setPending({ fp: i.fingerprint, status: next, note: '', due: '' })
+      return
+    }
+    setBusy(i.fingerprint); setActionErr(null)
+    try {
+      await api.setTriage(i.fingerprint, next, i.note || '')
+      await load()
+      if (expanded.has(i.fingerprint)) loadHistory(i.fingerprint)
+    } catch (e) { setActionErr(errText(e)) } finally { setBusy(null) }
+  }
+  const savePending = async () => {
+    if (!pending || !pending.note.trim()) return
+    setBusy(pending.fp); setActionErr(null)
+    try {
+      await api.setTriage(pending.fp, pending.status, pending.note.trim(),
+        pending.status === 'accepted_risk' && dateToIso(pending.due) ? { due_at: dateToIso(pending.due) } : {})
+      const fp = pending.fp
+      setPending(null)
+      await load()
+      if (expanded.has(fp)) loadHistory(fp)
+    } catch (e) { setActionErr(errText(e)) } finally { setBusy(null) }
+  }
+  const retest = async (fp: string) => {
+    setBusy(fp)
+    try {
+      const result = await api.retest(fp)
+      setRetests((cur) => ({ ...cur, [fp]: { result } }))
+      await load()
+      if (expanded.has(fp)) loadHistory(fp)
+    } catch (e) {
+      setRetests((cur) => ({ ...cur, [fp]: { error: errText(e) } }))
+    } finally { setBusy(null) }
+  }
+
+  const allVisibleSelected = shown.length > 0 && shown.every((i) => selected.has(i.fingerprint))
+  const someVisibleSelected = shown.some((i) => selected.has(i.fingerprint))
+  const toggleAll = () =>
+    setSelected(allVisibleSelected ? new Set() : new Set(shown.map((i) => i.fingerprint)))
+
+  const toggleSev = (s: string) => setSev((cur) => (cur.includes(s) ? cur.filter((x) => x !== s) : [...cur, s]))
+  const clearFilters = () => {
+    setSev([]); setStatus(''); setTarget(''); setAssignee(''); setOverdue(false); setQ(''); setWorkspace('')
+  }
+  const filtered = sev.length > 0 || status || target || assignee || overdue || q || workspace
+
+  const colCount = canWrite ? 8 : 6
+
+  const renderRow = (i: Issue, indent = false) => {
+    const fp = i.fingerprint
+    const isOpen = expanded.has(fp)
+    const rt = retests[fp]
+    const bodyId = `issue-detail-${fp}`
+    const host = i.target_url.replace(/^https?:\/\//, '')
+    return (
+      <Fragment key={fp}>
+        <tr className={isOpen ? 'expanded' : undefined}>
+          {canWrite && (
+            <td style={{ width: 32 }}>
+              <input type="checkbox" checked={selected.has(fp)} aria-label={`Select ${i.title} on ${host}`}
+                onChange={() => setSelected(toggleIn(selected, fp))} />
+            </td>
+          )}
+          <td style={{ paddingLeft: indent ? 28 : undefined }}><SeverityBadge severity={i.severity} /></td>
+          <td>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+              <button type="button" className="disclosure" aria-expanded={isOpen} aria-controls={bodyId}
+                aria-label={`${isOpen ? 'Hide' : 'Show'} details for ${i.title}`} onClick={() => toggleExpand(fp)}>
+                {isOpen ? '−' : '+'}
+              </button>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 600 }}>
+                  {i.title}
+                  {i.ticket_url && (
+                    <span style={{ marginLeft: 8 }}><TicketLink url={i.ticket_url} ticketKey={i.ticket_key} /></span>
+                  )}
+                </div>
+                <div className="muted mono" style={{ fontSize: 12 }}>
+                  {i.check_id} · {i.cwe}{i.param ? ` · ${i.param}` : ''} · {host}
+                </div>
+              </div>
+            </div>
+          </td>
+          <td><span className="chip" title={`Seen ${i.occurrences} time${i.occurrences === 1 ? '' : 's'}`}>{i.occurrences}×</span></td>
+          <td style={{ whiteSpace: 'nowrap' }}>
+            {i.age_days != null ? <span>{i.age_days}d</span> : <span className="muted">—</span>}
+            {i.sla_breached && (
+              <span className="pill overdue" style={{ marginLeft: 6 }}
+                title={i.due_at ? `Due ${fmtDateTime(i.due_at)}` : 'Past the SLA for this severity'}>overdue</span>
+            )}
+            {!i.sla_breached && i.due_at && (
+              <div className="hint" style={{ marginTop: 0 }} title={fmtDateTime(i.due_at)}>due {new Date(i.due_at).toLocaleDateString()}</div>
+            )}
+          </td>
+          <td>{i.assignee ? i.assignee : <span className="muted">—</span>}</td>
+          <td>
+            {canWrite ? (
+              <>
+                <label className="sr-only" htmlFor={`status-${fp}`}>Status of {i.title}</label>
+                <select id={`status-${fp}`} value={pending?.fp === fp ? pending.status : i.status}
+                  disabled={busy === fp} style={{ width: 'auto', minWidth: 130 }}
+                  onChange={(e) => triage(i, e.target.value as TriageStatus)}>
+                  {TRIAGE_STATUSES.map((s) => <option key={s} value={s}>{label(s)}</option>)}
+                </select>
+              </>
+            ) : <span className="chip">{label(i.status)}</span>}
+          </td>
+          {canWrite && (
+            <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+              <button className="ghost sm" disabled={busy === fp} onClick={() => retest(fp)}>
+                {busy === fp ? <span className="spinner" /> : <Icon.refresh />} Retest
+              </button>
+              {trackers.length > 0 && (
+                <div style={{ marginTop: 6 }}>
+                  <TicketControl fingerprint={fp} trackers={trackers} compact onCreated={() => { load() }} />
+                </div>
+              )}
+              <div role="status" style={{ fontSize: 12, marginTop: 4 }}>
+                {rt?.error && <span style={{ color: 'var(--crit)' }}>{rt.error}</span>}
+                {rt?.result && (
+                  <span className="muted">
+                    {!rt.result.retested
+                      ? `Not run: ${rt.result.reason ?? 'unavailable'}`
+                      : rt.result.still_present ? 'Still present' : 'No longer observed'}
+                    {rt.result.regressed && <span className="pill regressed" style={{ marginLeft: 6 }}>regressed</span>}
+                  </span>
+                )}
+              </div>
+            </td>
+          )}
+        </tr>
+        {pending?.fp === fp && (
+          <tr className="detail">
+            <td colSpan={colCount}>
+              <label className="fld" htmlFor={`note-${fp}`}>
+                Why is this {label(pending.status)}? (required, kept in the audit trail)
+              </label>
+              <textarea id={`note-${fp}`} rows={2} value={pending.note} autoFocus
+                onChange={(e) => setPending({ ...pending, note: e.target.value })} />
+              {pending.status === 'accepted_risk' && (
+                <div style={{ maxWidth: 220 }}>
+                  <label className="fld" htmlFor={`due-${fp}`}>Acceptance expires (optional)</label>
+                  <input id={`due-${fp}`} type="date" value={pending.due}
+                    onChange={(e) => setPending({ ...pending, due: e.target.value })} />
+                </div>
+              )}
+              <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                <button className="sm" disabled={!pending.note.trim() || busy === fp} onClick={savePending}>Save</button>
+                <button className="ghost sm" onClick={() => setPending(null)}>Cancel</button>
+              </div>
+            </td>
+          </tr>
+        )}
+        {isOpen && (
+          <tr className="detail" id={bodyId}>
+            <td colSpan={colCount}>
+              <IssueDetail issue={i} history={history[fp]} />
+            </td>
+          </tr>
+        )}
+      </Fragment>
+    )
+  }
 
   return (
     <>
       <div className="page-head"><h2>Issues</h2><p>Findings de-duplicated across every scan, with triage state you can track.</p></div>
       <Notice error={err} />
+
       <div className="toolbar">
-        <input type="text" placeholder="Search issues…" value={q} onChange={(e) => setQ(e.target.value)} style={{ maxWidth: 260 }} />
-        <div className="seg">
-          {['all', 'critical', 'high', 'medium', 'low'].map((s) => (
-            <button key={s} className={sevFilter === s ? 'on' : ''} onClick={() => setSevFilter(s)}>{s}</button>
+        <label className="sr-only" htmlFor="issues-q">Search issues</label>
+        <input id="issues-q" type="text" placeholder="Search title, URL, check…" value={q}
+          onChange={(e) => setQ(e.target.value)} style={{ maxWidth: 240 }} />
+        <div className="seg" role="group" aria-label="Severity filter">
+          {SEVERITIES.map((s) => (
+            <button key={s} type="button" aria-pressed={sev.includes(s)} className={sev.includes(s) ? 'on' : ''}
+              onClick={() => toggleSev(s)}>{s}</button>
           ))}
         </div>
-        <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} style={{ width: 'auto' }}>
-          <option value="all">any status</option>
-          {TRIAGE_STATUSES.map((s) => <option key={s} value={s}>{s.replace('_', ' ')}</option>)}
+        <label className="sr-only" htmlFor="issues-status">Status</label>
+        <select id="issues-status" value={status} onChange={(e) => setStatus(e.target.value)} style={{ width: 'auto' }}>
+          <option value="">any status</option>
+          {TRIAGE_STATUSES.map((s) => <option key={s} value={s}>{label(s)}</option>)}
         </select>
+        {workspaces.length > 0 && (
+          <>
+            <label className="sr-only" htmlFor="issues-ws">Workspace</label>
+            <select id="issues-ws" value={workspace} onChange={(e) => setWorkspace(e.target.value)} style={{ width: 'auto' }}>
+              <option value="">all workspaces</option>
+              {workspaces.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+            </select>
+          </>
+        )}
+      </div>
+      <div className="toolbar">
+        <label className="sr-only" htmlFor="issues-target">Target host</label>
+        <input id="issues-target" type="text" placeholder="Target host contains…" value={target}
+          onChange={(e) => setTarget(e.target.value)} style={{ maxWidth: 200 }} />
+        <label className="sr-only" htmlFor="issues-assignee">Assignee</label>
+        <input id="issues-assignee" type="text" placeholder="Assignee (exact)" value={assignee}
+          onChange={(e) => setAssignee(e.target.value)} style={{ maxWidth: 180 }} />
+        <label className="check">
+          <input type="checkbox" checked={overdue} onChange={(e) => setOverdue(e.target.checked)} /> Overdue only
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={grouped} onChange={(e) => setGrouped(e.target.checked)} /> Group by check
+        </label>
+        {filtered && <button type="button" className="ghost sm" onClick={clearFilters}>Clear filters</button>}
+        {canWrite && <SyncTicketsButton onSynced={() => { load() }} />}
+        <span className="grow" />
+        <span className="muted" role="status" style={{ fontSize: 12.5 }}>
+          {loading ? <><span className="spinner" style={{ verticalAlign: -3, marginRight: 6 }} />Loading…</>
+            : loaded ? `${shown.length} issue${shown.length === 1 ? '' : 's'}` : ''}
+        </span>
       </div>
 
+      {canWrite && selected.size > 0 && (
+        <BulkBar fingerprints={[...selected]}
+          onDone={async (msg) => { setBulkOk(msg); setSelected(new Set()); await load() }}
+          onClear={() => setSelected(new Set())} />
+      )}
+      <div role="status"><Notice ok={selected.size === 0 ? bulkOk : null} /></div>
+      <Notice error={actionErr} />
+
       <Card pad={false}>
-        {shown.length === 0 ? <Empty>No issues match.</Empty> : (
+        {loaded && shown.length === 0 ? <Empty>No issues match.</Empty> : (
           <table className="tbl">
-            <thead><tr><th>Severity</th><th>Issue</th><th>Seen</th><th>Status</th><th></th></tr></thead>
+            <thead>
+              <tr>
+                {canWrite && (
+                  <th style={{ width: 32 }}>
+                    <input type="checkbox" aria-label="Select all visible issues" checked={allVisibleSelected}
+                      ref={(el) => { if (el) el.indeterminate = !allVisibleSelected && someVisibleSelected }}
+                      onChange={toggleAll} />
+                  </th>
+                )}
+                <th>Severity</th><th>Issue</th><th>Seen</th><th>Age</th><th>Assignee</th><th>Status</th>
+                {canWrite && <th><span className="sr-only">Actions</span></th>}
+              </tr>
+            </thead>
             <tbody>
-              {shown.map((i) => (
-                <tr key={i.fingerprint}>
-                  <td><SeverityBadge severity={i.severity} /></td>
-                  <td>
-                    <div style={{ fontWeight: 600 }}>{i.title}</div>
-                    <div className="muted mono" style={{ fontSize: 12 }}>{i.check_id} · {i.cwe}{i.param ? ` · ${i.param}` : ''} · {i.target_url.replace(/^https?:\/\//, '')}</div>
-                  </td>
-                  <td><span className="chip">{i.occurrences}×</span></td>
-                  <td>
-                    <select value={i.status} disabled={busy === i.fingerprint} style={{ width: 'auto', minWidth: 130 }}
-                      onChange={(e) => triage(i.fingerprint, e.target.value)}>
-                      {TRIAGE_STATUSES.map((s) => <option key={s} value={s}>{s.replace('_', ' ')}</option>)}
-                    </select>
-                  </td>
-                  <td style={{ textAlign: 'right' }}>
-                    <button className="ghost sm" disabled={busy === i.fingerprint} onClick={() => retest(i.fingerprint)}>
-                      {busy === i.fingerprint ? <span className="spinner" /> : <Icon.refresh />} Retest
-                    </button>
-                  </td>
-                </tr>
-              ))}
+              {!grouped && shown.map((i) => renderRow(i))}
+              {grouped && groups.map((g) => {
+                const open = openGroups.has(g.check)
+                const worst = g.rows[0].severity
+                const allSel = g.rows.every((i) => selected.has(i.fingerprint))
+                return (
+                  <Fragment key={`group-${g.check}`}>
+                    <tr className="group">
+                      {canWrite && (
+                        <td>
+                          <input type="checkbox" checked={allSel} aria-label={`Select all ${g.rows.length} issues from ${g.check}`}
+                            onChange={() => {
+                              const next = new Set(selected)
+                              g.rows.forEach((i) => (allSel ? next.delete(i.fingerprint) : next.add(i.fingerprint)))
+                              setSelected(next)
+                            }} />
+                        </td>
+                      )}
+                      <td><SeverityBadge severity={worst} /></td>
+                      <td colSpan={colCount - (canWrite ? 2 : 1)}>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                          <button type="button" className="disclosure" aria-expanded={open}
+                            aria-label={`${open ? 'Collapse' : 'Expand'} ${g.check} group`}
+                            onClick={() => setOpenGroups(toggleIn(openGroups, g.check))}>{open ? '−' : '+'}</button>
+                          <span>{g.rows[0].title}</span>
+                          <span className="muted mono" style={{ fontSize: 12, fontWeight: 400 }}>{g.check}</span>
+                          <span className="chip">{g.rows.length} issue{g.rows.length === 1 ? '' : 's'}</span>
+                          <span className="muted" style={{ fontSize: 12, fontWeight: 400 }}>worst: {worst}</span>
+                        </div>
+                      </td>
+                    </tr>
+                    {open && g.rows.map((i) => renderRow(i, true))}
+                  </Fragment>
+                )
+              })}
             </tbody>
           </table>
         )}
       </Card>
     </>
+  )
+}
+
+function IssueDetail({ issue, history }: { issue: Issue; history: HistoryEntry[] | string | undefined }) {
+  return (
+    <div className="grid g-2" style={{ gap: 20 }}>
+      <div>
+        <dl className="kv" style={{ marginTop: 4 }}>
+          <dt>Note</dt><dd>{issue.note ? <span className="pre-wrap">{issue.note}</span> : <span className="muted">—</span>}</dd>
+          <dt>Last updated</dt>
+          <dd>{issue.updated_at ? <span title={fmtDateTime(issue.updated_at)}>{relTime(issue.updated_at)}</span> : '—'}
+            {issue.updated_by ? ` by ${issue.updated_by}` : ''}</dd>
+          <dt>First seen</dt><dd>{fmtDateTime(issue.first_seen)}</dd>
+          <dt>Last seen</dt><dd>{fmtDateTime(issue.last_seen)}</dd>
+          {issue.due_at && <><dt>Due</dt><dd>{fmtDateTime(issue.due_at)}</dd></>}
+          <dt>URL</dt><dd className="mono" style={{ fontSize: 12 }}>{issue.target_url}</dd>
+          <dt>Fingerprint</dt><dd className="mono" style={{ fontSize: 12 }}>{issue.fingerprint}</dd>
+          {(issue.scan_ids?.length ?? 0) > 0 && (
+            <>
+              <dt>Scans</dt>
+              <dd style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {issue.scan_ids!.slice(-5).map((id) => (
+                  <Link key={id} to={`/scans/${id}`} className="mono" style={{ fontSize: 12 }}>{id.slice(0, 8)}</Link>
+                ))}
+                {issue.scan_ids!.length > 5 && <span className="muted" style={{ fontSize: 12 }}>+{issue.scan_ids!.length - 5} more</span>}
+              </dd>
+            </>
+          )}
+        </dl>
+      </div>
+      <div>
+        <div className="section-label" style={{ marginTop: 4 }}>History</div>
+        {history === undefined && <p className="muted" role="status"><span className="spinner" /> Loading history…</p>}
+        {typeof history === 'string' && <Notice error={`History unavailable: ${history}`} />}
+        {Array.isArray(history) && history.length === 0 && <p className="muted" style={{ fontSize: 13 }}>No triage or retest events yet.</p>}
+        {Array.isArray(history) && history.length > 0 && <HistoryTimeline entries={history} />}
+      </div>
+    </div>
+  )
+}
+
+export function HistoryTimeline({ entries }: { entries: HistoryEntry[] }) {
+  return (
+    <ol className="timeline">
+      {entries.map((h, idx) => (
+        <li key={`${h.at}-${idx}`} className={h.kind}>
+          <div>
+            <b>{h.kind === 'triage' ? `Triaged ${h.status ? label(h.status) : ''}` : `Retest: ${h.outcome ?? 'run'}`}</b>
+            {h.actor && <span className="muted"> by {h.actor}</span>}
+            <span className="muted" title={fmtDateTime(h.at)}> · {relTime(h.at)}</span>
+          </div>
+          {h.assignee && <div className="muted" style={{ fontSize: 12 }}>assignee: {h.assignee}</div>}
+          {h.note && <div className="pre-wrap" style={{ fontSize: 12.5 }}>{h.note}</div>}
+          {h.detail && <div className="muted" style={{ fontSize: 12 }}>{h.detail}</div>}
+          {h.scan_id && <Link to={`/scans/${h.scan_id}`} style={{ fontSize: 12 }}>scan {h.scan_id.slice(0, 8)}</Link>}
+        </li>
+      ))}
+    </ol>
+  )
+}
+
+function BulkBar({ fingerprints, onDone, onClear }: {
+  fingerprints: string[]; onDone: (message: string) => Promise<void>; onClear: () => void
+}) {
+  const [status, setStatus] = useState<TriageStatus | ''>('')
+  const [note, setNote] = useState('')
+  const [assignee, setAssignee] = useState('')
+  const [unassign, setUnassign] = useState(false)
+  const [due, setDue] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState<string | null>(null)
+
+  const needsNote = status !== '' && NEEDS_NOTE.has(status)
+  const hasChange = status !== '' || assignee.trim() !== '' || unassign
+  const canApply = hasChange && (!needsNote || note.trim() !== '') && !busy
+
+  const apply = async () => {
+    setBusy(true); setErr(null)
+    try {
+      const res = await api.bulkTriage({
+        fingerprints,
+        ...(status ? { status } : {}),
+        ...(note.trim() ? { note: note.trim() } : {}),
+        ...(unassign ? { assignee: '' } : assignee.trim() ? { assignee: assignee.trim() } : {}),
+        ...(status === 'accepted_risk' && dateToIso(due) ? { due_at: dateToIso(due) } : {}),
+      })
+      await onDone(`Updated ${res.updated.length} issue${res.updated.length === 1 ? '' : 's'}.`)
+    } catch (e) { setErr(errText(e)) } finally { setBusy(false) }
+  }
+
+  return (
+    <div role="region" aria-label="Bulk triage">
+      <div className="bulkbar">
+        <div style={{ alignSelf: 'center' }}><b>{fingerprints.length} selected</b></div>
+        <div>
+          <label className="fld" htmlFor="bulk-status">Set status</label>
+          <select id="bulk-status" value={status} onChange={(e) => setStatus(e.target.value as TriageStatus | '')} style={{ width: 'auto' }}>
+            <option value="">keep current</option>
+            {TRIAGE_STATUSES.map((s) => <option key={s} value={s}>{label(s)}</option>)}
+          </select>
+        </div>
+        <div>
+          <label className="fld" htmlFor="bulk-assignee">Set assignee</label>
+          <input id="bulk-assignee" type="text" value={assignee} disabled={unassign} placeholder="keep current"
+            onChange={(e) => setAssignee(e.target.value)} style={{ width: 170 }} />
+        </div>
+        <label className="check" style={{ alignSelf: 'center', marginTop: 18 }}>
+          <input type="checkbox" checked={unassign} onChange={(e) => setUnassign(e.target.checked)} /> Unassign
+        </label>
+        {status === 'accepted_risk' && (
+          <div>
+            <label className="fld" htmlFor="bulk-due">Acceptance expires</label>
+            <input id="bulk-due" type="date" value={due} onChange={(e) => setDue(e.target.value)} style={{ width: 170 }} />
+          </div>
+        )}
+        {needsNote && (
+          <div style={{ flex: '1 1 100%' }}>
+            <label className="fld" htmlFor="bulk-note">Why are these {label(status)}? (required, kept in the audit trail)</label>
+            <textarea id="bulk-note" rows={2} value={note} onChange={(e) => setNote(e.target.value)} />
+          </div>
+        )}
+        <div style={{ display: 'flex', gap: 8, alignSelf: 'flex-end' }}>
+          <button className="sm" disabled={!canApply} onClick={apply}>
+            {busy ? <span className="spinner" /> : null} Apply
+          </button>
+          <button className="ghost sm" onClick={onClear}>Clear selection</button>
+        </div>
+      </div>
+      <Notice error={err} />
+    </div>
   )
 }

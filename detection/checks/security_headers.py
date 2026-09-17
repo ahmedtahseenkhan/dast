@@ -74,6 +74,7 @@ class SecurityHeadersCheck(PassiveCheck):
                     owasp=self.owasp,
                     evidence={"missing": missing, "present_headers": sorted(h.keys())},
                     remediation=_REMEDIATION,
+                    verified=True,  # observed absence in the response headers
                 )
             )
 
@@ -92,6 +93,7 @@ class SecurityHeadersCheck(PassiveCheck):
                     owasp=self.owasp,
                     evidence={"missing_attributes": cookie_issue},
                     remediation=_COOKIE_REMEDIATION,
+                    verified=True,
                 )
             )
         return findings

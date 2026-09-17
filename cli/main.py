@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -25,7 +26,9 @@ from reports import ScanReport, pdf_report, render_html, to_json, to_junit, to_s
 from reports.compliance import (
     build_compliance_report,
     render_compliance_html,
+    render_compliance_pdf,
     to_compliance_json,
+    to_csv,
 )
 from reports.compliance import (
     standard_keys as _compliance_keys,
@@ -83,6 +86,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--compliance", dest="compliance_path", metavar="PATH",
                    help="Write an HTML compliance report here (control-mapped findings + "
                         "audit attestation). Choose frameworks with --compliance-standards.")
+    p.add_argument("--compliance-format", dest="compliance_format",
+                   choices=["html", "csv", "pdf"], default="html",
+                   help="Format of the --compliance file (default: html; pdf needs Chromium).")
     p.add_argument("--compliance-json", dest="compliance_json_path", metavar="PATH",
                    help="Write the machine-readable compliance JSON here.")
     p.add_argument("--compliance-standards", dest="compliance_standards", metavar="LIST",
@@ -239,6 +245,10 @@ def _build_report(state: AppState, record) -> ScanReport:  # type: ignore[no-unt
         for k, v in (record.result or {}).items()
         if k not in {"findings", "findings_by_severity"}
     }
+    stats.setdefault("active", record.active)
+    stats.setdefault("dynamic", record.dynamic)
+    stats["started_at"] = record.started_at.isoformat() if record.started_at else None
+    stats["finished_at"] = record.finished_at.isoformat() if record.finished_at else None
     return ScanReport(
         scan_id=record.id,
         target=record.target,
@@ -259,6 +269,11 @@ def _build_report(state: AppState, record) -> ScanReport:  # type: ignore[no-unt
             for a in state.scope.authorizations()
         ],
         stats=stats,
+        # Same white-label env vars as the API's reports.
+        org_name=os.environ.get("DAST_REPORT_ORG_NAME", "").strip(),
+        org_logo_url=os.environ.get("DAST_REPORT_LOGO_URL", "").strip(),
+        report_title=os.environ.get("DAST_REPORT_TITLE", "").strip(),
+        prepared_for=os.environ.get("DAST_REPORT_PREPARED_FOR", "").strip(),
     )
 
 
@@ -424,7 +439,23 @@ async def _run(opts: argparse.Namespace) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         if opts.compliance_path:
-            _write(opts.compliance_path, render_compliance_html(compliance))
+            # Link control evidence to the main HTML report when one was written.
+            href = os.path.basename(opts.html_path) if opts.html_path else ""
+            fmt = opts.compliance_format
+            if fmt == "csv":
+                _write(opts.compliance_path, to_csv(compliance))
+            elif fmt == "pdf":
+                if not pdf_report.available():
+                    print("error: --compliance-format pdf needs Playwright/Chromium "
+                          "(pip install '.[browser]' && playwright install chromium)",
+                          file=sys.stderr)
+                    return 2
+                pdf = await render_compliance_pdf(compliance, main_report_href=href)
+                with open(opts.compliance_path, "wb") as fh:
+                    fh.write(pdf)
+            else:
+                _write(opts.compliance_path,
+                       render_compliance_html(compliance, main_report_href=href))
         if opts.compliance_json_path:
             _write(opts.compliance_json_path, json.dumps(to_compliance_json(compliance), indent=2))
 

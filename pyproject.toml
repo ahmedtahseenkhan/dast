@@ -54,6 +54,8 @@ include = [
 [tool.setuptools.package-data]
 # The intel feed ships a bundled seed CVE table read at runtime.
 "detection.intel" = ["data/*.json"]
+# Registrable-domain resolution is offline: the Public Suffix List ships with recon.
+"recon" = ["data/*.dat"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -22,6 +22,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 
+from .psl import registrable_domain
+
 
 @dataclass(frozen=True)
 class EmailWeakness:
@@ -100,13 +102,11 @@ def classify_email_security(
 
 
 def apex_domain(host: str) -> str:
-    """Best-effort registrable apex: last two labels. Good enough for SPF/DMARC, which
-    are published at the organizational domain (no public-suffix list dependency)."""
-    host = (host or "").strip().lower().rstrip(".")
-    labels = [x for x in host.split(".") if x]
-    if len(labels) <= 2:
-        return host
-    return ".".join(labels[-2:])
+    """The registrable (organisational) domain SPF/DMARC are published at, resolved
+    through the Public Suffix List — ``easypaisa.com.pk`` for
+    ``www.easypaisa.com.pk`` (never ``com.pk``). Empty for IPs, bare labels, and
+    hosts that are themselves a public suffix: there is nothing to look up."""
+    return registrable_domain(host)
 
 
 async def _resolve_txt(name: str, *, timeout: float) -> list[str]:
