@@ -315,6 +315,7 @@ export function Issues() {
         </label>
         {filtered && <button type="button" className="ghost sm" onClick={clearFilters}>Clear filters</button>}
         {canWrite && <SyncTicketsButton onSynced={() => { load() }} />}
+        {canWrite && <FindingsExport workspaceId={workspace || undefined} />}
         <span className="grow" />
         <span className="muted" role="status" style={{ fontSize: 12.5 }}>
           {loading ? <><span className="spinner" style={{ verticalAlign: -3, marginRight: 6 }} />Loading…</>
@@ -517,5 +518,31 @@ function BulkBar({ fingerprints, onDone, onClear }: {
       </div>
       <Notice error={err} />
     </div>
+  )
+}
+
+/** Download every finding (SIEM-shaped NDJSON) for scans finished since a date,
+ *  scoped to the workspace filter above. */
+function FindingsExport({ workspaceId }: { workspaceId?: string }) {
+  const [since, setSince] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState<string | null>(null)
+  const run = async () => {
+    setBusy(true); setErr(null)
+    try {
+      await api.downloadFindingsExport(/^\d{4}-\d{2}-\d{2}$/.test(since) ? `${since}T00:00:00Z` : undefined, workspaceId)
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)) } finally { setBusy(false) }
+  }
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+      <label htmlFor="export-since" className="muted" style={{ fontSize: 12.5, whiteSpace: 'nowrap' }}>Export since</label>
+      <input id="export-since" type="date" value={since} onChange={(e) => setSince(e.target.value)} style={{ width: 'auto' }}
+        aria-describedby="export-hint" />
+      <span id="export-hint" className="sr-only">Optional. Leave empty to export findings from every completed scan{workspaceId ? ' in the selected workspace' : ''}.</span>
+      <button type="button" className="ghost sm" disabled={busy} onClick={run}>
+        {busy ? <span className="spinner" /> : <Icon.download />} Download findings export (NDJSON)
+      </button>
+      <span role="status" aria-live="polite" style={{ fontSize: 12, color: 'var(--crit)' }}>{err}</span>
+    </span>
   )
 }

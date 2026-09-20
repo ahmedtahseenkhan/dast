@@ -1,9 +1,11 @@
 import type {
   ApiToken, Asset, AssetBody, AuditEvent, BulkTriageBody, ComplianceReport, Finding, HistoryEntry, Issue,
   IssueFilters, QuickScanBody, RetestResult, Role, Scan, ScanDiff, Schedule, ScheduleBody, SchedulePatch,
-  Integration, IntegrationBody, IntegrationPatch, IntegrationTestResult, TicketResult, TicketSyncResult,
-  TriageResult, TriageStatus, User, Verification, VerificationCheck, VerificationMethod, Workspace,
-  WorkspaceMember,
+  Integration, IntegrationBody, IntegrationPatch, IntegrationTestResult, LoginResp, Me, MfaEnrollment,
+  OidcConfig, OidcConfigBody, SamlConfig, SamlConfigBody, ScimToken, SessionInfo, SsoProviders,
+  Branding, BrandingBody, ReportSchedule, ReportScheduleBody, ReportSchedulePatch, Share, ShareBody,
+  ShareCreated, Trend, TicketResult, TicketSyncResult, TriageResult, TriageStatus, User, UserCreateBody, UserPatch,
+  Verification, VerificationCheck, VerificationMethod, Workspace, WorkspaceMember,
 } from './types'
 
 export type LicenseStatus = {
@@ -20,7 +22,16 @@ const BASE = (import.meta.env.VITE_API_BASE ?? '/api').replace(/\/$/, '')
 const TOKEN_KEY = 'dast_token'
 const USER_KEY = 'dast_user'
 const ROLE_KEY = 'dast_role'
+const EXPIRES_KEY = 'dast_expires_at'
+const MFA_ENROLL_KEY = 'dast_mfa_enroll'
+// Why the last sign-out happened, read once by the login screen. sessionStorage so a
+// stale reason never outlives the tab.
+const LOGOUT_REASON_KEY = 'dast_logout_reason'
 export const AUTH_EVENT = 'dast-auth-change'
+/** Fired when the session may only enroll MFA (login response or a 403 that says so). */
+export const MFA_ENROLL_EVENT = 'dast-mfa-enroll'
+
+export type LogoutReason = 'expired' | 'signed_out'
 
 export function getToken(): string {
   return localStorage.getItem(TOKEN_KEY) ?? ''
@@ -33,6 +44,13 @@ export function getUsername(): string {
 }
 export function getRole(): string {
   return localStorage.getItem(ROLE_KEY) ?? ''
+}
+/** When the stored session expires (ms since epoch), or null when unknown. */
+export function getExpiresAt(): number | null {
+  const raw = localStorage.getItem(EXPIRES_KEY)
+  if (!raw) return null
+  const t = new Date(raw).getTime()
+  return Number.isNaN(t) ? null : t
 }
 
 const ROLE_RANK: Record<string, number> = { viewer: 0, operator: 1, admin: 2 }
@@ -49,11 +67,60 @@ export function hasRole(required: 'viewer' | 'operator' | 'admin'): boolean {
 export function isAuthed(): boolean {
   return getToken().length > 0
 }
-export function logout(): void {
+/** Whether this session is restricted to MFA enrollment. */
+export function isMfaEnrollmentRequired(): boolean {
+  return isAuthed() && localStorage.getItem(MFA_ENROLL_KEY) === '1'
+}
+export function setMfaEnrollmentRequired(required: boolean): void {
+  if (required) localStorage.setItem(MFA_ENROLL_KEY, '1')
+  else localStorage.removeItem(MFA_ENROLL_KEY)
+  window.dispatchEvent(new Event(MFA_ENROLL_EVENT))
+}
+/** Drop the local session. `reason` is shown once on the login screen. This does
+ *  not call the API; use `signOut` to also revoke the session server-side. */
+export function logout(reason?: LogoutReason): void {
   localStorage.removeItem(TOKEN_KEY)
   localStorage.removeItem(USER_KEY)
   localStorage.removeItem(ROLE_KEY)
+  localStorage.removeItem(EXPIRES_KEY)
+  localStorage.removeItem(MFA_ENROLL_KEY)
+  try {
+    if (reason) sessionStorage.setItem(LOGOUT_REASON_KEY, reason)
+    else sessionStorage.removeItem(LOGOUT_REASON_KEY)
+  } catch { /* storage blocked */ }
   window.dispatchEvent(new Event(AUTH_EVENT))
+}
+/** The reason for the last sign-out, cleared as it is read. */
+export function takeLogoutReason(): LogoutReason | null {
+  try {
+    const r = sessionStorage.getItem(LOGOUT_REASON_KEY) as LogoutReason | null
+    sessionStorage.removeItem(LOGOUT_REASON_KEY)
+    return r
+  } catch {
+    return null
+  }
+}
+/** Revoke this session on the server, then clear local state even if that fails. */
+export async function signOut(): Promise<void> {
+  try {
+    if (isAuthed()) await fetch(`${BASE}/logout`, { method: 'POST', headers: authHeaders() })
+  } catch { /* offline or already revoked: sign out locally regardless */ }
+  logout('signed_out')
+}
+/** Store a signed-in LoginResp. Returns false when it carries no session token. */
+function applyLogin(data: LoginResp): boolean {
+  if (!data.token) return false
+  setToken(data.token)
+  localStorage.setItem(USER_KEY, data.username ?? '')
+  localStorage.setItem(ROLE_KEY, data.role ?? '')
+  if (data.expires_at) localStorage.setItem(EXPIRES_KEY, data.expires_at)
+  else localStorage.removeItem(EXPIRES_KEY)
+  if (data.mfa_enrollment_required) localStorage.setItem(MFA_ENROLL_KEY, '1')
+  else localStorage.removeItem(MFA_ENROLL_KEY)
+  try { sessionStorage.removeItem(LOGOUT_REASON_KEY) } catch { /* storage blocked */ }
+  window.dispatchEvent(new Event(AUTH_EVENT))
+  window.dispatchEvent(new Event(MFA_ENROLL_EVENT))
+  return true
 }
 function authHeaders(base: Record<string, string> = {}): Record<string, string> {
   const t = getToken()
@@ -61,35 +128,54 @@ function authHeaders(base: Record<string, string> = {}): Record<string, string> 
 }
 
 /** A non-2xx API response. `message` is the server's `detail`; `status` lets callers
- *  branch on 403 / 409 / 422 / 502 / 503 without parsing text. */
+ *  branch on 403 / 409 / 422 / 502 / 503 without parsing text. `retryAfter` is the
+ *  Retry-After header in seconds (account lockout), when the browser can read it. */
 export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  retryAfter: number | null
+  mfaEnrollmentRequired: boolean
+  constructor(status: number, message: string, retryAfter: number | null = null, mfaEnrollmentRequired = false) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.retryAfter = retryAfter
+    this.mfaEnrollmentRequired = mfaEnrollmentRequired
   }
 }
 
 async function errorFrom(res: Response): Promise<ApiError> {
   let detail = `${res.status} ${res.statusText}`
+  let enroll = false
   try {
     const body = await res.json()
     if (body?.detail)
       detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail)
+    enroll = body?.mfa_enrollment_required === true
   } catch {
     /* ignore */
   }
-  return new ApiError(res.status, detail)
+  const ra = Number(res.headers.get('retry-after'))
+  return new ApiError(res.status, detail, Number.isFinite(ra) && ra > 0 ? ra : null, enroll)
 }
 
-/** Fetch a report with the API token and save it to disk. */
+/** The filename from a Content-Disposition header, if the browser may read it. */
+function dispositionFilename(res: Response): string | null {
+  const cd = res.headers.get('content-disposition') ?? ''
+  const star = /filename\*=(?:UTF-8'')?([^;]+)/i.exec(cd)
+  if (star) { try { return decodeURIComponent(star[1].trim().replace(/^"|"$/g, '')) } catch { /* fall through */ } }
+  const plain = /filename="?([^";]+)"?/i.exec(cd)
+  return plain ? plain[1].trim() : null
+}
+
+/** Fetch a report with the API token and save it to disk. The server's
+ *  Content-Disposition name wins over `filename` when present. */
 async function saveDownload(path: string, filename: string): Promise<void> {
   const res = await fetch(BASE + path, { headers: authHeaders() })
   if (!res.ok) {
     if (res.status === 401) throw new ApiError(401, 'Set a valid API token first.')
     throw await errorFrom(res)
   }
+  filename = dispositionFilename(res) ?? filename
   const url = URL.createObjectURL(await res.blob())
   const a = document.createElement('a')
   a.href = url
@@ -114,45 +200,100 @@ async function openHtml(path: string, title: string): Promise<void> {
   w.document.close()
 }
 
-async function req<T>(path: string, opts?: RequestInit): Promise<T> {
+interface ReqOpts extends RequestInit {
+  /** Public sign-in routes: no Authorization header, and a 401 is a credential
+   *  error to show rather than a lost session. */
+  anonymous?: boolean
+}
+
+async function req<T>(path: string, opts: ReqOpts = {}): Promise<T> {
+  const { anonymous = false, ...init } = opts
+  const headers: Record<string, string> = { 'content-type': 'application/json' }
   const res = await fetch(BASE + path, {
-    headers: authHeaders({ 'content-type': 'application/json' }),
-    ...opts,
+    headers: anonymous ? headers : authHeaders(headers),
+    ...init,
   })
   if (!res.ok) {
-    if (res.status === 401) {
-      logout() // token missing/expired → drop to the login screen
-      throw new Error('Session expired — please log in again.')
+    const err = await errorFrom(res)
+    if (res.status === 401 && !anonymous) {
+      logout('expired') // token missing/expired/revoked → drop to the login screen
+      throw new ApiError(401, 'Session expired — please log in again.')
     }
-    throw await errorFrom(res)
+    if (res.status === 403 && err.mfaEnrollmentRequired && !anonymous) {
+      setMfaEnrollmentRequired(true)
+    }
+    throw err
   }
   const text = await res.text()
   return (text ? JSON.parse(text) : null) as T
 }
+
+const json = (method: string, body?: unknown): RequestInit =>
+  body === undefined ? { method } : { method, body: JSON.stringify(body) }
 
 export const api = {
   base: BASE,
   health: () => req<{ status: string; browser_available?: boolean }>('/healthz'),
   // License status is public (no token) so the banner renders even when locked out.
   license: () => req<LicenseStatus>('/license'),
-  login: async (username: string, password: string): Promise<{ role: string; username: string }> => {
-    const res = await fetch(`${BASE}/login`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username, password }),
-    })
-    if (!res.ok) {
-      let detail = 'Login failed'
-      try { const b = await res.json(); if (b?.detail) detail = b.detail } catch { /* ignore */ }
-      throw new Error(detail)
-    }
-    const data = await res.json()
-    setToken(data.token)
-    localStorage.setItem(USER_KEY, data.username)
-    localStorage.setItem(ROLE_KEY, data.role)
-    window.dispatchEvent(new Event(AUTH_EVENT))
-    return { role: data.role, username: data.username }
+  // ---- sign-in (public)
+  /** Step 1. Resolves with the LoginResp; when it carries a token the session is
+   *  stored and AUTH_EVENT fires. `mfa_required` means call `loginMfa` next. */
+  login: async (username: string, password: string): Promise<LoginResp> => {
+    const data = await req<LoginResp>('/login', { ...json('POST', { username, password }), anonymous: true })
+    applyLogin(data)
+    return data
   },
+  /** Step 2 with a 6-digit TOTP `code` or a one-time `recovery_code`. */
+  loginMfa: async (mfaToken: string, second: { code: string } | { recovery_code: string }): Promise<LoginResp> => {
+    const data = await req<LoginResp>('/login/mfa', { ...json('POST', { mfa_token: mfaToken, ...second }), anonymous: true })
+    applyLogin(data)
+    return data
+  },
+  ssoProviders: () => req<SsoProviders>('/auth/sso/providers', { anonymous: true }),
+  /** Swap the single-use `#sso_code=` for a session. */
+  ssoExchange: async (code: string): Promise<LoginResp> => {
+    const data = await req<LoginResp>('/auth/sso/exchange', { ...json('POST', { code }), anonymous: true })
+    applyLogin(data)
+    return data
+  },
+  /** The browser URL that starts an SSO flow, returning to `redirectPath`. */
+  ssoLoginHref: (loginUrl: string, redirectPath: string): string => {
+    const base = /^https?:\/\//i.test(loginUrl) ? loginUrl : BASE + loginUrl
+    const sep = base.includes('?') ? '&' : '?'
+    return `${base}${sep}redirect=${encodeURIComponent(redirectPath)}`
+  },
+  logout: () => req<null>('/logout', json('POST')),
+
+  // ---- self-service (any signed-in user)
+  me: () => req<Me>('/me'),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    req<null>('/me/password', json('POST', { current_password: currentPassword, new_password: newPassword })),
+  mfaEnroll: () => req<MfaEnrollment>('/me/mfa/enroll', json('POST')),
+  mfaConfirm: (code: string) => req<{ recovery_codes: string[] }>('/me/mfa/confirm', json('POST', { code })),
+  mfaDisable: (password: string, code: string) =>
+    req<null>('/me/mfa/disable', json('POST', { password, code })),
+  /** Replace all recovery codes (password + current code; 409 when MFA is off). */
+  mfaRegenerateRecoveryCodes: (password: string, code: string) =>
+    req<{ recovery_codes: string[] }>('/me/mfa/recovery-codes', json('POST', { password, code })),
+  /** Your sessions; admins may pass another user's id. */
+  listSessions: (userId?: string) =>
+    req<SessionInfo[]>(`/sessions${userId ? `?user_id=${encodeURIComponent(userId)}` : ''}`),
+  revokeSession: (id: string) => req<null>(`/sessions/${encodeURIComponent(id)}`, json('DELETE')),
+
+  // ---- identity administration (admin)
+  updateUser: (id: string, patch: UserPatch) =>
+    req<User>(`/users/${encodeURIComponent(id)}`, json('PATCH', patch)),
+  unlockUser: (id: string) => req<null>(`/users/${encodeURIComponent(id)}/unlock`, json('POST')),
+  resetUserMfa: (id: string) => req<null>(`/users/${encodeURIComponent(id)}/mfa/reset`, json('POST')),
+  getOidcConfig: () => req<OidcConfig>('/auth/sso/oidc'),
+  putOidcConfig: (body: OidcConfigBody) => req<OidcConfig>('/auth/sso/oidc', json('PUT', body)),
+  getSamlConfig: () => req<SamlConfig>('/auth/sso/saml'),
+  putSamlConfig: (body: SamlConfigBody) => req<SamlConfig>('/auth/sso/saml', json('PUT', body)),
+  createScimToken: (name: string) => req<ScimToken>('/auth/scim/token', json('POST', { name })),
+  /** Absolute SCIM base URL an IdP is configured with. */
+  scimBaseUrl: (): string => new URL(`${BASE}/scim/v2`, window.location.origin).href,
+
   quickscan: (body: QuickScanBody) =>
     req<Scan>('/quickscan', { method: 'POST', body: JSON.stringify(body) }),
   listScans: () => req<Scan[]>('/scans'),
@@ -167,12 +308,11 @@ export const api = {
 
   // ---- administration (admin role)
   listUsers: () => req<User[]>('/users'),
-  createUser: (username: string, password: string, role: Role) =>
-    req<User>('/users', { method: 'POST', body: JSON.stringify({ username, password, role }) }),
+  createUser: (body: UserCreateBody) => req<User>('/users', json('POST', body)),
   deleteUser: (id: string) => req<null>(`/users/${id}`, { method: 'DELETE' }),
   listTokens: () => req<ApiToken[]>('/tokens'),
-  createToken: (name: string, role: Role) =>
-    req<ApiToken>('/tokens', { method: 'POST', body: JSON.stringify({ name, role }) }),
+  createToken: (name: string, role: Role, expiresInDays?: number) =>
+    req<ApiToken>('/tokens', json('POST', { name, role, ...(expiresInDays ? { expires_in_days: expiresInDays } : {}) })),
   revokeToken: (id: string) => req<null>(`/tokens/${id}`, { method: 'DELETE' }),
   listAudit: (limit = 200, since?: string) => {
     const qs = new URLSearchParams({ limit: String(limit) })
@@ -245,6 +385,45 @@ export const api = {
   deleteIntegration: (id: string) => req<null>(`/integrations/${id}`, { method: 'DELETE' }),
   testIntegration: (id: string) =>
     req<IntegrationTestResult>(`/integrations/${id}/test`, { method: 'POST' }),
+
+  // ---- share links (create: operator)
+  createShare: (scanId: string, body: ShareBody) =>
+    req<ShareCreated>(`/scans/${encodeURIComponent(scanId)}/shares`, json('POST', body)),
+  listShares: (scanId: string) => req<Share[]>(`/scans/${encodeURIComponent(scanId)}/shares`),
+  revokeShare: (id: string) => req<null>(`/shares/${encodeURIComponent(id)}`, json('DELETE')),
+  /** A share URL is relative when the server has no public URL configured. */
+  absoluteShareUrl: (url: string): string =>
+    /^https?:\/\//i.test(url) ? url : new URL(BASE + (url.startsWith('/') ? url : `/${url}`), window.location.origin).href,
+
+  // ---- report email schedules (operator)
+  listReportSchedules: () => req<ReportSchedule[]>('/report-schedules'),
+  getReportSchedule: (id: string) => req<ReportSchedule>(`/report-schedules/${encodeURIComponent(id)}`),
+  createReportSchedule: (body: ReportScheduleBody) => req<ReportSchedule>('/report-schedules', json('POST', body)),
+  updateReportSchedule: (id: string, patch: ReportSchedulePatch) =>
+    req<ReportSchedule>(`/report-schedules/${encodeURIComponent(id)}`, json('PATCH', patch)),
+  deleteReportSchedule: (id: string) => req<null>(`/report-schedules/${encodeURIComponent(id)}`, json('DELETE')),
+  /** Always 200: the outcome is in last_status / last_detail. */
+  sendReportNow: (id: string) =>
+    req<ReportSchedule>(`/report-schedules/${encodeURIComponent(id)}/send-now`, json('POST')),
+
+  // ---- metrics / exports
+  trend: (days: number, workspaceId?: string) => {
+    const qs = new URLSearchParams({ days: String(days) })
+    if (workspaceId) qs.set('workspace_id', workspaceId)
+    return req<Trend>(`/metrics/trend?${qs}`)
+  },
+  /** `since`: ISO datetime; scans finished at or after it. */
+  downloadFindingsExport: (since?: string, workspaceId?: string) => {
+    const qs = new URLSearchParams()
+    if (since) qs.set('since', since)
+    if (workspaceId) qs.set('workspace_id', workspaceId)
+    const s = qs.toString()
+    return saveDownload(`/exports/findings.ndjson${s ? `?${s}` : ''}`, 'novascan-findings.ndjson')
+  },
+
+  // ---- organisation settings
+  getBranding: () => req<Branding>('/settings/branding'),
+  putBranding: (body: BrandingBody) => req<Branding>('/settings/branding', json('PUT', body)),
 
   // ---- compliance / diff exports
   downloadComplianceCsv: (id: string) =>

@@ -1,0 +1,30 @@
+# Example: run the scan on a shared NovaScan server instead of on the runner.
+# The runner only starts the scan over the REST API, polls it, downloads the reports
+# and gates the job. On SIGINT/SIGTERM (e.g. a cancelled run) the CLI cancels the
+# server-side scan before exiting.
+#
+# Store the server URL and an operator-role API token as repository secrets
+# (Settings → Secrets and variables → Actions): NOVASCAN_SERVER, NOVASCAN_TOKEN.
+
+name: DAST (remote)
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write   # required to upload SARIF to code scanning
+
+jobs:
+  dast:
+    runs-on: ubuntu-latest
+    steps:
+      - name: DAST scan on the NovaScan server
+        uses: your-org/dast-scanner/ci/github-action@main
+        with:
+          target: "https://staging.example.com/"
+          authorized-by: "${{ github.actor }}"
+          fail-on: "high"
+          server: "${{ secrets.NOVASCAN_SERVER }}"
+          token: "${{ secrets.NOVASCAN_TOKEN }}"
+          timeout: "1800"

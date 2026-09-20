@@ -458,8 +458,12 @@ Role = Literal["viewer", "operator", "admin"]
 
 
 class TokenCreateIn(BaseModel):
-    name: str = Field(default="", description="Human label for this token.")
+    name: str = Field(default="", max_length=255, description="Human label for this token.")
     role: Role = Field(default="viewer", description="viewer | operator | admin")
+    expires_in_days: int | None = Field(
+        default=None, ge=1, le=3650,
+        description="Optional lifetime; omitted, an API token does not expire.",
+    )
 
 
 class TokenOut(BaseModel):
@@ -468,6 +472,9 @@ class TokenOut(BaseModel):
     prefix: str
     role: str
     created_at: datetime
+    kind: str = "api"
+    expires_at: datetime | None = None
+    last_used_at: datetime | None = None
 
 
 class TokenCreatedOut(BaseModel):
@@ -476,6 +483,8 @@ class TokenCreatedOut(BaseModel):
     prefix: str
     role: str
     token: str = Field(..., description="The secret — shown once, store it now.")
+    kind: str = "api"
+    expires_at: datetime | None = None
 
 
 class DiscoverIn(BaseModel):
@@ -574,20 +583,49 @@ class CampaignOut(BaseModel):
 
 
 class LoginIn2(BaseModel):
-    username: str
-    password: str
+    username: str = Field(..., max_length=255)
+    password: str = Field(..., max_length=1024)
 
 
 class LoginResp(BaseModel):
-    token: str = Field(..., description="API token for this session — send as Bearer.")
-    role: str
-    username: str
+    """The outcome of a sign-in step.
+
+    * Signed in: ``token`` (send as Bearer), ``role``, ``username``, ``expires_at``.
+      ``mfa_enrollment_required`` true means the session only reaches ``/me``,
+      ``/me/mfa/*`` and ``/logout`` until the user enrolls.
+    * Second factor needed: ``mfa_required`` true and ``mfa_token`` (5 minutes,
+      single use) for ``POST /login/mfa``; no ``token``.
+    """
+
+    token: str | None = Field(default=None, description="Session token — send as Bearer.")
+    role: str | None = None
+    username: str | None = None
+    expires_at: datetime | None = None
+    mfa_required: bool = False
+    mfa_token: str | None = None
+    mfa_enrollment_required: bool = False
+
+
+class LoginMfaIn(BaseModel):
+    mfa_token: str = Field(..., max_length=512)
+    code: str | None = Field(default=None, max_length=16, description="6-digit TOTP code.")
+    recovery_code: str | None = Field(default=None, max_length=64)
 
 
 class UserIn(BaseModel):
-    username: str
-    password: str
+    username: str = Field(..., max_length=255)
+    password: str = Field(..., max_length=1024)
     role: Role = Field(default="operator", description="viewer | operator | admin")
+    email: str | None = Field(default=None, max_length=320)
+
+
+class UserPatchIn(BaseModel):
+    role: Role | None = None
+    disabled: bool | None = None
+    break_glass: bool | None = Field(
+        default=None, description="May still use a password when DAST_SSO_ONLY is on."
+    )
+    email: str | None = Field(default=None, max_length=320)
 
 
 class UserOut(BaseModel):
@@ -595,6 +633,174 @@ class UserOut(BaseModel):
     username: str
     role: str
     disabled: bool = False
+    created_at: datetime
+    auth_source: str = "local"
+    email: str | None = None
+    mfa_enabled: bool = False
+    break_glass: bool = False
+    locked: bool = False
+    locked_until: datetime | None = None
+    failed_logins: int = 0
+
+
+class MeOut(BaseModel):
+    id: str
+    username: str
+    role: str
+    mfa_enabled: bool = False
+    auth_source: str = Field(
+        ..., description="local | oidc | saml | scim (api_token / anonymous for non-users)"
+    )
+    sso_only: bool = False
+    email: str | None = None
+    mfa_enrollment_required: bool = False
+    recovery_codes_remaining: int | None = None
+
+
+class SessionOut(BaseModel):
+    id: str
+    prefix: str
+    created_at: datetime
+    expires_at: datetime | None = None
+    last_used_at: datetime | None = None
+    current: bool = False
+    restricted: bool = False
+
+
+class PasswordChangeIn(BaseModel):
+    current_password: str = Field(..., max_length=1024)
+    new_password: str = Field(..., max_length=1024)
+
+
+class MfaEnrollOut(BaseModel):
+    secret: str = Field(..., description="Base32 TOTP secret — shown once.")
+    otpauth_uri: str
+
+
+class MfaCodeIn(BaseModel):
+    code: str = Field(..., max_length=16)
+
+
+class MfaConfirmOut(BaseModel):
+    recovery_codes: list[str] = Field(..., description="10 one-time codes — shown once.")
+
+
+class MfaDisableIn(BaseModel):
+    password: str = Field(..., max_length=1024)
+    code: str = Field(..., max_length=16)
+
+
+class SsoExchangeIn(BaseModel):
+    code: str = Field(..., max_length=512)
+
+
+class SsoProviderOut(BaseModel):
+    kind: str
+    name: str
+    login_url: str
+
+
+class SsoProvidersOut(BaseModel):
+    providers: list[SsoProviderOut]
+    password_login_enabled: bool
+
+
+_ROLE_MAPPING_DESC = "IdP claim/attribute value -> viewer | operator | admin."
+
+
+class OidcConfigIn(BaseModel):
+    enabled: bool = False
+    display_name: str | None = Field(
+        default=None, max_length=60,
+        description="Login button label ('Sign in with …'); default 'OpenID Connect'.",
+    )
+    issuer: str = Field(default="", max_length=512)
+    client_id: str = Field(default="", max_length=512)
+    client_secret: str | None = Field(
+        default=None, max_length=2048,
+        description="Write-only. Omit (or null) to keep the stored secret.",
+    )
+    scopes: list[str] = Field(default_factory=lambda: ["openid", "email", "profile"])
+    role_claim: str | None = Field(default=None, max_length=255)
+    role_mapping: dict[str, Role] = Field(default_factory=dict, description=_ROLE_MAPPING_DESC)
+    default_role: Role = "viewer"
+    allowed_domains: list[str] = Field(default_factory=list)
+    auto_provision: bool = False
+    group_claim: str | None = Field(default=None, max_length=255)
+    group_workspace_mapping: dict[str, str] = Field(default_factory=dict)
+
+
+class OidcConfigOut(BaseModel):
+    enabled: bool
+    display_name: str | None = None
+    issuer: str
+    client_id: str
+    client_secret_set: bool
+    scopes: list[str]
+    role_claim: str | None
+    role_mapping: dict[str, str]
+    default_role: str
+    allowed_domains: list[str]
+    auto_provision: bool
+    group_claim: str | None
+    group_workspace_mapping: dict[str, str]
+    redirect_uri: str | None = Field(
+        default=None, description="Register this callback URL with the IdP."
+    )
+    updated_at: datetime | None = None
+
+
+class SamlConfigIn(BaseModel):
+    enabled: bool = False
+    display_name: str | None = Field(
+        default=None, max_length=60,
+        description="Login button label ('Sign in with …'); default 'SAML'.",
+    )
+    idp_entity_id: str = Field(default="", max_length=1024)
+    idp_sso_url: str = Field(default="", max_length=2048)
+    idp_x509_cert: str = Field(default="", max_length=16384, description="PEM")
+    sp_entity_id: str | None = Field(default=None, max_length=1024)
+    attribute_email: str | None = Field(
+        default=None, max_length=255, description="Attribute name; unset = the NameID."
+    )
+    attribute_role: str | None = Field(default=None, max_length=255)
+    attribute_groups: str | None = Field(default=None, max_length=255)
+    role_mapping: dict[str, Role] = Field(default_factory=dict, description=_ROLE_MAPPING_DESC)
+    default_role: Role = "viewer"
+    auto_provision: bool = False
+    group_workspace_mapping: dict[str, str] = Field(default_factory=dict)
+    want_assertions_signed: bool = True
+
+
+class SamlConfigOut(BaseModel):
+    enabled: bool
+    display_name: str | None = None
+    idp_entity_id: str
+    idp_sso_url: str
+    idp_x509_cert: str
+    sp_entity_id: str
+    acs_url: str | None
+    metadata_url: str | None
+    attribute_email: str | None
+    attribute_role: str | None
+    attribute_groups: str | None
+    role_mapping: dict[str, str]
+    default_role: str
+    auto_provision: bool
+    group_workspace_mapping: dict[str, str]
+    want_assertions_signed: bool
+    updated_at: datetime | None = None
+
+
+class ScimTokenIn(BaseModel):
+    name: str = Field(default="scim", max_length=255)
+
+
+class ScimTokenOut(BaseModel):
+    id: str
+    name: str
+    prefix: str
+    token: str = Field(..., description="The SCIM bearer secret — shown once.")
     created_at: datetime
 
 
@@ -693,7 +899,8 @@ class VerificationCheckOut(BaseModel):
 
 # ------------------------------------------------------------- integrations
 IntegrationKind = Literal[
-    "slack", "webhook", "teams", "email", "jira", "github", "gitlab", "linear"
+    "slack", "webhook", "teams", "email", "jira", "github", "gitlab", "linear",
+    "splunk_hec", "syslog", "http_ndjson", "elastic", "sentinel",
 ]
 
 
@@ -754,3 +961,132 @@ class TicketSyncOut(BaseModel):
     checked: int = 0
     closed: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
+
+
+# ------------------------------------------------------------------ report sharing
+class ShareCreateIn(BaseModel):
+    format: Literal["html", "pdf", "json"] = "html"
+    expires_in_hours: float | None = Field(
+        default=None, gt=0, description="Link lifetime; clamped to 1..720 (default 168)."
+    )
+    note: str = Field(default="", max_length=500)
+
+
+class ShareCreatedOut(BaseModel):
+    """The only response that ever carries the link token (inside ``url``)."""
+
+    id: str
+    url: str
+    format: str
+    expires_at: datetime
+
+
+class ShareOut(BaseModel):
+    id: str
+    scan_id: str
+    format: str
+    created_by: str | None = None
+    created_at: datetime | None = None
+    expires_at: datetime | None = None
+    revoked_at: datetime | None = None
+    last_accessed_at: datetime | None = None
+    access_count: int = 0
+    note: str = ""
+    active: bool = Field(description="Not revoked and not expired.")
+
+
+# ------------------------------------------------------------ scheduled report emails
+class ReportScheduleIn(BaseModel):
+    """Exactly one of ``target`` (host) / ``asset_id``, and one of ``cron`` /
+    ``interval_seconds``. ``integration_id`` must be an ``email`` integration."""
+
+    name: str = Field(default="", max_length=255)
+    target: str | None = Field(default=None, max_length=255)
+    asset_id: str | None = None
+    cron: str | None = None
+    interval_seconds: int | None = Field(default=None, ge=60)
+    format: Literal["pdf", "html"] = "pdf"
+    include_compliance: bool = False
+    recipients: list[str] = Field(min_length=1, max_length=50)
+    integration_id: str
+    include_share_link: bool = False
+    share_expires_in_hours: int = Field(default=168, ge=1, le=720)
+    only_if_changed: bool = False
+    enabled: bool = True
+    workspace_id: str | None = None
+
+
+class ReportSchedulePatchIn(BaseModel):
+    name: str | None = Field(default=None, max_length=255)
+    target: str | None = Field(default=None, max_length=255)
+    asset_id: str | None = None
+    cron: str | None = None
+    interval_seconds: int | None = Field(default=None, ge=60)
+    format: Literal["pdf", "html"] | None = None
+    include_compliance: bool | None = None
+    recipients: list[str] | None = Field(default=None, min_length=1, max_length=50)
+    integration_id: str | None = None
+    include_share_link: bool | None = None
+    share_expires_in_hours: int | None = Field(default=None, ge=1, le=720)
+    only_if_changed: bool | None = None
+    enabled: bool | None = None
+    workspace_id: str | None = None
+
+
+class ReportScheduleOut(BaseModel):
+    id: str
+    name: str
+    owner: str | None = None
+    workspace_id: str | None = None
+    target: str | None = None
+    asset_id: str | None = None
+    cron: str | None = None
+    interval_seconds: int | None = None
+    format: str
+    include_compliance: bool
+    recipients: list[str]
+    integration_id: str
+    include_share_link: bool
+    share_expires_in_hours: int
+    only_if_changed: bool
+    enabled: bool
+    next_run_at: datetime | None = None
+    last_run_at: datetime | None = None
+    last_status: str | None = Field(default=None, description="sent | skipped | failed")
+    last_detail: str | None = None
+    last_scan_id: str | None = None
+    created_at: datetime | None = None
+
+
+# ----------------------------------------------------------------- trend metrics
+class TrendTotalsOut(BaseModel):
+    open: int
+    new_last_7d: int
+    fixed_last_7d: int
+
+
+class TrendOut(BaseModel):
+    generated_at: datetime
+    days: list[dict[str, Any]] = Field(
+        description="Oldest first: {date, open:{critical..info}, new, fixed, accepted}."
+    )
+    mttr_days: dict[str, float | None]
+    totals: TrendTotalsOut
+
+
+# ---------------------------------------------------------------------- branding
+class BrandingIn(BaseModel):
+    """Replaces the stored branding. An empty value falls back to the environment."""
+
+    org_name: str = Field(default="", max_length=1000)
+    logo_url: str = Field(default="", max_length=300_000)
+    report_title: str = Field(default="", max_length=1000)
+    prepared_for: str = Field(default="", max_length=1000)
+
+
+class BrandingOut(BaseModel):
+    org_name: str
+    logo_url: str
+    report_title: str
+    prepared_for: str
+    source: dict[str, Literal["settings", "env", "default"]]

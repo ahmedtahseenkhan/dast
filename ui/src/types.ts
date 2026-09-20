@@ -143,13 +143,43 @@ export interface ScanDiff {
 
 export type Role = 'viewer' | 'operator' | 'admin'
 
+/** Where an account's identity comes from. `api_token` / `anonymous` only appear on
+ *  GET /me for callers that are not user sessions. */
+export type AuthSource = 'local' | 'oidc' | 'saml' | 'scim' | 'api_token' | 'anonymous'
+
 export interface User {
   id: string
   username: string
   role: Role
   disabled: boolean
   created_at: string
+  auth_source?: AuthSource
+  email?: string | null
+  mfa_enabled?: boolean
+  /** May still use a password when DAST_SSO_ONLY is on. */
+  break_glass?: boolean
+  locked?: boolean
+  locked_until?: string | null
+  failed_logins?: number
 }
+
+/** POST /users */
+export interface UserCreateBody {
+  username: string
+  password: string
+  role: Role
+  email?: string | null
+}
+
+/** PATCH /users/{id}. `email` "" or null clears it. */
+export interface UserPatch {
+  role?: Role
+  disabled?: boolean
+  break_glass?: boolean
+  email?: string | null
+}
+
+export type TokenKind = 'api' | 'scim'
 
 export interface ApiToken {
   id: string
@@ -157,8 +187,149 @@ export interface ApiToken {
   prefix: string
   role: Role
   created_at?: string
+  kind?: TokenKind | string
+  expires_at?: string | null
+  last_used_at?: string | null
   /** Only present in the create response — shown once. */
   token?: string
+}
+
+/* ------------------------------------------------------------- identity */
+
+/** The outcome of a sign-in step (POST /login, /login/mfa, /auth/sso/exchange). */
+export interface LoginResp {
+  token: string | null
+  role: string | null
+  username: string | null
+  expires_at: string | null
+  mfa_required: boolean
+  mfa_token: string | null
+  mfa_enrollment_required: boolean
+}
+
+export interface SsoProvider {
+  kind: 'oidc' | 'saml' | string
+  name: string
+  /** Relative to the API base (e.g. "/auth/sso/oidc/login"). */
+  login_url: string
+}
+
+export interface SsoProviders {
+  providers: SsoProvider[]
+  password_login_enabled: boolean
+}
+
+export interface Me {
+  id: string
+  username: string
+  role: string
+  mfa_enabled: boolean
+  auth_source: AuthSource
+  sso_only: boolean
+  email: string | null
+  mfa_enrollment_required: boolean
+  /** null when MFA is off. */
+  recovery_codes_remaining: number | null
+}
+
+export interface MfaEnrollment {
+  secret: string
+  otpauth_uri: string
+}
+
+export interface SessionInfo {
+  id: string
+  prefix: string
+  created_at: string
+  expires_at: string | null
+  last_used_at: string | null
+  current: boolean
+  /** Narrowed to MFA enrollment. */
+  restricted: boolean
+}
+
+export interface OidcConfig {
+  enabled: boolean
+  /** Login button label ("Sign in with …"); null = the default name. */
+  display_name?: string | null
+  issuer: string
+  client_id: string
+  client_secret_set: boolean
+  scopes: string[]
+  role_claim: string | null
+  role_mapping: Record<string, string>
+  default_role: string
+  allowed_domains: string[]
+  auto_provision: boolean
+  group_claim: string | null
+  group_workspace_mapping: Record<string, string>
+  /** Read-only: register this callback URL with the IdP. null without DAST_PUBLIC_URL. */
+  redirect_uri: string | null
+  updated_at?: string | null
+}
+
+export interface OidcConfigBody {
+  enabled: boolean
+  display_name: string | null
+  issuer: string
+  client_id: string
+  /** Write-only. Omit or null to keep the stored secret. */
+  client_secret?: string | null
+  scopes: string[]
+  role_claim: string | null
+  role_mapping: Record<string, Role>
+  default_role: Role
+  allowed_domains: string[]
+  auto_provision: boolean
+  group_claim: string | null
+  group_workspace_mapping: Record<string, string>
+}
+
+export interface SamlConfig {
+  enabled: boolean
+  /** Login button label ("Sign in with …"); null = the default name. */
+  display_name?: string | null
+  idp_entity_id: string
+  idp_sso_url: string
+  idp_x509_cert: string
+  sp_entity_id: string
+  acs_url: string | null
+  metadata_url: string | null
+  attribute_email: string | null
+  attribute_role: string | null
+  attribute_groups: string | null
+  role_mapping: Record<string, string>
+  default_role: string
+  auto_provision: boolean
+  group_workspace_mapping: Record<string, string>
+  want_assertions_signed: boolean
+  updated_at?: string | null
+}
+
+export interface SamlConfigBody {
+  enabled: boolean
+  display_name: string | null
+  idp_entity_id: string
+  idp_sso_url: string
+  idp_x509_cert: string
+  sp_entity_id: string | null
+  attribute_email: string | null
+  attribute_role: string | null
+  attribute_groups: string | null
+  role_mapping: Record<string, Role>
+  default_role: Role
+  auto_provision: boolean
+  group_workspace_mapping: Record<string, string>
+  want_assertions_signed: boolean
+}
+
+export interface ScimToken {
+  id: string
+  name: string
+  prefix: string
+  /** Shown once. */
+  token: string
+  created_at: string
 }
 
 export interface AuditEvent {
@@ -415,14 +586,18 @@ export type TriageStatus = (typeof TRIAGE_STATUSES)[number]
 
 export const CHANNEL_KINDS = ['slack', 'webhook', 'teams', 'email'] as const
 export const TRACKER_KINDS = ['jira', 'github', 'gitlab', 'linear'] as const
+export const SIEM_KINDS = ['splunk_hec', 'syslog', 'http_ndjson', 'elastic', 'sentinel'] as const
 export type ChannelKind = (typeof CHANNEL_KINDS)[number]
 export type TrackerKind = (typeof TRACKER_KINDS)[number]
-export type IntegrationKind = ChannelKind | TrackerKind
+export type SiemKind = (typeof SIEM_KINDS)[number]
+export type IntegrationKind = ChannelKind | TrackerKind | SiemKind
 
 export const NOTIFY_EVENTS = [
   'scan.completed', 'scan.failed', 'finding.new_high', 'finding.regressed', 'sla.breached',
 ] as const
-export type NotifyEvent = (typeof NOTIFY_EVENTS)[number]
+/** SIEM destinations also accept every finding of a completed scan. */
+export const SIEM_EVENTS = [...NOTIFY_EVENTS, 'finding.all'] as const
+export type NotifyEvent = (typeof SIEM_EVENTS)[number]
 
 /** A JSON value as stored in an integration config (secrets arrive masked). */
 export type ConfigValue = string | number | boolean | null | string[] | Record<string, string>
@@ -472,3 +647,121 @@ export interface TicketSyncResult {
   closed: string[]
   errors: string[]
 }
+
+/* ------------------------------------------------------------ share links */
+
+export type ShareFormat = 'html' | 'pdf' | 'json'
+
+export interface ShareBody {
+  format: ShareFormat
+  /** Clamped server-side to 1..720; default 168. */
+  expires_in_hours?: number
+  note?: string
+}
+
+/** POST /scans/{id}/shares — the only response carrying the token (inside `url`). */
+export interface ShareCreated {
+  id: string
+  url: string
+  format: ShareFormat
+  expires_at: string
+}
+
+export interface Share {
+  id: string
+  scan_id: string
+  format: ShareFormat
+  created_by: string | null
+  created_at: string | null
+  expires_at: string | null
+  revoked_at: string | null
+  last_accessed_at: string | null
+  access_count: number
+  note: string
+  /** Not revoked and not expired. */
+  active: boolean
+}
+
+/* ----------------------------------------------------- report schedules */
+
+export type ReportFormat = 'pdf' | 'html'
+
+export interface ReportSchedule {
+  id: string
+  name: string
+  owner: string | null
+  workspace_id: string | null
+  target: string | null
+  asset_id: string | null
+  cron: string | null
+  interval_seconds: number | null
+  format: ReportFormat
+  include_compliance: boolean
+  recipients: string[]
+  integration_id: string
+  include_share_link: boolean
+  share_expires_in_hours: number
+  only_if_changed: boolean
+  enabled: boolean
+  next_run_at: string | null
+  last_run_at: string | null
+  /** sent | skipped | failed */
+  last_status: string | null
+  last_detail: string | null
+  last_scan_id: string | null
+  created_at: string | null
+}
+
+export interface ReportScheduleBody {
+  name: string
+  target: string | null
+  asset_id: string | null
+  cron: string | null
+  interval_seconds: number | null
+  format: ReportFormat
+  include_compliance: boolean
+  recipients: string[]
+  integration_id: string
+  include_share_link: boolean
+  share_expires_in_hours: number
+  only_if_changed: boolean
+  enabled: boolean
+  workspace_id: string | null
+}
+
+export type ReportSchedulePatch = Partial<ReportScheduleBody>
+
+/* ------------------------------------------------------------------ trend */
+
+export type Severity = (typeof SEVERITIES)[number]
+
+export interface TrendDay {
+  /** YYYY-MM-DD */
+  date: string
+  open: Record<Severity, number>
+  new: number
+  fixed: number
+  accepted: number
+}
+
+export interface Trend {
+  generated_at: string
+  /** Oldest first. */
+  days: TrendDay[]
+  mttr_days: Record<string, number | null>
+  totals: { open: number; new_last_7d: number; fixed_last_7d: number }
+}
+
+/* --------------------------------------------------------------- branding */
+
+export type BrandingField = 'org_name' | 'logo_url' | 'report_title' | 'prepared_for'
+
+export interface Branding {
+  org_name: string
+  logo_url: string
+  report_title: string
+  prepared_for: string
+  source: Record<BrandingField, 'settings' | 'env' | 'default'>
+}
+
+export type BrandingBody = Record<BrandingField, string>

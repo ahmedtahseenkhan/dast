@@ -11,23 +11,39 @@ from .pdf_report import html_to_pdf, render_compliance_pdf, render_pdf
 from .references import cve_ids, cwe_url, finding_references, owasp_url
 from .reproduction import curl_command, reproduction_notes
 from .sarif_report import to_sarif
+from .share import (
+    clamp_expiry,
+    constant_time_matches,
+    hash_share_token,
+    new_share_token,
+    share_response_headers,
+)
+from .trends import TrendPoint, compute_trend, mttr_days
 
 __all__ = [
     "ScanDiff",
     "ScanReport",
     "SeverityChange",
+    "TrendPoint",
+    "clamp_expiry",
     "compute_diff",
+    "compute_trend",
+    "constant_time_matches",
     "curl_command",
     "cve_ids",
     "cwe_url",
     "finding_references",
+    "hash_share_token",
     "html_to_pdf",
+    "mttr_days",
+    "new_share_token",
     "owasp_url",
     "render_compliance_pdf",
     "render_diff_html",
     "render_html",
     "render_pdf",
     "reproduction_notes",
+    "share_response_headers",
     "to_diff_json",
     "to_json",
     "to_junit",

@@ -1,4 +1,4 @@
-import { Fragment, type KeyboardEvent, useCallback, useEffect, useMemo, useState } from 'react'
+import { Fragment, type KeyboardEvent, useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, hasRole } from '../api'
 import type { ComplianceReport, ComplianceStandard, DiffRow, Finding, Scan, ScanDiff } from '../types'
@@ -6,6 +6,7 @@ import { TRIAGE_STATUSES } from '../types'
 import {
   Card, CopyButton, Empty, Icon, Notice, SevBar, SeverityBadge, StatusPill, SEV_RANK, friendlyError,
 } from '../ui'
+import { SharePanel } from './SharePanel'
 import { TicketControl, useTrackers } from './Tickets'
 import type { Integration } from '../types'
 
@@ -64,6 +65,7 @@ export function ScanDetail() {
   const [actionErr, setActionErr] = useState<string | null>(null)
   const fail = (e: unknown) => setActionErr(String(e instanceof Error ? e.message : e))
   const canOperate = hasRole('operator')
+  const [sharing, setSharing] = useState(false)
   const [workspaceName, setWorkspaceName] = useState<string | null>(null)
   const [assetHost, setAssetHost] = useState<string | null>(null)
 
@@ -135,6 +137,10 @@ export function ScanDetail() {
             : <StatusPill status={scan.status} />}
           {!running && canOperate && (
             <>
+              <button className="ghost sm" aria-expanded={sharing} aria-controls="share-panel"
+                title="Create a read-only link to this report" onClick={() => setSharing(!sharing)}>
+                <Icon.external /> Share
+              </button>
               <button className="ghost sm" title="Open New Scan pre-filled with this config (add a login, tweak, re-run)"
                 onClick={() => nav('/new', { state: { prefill: {
                   url: scan.seed_url, depth: scan.max_depth, pages: scan.max_pages,
@@ -157,6 +163,9 @@ export function ScanDetail() {
         </div>
       </div>
 
+      {sharing && !running && canOperate && (
+        <div id="share-panel" style={{ marginBottom: 16 }}><SharePanel scanId={scan.id} onClose={() => setSharing(false)} /></div>
+      )}
       <Notice error={actionErr} />
       {scan.error && <Notice error={friendlyError(scan.error)} />}
       {!running && r?.stop_reason && (
@@ -563,11 +572,50 @@ function StandardTile({ s }: { s: ComplianceStandard }) {
   )
 }
 
+/** Similar findings (same check and title) shown as one expandable group. */
+interface FindingGroup { key: string; members: Finding[]; worst: Finding['severity'] }
+
+function groupFindings(sorted: Finding[]): FindingGroup[] {
+  const byKey = new Map<string, FindingGroup>()
+  for (const f of sorted) {
+    const key = `${f.check_id}\u0000${f.title}`
+    const g = byKey.get(key)
+    if (g) {
+      g.members.push(f)
+      if (SEV_RANK[f.severity] < SEV_RANK[g.worst]) g.worst = f.severity
+    } else {
+      byKey.set(key, { key, members: [f], worst: f.severity })
+    }
+  }
+  return [...byKey.values()].sort(
+    (a, b) => (SEV_RANK[a.worst] - SEV_RANK[b.worst]) || (b.members.length - a.members.length),
+  )
+}
+
+/** Distinct locations of a group: hosts when they differ, otherwise paths. */
+function summariseLocations(members: Finding[]): string {
+  const parsed = members.map((f) => {
+    try { const u = new URL(f.target_url); return { host: u.host, path: u.pathname || '/' } }
+    catch { return { host: '', path: f.target_url } }
+  })
+  const hosts = [...new Set(parsed.map((p) => p.host).filter(Boolean))]
+  const values = hosts.length > 1 ? hosts : [...new Set(parsed.map((p) => p.path))]
+  const head = values.slice(0, 3).join(', ')
+  return values.length > 3 ? `${head} +${values.length - 3} more` : head
+}
+
+function findingKey(f: Finding, i: number): string {
+  // fingerprint alone repeats across instances of one issue; param and
+  // position keep keys unique so expand state stays on the right row.
+  return `${f.fingerprint}|${f.target_url}|${f.param ?? ''}|${i}`
+}
+
 function FindingsPanel({ findings, onChange, canTriage }: {
   findings: Finding[]; onChange: () => void; canTriage: boolean
 }) {
   const [q, setQ] = useState('')
   const [sevFilter, setSevFilter] = useState('all')
+  const [grouped, setGrouped] = useState(true)
   const trackers = useTrackers()
 
   const shown = useMemo(() => {
@@ -581,11 +629,22 @@ function FindingsPanel({ findings, onChange, canTriage }: {
       .sort((a, b) => (SEV_RANK[a.severity] - SEV_RANK[b.severity]) || b.confidence - a.confidence)
   }, [findings, q, sevFilter])
 
+  const groups = useMemo(() => groupFindings(shown), [shown])
+
+  const row = (f: Finding, key: string) => (
+    <FindingRow key={key} f={f} onChange={onChange} canTriage={canTriage} trackers={trackers} />
+  )
+
   return (
     <Card title={`Findings (${findings.length})`} pad={false}>
-      <div style={{ padding: '12px 14px', borderBottom: '1px solid var(--line-2)', display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-        <input type="text" placeholder="Search findings…" value={q} onChange={(e) => setQ(e.target.value)}
+      <div style={{ padding: '12px 14px', borderBottom: '1px solid var(--line-2)', display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+        <input type="text" placeholder="Search findings…" aria-label="Search findings" value={q} onChange={(e) => setQ(e.target.value)}
           style={{ flex: 1, minWidth: 180 }} />
+        <div className="seg" role="group" aria-label="Group similar findings">
+          <button type="button" className={grouped ? 'on' : ''} aria-pressed={grouped} onClick={() => setGrouped(true)}
+            title="Collapse findings with the same check and title into one row">Group similar</button>
+          <button type="button" className={grouped ? '' : 'on'} aria-pressed={!grouped} onClick={() => setGrouped(false)}>Show all</button>
+        </div>
         <div className="seg">
           {['all', 'critical', 'high', 'medium', 'low'].map((s) => (
             <button key={s} className={sevFilter === s ? 'on' : ''} onClick={() => setSevFilter(s)}>{s}</button>
@@ -595,14 +654,42 @@ function FindingsPanel({ findings, onChange, canTriage }: {
       <div style={{ padding: 14 }}>
         {shown.length === 0
           ? <Empty>No findings match.</Empty>
-          : shown.map((f, i) => (
-            // fingerprint alone repeats across instances of one issue; param and
-            // position keep keys unique so expand state stays on the right row.
-            <FindingRow key={`${f.fingerprint}|${f.target_url}|${f.param ?? ''}|${i}`} f={f}
-              onChange={onChange} canTriage={canTriage} trackers={trackers} />
-          ))}
+          : grouped
+            ? groups.map((g) => g.members.length === 1
+              ? row(g.members[0], `single|${g.key}|${findingKey(g.members[0], 0)}`)
+              : <FindingGroupRow key={`group|${g.key}`} group={g} renderRow={row} />)
+            : shown.map((f, i) => row(f, findingKey(f, i)))}
       </div>
     </Card>
+  )
+}
+
+function FindingGroupRow({ group, renderRow }: {
+  group: FindingGroup; renderRow: (f: Finding, key: string) => JSX.Element
+}) {
+  const [open, setOpen] = useState(false)
+  const first = group.members[0]
+  // useId, not the fingerprint: members of a group can share a fingerprint and param.
+  const bodyId = `finding-group${useId()}`
+  const locations = summariseLocations(group.members)
+  return (
+    <div className={`finding ${group.worst}`}>
+      <button type="button" className="finding-h" aria-expanded={open} aria-controls={bodyId}
+        onClick={() => setOpen((o) => !o)}>
+        <span aria-hidden="true" style={{ width: 12, color: 'var(--ink-3)' }}>{open ? '−' : '+'}</span>
+        <SeverityBadge severity={group.worst} />
+        <span className="t">{first.title}</span>
+        <span className="chip">{group.members.length} locations</span>
+        <span className="locs" title={locations}>{locations}</span>
+        <span className="grow" />
+        <code style={{ fontSize: 12 }}>{first.check_id}</code>
+      </button>
+      {open && (
+        <div className="finding-group-b" id={bodyId}>
+          {group.members.map((f, i) => renderRow(f, `${group.key}|${findingKey(f, i)}`))}
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -631,7 +718,7 @@ function FindingRow({ f, onChange, canTriage, trackers }: {
     setSavedAssignee(serverAssignee)
   }
   const [assigneeMsg, setAssigneeMsg] = useState<string | null>(null)
-  const bodyId = `finding-body-${f.fingerprint}-${f.param ?? ''}`
+  const bodyId = `finding-body${useId()}`
 
   const run = async (kind: string, fn: () => Promise<unknown>) => {
     setBusy(kind); setErr(null)

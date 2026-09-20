@@ -1,9 +1,14 @@
-import { useEffect, useState } from 'react'
-import { Navigate, NavLink, Route, Routes, useLocation } from 'react-router-dom'
-import { api, AUTH_EVENT, getUsername, hasRole, isAuthed, logout, type LicenseStatus } from './api'
+import { useEffect, useRef, useState } from 'react'
+import { Link, Navigate, NavLink, Route, Routes, useLocation } from 'react-router-dom'
+import {
+  api, AUTH_EVENT, getExpiresAt, getRole, getUsername, hasRole, isAuthed, isMfaEnrollmentRequired, logout,
+  MFA_ENROLL_EVENT, setMfaEnrollmentRequired, signOut, type LicenseStatus,
+} from './api'
 import { Icon } from './ui'
+import { Account } from './views/Account'
 import { Admin } from './views/Admin'
 import { Login } from './views/Login'
+import { MfaEnrollScreen } from './views/MfaEnroll'
 import { Overview } from './views/Overview'
 import { NewScan } from './views/NewScan'
 import { Scans } from './views/Scans'
@@ -20,16 +25,61 @@ const TITLES: Record<string, string> = {
   '/schedules': 'Schedules',
   '/org': 'Organization',
   '/admin': 'Administration',
+  '/account': 'Account',
 }
 
 function UserMenu() {
   const name = getUsername() || 'account'
+  const role = getRole()
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const wrap = useRef<HTMLDivElement>(null)
+  const btn = useRef<HTMLButtonElement>(null)
+  const loc = useLocation()
+  useEffect(() => { setOpen(false) }, [loc.pathname])
+  useEffect(() => {
+    if (!open) return
+    const onDown = (e: MouseEvent) => { if (!wrap.current?.contains(e.target as Node)) setOpen(false) }
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { setOpen(false); btn.current?.focus() } }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey) }
+  }, [open])
   return (
-    <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-      <span className="muted" style={{ fontSize: 13 }}>{name}</span>
-      <button className="icon sm" title="Sign out" onClick={() => logout()}>Sign out</button>
+    <div className="usermenu" ref={wrap}>
+      <button ref={btn} type="button" className="usermenu-btn" aria-haspopup="true" aria-expanded={open}
+        aria-controls="usermenu-pop" onClick={() => setOpen(!open)}>
+        {name} <span aria-hidden="true">▾</span>
+      </button>
+      {open && (
+        <div className="usermenu-pop" id="usermenu-pop">
+          <div className="who"><b>{name}</b>{role || 'signed in'}</div>
+          <Link to="/account">Account</Link>
+          <button type="button" disabled={busy} onClick={async () => { setBusy(true); await signOut() }}>
+            {busy ? 'Signing out…' : 'Sign out'}
+          </button>
+        </div>
+      )}
     </div>
   )
+}
+
+/** Sign out locally the moment the stored session's expires_at passes. */
+function useSessionExpiry(authed: boolean, tick: number) {
+  useEffect(() => {
+    if (!authed) return
+    const at = getExpiresAt()
+    if (at === null) return
+    const expire = () => logout('expired')
+    const ms = at - Date.now()
+    if (ms <= 0) { expire(); return }
+    // setTimeout overflows past ~24.8 days; re-check daily instead.
+    const t = window.setTimeout(() => {
+      if ((getExpiresAt() ?? Infinity) <= Date.now()) expire()
+      else window.dispatchEvent(new Event(AUTH_EVENT))
+    }, Math.min(ms + 250, 86_400_000))
+    return () => window.clearTimeout(t)
+  }, [authed, tick])
 }
 
 function LicenseBanner() {
@@ -75,17 +125,41 @@ function ThemeToggle() {
 export default function App() {
   const loc = useLocation()
   const [authed, setAuthed] = useState(isAuthed())
+  const [enroll, setEnroll] = useState(isMfaEnrollmentRequired())
+  // Bumped on every auth change so the expiry timer re-arms for a new session.
+  const [authTick, setAuthTick] = useState(0)
   useEffect(() => {
-    const sync = () => setAuthed(isAuthed())
+    const sync = () => { setAuthed(isAuthed()); setEnroll(isMfaEnrollmentRequired()); setAuthTick((n) => n + 1) }
+    const syncEnroll = () => setEnroll(isMfaEnrollmentRequired())
     window.addEventListener(AUTH_EVENT, sync)
+    window.addEventListener(MFA_ENROLL_EVENT, syncEnroll)
     window.addEventListener('storage', sync) // reflect login/logout across tabs
     return () => {
       window.removeEventListener(AUTH_EVENT, sync)
+      window.removeEventListener(MFA_ENROLL_EVENT, syncEnroll)
       window.removeEventListener('storage', sync)
     }
   }, [])
+  useSessionExpiry(authed, authTick)
+
+  // A session restored from storage may have been narrowed to MFA enrollment (or
+  // released from it in another tab): ask the server once per session.
+  useEffect(() => {
+    if (!authed) return
+    let alive = true
+    api.me()
+      .then((me) => { if (alive && me.mfa_enrollment_required !== isMfaEnrollmentRequired()) setMfaEnrollmentRequired(me.mfa_enrollment_required) })
+      .catch(() => { /* 401 already signs out; anything else leaves the flag as is */ })
+    return () => { alive = false }
+  }, [authed, authTick])
+
+  // Already signed in when an SSO redirect lands: drop the fragment rather than leave
+  // a single-use code in the address bar and history.
+  if (authed && /(^#|&)sso_(code|error)=/.test(window.location.hash))
+    window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
 
   if (!authed) return <Login />
+  if (enroll) return <MfaEnrollScreen />
 
   const title = TITLES[loc.pathname] ?? (loc.pathname.startsWith('/scans/') ? 'Scan detail' : 'NovaScan')
   return (
@@ -130,6 +204,7 @@ export default function App() {
             <Route path="/schedules" element={<Schedules />} />
             <Route path="/org" element={hasRole('operator') ? <Organization /> : <Navigate to="/" replace />} />
             <Route path="/admin" element={hasRole('admin') ? <Admin /> : <Navigate to="/" replace />} />
+            <Route path="/account" element={<Account />} />
           </Routes>
         </div>
       </div>

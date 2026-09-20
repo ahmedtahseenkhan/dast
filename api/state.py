@@ -12,10 +12,8 @@ reads and to hold references to running tasks; it is populated from the DB at bo
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import os
 import re
-import secrets
 import time
 import uuid
 from collections.abc import Callable
@@ -65,6 +63,8 @@ from scanner.transport import Prober, ProbeRequest
 from scanner.websocket import probe_origin_validation, unencrypted_ws
 from scheduling import Schedule, ScheduleSpec
 from storage import Database, Repository
+
+from .auth_identity import IdentityMixin
 
 # Legacy home of dynamic / allow_destructive / profile: the scan's ``result`` JSON
 # under this key. The ``scans`` table now has columns for them and nothing writes
@@ -322,7 +322,7 @@ def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-class AppState:
+class AppState(IdentityMixin):
     def __init__(
         self,
         audit_path: str | None = None,
@@ -352,6 +352,10 @@ class AppState:
         # change (see current_notifier) so a worker picks up API-side edits too.
         self._notifier_signature: tuple | None = None
         self.notifier = self.rebuild_notifier()
+        # SIEM destinations (integrations of a SIEM kind), rebuilt the same way.
+        self._siem_signature: tuple | None = None
+        self.siem_targets: list[tuple[dict, Any]] = self.rebuild_siem_sinks()
+        self._siem_tasks: set[asyncio.Task[None]] = set()
         self._last_maintenance: datetime | None = None
         # Schedules live in the ``schedules`` table. This maps ids to the Schedule
         # objects *this process* handed out, so a caller holding one sees its
@@ -490,103 +494,8 @@ class AppState:
         )
         return auth
 
-    # ------------------------------------------------------------- api tokens
-    @staticmethod
-    def _hash_token(secret: str) -> str:
-        return hashlib.sha256(secret.encode("utf-8")).hexdigest()
-
-    def create_token(
-        self, name: str, role: str = "viewer", secret: str | None = None
-    ) -> tuple[str, str, str]:
-        """Create an API token with a role. Returns (id, plaintext_secret, prefix).
-        The secret is returned only here and never stored (only its hash is)."""
-        if not secret:
-            secret = "dast_" + secrets.token_urlsafe(32)
-        token_id = uuid.uuid4().hex
-        prefix = secret[:12]
-        self.repo.create_token(token_id, name, self._hash_token(secret), prefix, role, _utcnow())
-        return token_id, secret, prefix
-
-    def verify_token(self, secret: str) -> dict | None:
-        if not secret:
-            return None
-        return self.repo.get_token_by_hash(self._hash_token(secret))
-
-    def list_tokens(self) -> list[dict]:
-        return self.repo.list_tokens()
-
-    def revoke_token(self, token_id: str) -> bool:
-        return self.repo.delete_token(token_id)
-
-    # -------------------------------------------------------------- login users
-    @staticmethod
-    def _hash_password(password: str, salt: str) -> str:
-        """Salted PBKDF2-HMAC-SHA256 (stdlib, no external dependency)."""
-        return hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), bytes.fromhex(salt), 200_000
-        ).hex()
-
-    def create_user(self, username: str, password: str, role: str = "operator") -> str:
-        """Create a login account (username unique). Returns the user id."""
-        username = username.strip().lower()
-        if not username or not password:
-            raise ValueError("username and password are required")
-        if self.repo.get_user_by_username(username) is not None:
-            raise ValueError("username already exists")
-        salt = secrets.token_hex(16)
-        user_id = uuid.uuid4().hex
-        self.repo.create_user(
-            user_id, username, self._hash_password(password, salt), salt, role, _utcnow()
-        )
-        return user_id
-
-    def login(self, username: str, password: str) -> dict | None:
-        """Verify credentials and, on success, mint a scoped API token for the
-        session. Returns {token, role, username} or None. Constant-time compare."""
-        user = self.repo.get_user_by_username((username or "").strip().lower())
-        if user is None or user.get("disabled"):
-            # Do the hash anyway so timing doesn't reveal whether the user exists.
-            self._hash_password(password or "", secrets.token_hex(16))
-            return None
-        expected = user["password_hash"]
-        got = self._hash_password(password or "", user["salt"])
-        if not secrets.compare_digest(expected, got):
-            return None
-        _, secret, _ = self.create_token(f"login:{user['username']}", role=user["role"])
-        return {"token": secret, "role": user["role"], "username": user["username"]}
-
-    def list_users(self) -> list[dict]:
-        return self.repo.list_users()
-
-    def delete_user(self, user_id: str) -> bool:
-        return self.repo.delete_user(user_id)
-
-    def ensure_seed_user(self) -> tuple[str, str] | None:
-        """Guarantee at least one admin login exists when auth is on. Uses
-        DAST_ADMIN_USER / DAST_ADMIN_PASSWORD if set, else creates 'admin' with a
-        generated password returned (username, password) for the operator to see."""
-        if not self.auth_enabled or self.repo.count_users() > 0:
-            return None
-        username = os.environ.get("DAST_ADMIN_USER", "admin").strip().lower() or "admin"
-        password = os.environ.get("DAST_ADMIN_PASSWORD", "")
-        generated = not password
-        if generated:
-            password = secrets.token_urlsafe(12)
-        self.create_user(username, password, role="admin")
-        return (username, password) if generated else None
-
-    def bootstrap_token(self) -> str | None:
-        """Ensure at least one token exists when auth is on. Returns a generated
-        secret to be logged, or None if none was generated (auth off, tokens exist,
-        or the operator supplied DAST_BOOTSTRAP_TOKEN)."""
-        if not self.auth_enabled or self.repo.count_tokens() > 0:
-            return None
-        env_secret = os.environ.get("DAST_BOOTSTRAP_TOKEN")
-        if env_secret:
-            self.create_token("bootstrap", role="admin", secret=env_secret)
-            return None
-        _, secret, _ = self.create_token("bootstrap", role="admin")
-        return secret
+    # Tokens, sessions, users, MFA and SSO mapping live in IdentityMixin
+    # (api/auth_identity.py).
 
     # ------------------------------------------------------------------ scans
     def create_scan(
@@ -2411,6 +2320,7 @@ class AppState:
                 error=record.error,
             )
             await self._notify_lifecycle(record, pre_triage)
+            self._schedule_siem(record, pre_triage)
 
     # ------------------------------------------------------------ notifications
     def _channel_integrations(self) -> list[dict]:
@@ -2537,6 +2447,189 @@ class AppState:
                 errors=[f"{type(exc).__name__}: {exc}"],
             )
 
+    # ------------------------------------------------------------------- SIEM
+    def _siem_integrations(self) -> list[dict]:
+        from storage.repository import SIEM_INTEGRATION_KINDS
+
+        try:
+            rows = self.repo.list_integrations(enabled=True)
+        except Exception:  # noqa: BLE001 — a DB hiccup must not take streaming down
+            return []
+        return [r for r in rows if r["kind"] in SIEM_INTEGRATION_KINDS]
+
+    def rebuild_siem_sinks(self) -> list[tuple[dict, Any]]:
+        """``(integration row, sink)`` per enabled SIEM integration whose stored
+        config still decrypts and validates; an invalid one is audit-logged and
+        skipped rather than breaking the others."""
+        from integrations.siem import sink_from_config
+
+        rows = self._siem_integrations()
+        targets: list[tuple[dict, Any]] = []
+        for row in rows:
+            if row.get("config") is None:
+                continue
+            try:
+                sink = sink_from_config({**row["config"], "kind": row["kind"]})
+            except (ValueError, TypeError) as exc:
+                self.audit.record(
+                    "siem.invalid_integration", integration_id=row["id"], error=str(exc)
+                )
+                continue
+            targets.append((row, sink))
+        self._siem_signature = self._integration_signature(rows)
+        self.siem_targets = targets
+        return targets
+
+    def current_siem_sinks(self) -> list[tuple[dict, Any]]:
+        rows = self._siem_integrations()
+        if self._integration_signature(rows) != self._siem_signature:
+            return self.rebuild_siem_sinks()
+        return self.siem_targets
+
+    @staticmethod
+    def siem_timeout_seconds() -> float:
+        return float(_env_int("DAST_SIEM_TIMEOUT_SECONDS", 60))
+
+    def _schedule_siem(self, record: ScanRecord, pre_triage: dict[str, dict] | None) -> None:
+        """Stream this scan to the SIEM destinations in a background task, so a slow
+        or dead collector never delays (or fails) the scan."""
+        try:
+            if (record.error or "").startswith("interrupted") or not self.current_siem_sinks():
+                return
+            task = asyncio.get_running_loop().create_task(
+                self._stream_siem(record, pre_triage)
+            )
+        except Exception:  # noqa: BLE001 — streaming is best-effort
+            return
+        self._siem_tasks.add(task)
+        task.add_done_callback(self._siem_tasks.discard)
+
+    async def wait_for_siem(self) -> None:
+        """Await in-flight SIEM deliveries (tests, graceful shutdown)."""
+        while self._siem_tasks:
+            await asyncio.gather(*list(self._siem_tasks), return_exceptions=True)
+
+    @staticmethod
+    def siem_rule_matches(rules: dict, event: str, workspace_id: str | None) -> bool:
+        events = set(rules.get("events") or ["scan.completed", "scan.failed"])
+        if event not in events:
+            return False
+        want_ws = rules.get("workspace_id")
+        return not want_ws or want_ws == workspace_id
+
+    @staticmethod
+    def _at_least(findings: list, min_severity: str | None) -> list:
+        if not min_severity:
+            return list(findings)
+        floor = _SEVERITY_ORDER.get(str(min_severity).lower(), 4)
+        return [f for f in findings if _SEVERITY_ORDER.get(str(
+            f.get("severity") if isinstance(f, dict) else f.severity
+        ).lower(), 4) <= floor]
+
+    def siem_events_for_scan(
+        self, rules: dict, record: ScanRecord, pre_triage: dict[str, dict] | None,
+        diff: ScanDiff | None,
+    ) -> list[dict]:
+        """The events one SIEM integration's rules select for a finished scan.
+        Every event's ``event`` field is the rule event that selected it."""
+        from integrations.siem import siem_events
+
+        scan = self._scan_payload(record)
+        ws = record.workspace_id
+        min_sev = rules.get("min_severity")
+        out: list[dict] = []
+
+        def match(event: str) -> bool:
+            return self.siem_rule_matches(rules, event, ws)
+
+        if record.status in {"failed", "refused"}:
+            if match("scan.failed"):
+                out += siem_events(scan, [], event="scan.failed")
+            return out
+        if record.status not in {"completed", "stopped"}:
+            return out
+        findings = self._at_least(record.findings, min_sev)
+        if match("finding.all") and findings:
+            out += siem_events(scan, findings, event="finding.all")[:-1]
+        if match("finding.new_high") and pre_triage is not None:
+            seen: set[str] = set()
+            fresh = []
+            for f in findings:
+                if f.fingerprint in seen or str(f.severity) not in {"high", "critical"}:
+                    continue
+                seen.add(f.fingerprint)
+                if (pre_triage.get(f.fingerprint) or {}).get("first_seen") is None:
+                    fresh.append(f)
+            if fresh:
+                out += siem_events(scan, fresh, event="finding.new_high")[:-1]
+        if match("finding.regressed") and diff is not None:
+            regressed = self._at_least(diff.regressed, min_sev)
+            if regressed:
+                out += siem_events(scan, regressed, event="finding.regressed")[:-1]
+        if match("scan.completed"):
+            # The summary event carries counts over every finding of the scan.
+            out += siem_events(scan, record.findings, event="scan.completed")[-1:]
+        return out
+
+    async def _deliver_siem(self, row: dict, sink: Any, events: list[dict]) -> None:
+        try:
+            result = await asyncio.wait_for(sink.send(events), self.siem_timeout_seconds())
+            errors = list(result.errors)
+        except TimeoutError:
+            errors = [f"timed out after {self.siem_timeout_seconds():.0f}s"]
+        except Exception as exc:  # noqa: BLE001 — never escapes the background task
+            errors = [f"{type(exc).__name__}"]
+        if errors:
+            self.audit.record(
+                "siem.failed", integration_id=row["id"], kind=row["kind"],
+                error_count=len(errors), errors=errors[:5],
+            )
+
+    async def _stream_siem(
+        self, record: ScanRecord, pre_triage: dict[str, dict] | None
+    ) -> None:
+        try:
+            targets = self.current_siem_sinks()
+            diff = None
+            if record.status in {"completed", "stopped"} and any(
+                self.siem_rule_matches(r["rules"], "finding.regressed", record.workspace_id)
+                for r, _ in targets
+            ):
+                try:
+                    diff = self.compute_scan_diff(record.id)
+                except Exception:  # noqa: BLE001 — no diff, no regression events
+                    diff = None
+            for row, sink in targets:
+                events = self.siem_events_for_scan(row["rules"] or {}, record, pre_triage, diff)
+                if events:
+                    await self._deliver_siem(row, sink, events)
+        except Exception as exc:  # noqa: BLE001 — streaming must never surface
+            self.audit.record(
+                "siem.failed", scan_id=record.id, error_count=1,
+                errors=[f"{type(exc).__name__}: {exc}"],
+            )
+
+    async def _siem_sla_breached(self, issue: dict, payload: dict) -> None:
+        """One ``sla.breached`` finding event per matching SIEM integration."""
+        try:
+            targets = self.current_siem_sinks()
+            if not targets:
+                return
+            from integrations.siem import siem_events
+
+            scan = dict(payload.get("scan") or {})
+            ws = payload.get("workspace_id") or scan.get("workspace_id")
+            for row, sink in targets:
+                rules = row["rules"] or {}
+                if not self.siem_rule_matches(rules, "sla.breached", ws):
+                    continue
+                if not self._at_least([payload["finding"]], rules.get("min_severity")):
+                    continue
+                events = siem_events(scan, [payload["finding"]], event="sla.breached")[:-1]
+                await self._deliver_siem(row, sink, events)
+        except Exception:  # noqa: BLE001 — the sweep must go on
+            return
+
     # -------------------------------------------------------------- SLA / tickets
     async def sweep_sla_breaches(self, now: datetime | None = None) -> list[str]:
         """Emit ``sla.breached`` once per open issue (new/confirmed) whose SLA due
@@ -2577,6 +2670,7 @@ class AppState:
                 payload["workspace_id"] = issue["workspace_ids"][0]
             if notifier.enabled:
                 await self._emit(notifier, "sla.breached", payload)
+            await self._siem_sla_breached(issue, payload)
             self.repo.mark_sla_notified(fp, now)
             self.audit.record(
                 "finding.sla_breached", target=host_of(issue["target_url"]), fingerprint=fp,
@@ -2634,19 +2728,31 @@ class AppState:
                     out["errors"].append(f"{fp}: retest failed: {type(exc).__name__}: {exc}")
         return out
 
+    async def _run_report_schedules(self, now: datetime) -> list[dict]:
+        try:
+            from .routes_reporting import run_due_report_schedules
+
+            return await run_due_report_schedules(self, now=now)
+        except Exception as exc:  # noqa: BLE001 — report emails must not kill the loop
+            self.audit.record("report.schedule_error", error=f"{type(exc).__name__}: {exc}")
+            return []
+
     async def maintenance_tick(
         self, now: datetime | None = None, *, force: bool = False
     ) -> dict | None:
         """SLA sweep + tracker sync, at most once per hour per process. The caller
         runs it only while holding the scheduler lease. None when skipped."""
         now = now or _utcnow()
+        # Report emails are due on their own cron/interval, so they are checked on
+        # every tick (still only by the lease holder); the rest is hourly.
+        reports = await self._run_report_schedules(now)
         last = self._last_maintenance
         if not force and last is not None and (now - last).total_seconds() < (
             _MAINTENANCE_INTERVAL_S
         ):
             return None
         self._last_maintenance = now
-        result: dict[str, Any] = {}
+        result: dict[str, Any] = {"report_schedules": reports}
         try:
             result["sla_breached"] = await self.sweep_sla_breaches(now)
         except Exception as exc:  # noqa: BLE001 — maintenance must not kill the loop

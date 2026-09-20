@@ -48,12 +48,16 @@ def test_scan_owner_is_the_calling_token(env: Env) -> None:
 
 
 def test_login_session_owner_is_the_stable_user_id(env: Env) -> None:
-    user_id = env.state.create_user("carol", "pw-carol", role="operator")
-    first = env.client.post("/login", json={"username": "carol", "password": "pw-carol"}).json()
+    user_id = env.state.create_user("carol", "Operator-Pass-77", role="operator")
+    first = env.client.post(
+        "/login", json={"username": "carol", "password": "Operator-Pass-77"}
+    ).json()
     scan = env.quickscan({"Authorization": f"Bearer {first['token']}"})
     assert scan["owner"] == user_id
     # A new session (a different token) still sees the scan: ownership is per user.
-    second = env.client.post("/login", json={"username": "carol", "password": "pw-carol"}).json()
+    second = env.client.post(
+        "/login", json={"username": "carol", "password": "Operator-Pass-77"}
+    ).json()
     h2 = {"Authorization": f"Bearer {second['token']}"}
     assert env.client.get(f"/scans/{scan['id']}", headers=h2).status_code == 200
 

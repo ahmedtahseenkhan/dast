@@ -6,6 +6,11 @@ Exit codes (chosen so CI can branch on them):
   2  usage / authorization error (nothing was scanned)
   3  the scan itself failed (network, auth, crawl error)
 
+Remote mode: with ``--server URL`` (or ``NOVASCAN_SERVER``) the same command drives a
+running NovaScan server over its REST API instead of scanning in-process; see
+``cli/remote.py``. ``dast-scan remote status|wait|report|cancel SCAN_ID`` scripts an
+existing server-side scan without starting one.
+
 Safety: a scan refuses to start without an explicit ``--authorized-by`` attestation
 and a scope, exactly like the API's authorization gate.
 """
@@ -40,7 +45,12 @@ _SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="novascan", description="Run a NovaScan scan (headless).")
+    p = argparse.ArgumentParser(
+        prog="novascan",
+        description="Run a NovaScan scan (headless), in-process or on a NovaScan server.",
+        epilog="Scripting an existing server-side scan: "
+               "dast-scan remote {status,wait,report,cancel} SCAN_ID  (see: dast-scan remote -h)",
+    )
     p.add_argument("target", help="Seed URL to scan, e.g. https://staging.example.com/")
     p.add_argument(
         "--authorized-by",
@@ -139,7 +149,47 @@ def build_parser() -> argparse.ArgumentParser:
     oauth.add_argument("--oauth-basic-auth", action="store_true",
                        help="Send client credentials as an HTTP Basic header "
                             "(client_secret_basic) instead of in the request body.")
+
+    remote = p.add_argument_group(
+        "remote server mode",
+        "Drive a running NovaScan server instead of scanning in-process. Flags that "
+        "only exist locally (--openapi/--postman/--har, --idor-*, --oauth-*) are refused.",
+    )
+    add_connection_args(remote)
+    remote.add_argument("--workspace", metavar="ID",
+                        help="Workspace the server-side scan belongs to (remote only).")
+    remote.add_argument("--rate-limit", type=float, metavar="RPS",
+                        help="Per-scan request-rate ceiling, 0 < RPS <= 100 (remote only).")
+    remote.add_argument("--exclude-path", action="append", default=[], metavar="REGEX",
+                        help="Regex path exclusion (repeatable, remote only).")
+    remote.add_argument("--override-verification", action="store_true",
+                        help="Admin only: scan a host the server has not verified "
+                             "(audit-logged; remote only).")
+    remote.add_argument("--fail-on-new", choices=list(_SEV_RANK), default=None,
+                        help="Exit 1 if a finding the server's diff marks new or regressed "
+                             "is at or above this severity (remote only).")
+    remote.add_argument("--include-triaged", action="store_true",
+                        help="Count findings the server triaged false_positive/accepted_risk "
+                             "in --fail-on/--fail-on-new (excluded by default; remote only).")
+    remote.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
+                        help="Give up waiting after this long (default 3600) and exit 3.")
+    remote.add_argument("--no-cancel-on-timeout", action="store_true",
+                        help="On --timeout, leave the server-side scan running.")
     return p
+
+
+def add_connection_args(group) -> None:  # type: ignore[no-untyped-def]
+    """Server/token/TLS flags, shared by remote scan mode and ``dast-scan remote``."""
+    group.add_argument("--server", default=None, metavar="URL",
+                       help="NovaScan server base URL (env NOVASCAN_SERVER). Switches to "
+                            "remote mode; --server '' forces a local scan.")
+    group.add_argument("--token", default=None,
+                       help="API token (prefer env NOVASCAN_TOKEN: a flag lands in shell "
+                            "history and CI logs).")
+    group.add_argument("--ca-bundle", metavar="PATH",
+                       help="PEM CA bundle for a server behind a private CA.")
+    group.add_argument("--insecure", action="store_true",
+                       help="Do NOT verify the server's TLS certificate (dangerous).")
 
 
 def _kv_pairs(items: list[str]) -> dict[str, str]:
@@ -469,17 +519,48 @@ def _write(path: str, content: str) -> None:
 
 
 def _print_summary(report: ScanReport, *, quiet: bool) -> None:
-    summary = report.summary()
+    _print_findings(report.findings_sorted(), report.summary(), quiet=quiet)
+
+
+def _print_findings(findings, summary: dict, *, quiet: bool) -> None:  # type: ignore[no-untyped-def]
+    """Findings table + summary line; ``findings`` is pre-sorted, most severe first."""
     if not quiet:
-        for f in report.findings_sorted():
+        for f in findings:
             param = f" [{f.param}]" if f.param else ""
             print(f"  {str(f.severity).upper():9} {f.cwe:9} {f.title}{param}")
     counts = " ".join(f"{s}={summary.get(s, 0)}" for s in ("critical", "high", "medium", "low"))
     print(f"findings: {summary.get('total', 0)} ({counts})")
 
 
+# Flags with no in-process meaning; a local scan refuses them rather than ignoring them.
+_REMOTE_ONLY = {
+    "token": "--token", "ca_bundle": "--ca-bundle", "insecure": "--insecure",
+    "workspace": "--workspace", "rate_limit": "--rate-limit", "exclude_path": "--exclude-path",
+    "override_verification": "--override-verification", "fail_on_new": "--fail-on-new",
+    "include_triaged": "--include-triaged",
+    "timeout": "--timeout", "no_cancel_on_timeout": "--no-cancel-on-timeout",
+}
+
+
 def main(argv: list[str] | None = None) -> int:
-    return asyncio.run(_run(build_parser().parse_args(argv)))
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # `remote` is dispatched before argparse sees it, so the positional target keeps
+    # working unchanged ("remote" is never a valid http(s) target URL anyway).
+    if argv and argv[0] == "remote":
+        from cli.remote import remote_main
+
+        return remote_main(argv[1:])
+    opts = build_parser().parse_args(argv)
+    server = opts.server if opts.server is not None else os.environ.get("NOVASCAN_SERVER", "")
+    if server.strip():
+        from cli.remote import run_remote_scan
+
+        return run_remote_scan(opts, server.strip())
+    used = [flag for dest, flag in _REMOTE_ONLY.items() if getattr(opts, dest)]
+    if used:
+        print(f"error: {', '.join(used)} only apply with --server (remote mode)", file=sys.stderr)
+        return 2
+    return asyncio.run(_run(opts))
 
 
 if __name__ == "__main__":

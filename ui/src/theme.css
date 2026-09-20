@@ -229,6 +229,13 @@ table.tbl tr.clickable:focus-visible td, .row-link:focus-visible, .finding-h:foc
 .finding-h .t { font-weight: 600; font-size: 14px; }
 .finding-h .grow { flex: 1; }
 .finding-b { padding: 4px 16px 16px; border-top: 1px solid var(--line-2); }
+/* Group of similar findings: the header is a real <button>, so undo base button chrome. */
+button.finding-h { width: 100%; justify-content: flex-start; text-align: left; background: transparent;
+  color: var(--ink); border: 0; border-radius: 0; box-shadow: none; font-weight: 400; }
+button.finding-h:hover { background: var(--line-2); filter: none; }
+button.finding-h:active { transform: none; }
+.finding-h .locs { color: var(--ink-3); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.finding-group-b { padding: 10px 12px 2px; border-top: 1px solid var(--line-2); background: var(--line-2); }
 .kv { display: grid; grid-template-columns: 130px 1fr; gap: 6px 14px; font-size: 13px; margin: 10px 0; }
 .kv dt { color: var(--ink-3); } .kv dd { margin: 0; word-break: break-word; }
 pre.code { background: var(--code-bg); color: var(--code-ink); border-radius: var(--r); padding: 11px 13px;
@@ -311,3 +318,140 @@ table.hdrs td:first-child { color: var(--ink-3); white-space: nowrap; width: 1%;
 input[type='date'], input[type='url'] { width: 100%; padding: 8px 11px; font: inherit; color: var(--ink);
   background: var(--bg-elev); border: 1px solid var(--line); border-radius: var(--r); color-scheme: light dark; }
 .pre-wrap { white-space: pre-wrap; }
+
+/* ------------------------------------------------------------- identity */
+.dialog { border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--panel); color: var(--ink);
+  box-shadow: var(--shadow-lg); padding: 20px 22px; width: min(440px, calc(100vw - 32px)); }
+.dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+.dialog h3 { margin: 0 0 8px; font-size: 16px; }
+.dialog-b { color: var(--ink-2); font-size: 13.5px; }
+.dialog-f { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.usermenu { position: relative; display: inline-flex; }
+.usermenu-btn { background: transparent; color: var(--ink); border-color: var(--line); box-shadow: none; padding: 6px 11px; font-size: 13px; }
+.usermenu-btn:hover { background: var(--line-2); filter: none; }
+.usermenu-pop { position: absolute; right: 0; top: calc(100% + 6px); min-width: 190px; z-index: 20;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow-lg);
+  padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+.usermenu-pop .who { padding: 6px 10px 8px; border-bottom: 1px solid var(--line-2); margin-bottom: 4px; font-size: 12px; color: var(--ink-3); }
+.usermenu-pop .who b { display: block; color: var(--ink); font-size: 13px; }
+.usermenu-pop a, .usermenu-pop button { display: flex; justify-content: flex-start; width: 100%; padding: 8px 10px;
+  border-radius: var(--r-sm); font-size: 13px; font-weight: 500; color: var(--ink); background: transparent;
+  border: 0; box-shadow: none; }
+.usermenu-pop a:hover, .usermenu-pop button:hover, .usermenu-pop a:focus-visible, .usermenu-pop button:focus-visible {
+  background: var(--line-2); filter: none; color: var(--ink); }
+.otp-input { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 22px !important;
+  letter-spacing: 0.35em; text-align: center; }
+.secret-groups { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 15px;
+  letter-spacing: 0.04em; word-spacing: 0.35em; background: var(--code-bg); color: var(--code-ink);
+  border: 1px solid var(--line-2); border-radius: var(--r); padding: 10px 12px; word-break: break-word; }
+.recovery-codes { list-style: none; margin: 10px 0 0; padding: 12px; display: grid; grid-template-columns: repeat(2, 1fr);
+  gap: 6px 18px; background: var(--code-bg); color: var(--code-ink); border-radius: var(--r); border: 1px solid var(--line-2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13.5px; }
+.steps { display: flex; gap: 6px; margin: 4px 0 14px; padding: 0; list-style: none; font-size: 12px; color: var(--ink-3); }
+.steps li { flex: 1; border-top: 3px solid var(--line); padding-top: 6px; }
+.steps li.on { border-color: var(--accent); color: var(--ink); font-weight: 600; }
+.steps li.done { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.sso-btn { width: 100%; margin-top: 8px; background: var(--bg-elev); color: var(--ink); border-color: var(--line); box-shadow: none; }
+.sso-btn:hover { background: var(--line-2); filter: none; }
+.divider { display: flex; align-items: center; gap: 10px; color: var(--ink-3); font-size: 12px; margin: 16px 0 2px; }
+.divider::before, .divider::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+.linkish { background: transparent; color: var(--accent); border: 0; box-shadow: none; padding: 0; font-weight: 600; font-size: 12.5px; }
+.linkish:hover { color: var(--accent-2); filter: none; }
+.kvrow { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; align-items: center; margin-top: 6px; }
+.readonly-url { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.readonly-url code { flex: 1; min-width: 0; word-break: break-all; font-size: 12.5px; padding: 8px 10px;
+  background: var(--line-2); border-radius: var(--r-sm); }
+input[aria-invalid='true'], select[aria-invalid='true'], textarea[aria-invalid='true'] { border-color: var(--crit); }
+input[type='email'] { width: 100%; padding: 9px 11px; font: inherit; color: var(--ink);
+  background: var(--bg-elev); border: 1px solid var(--line); border-radius: var(--r); }
+.login-card.wide { max-width: 520px; }
+
+/* ------------------------------------------------------ branding preview */
+.brand-preview { background: #ffffff; color: #17171c; border: 1px solid var(--line); border-radius: var(--r);
+  padding: 22px 22px 18px; min-height: 220px; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
+.brand-preview-head { display: flex; align-items: center; gap: 12px; padding-bottom: 12px; border-bottom: 3px solid var(--accent); }
+.brand-preview-head img { max-height: 44px; max-width: 160px; object-fit: contain; }
+.brand-preview-nologo { width: 40px; height: 40px; border-radius: 8px; display: grid; place-items: center; background: #f0f0f3;
+  color: #55555f; font-weight: 700; }
+.brand-preview-org { font-weight: 600; font-size: 14px; color: #55555f; overflow-wrap: anywhere; }
+.brand-preview-title { font-family: var(--font-display); font-size: 22px; font-weight: 700; line-height: 1.2; margin-top: 18px; overflow-wrap: anywhere; }
+.brand-preview-for { font-size: 14px; color: #55555f; overflow-wrap: anywhere; }
+.brand-preview-meta { margin-top: auto; font-size: 12px; color: #9a9aa6; }
+
+/* --------------------------------------------------------------- trend chart
+   Chart-local colours: the app's severity hues re-stepped per theme so the five
+   bands clear the data-viz gates (lightness band, chroma floor, CVD and
+   normal-vision separation, contrast) against this card's surface. Identity is
+   never colour alone: legend letters, right-edge labels, tooltip and table view.
+   Dark is the default theme, so the dark steps are the base. */
+.trend {
+  --t-critical: #e94f55;
+  --t-high: #9a5328;
+  --t-medium: #a58a07;
+  --t-low: #3690e3;
+  --t-info: #a06cac;
+  --t-new: #3987e5;      /* categorical slot 1 */
+  --t-fixed: #d95926;    /* categorical slot 2 */
+  --t-surface: var(--panel);
+  --t-grid: var(--line);
+  --t-ink: var(--ink-2);
+}
+:root[data-theme='light'] .trend {
+  --t-critical: #df312f;
+  --t-high: #f28e42;
+  --t-medium: #9f7521;
+  --t-low: #5b89f6;
+  --t-info: #c08bcc;
+  --t-new: #2a78d6;
+  --t-fixed: #eb6834;
+}
+.trend-figure { margin: 0; }
+.trend-svg { display: block; width: 100%; touch-action: pan-y; }
+.trend-svg:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--r-sm); }
+.trend-axes text { fill: var(--ink-3); font-size: 11px; font-variant-numeric: tabular-nums; }
+.trend-axes .grid { stroke: var(--t-grid); stroke-width: 1; }
+.trend-axes .base { stroke: var(--ink-3); stroke-width: 1; }
+.trend-wash { stroke: none; fill-opacity: 0.22; }
+.trend-edge { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+/* The 2px surface underlay is the gap between touching bands. */
+.trend-gap { fill: none; stroke: var(--t-surface); stroke-width: 5; stroke-linejoin: round; stroke-linecap: round; }
+.trend-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.trend-dot { stroke: var(--t-surface); stroke-width: 2; }
+.trend-crosshair { stroke: var(--ink-3); stroke-width: 1; }
+.trend-endlabels text { fill: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+.trend-wash.sev-critical { fill: var(--t-critical); } .trend-edge.sev-critical, .trend-dot.sev-critical { stroke: var(--t-critical); fill: var(--t-critical); }
+.trend-wash.sev-high { fill: var(--t-high); } .trend-edge.sev-high, .trend-dot.sev-high { stroke: var(--t-high); fill: var(--t-high); }
+.trend-wash.sev-medium { fill: var(--t-medium); } .trend-edge.sev-medium, .trend-dot.sev-medium { stroke: var(--t-medium); fill: var(--t-medium); }
+.trend-wash.sev-low { fill: var(--t-low); } .trend-edge.sev-low, .trend-dot.sev-low { stroke: var(--t-low); fill: var(--t-low); }
+.trend-wash.sev-info { fill: var(--t-info); } .trend-edge.sev-info, .trend-dot.sev-info { stroke: var(--t-info); fill: var(--t-info); }
+.trend-edge.sev-critical, .trend-edge.sev-high, .trend-edge.sev-medium, .trend-edge.sev-low, .trend-edge.sev-info { fill: none; }
+.trend-line.flow-new, .trend-dot.flow-new { stroke: var(--t-new); fill: var(--t-new); }
+.trend-line.flow-fixed, .trend-dot.flow-fixed { stroke: var(--t-fixed); fill: var(--t-fixed); }
+.trend-line.flow-new, .trend-line.flow-fixed { fill: none; }
+.trend-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; list-style: none; margin: 0 0 10px; padding: 0;
+  font-size: 12.5px; color: var(--ink-2); }
+.trend-legend li { display: inline-flex; align-items: center; gap: 7px; }
+.trend-key { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+.trend-linekey { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+.trend-key.sev-critical, .trend-linekey.sev-critical { background: var(--t-critical); }
+.trend-key.sev-high, .trend-linekey.sev-high { background: var(--t-high); }
+.trend-key.sev-medium, .trend-linekey.sev-medium { background: var(--t-medium); }
+.trend-key.sev-low, .trend-linekey.sev-low { background: var(--t-low); }
+.trend-key.sev-info, .trend-linekey.sev-info { background: var(--t-info); }
+.trend-linekey.flow-new { background: var(--t-new); }
+.trend-linekey.flow-fixed { background: var(--t-fixed); }
+.trend-linekey.total { background: var(--ink-3); }
+.trend-tip { position: absolute; top: 8px; z-index: 4; pointer-events: none; min-width: 148px;
+  background: var(--bg-elev); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow-lg);
+  padding: 9px 11px; font-size: 12.5px; }
+.trend-tip-date { color: var(--ink-3); font-size: 11.5px; margin-bottom: 5px; }
+.trend-tip-row { display: flex; align-items: center; gap: 7px; line-height: 1.7; }
+.trend-tip-row b { font-variant-numeric: tabular-nums; min-width: 2.2em; text-align: right; }
+.trend-totals { display: flex; flex-wrap: wrap; gap: 8px 28px; margin-bottom: 14px; }
+.trend-totals .l { display: block; color: var(--ink-3); font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+.trend-totals .n { font-family: var(--font-sans); font-size: 24px; font-weight: 600; }
+.trend-mttr { margin-top: 14px; border-top: 1px solid var(--line-2); padding-top: 10px; }
+.trend-mttr ul { display: flex; flex-wrap: wrap; gap: 6px 18px; list-style: none; margin: 6px 0 0; padding: 0; font-size: 13px; }
+.trend-mttr li { display: inline-flex; align-items: center; gap: 7px; }
+.trend-table th.num, .trend-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.trend-table thead th { position: sticky; top: 0; background: var(--panel); }

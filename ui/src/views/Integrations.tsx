@@ -3,11 +3,11 @@ import { ApiError, api } from '../api'
 import type {
   ConfigValue, Integration, IntegrationKind, IntegrationRules, IntegrationTestResult, NotifyEvent, Workspace,
 } from '../types'
-import { CHANNEL_KINDS, NOTIFY_EVENTS, SEVERITIES, TRACKER_KINDS } from '../types'
+import { CHANNEL_KINDS, NOTIFY_EVENTS, SEVERITIES, SIEM_EVENTS, SIEM_KINDS, TRACKER_KINDS } from '../types'
 import { Card, Empty, Icon, Notice, errText, relTime } from '../ui'
 import { invalidateTrackers } from './Tickets'
 
-type FieldType = 'text' | 'secret' | 'number' | 'bool' | 'list' | 'headers'
+type FieldType = 'text' | 'secret' | 'number' | 'bool' | 'list' | 'headers' | 'select' | 'facility'
 interface FieldSpec {
   key: string
   label: string
@@ -16,11 +16,20 @@ interface FieldSpec {
   placeholder?: string
   hint?: string
   default?: string | boolean
+  options?: { value: string; label: string }[]
+  /** Only shown (and sent) when this returns true for the current form values. */
+  showIf?: (values: FormValues) => boolean
 }
 
 const KIND_LABEL: Record<IntegrationKind, string> = {
   slack: 'Slack', webhook: 'Webhook', teams: 'Microsoft Teams', email: 'Email (SMTP)',
   jira: 'Jira', github: 'GitHub Issues', gitlab: 'GitLab Issues', linear: 'Linear',
+  splunk_hec: 'Splunk HEC', syslog: 'Syslog (CEF / LEEF)', http_ndjson: 'HTTP NDJSON collector',
+  elastic: 'Elasticsearch', sentinel: 'Microsoft Sentinel',
+}
+
+const EVENT_LABEL: Partial<Record<NotifyEvent, string>> = {
+  'finding.all': 'Every finding of a completed scan',
 }
 
 const FIELDS: Record<IntegrationKind, FieldSpec[]> = {
@@ -62,9 +71,57 @@ const FIELDS: Record<IntegrationKind, FieldSpec[]> = {
     { key: 'api_key', label: 'API key', type: 'secret', required: true, placeholder: 'lin_api_…' },
     { key: 'team_id', label: 'Team ID', type: 'text', required: true },
   ],
+  splunk_hec: [
+    { key: 'url', label: 'HEC URL', type: 'text', required: true, placeholder: 'https://splunk.example.com:8088' },
+    { key: 'token', label: 'HEC token', type: 'secret', required: true },
+    { key: 'index', label: 'Index', type: 'text', hint: 'Optional. The token’s default index when empty.' },
+    { key: 'source', label: 'Source', type: 'text', placeholder: 'novascan' },
+    { key: 'sourcetype', label: 'Source type', type: 'text', placeholder: 'novascan:finding' },
+    { key: 'verify_tls', label: 'Verify TLS certificate', type: 'bool', default: true },
+  ],
+  syslog: [
+    { key: 'host', label: 'Host', type: 'text', required: true, placeholder: 'siem.example.com' },
+    { key: 'port', label: 'Port', type: 'number', placeholder: '514 (6514 for TLS)' },
+    {
+      key: 'protocol', label: 'Protocol', type: 'select', default: 'udp',
+      options: [{ value: 'udp', label: 'UDP' }, { value: 'tcp', label: 'TCP' }, { value: 'tls', label: 'TLS' }],
+    },
+    {
+      key: 'format', label: 'Message format', type: 'select', default: 'cef',
+      options: [{ value: 'cef', label: 'CEF (ArcSight, most SIEMs)' }, { value: 'leef', label: 'LEEF (QRadar)' }],
+    },
+    { key: 'facility', label: 'Facility', type: 'facility', placeholder: 'local0', hint: 'A name like local0, or a number 0 to 23.' },
+    {
+      key: 'ca_bundle', label: 'CA bundle path', type: 'text', placeholder: '/etc/ssl/certs/siem-ca.pem',
+      hint: 'Optional. A file on the NovaScan server used to verify the syslog server.',
+      showIf: (v) => v.protocol === 'tls',
+    },
+  ],
+  http_ndjson: [
+    { key: 'url', label: 'Collector URL', type: 'text', required: true, placeholder: 'https://collector.example.com/ingest' },
+    { key: 'secret', label: 'Signing secret', type: 'secret', hint: 'Optional. Signs each batch (X-NovaScan-Signature).' },
+    { key: 'headers', label: 'Extra headers (one "Name: value" per line)', type: 'headers', placeholder: 'Authorization: Bearer …' },
+  ],
+  elastic: [
+    { key: 'url', label: 'Elasticsearch URL', type: 'text', required: true, placeholder: 'https://es.example.com:9200' },
+    { key: 'index', label: 'Index', type: 'text', required: true, placeholder: 'novascan-findings' },
+    { key: 'api_key', label: 'API key', type: 'secret', hint: 'Use an API key, or a username and password.' },
+    { key: 'username', label: 'Username', type: 'text' },
+    { key: 'password', label: 'Password', type: 'secret' },
+    { key: 'verify_tls', label: 'Verify TLS certificate', type: 'bool', default: true },
+  ],
+  sentinel: [
+    { key: 'workspace_id', label: 'Log Analytics workspace ID', type: 'text', required: true, placeholder: '00000000-0000-0000-0000-000000000000' },
+    { key: 'shared_key', label: 'Shared key', type: 'secret', required: true },
+    { key: 'log_type', label: 'Log type', type: 'text', placeholder: 'NovaScan', hint: 'The custom table becomes <log type>_CL.' },
+  ],
 }
 
 const isChannel = (k: IntegrationKind) => (CHANNEL_KINDS as readonly string[]).includes(k)
+const isSiem = (k: IntegrationKind) => (SIEM_KINDS as readonly string[]).includes(k)
+/** Channels and SIEM destinations route by events / severity / workspace. */
+const hasRules = (k: IntegrationKind) => isChannel(k) || isSiem(k)
+const categoryOf = (k: IntegrationKind) => (isChannel(k) ? 'notifications' : isSiem(k) ? 'SIEM' : 'tickets')
 
 type FormValues = Record<string, string | boolean>
 
@@ -81,6 +138,7 @@ function valuesFromConfig(kind: IntegrationKind, config: Record<string, ConfigVa
   for (const f of FIELDS[kind]) {
     const v = config?.[f.key]
     if (f.type === 'bool') out[f.key] = typeof v === 'boolean' ? v : Boolean(f.default)
+    else if (f.type === 'select') out[f.key] = typeof v === 'string' && v ? v : String(f.default ?? '')
     else if (f.type === 'list') out[f.key] = Array.isArray(v) ? v.join(', ') : typeof v === 'string' ? v : ''
     else if (f.type === 'headers') {
       out[f.key] = v && typeof v === 'object' && !Array.isArray(v)
@@ -96,11 +154,13 @@ function configFromValues(kind: IntegrationKind, values: FormValues): { config: 
   const config: Record<string, ConfigValue> = {}
   const missing: string[] = []
   for (const f of FIELDS[kind]) {
+    if (f.showIf && !f.showIf(values)) continue
     const raw = values[f.key]
     if (f.type === 'bool') { config[f.key] = Boolean(raw); continue }
     const text = typeof raw === 'string' ? raw.trim() : ''
     if (!text) { if (f.required) missing.push(f.label); continue }
     if (f.type === 'number') config[f.key] = Number(text)
+    else if (f.type === 'facility') config[f.key] = /^\d+$/.test(text) ? Number(text) : text
     else if (f.type === 'list') config[f.key] = text.split(/[,\n]/).map((x) => x.trim()).filter(Boolean)
     else if (f.type === 'headers') {
       const h: Record<string, string> = {}
@@ -125,6 +185,10 @@ function destination(i: Integration): string {
     case 'github': return str('repo')
     case 'gitlab': return String(c.project_id ?? '')
     case 'linear': return `team ${str('team_id')}`
+    case 'splunk_hec': return `${str('url')}${str('index') ? ` · ${str('index')}` : ''}`
+    case 'syslog': return `${str('protocol') || 'udp'}://${str('host')}${c.port ? `:${c.port}` : ''} · ${(str('format') || 'cef').toUpperCase()}`
+    case 'elastic': return `${str('url')} · ${str('index')}`
+    case 'sentinel': return `workspace ${str('workspace_id')}`
     default: return str('url')
   }
 }
@@ -193,7 +257,7 @@ export function Integrations() {
                       </td>
                       <td>
                         <span className="chip">{KIND_LABEL[i.kind] ?? i.kind}</span>
-                        <div className="hint" style={{ marginTop: 2 }}>{isChannel(i.kind) ? 'notifications' : 'tickets'}</div>
+                        <div className="hint" style={{ marginTop: 2 }}>{categoryOf(i.kind)}</div>
                       </td>
                       <td className="mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>
                         {i.config === null
@@ -275,9 +339,18 @@ function IntegrationForm({ initial, workspaces, onCancel, onSaved }: {
     setErr(null)
     const { config, missing } = configFromValues(kind, values)
     if (missing.length) { setErr(`Required: ${missing.join(', ')}.`); return }
-    if (isChannel(kind) && events.length === 0) { setErr('Pick at least one event to notify on.'); return }
-    const rules: IntegrationRules = isChannel(kind)
-      ? { events, min_severity: minSeverity || null, workspace_id: workspaceId || null }
+    if (kind === 'elastic') {
+      const hasKey = typeof config.api_key === 'string' && config.api_key !== ''
+      const hasUser = typeof config.username === 'string' && config.username !== ''
+      const hasPass = typeof config.password === 'string' && config.password !== ''
+      if (hasUser !== hasPass) { setErr('Elasticsearch: enter both a username and a password, or neither.'); return }
+      if (!hasKey && !hasUser) { setErr('Elasticsearch: enter an API key, or a username and password.'); return }
+    }
+    const allowed: readonly string[] = isSiem(kind) ? SIEM_EVENTS : NOTIFY_EVENTS
+    const chosen = events.filter((e) => allowed.includes(e))
+    if (hasRules(kind) && chosen.length === 0) { setErr('Pick at least one event to send.'); return }
+    const rules: IntegrationRules = hasRules(kind)
+      ? { events: chosen, min_severity: minSeverity || null, workspace_id: workspaceId || null }
       : {}
     setBusy(true)
     try {
@@ -299,11 +372,14 @@ function IntegrationForm({ initial, workspaces, onCancel, onSaved }: {
           <div>
             <label className="fld" htmlFor={fid('kind')} style={{ marginTop: 0 }}>Kind</label>
             <select id={fid('kind')} value={kind} disabled={initial !== null} onChange={(e) => changeKind(e.target.value as IntegrationKind)}>
-              <optgroup label="Notification channels">
+              <optgroup label="Notifications">
                 {CHANNEL_KINDS.map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
               </optgroup>
               <optgroup label="Issue trackers">
                 {TRACKER_KINDS.map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
+              </optgroup>
+              <optgroup label="SIEM">
+                {SIEM_KINDS.map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
               </optgroup>
             </select>
           </div>
@@ -318,10 +394,21 @@ function IntegrationForm({ initial, workspaces, onCancel, onSaved }: {
           </div>
         </div>
 
-        <div className="section-label">{isChannel(kind) ? 'Channel' : 'Tracker'} settings</div>
+        <div className="section-label">{isChannel(kind) ? 'Channel' : isSiem(kind) ? 'Destination' : 'Tracker'} settings</div>
         <div className="grid g-2" style={{ gap: '0 14px' }}>
-          {FIELDS[kind].map((f) => {
+          {FIELDS[kind].filter((f) => !f.showIf || f.showIf(values)).map((f) => {
             const v = values[f.key]
+            if (f.type === 'select') {
+              return (
+                <div key={f.key}>
+                  <label className="fld" htmlFor={fid(f.key)}>{f.label}</label>
+                  <select id={fid(f.key)} value={String(v ?? '')} onChange={(e) => setValues({ ...values, [f.key]: e.target.value })}>
+                    {(f.options ?? []).map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                  </select>
+                  {f.hint && <div className="hint">{f.hint}</div>}
+                </div>
+              )
+            }
             if (f.type === 'bool') {
               return (
                 <label key={f.key} className="check" style={{ marginTop: 14 }}>
@@ -351,16 +438,18 @@ function IntegrationForm({ initial, workspaces, onCancel, onSaved }: {
           })}
         </div>
 
-        {isChannel(kind) && (
+        {hasRules(kind) && (
           <>
             <div className="section-label">Routing rules</div>
             <fieldset style={{ border: 0, padding: 0, margin: '8px 0 0' }}>
               <legend className="sr-only">Events</legend>
               <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
-                {NOTIFY_EVENTS.map((e) => (
+                {(isSiem(kind) ? SIEM_EVENTS : NOTIFY_EVENTS).map((e) => (
                   <label key={e} className="check">
                     <input type="checkbox" checked={events.includes(e)} onChange={() => toggleEvent(e)} />
-                    <span className="mono" style={{ fontSize: 12.5 }}>{e}</span>
+                    {EVENT_LABEL[e]
+                      ? <span style={{ fontSize: 12.5 }}>{EVENT_LABEL[e]} <span className="mono muted">({e})</span></span>
+                      : <span className="mono" style={{ fontSize: 12.5 }}>{e}</span>}
                   </label>
                 ))}
               </div>

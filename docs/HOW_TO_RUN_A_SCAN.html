@@ -62,7 +62,7 @@
   <div class="cover">
     <span class="kicker">User Guide</span>
     <h1>How to Run a Scan</h1>
-    <p>A plain-English guide to every option on the New Scan page. No technical background needed.</p>
+    <p>A plain-English guide to every option on the New Scan page. No technical background needed. Read top to bottom, or jump to Quick Recipes at the end.</p>
   </div>
 
   <div class="wrap">
@@ -70,101 +70,156 @@
     <div class="callout warn">
       <b>⚠ Before you start — the one rule.</b> Only scan systems you <b>own</b>, or
       have <b>written permission</b> to test. A scan sends real traffic — and with
-      “Active” on, real attack probes — at the target. Doing that to someone else’s
-      website is illegal in most countries, whatever the form says. That is exactly
-      what the <b>“I confirm I am authorized”</b> checkbox is for: only tick it when
-      it is true.
+      “Active” turned on, real attack probes — at the target. Doing that to someone
+      else’s website is illegal in most countries, no matter what the form says. Your
+      own apps, your company’s servers, a client who has signed off in writing: fine.
+      Anything else: no. That is what the <b>“I confirm I am authorized”</b> checkbox
+      is for: only tick it when it is actually true.
     </div>
 
     <h2>The form, box by box</h2>
 
     <div class="field">
       <h3><span class="pill">1</span> Target URL</h3>
-      <p>The web address you want to scan. Include <code>https://</code> at the front.</p>
+      <p>The web address you want to scan.</p>
       <ul>
-        <li>Whole site: <code>https://app.mycompany.com</code></li>
-        <li>A specific area: <code>https://app.mycompany.com/admin</code></li>
+        <li>Example: <code>https://app.mycompany.com</code></li>
+        <li>To scan a specific area, point at it directly: <code>https://app.mycompany.com/admin</code></li>
+        <li>Include <code>https://</code> (or <code>http://</code>) at the front.</li>
       </ul>
     </div>
 
     <div class="field">
-      <h3><span class="pill">2</span> Crawl depth</h3>
+      <h3><span class="pill">2</span> Profile — Deep or Light</h3>
+      <p>How much the scan tests.</p>
+      <ul>
+        <li><b>Deep</b> (the default) = the full set of checks: it explores the site,
+        finds every input, and sends attack probes. Use it for a real assessment.</li>
+        <li><b>Light</b> = a quick, gentle pass: configuration, headers, exposed files
+        and other things it can see without attacking. Good for production sites and
+        frequent checks.</li>
+      </ul>
+    </div>
+
+    <div class="field">
+      <h3><span class="pill">3</span> Crawl depth</h3>
       <p>How many “clicks deep” the scanner follows links from the starting page.</p>
       <ul>
-        <li><b>1</b> = the starting page and what it links to directly.</li>
-        <li><b>10</b> (default) = a thorough sweep, up to 10 levels deep.</li>
-        <li>Higher = more coverage but slower. For a quick demo, <b>2–3</b> is plenty.</li>
+        <li><b>1</b> = only the starting page and the pages it links to directly.</li>
+        <li><b>2</b> (the default) = one more level beyond that.</li>
+        <li>Up to <b>10</b> for a thorough sweep. Higher = more coverage, but slower.</li>
+      </ul>
+      <p>The scanner also reads the site’s <code>sitemap.xml</code> and
+      <code>robots.txt</code> and looks inside its JavaScript for hidden API addresses,
+      so it often finds pages that no link points to.</p>
+    </div>
+
+    <div class="field">
+      <h3><span class="pill">4</span> Max pages</h3>
+      <p>A safety cap on how many pages to visit in total.</p>
+      <ul>
+        <li>Default <b>50</b>. The scan stops once it has seen this many pages.</li>
+        <li>Raise it for large sites; lower it for a fast demo.</li>
+        <li>Pages that are the same template with a different ID (like
+        <code>/order/1</code>, <code>/order/2</code>, <code>/order/3</code>) only count
+        twice, so a long list doesn’t use up the whole budget.</li>
       </ul>
     </div>
 
     <div class="field">
-      <h3><span class="pill">3</span> Max pages</h3>
-      <p>A safety cap on how many pages to visit in total. Default <b>50</b> — the
-      scan stops once it reaches this. Raise it for big sites; lower it for a fast demo.</p>
-    </div>
-
-    <div class="field">
-      <h3><span class="pill">4</span> Checks — “Active (send payloads)”</h3>
+      <h3><span class="pill">5</span> Checks — “Active (send payloads)”</h3>
       <p>This is the important one.</p>
       <ul>
-        <li><b>Ticked (Active):</b> sends real attack probes to find genuine
-        vulnerabilities. A real security test — <b>authorized targets only.</b></li>
-        <li><b>Unticked (Passive):</b> only looks and reads; sends no attacks. Safer
-        and gentler, but finds less.</li>
+        <li><b>Ticked (Active):</b> the scanner sends real attack probes (for things
+        like SQL injection and cross-site scripting) to find genuine vulnerabilities.
+        This is a real security test — <b>only on systems you’re authorized to test.</b></li>
+        <li><b>Unticked (Passive):</b> the scanner only <i>looks</i> — it reads pages
+        and headers but sends no attacks. Safer, gentler, but finds less. Good for a
+        first, cautious look.</li>
       </ul>
-      <p>For a real vulnerability demo on your own app, <b>leave this ticked.</b></p>
+      <p><b>For a real vulnerability demo on your own app: leave this ticked.</b></p>
     </div>
 
     <div class="field">
-      <h3><span class="pill">5</span> Rendering — “JS / SPA (browser)”</h3>
+      <h3><span class="pill">6</span> Rendering — “JS / SPA (browser)”</h3>
       <p>Whether the scanner opens a real browser to view the site.</p>
       <ul>
-        <li>Tick it for <b>modern apps</b> (React, Angular, Vue) — dashboards and
-        single-page apps drawn by JavaScript.</li>
-        <li>Leave unticked for <b>older, plain-HTML websites.</b></li>
+        <li>It is <b>ticked by default</b> whenever the server has a browser installed
+        (the standard Docker setup does). Leave it ticked.</li>
+        <li>It is needed for <b>modern apps</b> built with React, Angular, or Vue — the
+        kind where the page is drawn by JavaScript after it loads. Without it, those
+        apps look like a single empty page.</li>
+        <li>You can untick it for <b>older, simple websites</b> made of plain HTML
+        pages, to make the scan faster.</li>
       </ul>
-      <div class="callout tip"><b>Rule of thumb:</b> if a scan of a modern app only
-      finds 1 page, tick this box.</div>
+      <div class="callout tip"><b>No browser on the server?</b> If you see a note under
+      the box saying there is no browser on the server, modern apps will only scan one
+      page until someone installs it.</div>
     </div>
 
     <div class="field">
-      <h3><span class="pill">6</span> Authorized by</h3>
-      <p>Your name or email — who takes responsibility for the scan. Recorded in the
-      report.</p>
+      <h3><span class="pill">7</span> Advanced (optional)</h3>
+      <p>Open <b>Advanced</b> only when you need it:</p>
+      <ul>
+        <li><b>Workspace</b> — which team the scan belongs to. Only people in that
+        workspace (and admins) can see it. Hidden if your organization has no
+        workspaces.</li>
+        <li><b>Rate limit</b> — the most requests per second the scanner may send.
+        Leave blank for the normal pace (10 per second). Lower it for fragile or
+        production systems. The scanner also slows down on its own if the site starts
+        refusing requests.</li>
+        <li><b>Exclude paths</b> — parts of the site never to touch, one per line, for
+        example <code>/logout</code> or <code>/admin/delete</code>. These are
+        remembered for that website, so later scans of it skip them too.</li>
+      </ul>
     </div>
 
     <div class="field">
-      <h3><span class="pill">7</span> “I confirm I am authorized…”</h3>
+      <h3><span class="pill">8</span> Authorized by</h3>
+      <p>Your name or email — who is taking responsibility for this scan. It is
+      recorded in the report as a record of authorization.</p>
+    </div>
+
+    <div class="field">
+      <h3><span class="pill">9</span> “I confirm I am authorized to security-test this target”</h3>
       <p>You must tick this to start. See <b>the one rule</b> at the top.</p>
+      <div class="callout warn"><b>“This host has not been verified”?</b> Your
+      organization requires proof that you own a website before it can be scanned. Go
+      to <b>Organization → Ownership verification</b>, add the DNS record or file it
+      shows you, and click <b>Check now</b>. Then start the scan again.</div>
     </div>
 
     <hr>
 
     <h2>Authenticated scan (log in first)</h2>
-    <p class="lead">Leave <b>off</b> to scan only the public, logged-out part of a
-    site. Turn <b>on</b> to scan pages behind a login — then pick <b>how</b> the
-    scanner logs in. There are three tabs; choose the one that matches your app.</p>
+    <p class="lead">Leave this <b>off</b> to scan only the public, logged-out part of a
+    site. Turn it <b>on</b> to scan pages that require a login (dashboards, admin
+    panels, account areas). When you turn it on, you pick <b>how</b> the scanner logs
+    in — there are three tabs. Pick the one that matches your app.</p>
 
     <div class="field">
       <h3>Tab 1 — Username &amp; password</h3>
       <p>For <b>traditional websites</b> with a normal login form (many PHP,
-      WordPress, Laravel, .NET sites). Provide:</p>
+      WordPress, Laravel, or .NET sites). You give it:</p>
       <ul>
         <li><b>Login URL</b> — the page with the login form, e.g. <code>https://site.com/login</code></li>
-        <li><b>Username</b> and <b>Password</b> — a real account.</li>
-        <li><b>Field names</b> — the internal names of the two boxes, usually
-        <code>email</code> (or <code>username</code>) and <code>password</code>.</li>
+        <li><b>Username</b> and <b>Password</b> — a real account’s credentials</li>
+        <li><b>Username field name</b> / <b>Password field name</b> — the internal
+        names of the two boxes. Usually <code>email</code> (or <code>username</code>)
+        and <code>password</code>. If unsure, try those.</li>
       </ul>
+      <p>The scanner fills in the form and logs in like a person would.</p>
     </div>
 
     <div class="field">
       <h3>Tab 2 — Session cookie (OTP / 2FA / SSO)</h3>
-      <p>For sites you <b>can’t log into automatically</b> — one-time codes,
-      two-factor, or company single-sign-on.</p>
+      <p>For sites you <b>can’t log into automatically</b> — because they use a
+      one-time code, two-factor authentication, or a company single-sign-on. Also
+      useful for apps that keep you logged in with a cookie.</p>
       <ol>
-        <li>Log in yourself in your browser.</li>
-        <li>Press <b>F12</b> → <b>Application</b> → <b>Cookies</b>.</li>
-        <li>Copy the session cookie and paste it as <code>name=value</code>.</li>
+        <li>Log into the site yourself in your browser.</li>
+        <li>Open the browser’s developer tools (press <b>F12</b>) → <b>Application</b> → <b>Cookies</b>.</li>
+        <li>Copy the session cookie and paste it as <code>name=value</code> (e.g. <code>session=abc123</code>).</li>
       </ol>
       <p>The scanner reuses your already-logged-in session.</p>
     </div>
@@ -176,9 +231,10 @@
       <ol>
         <li>Log into the app in your browser.</li>
         <li>Press <b>F12</b> → <b>Application</b> → <b>Local Storage</b>.</li>
-        <li>Copy the login token (often <code>token</code> or <code>accessToken</code>).</li>
-        <li>Paste it into the <b>Token</b> box; leave Header name as <code>Authorization</code>.</li>
+        <li>Find the login token (often named <code>token</code> or <code>accessToken</code>) and copy its value.</li>
+        <li>Paste it into the <b>Token</b> box. Leave <b>Header name</b> as <code>Authorization</code>.</li>
       </ol>
+      <p>The word <code>Bearer</code> is added for you automatically.</p>
     </div>
 
     <div class="callout tip">
@@ -186,51 +242,116 @@
       <ul style="margin:6px 0 0">
         <li>Old-style website → <b>Username &amp; password</b></li>
         <li>Login uses a text-message code / 2FA / company SSO → <b>Session cookie</b></li>
-        <li>Modern app or dashboard that uses a token → <b>API token</b></li>
-        <li>Not sure? Try Username &amp; password first; if it finds only 1 page, try the others.</li>
+        <li>Modern app / dashboard that uses a token → <b>API token</b></li>
+        <li>Not sure? Try <b>Username &amp; password</b> first; if it only finds 1 page, try the others.</li>
       </ul>
     </div>
 
     <h3>Advanced (CSRF token, cookies, verification)</h3>
-    <p>Optional, only for stubborn logins:</p>
+    <p>Optional extras, only needed for stubborn logins:</p>
     <ul>
       <li><b>CSRF field name</b> — a hidden security field some login forms require.</li>
-      <li><b>Verify URL</b> — a page that loads only when logged in; used to confirm
-      login worked.</li>
-      <li><b>Success text</b> — a word that appears only when logged in (e.g.
-      <code>Logout</code>).</li>
+      <li><b>Verify URL</b> — a page that only loads when logged in (e.g. a dashboard).
+      The scanner opens it to <i>confirm</i> the login actually worked.</li>
+      <li><b>Success text</b> — a word that appears on that page only when logged in
+      (e.g. <code>Logout</code> or your name). Helps confirm the session is valid.</li>
     </ul>
     <p>Most demos don’t need these.</p>
 
     <hr>
 
+    <h2>Start scan</h2>
+    <p>Click it. The scan runs and opens a live results page. First runs on a big site
+    can take a few minutes.</p>
+
+    <hr>
+
     <h2>Reading the results</h2>
-    <p>After <b>Start scan</b>, the results page shows four numbers:</p>
+    <p>At the top you’ll see four numbers:</p>
     <table>
       <tr><th>Number</th><th>What it means</th></tr>
       <tr><td><b>Findings</b></td><td>How many issues were found</td></tr>
-      <tr><td><b>Pages crawled</b></td><td>How many pages the scanner visited</td></tr>
-      <tr><td><b>Inputs tested</b></td><td>How many fields / parameters it probed</td></tr>
-      <tr><td><b>Authenticated</b></td><td>Whether it was logged in (Yes / No)</td></tr>
+      <tr><td><b>Pages crawled</b></td><td>How many pages the scanner actually visited</td></tr>
+      <tr><td><b>Inputs tested</b></td><td>How many form fields / parameters it probed</td></tr>
+      <tr><td><b>Authenticated</b></td><td>Whether it was logged in (Yes/No)</td></tr>
     </table>
-    <p>Findings are sorted <b>Critical → High → Medium → Low → Info</b>. Download the
-    full report as <b>PDF</b>, <b>HTML</b>, <b>JSON</b>, or <b>SARIF</b> from the
-    results page.</p>
-    <div class="callout tip"><b>“Pages crawled: 1” on a modern app?</b> The scanner
-    couldn’t get past the front page — usually a JavaScript app. Go back, tick
-    <b>JS / SPA (browser)</b>, and set up the login tab if it’s behind a login.</div>
+
+    <h3>Coverage — what the scan could and couldn’t test</h3>
+    <p>Read this box before the findings. It lists anything that limited the scan, each
+    with a button to fix it:</p>
+    <table>
+      <tr><th>The box says</th><th>What to do</th></tr>
+      <tr><td><b>“Looks like a single-page application… JavaScript rendering was off”</b></td>
+        <td>Click <b>Enable JS rendering &amp; re-run</b>.</td></tr>
+      <tr><td><b>“No credentials were provided”</b></td>
+        <td>The logged-in part of the site wasn’t tested. Click <b>Add credentials &amp; re-run</b>.</td></tr>
+      <tr><td><b>“answered with a Cloudflare (or other) bot-challenge page”</b></td>
+        <td>A firewall blocked the scanner, so the results describe the firewall, not
+        your site. Ask whoever runs the firewall to allow the scanner’s address, then
+        re-run.</td></tr>
+      <tr><td><b>“The target rate-limited the scanner”</b></td>
+        <td>The site pushed back. Click <b>Lower rate limit &amp; re-run</b>.</td></tr>
+    </table>
+    <div class="callout warn"><b>Empty is not the same as safe.</b> A short scan with
+    an empty findings list is <b>not</b> proof the site is safe if this box lists
+    gaps.</div>
+
+    <h3>Since last scan</h3>
+    <p>If you have scanned the same site before, this box shows what changed:
+    <b>New</b>, <b>Regressed</b> (was fixed and came back), <b>Severity up</b>, and
+    <b>Fixed</b>.</p>
+
+    <h3>Findings</h3>
+    <p>Findings are sorted by severity: <b>Critical → High → Medium → Low → Info</b>.
+    Click one to open it:</p>
+    <ul>
+      <li><b>Summary</b> shows the evidence. <b>Verified</b> means the scanner saw proof
+      in the site’s response. <b>Unverified</b> means it is a strong suspicion, and the
+      note says how to confirm it.</li>
+      <li><b>Request</b> and <b>Response</b> show exactly what was sent and what came
+      back. <b>Copy as cURL</b> gives you a command that reproduces it.</li>
+      <li><b>Status</b> records your decision. Marking something <b>false positive</b>
+      or <b>accepted risk</b> asks for a short reason, which is kept for auditors.</li>
+      <li><b>Retest</b> checks just that one finding again.</li>
+      <li><b>Create ticket</b> sends it to Jira, GitHub, GitLab or Linear, if an admin
+      has set one up.</li>
+    </ul>
+    <p>You can download the full report as <b>PDF</b>, <b>HTML</b>, <b>JSON</b>, or
+    <b>SARIF</b>, and the compliance report as <b>HTML</b>, <b>CSV</b> or <b>PDF</b>,
+    using the buttons on the results page.</p>
+    <div class="callout tip"><b>“Pages crawled: 1” on a modern app?</b> Check the
+    Coverage box first; it usually says why. If JS rendering was off, tick
+    <b>JS / SPA (browser)</b>. If the app is behind a login, set up the login tab
+    too.</div>
+
+    <hr>
+
+    <h2>After the scan: the Issues page</h2>
+    <p><b>Issues</b> combines findings from every scan, so the same problem found three
+    times shows once. From there you can filter, pick several issues and change them
+    together, assign them to someone, and see how long each has been open. An
+    <b>overdue</b> label means an issue has passed its fix-by date:</p>
+    <table>
+      <tr><th>Severity</th><th>Fix-by</th></tr>
+      <tr><td><b>Critical</b></td><td>7 days</td></tr>
+      <tr><td><b>High</b></td><td>30 days</td></tr>
+      <tr><td><b>Medium</b></td><td>90 days</td></tr>
+      <tr><td><b>Low</b></td><td>180 days</td></tr>
+    </table>
+    <p><b>Schedules</b> runs a scan automatically, for example every night.</p>
 
     <hr>
 
     <h2>Quick recipes</h2>
 
     <div class="recipe">
-      <h3>A · Quick look at a public website (no login)</h3>
+      <h3>A · Quick look at a public website (safe, no login)</h3>
       <ul>
         <li>Target URL: your site</li>
-        <li>Active: <b>off</b> for a gentle first pass, or <b>on</b> for a real test</li>
-        <li>JS / SPA: tick if it’s a modern app</li>
-        <li>Authorized by + confirm → <b>Start scan</b></li>
+        <li>Profile: <b>Light</b> for a gentle first pass, or <b>Deep</b> for a real test</li>
+        <li>JS / SPA: leave it as it is (ticked)</li>
+        <li>Authorized by + confirm: fill in</li>
+        <li><b>Start scan</b></li>
       </ul>
     </div>
 
@@ -240,7 +361,7 @@
         <li>Target URL: the area behind login, e.g. <code>.../dashboard</code></li>
         <li>Active: <b>on</b></li>
         <li>Authenticated scan: <b>on</b> → <b>Username &amp; password</b> tab
-        (login URL, email + password, field names <code>email</code> / <code>password</code>)</li>
+          <ul><li>Login URL, your email + password, field names <code>email</code> / <code>password</code></li></ul></li>
         <li>Confirm → <b>Start scan</b></li>
       </ul>
     </div>
@@ -249,9 +370,9 @@
       <h3>C · A modern app / dashboard (token login)</h3>
       <ul>
         <li>Target URL: the app, e.g. <code>.../admin</code></li>
-        <li>Active: <b>on</b>, and tick <b>JS / SPA (browser)</b></li>
-        <li>Authenticated scan: <b>on</b> → <b>API token</b> tab (paste the token from
-        Local Storage)</li>
+        <li>Active: <b>on</b>, and keep <b>JS / SPA (browser)</b> ticked</li>
+        <li>Authenticated scan: <b>on</b> → <b>API token</b> tab
+          <ul><li>Paste the token from the browser’s Local Storage</li></ul></li>
         <li>Confirm → <b>Start scan</b></li>
       </ul>
     </div>
@@ -259,8 +380,8 @@
   </div>
 
   <div class="foot">
-    NovaScan — Authorized security testing only. Keep credentials and tokens private;
-    treat them like passwords.
+    Reminder: authorized testing only. Keep credentials and tokens private — treat them
+    like passwords.
   </div>
 
 </div></body></html>

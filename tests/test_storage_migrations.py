@@ -52,7 +52,14 @@ def test_reconciler_adds_tenancy_and_lifecycle_columns_to_legacy_db(tmp_path) ->
     """A database from before this change has scans/campaigns/finding_triage
     without the new columns. Opening it must add them (they are all nullable) and
     keep the rows."""
-    from storage.models import CampaignRow, FindingTriageRow, ScanRow, ScheduleRow
+    from storage.models import (
+        ApiTokenRow,
+        CampaignRow,
+        FindingTriageRow,
+        ScanRow,
+        ScheduleRow,
+        UserRow,
+    )
 
     added = {
         "scans": (ScanRow, ["owner", "workspace_id", "asset_id", "rate_limit_rps",
@@ -62,6 +69,11 @@ def test_reconciler_adds_tenancy_and_lifecycle_columns_to_legacy_db(tmp_path) ->
                                               "sla_notified_at", "ticket_url", "ticket_key",
                                               "ticket_integration_id"]),
         "schedules": (ScheduleRow, ["allow_destructive", "rate_limit_rps", "exclude_paths"]),
+        "api_tokens": (ApiTokenRow, ["kind", "expires_at", "last_used_at", "user_id", "scope"]),
+        "users": (UserRow, ["auth_source", "external_id", "email", "profile",
+                            "mfa_secret_ciphertext", "mfa_enabled", "mfa_last_step",
+                            "failed_logins", "locked_until", "break_glass",
+                            "password_changed_at"]),
     }
     db_path = tmp_path / "legacy.db"
     conn = sqlite3.connect(db_path)
@@ -86,16 +98,18 @@ def test_reconciler_adds_tenancy_and_lifecycle_columns_to_legacy_db(tmp_path) ->
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"workspaces", "assets", "scheduler_leases", "scan_credentials",
             "integration_settings", "target_verifications", "finding_triage_history",
-            "retest_outcomes"} <= tables
+            "retest_outcomes", "login_attempts", "mfa_recovery_codes", "sso_configs",
+            "sso_requests", "sso_exchange_codes", "report_shares",
+            "report_schedules", "settings"} <= tables
     conn.close()
 
 
-def test_head_is_the_scan_config_migration(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+def test_head_is_the_report_sharing_migration(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     from alembic.script import ScriptDirectory
 
     cfg = _alembic(monkeypatch, tmp_path / "h.db")
     heads = ScriptDirectory.from_config(cfg).get_heads()
-    assert heads == ["b8f2c6d4e1a9"]
+    assert heads == ["d5f8a3c1e7b4"]
 
 
 def test_scan_config_columns_fall_back_to_legacy_json_when_null() -> None:

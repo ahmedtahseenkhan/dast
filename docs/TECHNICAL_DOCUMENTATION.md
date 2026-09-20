@@ -411,13 +411,23 @@ and `since` filters; the dashboard shows it under Administration.
 
 | Control | Implementation |
 |---|---|
-| API authentication | Bearer API tokens on every control-plane endpoint; tokens stored **hashed**. Only `/healthz` and the OAST callback path are unauthenticated. **On in the shipped compose file**; `DAST_AUTH_DISABLED=1` is for throwaway local runs only |
+| API authentication | Bearer tokens on every control-plane endpoint; tokens stored **hashed** (SHA-256). Unauthenticated routes are an explicit, commented allow-list: `/healthz`, API docs, `/license`, the sign-in steps (`/login`, `/login/mfa`) and the SSO entry points, plus the OAST callback path and read-only report share links (`/share/{token}`, below). A 401 always means "no valid session"; a wrong password or code re-entered inside a valid session (`/me/password`, `/me/mfa/disable`, `/me/mfa/recovery-codes`) is a 403, so a dashboard never signs the user out over a typo. **On in the shipped compose file**; `DAST_AUTH_DISABLED=1` is for throwaway local runs only |
+| Sessions | Signing in mints a **session** distinct from an API token: bound to the user (role and disabled state are re-read on every request), expires after `DAST_SESSION_TTL_HOURS` (default 12), records `last_used_at`. `POST /logout` revokes the current session; `GET /sessions` / `DELETE /sessions/{id}` list and revoke your own (admins: anyone's). Disabling, deleting, resetting MFA for, or changing the password of a user revokes their other sessions. API tokens do not expire unless created with `expires_in_days` |
+| Password policy | Local accounts: minimum `DAST_PASSWORD_MIN_LENGTH` (default 12), at least 3 of 4 character classes, must not contain the username, must not be on a bundled list of 1,000 common passwords (offline, no network lookup). Enforced on account creation and `POST /me/password`. Salted PBKDF2-HMAC-SHA256 (200,000 iterations) |
+| Brute-force lockout | `DAST_LOGIN_MAX_FAILURES` (5) failed password or MFA attempts within 15 minutes lock the username for `DAST_LOGIN_LOCKOUT_MINUTES` (15). Counted per **username**, including names that do not exist, and answered with the same generic 401 (plus `Retry-After` while locked) with a constant-time comparison against a dummy hash, so neither timing nor the lockout reveals which accounts exist. Failures and lockouts are audit-logged; admins unlock with `POST /users/{id}/unlock` |
+| Multi-factor authentication | TOTP (RFC 6238: SHA-1, 6 digits, 30 s, ±1 step) with replay protection (a code's time step is never accepted twice) and 10 one-time recovery codes shown once and stored hashed; `POST /me/mfa/recovery-codes` (password + current code) replaces them all. The TOTP secret is Fernet-encrypted. Sign-in becomes two steps (`/login` → `mfa_token`, 5 minutes, single use, not a bearer credential → `/login/mfa`); wrong codes count toward lockout. `DAST_REQUIRE_MFA=1` or `DAST_REQUIRE_MFA_ROLES=admin,operator` gives unenrolled users a session limited to enrollment. Admins reset a lost device with `POST /users/{id}/mfa/reset` |
+| Single sign-on (OIDC) | Authorization-code flow with PKCE (S256); state, nonce and verifier stored server-side, single use. ID tokens validated against the IdP's JWKS (key rotation handled) with an RS256/ES256/PS256 allow-list (`none` and HS* refused), exact `iss`, `aud`/`azp`, `exp`/`iat`/`nbf` with 60 s leeway, and nonce. Claims map to roles and workspaces; allowed e-mail domains require `email_verified`. Client secret encrypted at rest and never returned |
+| Single sign-on (SAML 2.0) | SP-initiated (HTTP-Redirect AuthnRequest, HTTP-POST ACS), pure Python (signxml). Hardened XML parsing (no DTDs, entities or network), signature verified only against the configured IdP certificate, and every identity read taken from the verified element, which defeats XML signature wrapping; exactly one assertion, Destination/Recipient/Audience/Issuer checks, validity windows with 60 s skew, and single-use InResponseTo |
+| SSO hand-off and account linking | After SSO the browser returns to `DAST_PUBLIC_URL` (redirect targets outside it are refused) with a two-minute single-use exchange code in the URL fragment, never a session token. SSO identities never link to accounts that have a local password, so a break-glass admin cannot be taken over through the IdP |
+| SCIM 2.0 provisioning | `/scim/v2/Users` and `/Groups` (groups = workspaces) for Okta, Entra ID and similar. Dedicated SCIM tokens (hashed, shown once) are the only credential accepted there and are refused everywhere else. `active: false` disables the account and revokes its sessions. Break-glass accounts are invisible to SCIM |
+| SSO-only mode | `DAST_SSO_ONLY=1` disables password sign-in (403) for every account not flagged `break_glass` by an admin; the seeded first admin is break-glass |
 | Role-based access control | **viewer** (read only) → **operator** (+ configure scope, authorize targets, run scans, triage) → **admin** (+ manage users, tokens, workspaces, integrations, audit). Enforced least-privilege on every request; the dashboard hides actions a role cannot take |
 | Object-level authorization | Scans, campaigns and schedules record their owner and optional **workspace**. Non-admins see only their own records and their workspaces' records; anything else returns 404, so existence does not leak. Records created before ownership existed stay visible to all signed-in users |
 | Workspaces and assets | Workspaces group members (with per-workspace roles), scans and an **asset inventory** (host, environment, owner, criticality, tags). Scans link to their asset automatically |
-| Token lifecycle | Create, list, revoke via `/tokens` or the dashboard; a bootstrap token is emitted once on first start |
-| Stored secrets | Login credentials, auth headers, OAuth config and integration secrets are Fernet-encrypted with a key derived from `DAST_SECRET_KEY` by PBKDF2-HMAC-SHA256 (200,000 iterations). Integration secrets are never returned by the API |
-| Audit | Append-only JSONL, separate from the application database |
+| Report share links | A share link hands one scan's report (HTML, PDF or JSON) to someone without an account. The 256-bit token appears once, in the creation response; only its **SHA-256 hash** is stored and lookups compare digests in constant time. Every link **expires** (default 7 days, clamped to 1 hour–30 days), can be **revoked** by its creator or an admin, and is deleted with its scan. Unknown, expired and revoked tokens get the same 404. The public route is **rate-limited per client IP** (`DAST_SHARE_RATE_LIMIT_PER_MINUTE`, default 30) and served with **strict headers**: a script-free CSP, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, `X-Robots-Tag: noindex`, `nosniff`. Creation, revocation and every access are audit-logged (share id, never the token). `DAST_SHARE_LINKS_ENABLED=0` turns sharing off entirely |
+| Token lifecycle | Create (optionally expiring), list, revoke via `/tokens` or the dashboard; last use is recorded; a bootstrap token is emitted once on first start |
+| Stored secrets | Login credentials, auth headers, OAuth config, integration secrets (including SIEM tokens, keys and headers), SSO provider config and TOTP secrets are Fernet-encrypted with a key derived from `DAST_SECRET_KEY` by PBKDF2-HMAC-SHA256 (200,000 iterations). Integration secrets are never returned by the API |
+| Audit | Append-only JSONL, separate from the application database. Every sign-in, lockout, MFA, SSO, SCIM, session, user and token change is recorded with actor and outcome, never the secret |
 | Data at rest | PostgreSQL; standard disk/volume encryption applies at the customer's infrastructure layer |
 | Data in transit | HTTPS termination at the customer's ingress; internal service traffic stays inside the compose network |
 | Licensing | Ed25519-signed licence with an embedded public key for time-limited evaluation deployments |
@@ -438,12 +448,29 @@ and `since` filters; the dashboard shows it under Administration.
 | Compliance | `/scans/{id}/report/compliance.{json,html,csv,pdf}` | Control-by-control mapping; each control drills down to its findings |
 | Diff | `/scans/{id}/report/diff` and `diff.html` | New, regressed, severity-increased, fixed and unchanged versus a previous scan |
 | Campaign | `/campaigns/{id}/report.{html,json}` | Roll-up across multiple targets |
+| Share link | `/share/{token}` (public) | Read-only copy of one scan's report for a recipient without an account |
 
 Every HTML and PDF report states the scan profile, coverage warnings, stop reason and
 request count, links CWE, OWASP and CVE identifiers to their references, and includes a
-"Since last scan" section. Reports can be branded with `DAST_REPORT_ORG_NAME`,
-`DAST_REPORT_LOGO_URL`, `DAST_REPORT_TITLE` and `DAST_REPORT_PREPARED_FOR` (campaign
-reports use the campaign client).
+"Since last scan" section.
+
+**Branding in the dashboard.** The dashboard's branding settings edit the organisation name,
+logo (an `https://` URL or a PNG, JPEG or SVG `data:` URI under 200 KB), report title
+and "prepared for" line (`GET /settings/branding` for any signed-in user, `PUT` for
+admins, audit-logged). Stored values apply to every server-rendered report, shared and
+emailed ones included; an empty field falls back to `DAST_REPORT_ORG_NAME`,
+`DAST_REPORT_LOGO_URL`, `DAST_REPORT_TITLE` or `DAST_REPORT_PREPARED_FOR`, and the
+response says which source each value came from. Campaign reports use the campaign
+client as "prepared for". The standalone `dast-scan` CLI reads the environment only;
+`dast-scan remote` downloads server-rendered reports and so carries the stored branding.
+
+**Report sharing.** `POST /scans/{id}/shares` (operator, scan visible) with `{format: html|pdf|json,
+expires_in_hours?, note?}` returns `{id, url, format, expires_at}`; the link is
+`DAST_API_PUBLIC_URL` (or `DAST_PUBLIC_URL`) + `/share/<token>` and is shown only in this
+response. `GET /scans/{id}/shares` lists a scan's links with their expiry, revocation,
+access count and last access, never the token; `DELETE /shares/{id}` revokes one. PDF
+links need Chromium on the server (503 otherwise). The security controls are in
+section 10.
 
 ### 11.2 Compliance mapping
 
@@ -482,6 +509,37 @@ rather than silently dropped.
   hourly sync marks a finding fixed when its ticket closes and triggers a retest.
 - **Scheduling** — recurring cron or interval schedules, stored in the database and run
   by exactly one API replica at a time (database lease).
+- **Scheduled report emails** — `/report-schedules` (operator; visible like scan
+  schedules) mails the latest completed or stopped scan of a target or asset on a cron or
+  interval, through an `email` integration's SMTP settings: a plain-language summary
+  (severity counts, "since the last email" new / fixed / came back), the report as PDF
+  or HTML, optionally the compliance report and a read-only share link. With
+  `only_if_changed` a run is skipped unless there is a newer scan whose diff against the
+  previously emailed one has new, regressed or fixed findings. Attachments above
+  `DAST_REPORT_EMAIL_MAX_ATTACHMENT_BYTES` (10 MB) are replaced by a share link.
+  `POST /report-schedules/{id}/send-now` runs one immediately. Each run records
+  `last_status` (sent / skipped / failed) and `last_detail` and is audit-logged
+  (`report.emailed` / `report.email_failed`); a failure never stops the scheduler. Only
+  scans the schedule's owner can see are ever mailed.
+- **SIEM streaming and export** — Splunk HEC, syslog (CEF or LEEF over UDP, TCP or TLS),
+  HTTP NDJSON (optionally HMAC-signed), Elasticsearch bulk and Microsoft Sentinel are
+  integration kinds (admin, secrets encrypted and redacted). Rules choose the events
+  (`scan.completed`, `scan.failed`, `finding.new_high`, `finding.regressed`,
+  `sla.breached`, and `finding.all` for every finding of a completed scan), a minimum
+  severity and a workspace. Events are normalised (one per finding plus a scan summary
+  with counts); no request/response bodies or raw evidence leave the platform, only a
+  short secret-masked evidence summary. Delivery runs in the background after the scan
+  is recorded, retries transient errors, is bounded by `DAST_SIEM_TIMEOUT_SECONDS`, and
+  a failure is audit-logged (`siem.failed`) without affecting the scan. "Test" sends
+  one synthetic event. `GET /exports/findings.ndjson?since=&workspace_id=` streams the
+  same event shape for every completed scan the caller can see (admins: all), for bulk
+  or scheduled ingestion.
+- **Trend and remediation metrics** — `GET /metrics/trend?days=90&workspace_id=&target=`
+  (any signed-in user, visible issues only, 1–365 days) reconstructs from the triage
+  history, per day, the open issues by severity and the new, fixed and accepted counts;
+  it also returns mean time to remediate per severity (first seen → fixed) and totals
+  (open now, new and fixed in the last 7 days). Cached for 60 seconds per visibility
+  scope.
 - **Campaigns** — grouped multi-target scans with a consolidated report.
 
 ### 11.4 Finding lifecycle API

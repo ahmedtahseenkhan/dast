@@ -260,6 +260,53 @@ dast-scan https://staging.example.com/ \
 Drop [ci/github-action/](ci/github-action/) into a workflow to run it on every PR
 and upload findings to GitHub code scanning.
 
+## Running the CLI against a NovaScan server
+
+With `--server` (or `NOVASCAN_SERVER`) the same command starts the scan on a running
+NovaScan server via `POST /quickscan`, polls it, downloads the reports you asked for and
+applies the same gate — the CI runner never runs the scanner itself. The token comes
+from `NOVASCAN_TOKEN` (a `--token` flag works but warns: it ends up in shell history
+and CI logs).
+
+```bash
+export NOVASCAN_SERVER=https://novascan.internal.example.com
+export NOVASCAN_TOKEN=...            # operator-role API token
+dast-scan https://staging.example.com/ --authorized-by "ci@example.com" \
+  --fail-on critical --fail-on-new high \
+  --exclude-path '^/logout' --rate-limit 10 --timeout 1800 \
+  --sarif results.sarif --json results.json
+```
+
+- Exit codes are the local ones: 401/403 and 422 (including "has not been verified")
+  are `2`; connection errors, `failed`/`refused`/`cancelled` scans and `--timeout` are
+  `3`; a `stopped` scan (time/request budget) gates normally but warns that the results
+  are partial. `--fail-on-new` trips only on findings the server diff marks new or
+  regressed (with no earlier scan of the target, every finding is new). Both gates skip
+  findings the server has triaged `false_positive` or `accepted_risk` (and say how many
+  on stderr); `--include-triaged` counts them again. Ctrl-C/SIGTERM
+  and `--timeout` cancel the server-side scan (keep it running with
+  `--no-cancel-on-timeout`) and exit `130`/`3`.
+- `--openapi`, `--postman`, `--har`, `--idor-*` and `--oauth-*` are local-only and refused.
+- TLS is verified; use `--ca-bundle ca.pem` for a private CA. `--insecure` exists but
+  warns loudly.
+- Script an existing scan: `dast-scan remote status|cancel SCAN_ID`,
+  `dast-scan remote wait SCAN_ID [--fail-on high] [--timeout S]` (never cancels) and
+  `dast-scan remote report SCAN_ID --format json|sarif|html|junit|pdf -o PATH`.
+
+GitHub Actions, with the server URL and token stored as repository secrets (or use
+[ci/github-action/example-workflow-remote.yml](ci/github-action/example-workflow-remote.yml)):
+
+```yaml
+- name: DAST scan (remote)
+  env:
+    NOVASCAN_SERVER: ${{ secrets.NOVASCAN_SERVER }}
+    NOVASCAN_TOKEN: ${{ secrets.NOVASCAN_TOKEN }}
+  run: |
+    pip install "dast-scanner @ git+https://github.com/your-org/dast-scanner@main"
+    dast-scan "https://staging.example.com/" --authorized-by "${{ github.actor }}" \
+      --fail-on high --timeout 1800 --sarif dast-results.sarif
+```
+
 ## Database migrations (production)
 
 Dev and tests create the schema automatically (`create_all`). In production, manage

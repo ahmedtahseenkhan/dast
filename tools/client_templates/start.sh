@@ -121,13 +121,12 @@ PUBLIC_HOST=localhost
 # Encrypts stored target-login credentials. Generated once; do not change it.
 DAST_SECRET_KEY=$secret
 
-# Dashboard sign-in. These seed the admin account on the FIRST start and are
-# ignored afterwards (the account already exists). Change the password here BEFORE
-# the first ./start.sh if you want a different one. SECURITY: this is a shared
-# default — change it, and after signing in create per-user accounts rather than
-# sharing this login.
-DAST_ADMIN_USER=admin
-DAST_ADMIN_PASSWORD=NovaScan@2026
+# Dashboard sign-in. On the FIRST start NovaScan creates an 'admin' account with a
+# password generated for this installation and prints it once (this script shows it
+# below). Nothing is stored here, so no two installations share a password. Sign in,
+# then create a per-user account for each person rather than sharing this login.
+# To choose your own instead, add DAST_ADMIN_USER and DAST_ADMIN_PASSWORD here
+# BEFORE the first ./start.sh — 12+ characters, mixed upper, lower, digits, symbols.
 EOF
   # Best effort: Windows drives mounted in WSL reject chmod, and that must not
   # abort the run.
@@ -169,7 +168,7 @@ echo
 echo "Dashboard:  http://$host:45173"
 echo "API docs:   http://$host:48000/docs"
 echo
-echo "Sign-in details (printed once, on the very first start):"
+echo "Sign-in details (generated on the very first start, shown once):"
 docker compose logs api 2>/dev/null | grep -E 'AUTH login account created|LICENSE' || true
 echo
 echo "If no sign-in line appears above, the account was already created on an"

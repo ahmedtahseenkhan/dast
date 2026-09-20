@@ -169,25 +169,27 @@ file yourself first — `docker compose` will tell you if it is missing.
 
 ## 3. Signing in
 
-Open **http://localhost:45173** and sign in with:
+Open **http://localhost:45173** and sign in as **`admin`**.
 
-| | |
-|---|---|
-| **Username** | `admin` |
-| **Password** | `NovaScan@2026` |
+Your password was **generated for this installation on the first start** and
+printed once by the start script, under "Sign-in details". No two installations
+share a password, and it is not written in this guide or in any file you received.
 
-That's it — no commands needed. These are set in the `.env` file the start script
-creates.
+Missed it? Read it back from the log on the machine running NovaScan:
 
-> **Change this password.** It is a shared default that ships with every copy, so
-> anyone who has this guide knows it. To use a different one, edit
-> `DAST_ADMIN_PASSWORD` in `.env` **before your first start**. If NovaScan is
-> already running, change it with:
-> ```
-> docker compose down -v   # wipes the empty database — only do this before real scans exist
-> # edit DAST_ADMIN_PASSWORD in .env, then:
-> bash start.sh
-> ```
+```bash
+docker compose logs api | grep AUTH
+```
+
+> **Set up a password only you know.** The generated one arrived through your
+> terminal, so change it after signing in: open the user menu, choose **Account**,
+> and use **Change password**. While you are there, turn on **two-factor
+> authentication**. Then create a named account for each person under
+> **Administration → Users** rather than sharing this login.
+
+To choose your own password instead of the generated one, add
+`DAST_ADMIN_USER` and `DAST_ADMIN_PASSWORD` to `.env` **before your first start**.
+It needs at least 12 characters with upper case, lower case, digits and symbols.
 
 ### If the password is rejected
 
@@ -204,7 +206,9 @@ curl -s -X POST http://localhost:48000/login \
   the browser reaching the API, not your credentials. Check that
   http://localhost:48000/healthz loads in the same browser.
 - `{"detail":"invalid username or password"}` means the password really is wrong,
-  usually a copy/paste slip. Re-read it from the log and try again.
+  usually a copy/paste slip. Re-read it from the log and try again. The same reply
+  appears after five wrong tries in a row, when the account locks for 15 minutes —
+  wait it out, or unlock it from another admin account.
 
 In the dashboard the two cases look different too: a wrong password shows
 *"invalid username or password"*, while a connectivity problem shows *"Failed to
@@ -217,9 +221,11 @@ and start again — this deletes all scans and findings:
 
 ```bash
 docker compose down -v
-# optionally set DAST_ADMIN_PASSWORD in .env first, then:
+# optionally set DAST_ADMIN_USER and DAST_ADMIN_PASSWORD in .env first, then:
 ./start.sh
 ```
+
+A fresh start prints a new generated password, exactly like the first one.
 
 If you already have scan history worth keeping, don't do that. Use the **bootstrap
 token** printed alongside the login line instead — it is an admin API token — and

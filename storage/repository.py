@@ -32,7 +32,11 @@ from .models import (
     FindingTriageRow,
     InputRow,
     IntegrationSettingRow,
+    LoginAttemptRow,
+    MfaRecoveryCodeRow,
     OastInteractionRow,
+    ReportScheduleRow,
+    ReportShareRow,
     RetestOutcomeRow,
     ScanCredentialsRow,
     ScanLoginRow,
@@ -40,6 +44,10 @@ from .models import (
     SchedulerLeaseRow,
     ScheduleRow,
     ScopeConfigRow,
+    SettingRow,
+    SsoConfigRow,
+    SsoExchangeCodeRow,
+    SsoRequestRow,
     TargetVerificationRow,
     UserRow,
     WorkspaceMemberRow,
@@ -55,10 +63,18 @@ SCAN_CREDENTIAL_KINDS = ("auth_headers", "oauth")
 INTEGRATION_KINDS = (
     "slack", "webhook", "teams", "email",  # notification channels
     "jira", "github", "gitlab", "linear",  # issue trackers
+    "splunk_hec", "syslog", "http_ndjson", "elastic", "sentinel",  # SIEM destinations
 )
 CHANNEL_INTEGRATION_KINDS = ("slack", "webhook", "teams", "email")
 TRACKER_INTEGRATION_KINDS = ("jira", "github", "gitlab", "linear")
+SIEM_INTEGRATION_KINDS = ("splunk_hec", "syslog", "http_ndjson", "elastic", "sentinel")
+SHARE_FORMATS = ("html", "pdf", "json")
+REPORT_SCHEDULE_FORMATS = ("pdf", "html")
 VERIFICATION_METHODS = ("dns-txt", "http-file", "manual")
+TOKEN_KINDS = ("api", "session", "scim")
+AUTH_SOURCES = ("local", "oidc", "saml", "scim")
+SSO_KINDS = ("oidc", "saml")
+EXCHANGE_PURPOSES = ("sso", "mfa")
 
 
 def _aware(dt: datetime | None) -> datetime | None:
@@ -259,6 +275,8 @@ class Repository:
             s.execute(delete(InputRow).where(InputRow.scan_id == scan_id))
             s.execute(delete(ScanLoginRow).where(ScanLoginRow.scan_id == scan_id))
             s.execute(delete(ScanCredentialsRow).where(ScanCredentialsRow.scan_id == scan_id))
+            # A share link never outlives the report it points at.
+            s.execute(delete(ReportShareRow).where(ReportShareRow.scan_id == scan_id))
             s.delete(row)
             return True
 
@@ -271,6 +289,7 @@ class Repository:
             s.execute(delete(InputRow).where(InputRow.scan_id.in_(ids)))
             s.execute(delete(ScanLoginRow).where(ScanLoginRow.scan_id.in_(ids)))
             s.execute(delete(ScanCredentialsRow).where(ScanCredentialsRow.scan_id.in_(ids)))
+            s.execute(delete(ReportShareRow).where(ReportShareRow.scan_id.in_(ids)))
             s.execute(delete(ScanRow).where(ScanRow.id.in_(ids)))
             return len(ids)
 
@@ -351,7 +370,12 @@ class Repository:
         prefix: str,
         role: str,
         created_at: datetime,
+        kind: str = "api",
+        expires_at: datetime | None = None,
+        user_id: str | None = None,
+        scope: str | None = None,
     ) -> None:
+        _check(kind, TOKEN_KINDS, "token kind")
         with self._db.Session() as s, s.begin():
             s.add(
                 ApiTokenRow(
@@ -361,31 +385,83 @@ class Repository:
                     prefix=prefix,
                     role=role,
                     created_at=created_at,
+                    kind=kind,
+                    expires_at=expires_at,
+                    user_id=user_id,
+                    scope=scope,
                 )
             )
+
+    @staticmethod
+    def _token_dict(r: ApiTokenRow) -> dict:
+        return {
+            "id": r.id,
+            "name": r.name,
+            "prefix": r.prefix,
+            "role": r.role,
+            "created_at": _aware(r.created_at),
+            "kind": r.kind or "api",
+            "expires_at": _aware(r.expires_at),
+            "last_used_at": _aware(r.last_used_at),
+            "user_id": r.user_id,
+            "scope": r.scope,
+        }
 
     def get_token_by_hash(self, token_hash: str) -> dict | None:
         with self._db.Session() as s:
             row = s.scalars(
                 select(ApiTokenRow).where(ApiTokenRow.token_hash == token_hash)
             ).first()
-            if row is None:
-                return None
-            return {"id": row.id, "name": row.name, "prefix": row.prefix, "role": row.role}
+            return self._token_dict(row) if row is not None else None
 
-    def list_tokens(self) -> list[dict]:
+    def get_token(self, token_id: str) -> dict | None:
         with self._db.Session() as s:
-            rows = s.scalars(select(ApiTokenRow).order_by(ApiTokenRow.created_at)).all()
-            return [
-                {
-                    "id": r.id,
-                    "name": r.name,
-                    "prefix": r.prefix,
-                    "role": r.role,
-                    "created_at": _aware(r.created_at),
-                }
-                for r in rows
-            ]
+            row = s.get(ApiTokenRow, token_id)
+            return self._token_dict(row) if row is not None else None
+
+    def list_tokens(self, kinds: tuple[str, ...] | None = None) -> list[dict]:
+        with self._db.Session() as s:
+            stmt = select(ApiTokenRow).order_by(ApiTokenRow.created_at)
+            if kinds is not None:
+                stmt = stmt.where(ApiTokenRow.kind.in_(kinds))
+            return [self._token_dict(r) for r in s.scalars(stmt).all()]
+
+    def list_sessions(self, user_id: str) -> list[dict]:
+        with self._db.Session() as s:
+            rows = s.scalars(
+                select(ApiTokenRow)
+                .where(ApiTokenRow.user_id == user_id, ApiTokenRow.kind == "session")
+                .order_by(ApiTokenRow.created_at)
+            ).all()
+            return [self._token_dict(r) for r in rows]
+
+    def touch_token(self, token_id: str, at: datetime) -> None:
+        with self._db.Session() as s, s.begin():
+            s.execute(update(ApiTokenRow).where(ApiTokenRow.id == token_id).values(
+                last_used_at=at
+            ))
+
+    def set_token_scope(self, token_id: str, scope: str | None) -> None:
+        with self._db.Session() as s, s.begin():
+            s.execute(update(ApiTokenRow).where(ApiTokenRow.id == token_id).values(scope=scope))
+
+    def clear_session_scopes(self, user_id: str) -> None:
+        with self._db.Session() as s, s.begin():
+            s.execute(
+                update(ApiTokenRow)
+                .where(ApiTokenRow.user_id == user_id, ApiTokenRow.kind == "session")
+                .values(scope=None)
+            )
+
+    def delete_user_sessions(self, user_id: str, except_id: str | None = None) -> int:
+        """Revoke every session of a user (optionally keeping the current one)."""
+        with self._db.Session() as s, s.begin():
+            stmt = delete(ApiTokenRow).where(
+                ApiTokenRow.user_id == user_id, ApiTokenRow.kind == "session"
+            )
+            if except_id is not None:
+                stmt = stmt.where(ApiTokenRow.id != except_id)
+            return int(s.execute(stmt).rowcount or 0)
 
     def count_tokens(self) -> int:
         with self._db.Session() as s:
@@ -450,47 +526,324 @@ class Repository:
     # ------------------------------------------------------------- login users
     def create_user(
         self, user_id: str, username: str, password_hash: str, salt: str,
-        role: str, created_at: datetime,
+        role: str, created_at: datetime, *, auth_source: str = "local",
+        external_id: str | None = None, email: str | None = None,
+        profile: dict | None = None, disabled: bool = False,
+        password_changed_at: datetime | None = None,
     ) -> None:
+        _check(auth_source, AUTH_SOURCES, "auth source")
         with self._db.Session() as s, s.begin():
             s.add(UserRow(
                 id=user_id, username=username, password_hash=password_hash, salt=salt,
-                role=role, created_at=created_at,
+                role=role, created_at=created_at, auth_source=auth_source,
+                external_id=external_id, email=email, profile=profile, disabled=disabled,
+                mfa_enabled=False, break_glass=False, failed_logins=0,
+                password_changed_at=password_changed_at,
             ))
+
+    @staticmethod
+    def _user_dict(row: UserRow) -> dict:
+        """Full user record for the identity layer. Contains the password hash and
+        the encrypted TOTP secret: never serialise this dict to a client."""
+        return {
+            "id": row.id, "username": row.username, "password_hash": row.password_hash,
+            "salt": row.salt, "role": row.role, "disabled": bool(row.disabled),
+            "created_at": _aware(row.created_at),
+            "auth_source": row.auth_source or "local",
+            "external_id": row.external_id, "email": row.email,
+            "profile": dict(row.profile or {}),
+            "mfa_secret_ciphertext": row.mfa_secret_ciphertext,
+            "mfa_enabled": bool(row.mfa_enabled),
+            "mfa_last_step": row.mfa_last_step,
+            "failed_logins": int(row.failed_logins or 0),
+            "locked_until": _aware(row.locked_until),
+            "break_glass": bool(row.break_glass),
+            "password_changed_at": _aware(row.password_changed_at),
+        }
 
     def get_user_by_username(self, username: str) -> dict | None:
         with self._db.Session() as s:
             row = s.scalars(select(UserRow).where(UserRow.username == username)).first()
-            if row is None:
-                return None
-            return {"id": row.id, "username": row.username, "password_hash": row.password_hash,
-                    "salt": row.salt, "role": row.role, "disabled": row.disabled}
+            return self._user_dict(row) if row is not None else None
+
+    def get_user(self, user_id: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.get(UserRow, user_id)
+            return self._user_dict(row) if row is not None else None
+
+    def find_users(
+        self, *, email: str | None = None, external_id: str | None = None,
+        auth_source: str | None = None,
+    ) -> list[dict]:
+        with self._db.Session() as s:
+            stmt = select(UserRow)
+            if email is not None:
+                stmt = stmt.where(UserRow.email == email)
+            if external_id is not None:
+                stmt = stmt.where(UserRow.external_id == external_id)
+            if auth_source is not None:
+                stmt = stmt.where(UserRow.auth_source == auth_source)
+            return [self._user_dict(r) for r in s.scalars(stmt).all()]
 
     def list_users(self) -> list[dict]:
         with self._db.Session() as s:
-            rows = s.scalars(select(UserRow)).all()
-            return [{"id": r.id, "username": r.username, "role": r.role,
-                     "disabled": r.disabled, "created_at": r.created_at} for r in rows]
+            rows = s.scalars(select(UserRow).order_by(UserRow.created_at)).all()
+            return [self._user_dict(r) for r in rows]
 
     def count_users(self) -> int:
         with self._db.Session() as s:
             return len(s.scalars(select(UserRow.id)).all())
 
-    def set_user_password(self, username: str, password_hash: str, salt: str) -> bool:
+    def set_user_password(
+        self, username: str, password_hash: str, salt: str, at: datetime | None = None
+    ) -> bool:
         with self._db.Session() as s, s.begin():
             row = s.scalars(select(UserRow).where(UserRow.username == username)).first()
             if row is None:
                 return False
             row.password_hash, row.salt = password_hash, salt
+            row.password_changed_at = at or _utcnow()
             return True
 
-    def delete_user(self, user_id: str) -> bool:
+    _USER_FIELDS = frozenset({
+        "username", "role", "disabled", "auth_source", "external_id", "email", "profile",
+        "mfa_secret_ciphertext", "mfa_enabled", "mfa_last_step", "failed_logins",
+        "locked_until", "break_glass",
+    })
+
+    def update_user(self, user_id: str, **fields: Any) -> bool:
+        unknown = set(fields) - self._USER_FIELDS
+        if unknown:
+            raise ValueError(f"unknown user fields: {sorted(unknown)}")
+        if "auth_source" in fields:
+            _check(fields["auth_source"], AUTH_SOURCES, "auth source")
         with self._db.Session() as s, s.begin():
             row = s.get(UserRow, user_id)
             if row is None:
                 return False
+            for key, value in fields.items():
+                setattr(row, key, value)
+            return True
+
+    def advance_mfa_step(self, user_id: str, step: int) -> bool:
+        """Record an accepted TOTP step only if it is newer than the last one — a
+        conditional UPDATE, so two concurrent requests with the same code cannot
+        both succeed."""
+        with self._db.Session() as s, s.begin():
+            result = s.execute(
+                update(UserRow)
+                .where(
+                    UserRow.id == user_id,
+                    (UserRow.mfa_last_step.is_(None)) | (UserRow.mfa_last_step < step),
+                )
+                .values(mfa_last_step=step)
+            )
+            return bool(result.rowcount)
+
+    def delete_user(self, user_id: str) -> bool:
+        """Delete a user with its sessions, recovery codes and memberships."""
+        with self._db.Session() as s, s.begin():
+            row = s.get(UserRow, user_id)
+            if row is None:
+                return False
+            s.execute(delete(ApiTokenRow).where(ApiTokenRow.user_id == user_id))
+            s.execute(delete(MfaRecoveryCodeRow).where(MfaRecoveryCodeRow.user_id == user_id))
+            s.execute(delete(WorkspaceMemberRow).where(WorkspaceMemberRow.user_id == user_id))
+            s.execute(delete(SsoExchangeCodeRow).where(SsoExchangeCodeRow.user_id == user_id))
             s.delete(row)
             return True
+
+    # ---------------------------------------------------------- login lockout
+    def get_login_attempt(self, username: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.get(LoginAttemptRow, username)
+            if row is None:
+                return None
+            return {"username": row.username, "failures": int(row.failures or 0),
+                    "window_started_at": _aware(row.window_started_at),
+                    "locked_until": _aware(row.locked_until)}
+
+    def record_login_failure(
+        self, username: str, now: datetime, window: timedelta, max_failures: int,
+        lockout: timedelta,
+    ) -> dict:
+        """Count a failure inside the rolling window; lock once it reaches the
+        limit. Returns the attempt row after the update. Also prunes stale rows so
+        guessing random usernames cannot grow the table without bound."""
+        with self._db.Session() as s, s.begin():
+            s.execute(delete(LoginAttemptRow).where(
+                LoginAttemptRow.window_started_at < now - window - lockout,
+                (LoginAttemptRow.locked_until.is_(None))
+                | (LoginAttemptRow.locked_until < now),
+                LoginAttemptRow.username != username,
+            ))
+            row = s.get(LoginAttemptRow, username)
+            if row is None:
+                row = LoginAttemptRow(username=username, failures=0, window_started_at=now)
+                s.add(row)
+            started = _aware(row.window_started_at) or now
+            locked = _aware(row.locked_until)
+            if locked is not None and locked <= now:
+                row.locked_until, locked = None, None
+                row.failures, started = 0, now
+            if now - started > window:
+                row.failures, started = 0, now
+            row.window_started_at = started
+            row.failures = int(row.failures or 0) + 1
+            newly_locked = False
+            if row.failures >= max_failures and locked is None:
+                row.locked_until = now + lockout
+                newly_locked = True
+            user = s.scalars(select(UserRow).where(UserRow.username == username)).first()
+            if user is not None:
+                user.failed_logins = row.failures
+                user.locked_until = row.locked_until
+            return {"username": username, "failures": row.failures,
+                    "window_started_at": started, "locked_until": _aware(row.locked_until),
+                    "newly_locked": newly_locked}
+
+    def clear_login_failures(self, username: str) -> None:
+        with self._db.Session() as s, s.begin():
+            s.execute(delete(LoginAttemptRow).where(LoginAttemptRow.username == username))
+            s.execute(update(UserRow).where(UserRow.username == username).values(
+                failed_logins=0, locked_until=None
+            ))
+
+    # ------------------------------------------------------ MFA recovery codes
+    def replace_recovery_codes(self, user_id: str, code_hashes: list[str], at: datetime) -> None:
+        with self._db.Session() as s, s.begin():
+            s.execute(delete(MfaRecoveryCodeRow).where(MfaRecoveryCodeRow.user_id == user_id))
+            for h in code_hashes:
+                s.add(MfaRecoveryCodeRow(user_id=user_id, code_hash=h, created_at=at))
+
+    def use_recovery_code(self, user_id: str, code_hash: str, at: datetime) -> bool:
+        """Consume one unused code atomically (conditional UPDATE)."""
+        with self._db.Session() as s, s.begin():
+            result = s.execute(
+                update(MfaRecoveryCodeRow)
+                .where(
+                    MfaRecoveryCodeRow.user_id == user_id,
+                    MfaRecoveryCodeRow.code_hash == code_hash,
+                    MfaRecoveryCodeRow.used_at.is_(None),
+                )
+                .values(used_at=at)
+            )
+            return bool(result.rowcount)
+
+    def count_unused_recovery_codes(self, user_id: str) -> int:
+        with self._db.Session() as s:
+            return len(s.scalars(select(MfaRecoveryCodeRow.id).where(
+                MfaRecoveryCodeRow.user_id == user_id, MfaRecoveryCodeRow.used_at.is_(None)
+            )).all())
+
+    def delete_recovery_codes(self, user_id: str) -> None:
+        with self._db.Session() as s, s.begin():
+            s.execute(delete(MfaRecoveryCodeRow).where(MfaRecoveryCodeRow.user_id == user_id))
+
+    # ------------------------------------------------------------ SSO config
+    def get_sso_config(self, kind: str) -> dict | None:
+        """Decrypted provider config, or None when unset (or undecryptable after a
+        key rotation — the admin re-enters it)."""
+        _check(kind, SSO_KINDS, "sso kind")
+        with self._db.Session() as s:
+            row = s.get(SsoConfigRow, kind)
+            if row is None:
+                return None
+            config = decrypt_json(row.config_ciphertext)
+            if config is None:
+                return None
+            config["updated_at"] = _aware(row.updated_at)
+            return config
+
+    def save_sso_config(self, kind: str, config: dict, at: datetime | None = None) -> None:
+        _check(kind, SSO_KINDS, "sso kind")
+        now = at or _utcnow()
+        payload = {k: v for k, v in config.items() if k != "updated_at"}
+        with self._db.Session() as s, s.begin():
+            row = s.get(SsoConfigRow, kind)
+            if row is None:
+                s.add(SsoConfigRow(kind=kind, config_ciphertext=encrypt_json(payload),
+                                   updated_at=now))
+            else:
+                row.config_ciphertext = encrypt_json(payload)
+                row.updated_at = now
+
+    # ---------------------------------------------------------- SSO requests
+    def create_sso_request(
+        self, request_id: str, kind: str, *, redirect: str, created_at: datetime,
+        expires_at: datetime, nonce: str | None = None, pkce_verifier: str | None = None,
+        relay_state: str | None = None,
+    ) -> None:
+        _check(kind, SSO_KINDS, "sso kind")
+        with self._db.Session() as s, s.begin():
+            s.execute(delete(SsoRequestRow).where(SsoRequestRow.expires_at < created_at))
+            s.add(SsoRequestRow(
+                id=request_id, kind=kind, nonce=nonce, pkce_verifier=pkce_verifier,
+                relay_state=relay_state, redirect=redirect, created_at=created_at,
+                expires_at=expires_at, used=False,
+            ))
+
+    def consume_sso_request(self, request_id: str, kind: str, now: datetime) -> dict | None:
+        """Single use: flip ``used`` with a conditional UPDATE, then read the row.
+        A replayed or expired state returns None."""
+        with self._db.Session() as s, s.begin():
+            result = s.execute(
+                update(SsoRequestRow)
+                .where(
+                    SsoRequestRow.id == request_id,
+                    SsoRequestRow.kind == kind,
+                    SsoRequestRow.used.is_(False),
+                    SsoRequestRow.expires_at > now,
+                )
+                .values(used=True)
+            )
+            if not result.rowcount:
+                return None
+            row = s.get(SsoRequestRow, request_id)
+            return {"id": row.id, "kind": row.kind, "nonce": row.nonce,
+                    "pkce_verifier": row.pkce_verifier, "relay_state": row.relay_state,
+                    "redirect": row.redirect, "expires_at": _aware(row.expires_at)}
+
+    # ------------------------------------------------- exchange / MFA codes
+    def create_exchange_code(
+        self, code_hash: str, purpose: str, user_id: str, auth_source: str,
+        created_at: datetime, expires_at: datetime,
+    ) -> None:
+        _check(purpose, EXCHANGE_PURPOSES, "exchange purpose")
+        with self._db.Session() as s, s.begin():
+            s.execute(delete(SsoExchangeCodeRow).where(SsoExchangeCodeRow.expires_at < created_at))
+            s.add(SsoExchangeCodeRow(
+                id=code_hash, purpose=purpose, user_id=user_id, auth_source=auth_source,
+                created_at=created_at, expires_at=expires_at, used=False,
+            ))
+
+    def peek_exchange_code(self, code_hash: str, purpose: str, now: datetime) -> dict | None:
+        """An unused, unexpired code without consuming it (the MFA step checks the
+        second factor before spending the challenge)."""
+        with self._db.Session() as s:
+            row = s.get(SsoExchangeCodeRow, code_hash)
+            if (row is None or row.purpose != purpose or row.used
+                    or (_aware(row.expires_at) or now) <= now):
+                return None
+            return {"user_id": row.user_id, "auth_source": row.auth_source,
+                    "expires_at": _aware(row.expires_at)}
+
+    def consume_exchange_code(self, code_hash: str, purpose: str, now: datetime) -> dict | None:
+        with self._db.Session() as s, s.begin():
+            result = s.execute(
+                update(SsoExchangeCodeRow)
+                .where(
+                    SsoExchangeCodeRow.id == code_hash,
+                    SsoExchangeCodeRow.purpose == purpose,
+                    SsoExchangeCodeRow.used.is_(False),
+                    SsoExchangeCodeRow.expires_at > now,
+                )
+                .values(used=True)
+            )
+            if not result.rowcount:
+                return None
+            row = s.get(SsoExchangeCodeRow, code_hash)
+            return {"user_id": row.user_id, "auth_source": row.auth_source}
 
     # ------------------------------------------------------- oast interactions
     def save_oast_interaction(
@@ -652,6 +1005,27 @@ class Repository:
                     "note": r.note,
                     "assignee": r.assignee,
                     "actor": r.actor,
+                    "at": _aware(r.at),
+                }
+                for r in s.scalars(stmt).all()
+            ]
+
+    def triage_history_for(self, fingerprints: list[str] | None = None) -> list[dict]:
+        """History rows for many fingerprints (all when None), oldest first — the
+        input the trend and MTTR metrics reconstruct statuses from."""
+        with self._db.Session() as s:
+            stmt = select(FindingTriageHistoryRow).order_by(
+                FindingTriageHistoryRow.at, FindingTriageHistoryRow.id
+            )
+            if fingerprints is not None:
+                if not fingerprints:
+                    return []
+                stmt = stmt.where(FindingTriageHistoryRow.fingerprint.in_(fingerprints))
+            return [
+                {
+                    "id": r.id,
+                    "fingerprint": r.fingerprint,
+                    "status": r.status,
                     "at": _aware(r.at),
                 }
                 for r in s.scalars(stmt).all()
@@ -1355,3 +1729,240 @@ class Repository:
                 return False
             s.delete(row)
             return True
+
+    # ------------------------------------------------------------ report shares
+    def create_share(
+        self,
+        share_id: str,
+        scan_id: str,
+        token_hash: str,
+        format: str,
+        *,
+        expires_at: datetime,
+        created_by: str | None = None,
+        note: str = "",
+        created_at: datetime | None = None,
+    ) -> dict:
+        """Persist a share link. Only the token's hash is ever stored."""
+        _check(format, SHARE_FORMATS, "share format")
+        with self._db.Session() as s, s.begin():
+            row = ReportShareRow(
+                id=share_id,
+                scan_id=scan_id,
+                token_hash=token_hash,
+                format=format,
+                created_by=created_by,
+                created_at=created_at or _utcnow(),
+                expires_at=expires_at,
+                revoked_at=None,
+                last_accessed_at=None,
+                access_count=0,
+                note=note or "",
+            )
+            s.add(row)
+            s.flush()
+            return self._share_dict(row)
+
+    @staticmethod
+    def _share_dict(r: ReportShareRow) -> dict:
+        return {
+            "id": r.id,
+            "scan_id": r.scan_id,
+            "token_hash": r.token_hash,
+            "format": r.format,
+            "created_by": r.created_by,
+            "created_at": _aware(r.created_at),
+            "expires_at": _aware(r.expires_at),
+            "revoked_at": _aware(r.revoked_at),
+            "last_accessed_at": _aware(r.last_accessed_at),
+            "access_count": int(r.access_count or 0),
+            "note": r.note or "",
+        }
+
+    def get_share(self, share_id: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.get(ReportShareRow, share_id)
+            return self._share_dict(row) if row else None
+
+    def get_share_by_hash(self, token_hash: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.scalars(
+                select(ReportShareRow).where(ReportShareRow.token_hash == token_hash)
+            ).first()
+            return self._share_dict(row) if row else None
+
+    def list_shares(self, scan_id: str) -> list[dict]:
+        """A scan's shares, newest first."""
+        with self._db.Session() as s:
+            stmt = (
+                select(ReportShareRow)
+                .where(ReportShareRow.scan_id == scan_id)
+                .order_by(ReportShareRow.created_at.desc())
+            )
+            return [self._share_dict(r) for r in s.scalars(stmt).all()]
+
+    def revoke_share(self, share_id: str, at: datetime | None = None) -> bool:
+        """Mark a share revoked (idempotent: an already-revoked one keeps its time)."""
+        with self._db.Session() as s, s.begin():
+            row = s.get(ReportShareRow, share_id)
+            if row is None:
+                return False
+            if row.revoked_at is None:
+                row.revoked_at = at or _utcnow()
+            return True
+
+    def record_share_access(self, share_id: str, at: datetime | None = None) -> None:
+        with self._db.Session() as s, s.begin():
+            s.execute(
+                update(ReportShareRow)
+                .where(ReportShareRow.id == share_id)
+                .values(
+                    access_count=ReportShareRow.access_count + 1,
+                    last_accessed_at=at or _utcnow(),
+                )
+            )
+
+    # --------------------------------------------------------- report schedules
+    _REPORT_SCHEDULE_FIELDS = (
+        "name", "owner", "workspace_id", "target", "asset_id", "cron", "interval_seconds",
+        "format", "include_compliance", "recipients", "integration_id",
+        "include_share_link", "share_expires_in_hours", "only_if_changed", "enabled",
+        "next_run_at", "last_run_at", "last_status", "last_detail", "last_scan_id",
+    )
+
+    def create_report_schedule(self, schedule_id: str, **fields: Any) -> dict:
+        unknown = set(fields) - set(self._REPORT_SCHEDULE_FIELDS) - {"created_at"}
+        if unknown:
+            raise ValueError(f"unknown report schedule field(s) {sorted(unknown)}")
+        _check(fields.get("format", "pdf"), REPORT_SCHEDULE_FORMATS, "report format")
+        with self._db.Session() as s, s.begin():
+            row = ReportScheduleRow(
+                id=schedule_id,
+                name=fields.get("name", ""),
+                owner=fields.get("owner"),
+                workspace_id=fields.get("workspace_id"),
+                target=fields.get("target"),
+                asset_id=fields.get("asset_id"),
+                cron=fields.get("cron"),
+                interval_seconds=fields.get("interval_seconds"),
+                format=fields.get("format", "pdf"),
+                include_compliance=bool(fields.get("include_compliance", False)),
+                recipients=list(fields.get("recipients") or []),
+                integration_id=fields["integration_id"],
+                include_share_link=bool(fields.get("include_share_link", False)),
+                share_expires_in_hours=int(fields.get("share_expires_in_hours") or 168),
+                only_if_changed=bool(fields.get("only_if_changed", False)),
+                enabled=bool(fields.get("enabled", True)),
+                next_run_at=fields.get("next_run_at"),
+                last_run_at=None,
+                last_status=None,
+                last_detail=None,
+                last_scan_id=None,
+                created_at=fields.get("created_at") or _utcnow(),
+            )
+            s.add(row)
+            s.flush()
+            return self._report_schedule_dict(row)
+
+    @staticmethod
+    def _report_schedule_dict(r: ReportScheduleRow) -> dict:
+        return {
+            "id": r.id,
+            "name": r.name or "",
+            "owner": r.owner,
+            "workspace_id": r.workspace_id,
+            "target": r.target,
+            "asset_id": r.asset_id,
+            "cron": r.cron,
+            "interval_seconds": r.interval_seconds,
+            "format": r.format,
+            "include_compliance": bool(r.include_compliance),
+            "recipients": list(r.recipients or []),
+            "integration_id": r.integration_id,
+            "include_share_link": bool(r.include_share_link),
+            "share_expires_in_hours": int(r.share_expires_in_hours or 168),
+            "only_if_changed": bool(r.only_if_changed),
+            "enabled": bool(r.enabled),
+            "next_run_at": _aware(r.next_run_at),
+            "last_run_at": _aware(r.last_run_at),
+            "last_status": r.last_status,
+            "last_detail": r.last_detail,
+            "last_scan_id": r.last_scan_id,
+            "created_at": _aware(r.created_at),
+        }
+
+    def get_report_schedule(self, schedule_id: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.get(ReportScheduleRow, schedule_id)
+            return self._report_schedule_dict(row) if row else None
+
+    def list_report_schedules(self) -> list[dict]:
+        with self._db.Session() as s:
+            stmt = select(ReportScheduleRow).order_by(ReportScheduleRow.created_at)
+            return [self._report_schedule_dict(r) for r in s.scalars(stmt).all()]
+
+    def update_report_schedule(self, schedule_id: str, **fields: Any) -> bool:
+        unknown = set(fields) - set(self._REPORT_SCHEDULE_FIELDS)
+        if unknown:
+            raise ValueError(f"unknown report schedule field(s) {sorted(unknown)}")
+        if "format" in fields:
+            _check(fields["format"], REPORT_SCHEDULE_FORMATS, "report format")
+        with self._db.Session() as s, s.begin():
+            row = s.get(ReportScheduleRow, schedule_id)
+            if row is None:
+                return False
+            for k, v in fields.items():
+                setattr(row, k, list(v) if k == "recipients" else v)
+            return True
+
+    def delete_report_schedule(self, schedule_id: str) -> bool:
+        with self._db.Session() as s, s.begin():
+            row = s.get(ReportScheduleRow, schedule_id)
+            if row is None:
+                return False
+            s.delete(row)
+            return True
+
+    def due_report_schedules(self, now: datetime | None = None) -> list[dict]:
+        """Enabled report schedules whose ``next_run_at`` has passed, soonest first."""
+        now = now or _utcnow()
+        with self._db.Session() as s:
+            stmt = (
+                select(ReportScheduleRow)
+                .where(
+                    ReportScheduleRow.enabled.is_(True),
+                    ReportScheduleRow.next_run_at.is_not(None),
+                    ReportScheduleRow.next_run_at <= now,
+                )
+                .order_by(ReportScheduleRow.next_run_at)
+            )
+            return [self._report_schedule_dict(r) for r in s.scalars(stmt).all()]
+
+    # ---------------------------------------------------------------- settings
+    def get_setting(self, key: str) -> dict | None:
+        """``{"key", "value", "updated_by", "updated_at"}`` or None when unset."""
+        with self._db.Session() as s:
+            row = s.get(SettingRow, key)
+            if row is None:
+                return None
+            return {
+                "key": row.key,
+                "value": dict(row.value or {}),
+                "updated_by": row.updated_by,
+                "updated_at": _aware(row.updated_at),
+            }
+
+    def set_setting(
+        self, key: str, value: dict, updated_by: str | None = None, at: datetime | None = None
+    ) -> None:
+        with self._db.Session() as s, s.begin():
+            row = s.get(SettingRow, key)
+            if row is None:
+                s.add(SettingRow(
+                    key=key, value=dict(value), updated_by=updated_by,
+                    updated_at=at or _utcnow(),
+                ))
+            else:
+                row.value = dict(value)
+                row.updated_by = updated_by
+                row.updated_at = at or _utcnow()

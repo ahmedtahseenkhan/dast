@@ -21,6 +21,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy import false as sa_false
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -110,6 +111,18 @@ class ApiTokenRow(Base):
     prefix: Mapped[str] = mapped_column(String(16), default="")  # for display only
     role: Mapped[str] = mapped_column(String(16), default="viewer")  # viewer|operator|admin
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # "api" (created via /tokens; no expiry unless asked), "session" (minted by a
+    # sign-in; always expires) or "scim" (only valid on /scim/v2/*). Server default
+    # so the reconciler can add it to a populated table: existing rows are api tokens.
+    kind: Mapped[str] = mapped_column(String(16), default="api", server_default="api")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The user a session belongs to, so role/disabled are read live and a user's
+    # sessions can be listed and revoked together. Null for API and SCIM tokens.
+    user_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    # A narrowed session: "mfa_enroll" may only reach /me, /me/mfa/* and /logout
+    # until the user enrolls a second factor. Null means unrestricted.
+    scope: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class CampaignRow(Base):
@@ -143,6 +156,102 @@ class UserRow(Base):
     role: Mapped[str] = mapped_column(String(16), default="operator")  # viewer|operator|admin
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     disabled: Mapped[bool] = mapped_column(default=False)
+    # Identity. Accounts provisioned by SSO or SCIM have an empty password_hash and
+    # can never sign in with a password. Everything below is nullable or has a
+    # server default so the create_all reconciler can add it to an existing table.
+    auth_source: Mapped[str | None] = mapped_column(
+        String(16), nullable=True, default="local", server_default="local"
+    )  # local|oidc|saml|scim
+    external_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    email: Mapped[str | None] = mapped_column(String(320), nullable=True, index=True)
+    # SCIM name/displayName, kept verbatim so a PUT/GET round-trips.
+    profile: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # TOTP secret, Fernet-encrypted. Present with mfa_enabled false = enrollment
+    # pending confirmation.
+    mfa_secret_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
+    mfa_enabled: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True, default=False, server_default=sa_false()
+    )
+    # Last accepted TOTP time step: a code is never accepted twice.
+    mfa_last_step: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Mirrors of login_attempts for this username, for the admin user list.
+    failed_logins: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, default=0, server_default="0"
+    )
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # May still sign in with a password when DAST_SSO_ONLY is on (the way back in
+    # when the IdP is down). Hidden from SCIM so the IdP cannot disable it.
+    break_glass: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True, default=False, server_default=sa_false()
+    )
+    password_changed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class LoginAttemptRow(Base):
+    """Failed sign-in counter keyed by *username*, not user id, so an unknown name
+    is throttled and locked exactly like a real one — otherwise the lockout itself
+    (a Retry-After on the sixth try) would reveal which usernames exist."""
+
+    __tablename__ = "login_attempts"
+    username: Mapped[str] = mapped_column(String(255), primary_key=True)
+    failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    window_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class MfaRecoveryCodeRow(Base):
+    """One-time MFA recovery codes. Only a SHA-256 hash is stored; the codes carry
+    80 bits of entropy, so a fast hash is not brute-forceable from a DB dump."""
+
+    __tablename__ = "mfa_recovery_codes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    code_hash: Mapped[str] = mapped_column(String(128), index=True)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class SsoConfigRow(Base):
+    """SSO provider configuration (``oidc`` or ``saml``). The whole config is
+    encrypted, because it carries the OIDC client secret."""
+
+    __tablename__ = "sso_configs"
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    config_ciphertext: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class SsoRequestRow(Base):
+    """A pending SSO round trip: OIDC state/nonce/PKCE verifier or a SAML
+    AuthnRequest id. ``id`` is a hash of the state / request id; single use."""
+
+    __tablename__ = "sso_requests"
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16))  # oidc|saml
+    nonce: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    pkce_verifier: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    relay_state: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    redirect: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    used: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa_false())
+
+
+class SsoExchangeCodeRow(Base):
+    """Short-lived single-use codes that stand in for a session: the SSO redirect
+    carries one instead of a token (``purpose`` "sso"), and a password sign-in of
+    an MFA user returns one as the ``mfa_token`` (``purpose`` "mfa"). Hashed."""
+
+    __tablename__ = "sso_exchange_codes"
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    purpose: Mapped[str] = mapped_column(String(16))  # sso|mfa
+    user_id: Mapped[str] = mapped_column(String(64))
+    auth_source: Mapped[str] = mapped_column(String(16), default="local")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    used: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa_false())
 
 
 class OastInteractionRow(Base):
@@ -372,3 +481,69 @@ class TargetVerificationRow(Base):
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     verified_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ReportShareRow(Base):
+    """A read-only link to one scan's report for someone without an account. Only the
+    SHA-256 of the link token is stored; the token itself is shown once at creation.
+    Deleted with its scan (see ``Repository.delete_scan``), so a share never outlives
+    the report it points at."""
+
+    __tablename__ = "report_shares"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scan_id: Mapped[str] = mapped_column(String(64), index=True)
+    token_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    format: Mapped[str] = mapped_column(String(8))  # html|pdf|json
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_accessed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    access_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    note: Mapped[str] = mapped_column(Text, default="", server_default="")
+
+
+class ReportScheduleRow(Base):
+    """A recurring report email: the latest finished scan of a target (or asset),
+    rendered and mailed through an ``email`` integration's SMTP settings."""
+
+    __tablename__ = "report_schedules"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), default="")
+    owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    workspace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    target: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    asset_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cron: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    interval_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    format: Mapped[str] = mapped_column(String(8), default="pdf")  # pdf|html
+    include_compliance: Mapped[bool] = mapped_column(Boolean, default=False)
+    recipients: Mapped[list] = mapped_column(JSON, default=list)
+    integration_id: Mapped[str] = mapped_column(String(64))
+    include_share_link: Mapped[bool] = mapped_column(Boolean, default=False)
+    share_expires_in_hours: Mapped[int] = mapped_column(Integer, default=168)
+    only_if_changed: Mapped[bool] = mapped_column(Boolean, default=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    next_run_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # sent|skipped|failed
+    last_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    last_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The scan the last successful email reported on ("only if changed" diffs against it).
+    last_scan_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class SettingRow(Base):
+    """Organisation-wide settings edited from the dashboard (e.g. report branding),
+    keyed by name. Stored values override the matching environment variables."""
+
+    __tablename__ = "settings"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[dict] = mapped_column(JSON, default=dict)
+    updated_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

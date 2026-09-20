@@ -27,13 +27,22 @@ Endpoints:
   *    /integrations              notification channels + issue trackers (admin)
   POST /integrations/sync-tickets pull tracker status (operator)
   POST /findings/{fp}/ticket    open a tracker ticket for an issue (operator)
+  *    /login, /logout, /me, /sessions, /auth/sso/*, /auth/scim/token   identity
+       (sessions, lockout, MFA, OIDC/SAML SSO; see api/routes_auth.py)
+  *    /scim/v2/*                 SCIM 2.0 provisioning (SCIM token only)
+  *    /scans/{id}/shares, /shares/{id}, GET /share/{token}   read-only report links
+       (see api/routes_sharing.py; /share/{token} is public)
+  *    /report-schedules, /metrics/trend, /exports/findings.ndjson   reporting
+       (see api/routes_reporting.py)
+  GET|PUT /settings/branding    report branding (see api/routes_settings.py)
 
 Tenancy: every scan/campaign/schedule records its creator (``owner``) and optional
 ``workspace_id``. Admins see everything; anyone else sees what they own plus what
 belongs to a workspace they are a member of. Invisible records 404 (never 403), so
 an id's existence does not leak.
 
-Every endpoint except /healthz and /oast/{token} requires a Bearer API token when
+Every endpoint except those listed in ``_AUTH_EXEMPT`` (liveness, docs, the sign-in
+and SSO entry points) and /oast/{token} requires a Bearer token when
 auth is enabled (the default; disable with DAST_AUTH_DISABLED for dev). The scan
 authorization gate is enforced HERE server-side too: a scan against an unauthorized
 target returns 403 and the attempt is audit-logged.
@@ -47,7 +56,7 @@ import os
 import socket
 import uuid
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -62,6 +71,9 @@ from scanner.http_engine import FormLoginConfig
 from scanner.scope import ScopeConfig, ScopeError, ScopeRule, egress_refusal, host_of
 from storage import DEFAULT_URL
 
+from . import auth_identity
+from .auth_identity import AuthError
+from .auth_passwords import PasswordPolicyError
 from .schemas import (
     AuditEventOut,
     AuthorizationOut,
@@ -200,9 +212,32 @@ async def _scheduler_tick() -> list[str] | None:
     return fired
 
 
-# Paths reachable without a token: liveness, docs, and the OOB callback (targets
-# call /oast/{token} and obviously have no API token).
-_AUTH_EXEMPT = ("/healthz", "/docs", "/openapi.json", "/redoc", "/login", "/license")
+# Paths reachable without a token. Every public route is listed here explicitly,
+# each with the reason it must be public; nothing is exempt by accident.
+_AUTH_EXEMPT = (
+    "/healthz",  # liveness probe
+    "/docs", "/openapi.json", "/redoc",  # API documentation
+    "/license",  # the UI shows why a locked install is locked
+    "/login",  # password sign-in: step 1
+    "/login/mfa",  # password sign-in: step 2 (needs the single-use mfa_token)
+    "/auth/sso/providers",  # the login page lists enabled SSO buttons
+    "/auth/sso/exchange",  # swaps a single-use SSO code for a session
+    "/auth/sso/oidc/login",  # starts the OIDC redirect (browser has no token yet)
+    "/auth/sso/oidc/callback",  # the IdP redirects the browser back here
+    "/auth/sso/saml/metadata",  # SP metadata the IdP admin imports
+    "/auth/sso/saml/login",  # starts the SAML redirect
+    "/auth/sso/saml/acs",  # the IdP POSTs the signed assertion here
+)
+# Prefixes reachable without a control-plane token: the OOB callback (targets call
+# /oast/{token} and obviously have no API token), and read-only report share links
+# (/share/{token}: the recipient has no account; the unguessable, hashed, expiring,
+# revocable token in the path is the credential, and the route is rate-limited per
+# client IP). Note "/share/" does not match the authenticated "/shares/..." routes.
+_AUTH_EXEMPT_PREFIXES = ("/oast/", "/share/")
+# SCIM has its own credential: a "scim" token, valid only under this prefix.
+_SCIM_PREFIX = "/scim/v2"
+# What a session narrowed to MFA enrollment may reach until the user enrolls.
+_MFA_ENROLL_PATHS = ("/me", "/me/mfa/enroll", "/me/mfa/confirm", "/logout")
 
 # Least-privilege RBAC. viewer: read only. operator: + scan/authorize/configure.
 # admin: + token management.
@@ -210,17 +245,32 @@ _ROLE_RANK = {"viewer": 0, "operator": 1, "admin": 2}
 
 
 def _is_exempt(path: str) -> bool:
-    return path in _AUTH_EXEMPT or path.startswith("/oast/")
+    return path in _AUTH_EXEMPT or path.startswith(_AUTH_EXEMPT_PREFIXES)
+
+
+def _is_scim(path: str) -> bool:
+    return path == _SCIM_PREFIX or path.startswith(_SCIM_PREFIX + "/")
 
 
 def _required_role(method: str, path: str) -> str:
-    if path.startswith(("/tokens", "/users", "/audit")):
+    # Self-service identity routes: any signed-in user manages their own sessions,
+    # password and MFA (each route checks it acts on the caller only).
+    if path in ("/logout", "/me") or path.startswith(("/me/", "/sessions")):
+        return "viewer"
+    if path.startswith(("/tokens", "/users", "/audit", "/auth/")):
         return "admin"
     # Integration settings hold third-party credentials: admin. Pulling ticket
     # status is routine operator work.
     if path.startswith("/integrations"):
         return "operator" if path.rstrip("/") == "/integrations/sync-tickets" else "admin"
     reading = method in ("GET", "HEAD")
+    # Organisation settings (report branding): anyone signed in reads, admin writes.
+    if path.startswith("/settings") and not reading:
+        return "admin"
+    # Report schedules mail reports to external addresses; the bulk findings export
+    # dumps every visible finding. Both are operator work, reads included.
+    if path.startswith(("/report-schedules", "/exports")):
+        return "operator"
     # Workspace management is admin-only; reading (your own workspaces, a
     # workspace's member list) is checked per-object in the route.
     if path.startswith("/workspaces") and not reading:
@@ -237,18 +287,46 @@ def _required_role(method: str, path: str) -> str:
 app = FastAPI(title="NovaScan — Control Plane", version="0.1.0", lifespan=_lifespan)
 
 
+def _scim_unauthorized() -> JSONResponse:
+    return JSONResponse(
+        status_code=401,
+        media_type="application/scim+json",
+        content={
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
+            "status": "401",
+            "detail": "a SCIM provisioning token is required",
+        },
+    )
+
+
 @app.middleware("http")
 async def _auth_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
     # Bearer-token auth on every control-plane request. Registered before CORS so
     # CORS remains the outermost layer and 401 responses still carry CORS headers.
-    if request.method == "OPTIONS" or not state.auth_enabled or _is_exempt(request.url.path):
+    path = request.url.path
+    if request.method == "OPTIONS" or not state.auth_enabled or _is_exempt(path):
         return await call_next(request)
     header = request.headers.get("authorization", "")
     secret = header[7:] if header.lower().startswith("bearer ") else ""
     token = state.verify_token(secret)
-    if token is None:
+    if _is_scim(path):
+        # SCIM accepts only SCIM tokens, and a SCIM token grants nothing else; the
+        # role check does not apply (the token's only power is provisioning).
+        if token is None or token.get("kind") != "scim":
+            return _scim_unauthorized()
+        request.state.token = token
+        return await call_next(request)
+    if token is None or token.get("kind") == "scim":
         return JSONResponse(status_code=401, content={"detail": "invalid or missing API token"})
-    required = _required_role(request.method, request.url.path)
+    if token.get("scope") == "mfa_enroll" and path not in _MFA_ENROLL_PATHS:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": "multi-factor enrollment required before using this session",
+                "mfa_enrollment_required": True,
+            },
+        )
+    required = _required_role(request.method, path)
     if _ROLE_RANK.get(token.get("role", "viewer"), 0) < _ROLE_RANK[required]:
         return JSONResponse(
             status_code=403, content={"detail": f"requires '{required}' role or higher"}
@@ -316,6 +394,8 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    # A cross-origin dashboard must read the lockout wait and download filenames.
+    expose_headers=["Retry-After", "Content-Disposition"],
 )
 
 state = AppState(
@@ -366,16 +446,30 @@ def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt is not None else None
 
 
-def _branding() -> dict[str, str]:
-    """White-label report branding from the environment (all optional)."""
+def _branding(st: AppState | None = None) -> dict[str, str]:
+    """White-label report branding: the dashboard's stored settings, each empty
+    field falling back to its DAST_REPORT_* environment variable."""
+    from .routes_settings import effective_branding
+
+    b = effective_branding(st or state)
     return {
-        "org_name": os.environ.get("DAST_REPORT_ORG_NAME", "").strip(),
-        "org_logo_url": os.environ.get("DAST_REPORT_LOGO_URL", "").strip(),
-        "report_title": os.environ.get("DAST_REPORT_TITLE", "").strip(),
+        "org_name": b["org_name"],
+        "org_logo_url": b["logo_url"],
+        "report_title": b["report_title"],
     }
 
 
-def _build_report(record: ScanRecord, *, prepared_for: str | None = None) -> ScanReport:
+def _prepared_for_default(st: AppState | None = None) -> str:
+    from .routes_settings import effective_branding
+
+    return effective_branding(st or state)["prepared_for"]
+
+
+def _build_report(
+    record: ScanRecord, *, prepared_for: str | None = None, st: AppState | None = None
+) -> ScanReport:
+    """``st`` defaults to the module's ``state`` (the scheduler passes its own)."""
+    st = st or state
     stats = {
         k: v
         for k, v in (record.result or {}).items()
@@ -389,7 +483,7 @@ def _build_report(record: ScanRecord, *, prepared_for: str | None = None) -> Sca
     stats["started_at"] = _iso(record.started_at)
     stats["finished_at"] = _iso(record.finished_at)
     try:
-        diff = state.compute_scan_diff(record.id)
+        diff = st.compute_scan_diff(record.id)
     except Exception:  # noqa: BLE001 — a diff problem must not break the report
         diff = None
     # A report attests only to THIS scan's target — never the whole (shared) scope
@@ -405,7 +499,7 @@ def _build_report(record: ScanRecord, *, prepared_for: str | None = None) -> Sca
         generated_at=datetime.now(UTC),
         findings=record.findings,
         scope_rules=[
-            _scope_rule_str(r) for r in state.scope.config.rules if _covers(r.host, host)
+            _scope_rule_str(r) for r in st.scope.config.rules if _covers(r.host, host)
         ],
         authorizations=[
             {
@@ -414,18 +508,16 @@ def _build_report(record: ScanRecord, *, prepared_for: str | None = None) -> Sca
                 "authorized_at": a.authorized_at.isoformat(),
                 "method": a.method,
             }
-            for a in state.scope.authorizations()
+            for a in st.scope.authorizations()
             if _covers(a.target, host)
         ],
         stats=stats,
-        triage=state.triage_for(list({f.fingerprint for f in record.findings})),
+        triage=st.triage_for(list({f.fingerprint for f in record.findings})),
         diff=diff,
         prepared_for=(
-            prepared_for
-            if prepared_for is not None
-            else os.environ.get("DAST_REPORT_PREPARED_FOR", "").strip()
+            prepared_for if prepared_for is not None else _prepared_for_default(st)
         ),
-        **_branding(),
+        **_branding(st),
     )
 
 
@@ -436,10 +528,11 @@ _ANONYMOUS_ADMIN = {"id": "anonymous", "role": "admin", "prefix": "", "kind": "a
 def _caller(request: Request) -> dict:
     """Who is making this request: ``{"id", "role", "prefix", "kind"}``.
 
-    ``kind`` is "user" for a session minted by ``POST /login`` (``id`` is then the
-    stable user id, so ownership survives logging in again), "token" for an API
-    token (``id`` is the token id), and "anonymous" when auth is disabled — which
-    is a synthetic admin, matching what an auth-off deployment already allows.
+    ``kind`` is "user" for a session (``id`` is then the stable user id, so
+    ownership survives signing in again), "token" for an API token (``id`` is the
+    token id), and "anonymous" when auth is disabled — which is a synthetic admin,
+    matching what an auth-off deployment already allows. ``token_id`` and
+    ``token_kind`` identify the presented credential itself (for /logout).
     """
     cached = getattr(request.state, "caller", None)
     if isinstance(cached, dict):
@@ -450,17 +543,19 @@ def _caller(request: Request) -> dict:
     elif not isinstance(token, dict):
         caller = {"id": "anonymous", "role": "viewer", "prefix": "", "kind": "anonymous"}
     else:
-        name = str(token.get("name") or "")
         caller = {
             "id": token.get("id") or "",
             "role": token.get("role") or "viewer",
             "prefix": token.get("prefix") or "",
             "kind": "token",
+            "token_id": token.get("id") or "",
+            "token_kind": token.get("kind") or "api",
+            "scope": token.get("scope"),
         }
-        if name.startswith("login:"):
-            user = state.repo.get_user_by_username(name[len("login:"):])
-            if user is not None:
-                caller.update(id=user["id"], kind="user", username=user["username"])
+        if token.get("user_id"):
+            caller.update(
+                id=token["user_id"], kind="user", username=token.get("username") or ""
+            )
     request.state.caller = caller
     return caller
 
@@ -1478,28 +1573,45 @@ app.add_api_route(
 
 
 @app.post("/tokens", response_model=TokenCreatedOut, status_code=201)
-async def create_token(payload: TokenCreateIn) -> TokenCreatedOut:
-    token_id, secret, prefix = state.create_token(payload.name, role=payload.role)
+async def create_token(payload: TokenCreateIn, request: Request) -> TokenCreatedOut:
+    if payload.name.startswith(("login:", "session:")):
+        raise HTTPException(status_code=422, detail="token names starting with "
+                                                    "'login:' or 'session:' are reserved")
+    expires_at = (
+        auth_identity.utcnow() + timedelta(days=payload.expires_in_days)
+        if payload.expires_in_days else None
+    )
+    token_id, secret, prefix = state.create_token(
+        payload.name, role=payload.role, expires_at=expires_at
+    )
+    state.audit.record(
+        "token.created", actor=_caller(request)["id"], token_id=token_id, name=payload.name,
+        role=payload.role, expires_at=_iso(expires_at),
+    )
     return TokenCreatedOut(
-        id=token_id, name=payload.name, prefix=prefix, role=payload.role, token=secret
+        id=token_id, name=payload.name, prefix=prefix, role=payload.role, token=secret,
+        kind="api", expires_at=expires_at,
     )
 
 
 @app.get("/tokens", response_model=list[TokenOut])
 async def list_tokens() -> list[TokenOut]:
+    """API and SCIM tokens. Sessions are listed per user under /sessions."""
     return [
         TokenOut(
             id=t["id"], name=t["name"], prefix=t["prefix"], role=t["role"],
-            created_at=t["created_at"],
+            created_at=t["created_at"], kind=t["kind"], expires_at=t["expires_at"],
+            last_used_at=t["last_used_at"],
         )
         for t in state.list_tokens()
     ]
 
 
 @app.delete("/tokens/{token_id}", status_code=204)
-async def revoke_token(token_id: str) -> None:
+async def revoke_token(token_id: str, request: Request) -> None:
     if not state.revoke_token(token_id):
         raise HTTPException(status_code=404, detail="token not found")
+    state.audit.record("token.revoked", actor=_caller(request)["id"], token_id=token_id)
 
 
 # ------------------------------------------------------- recon (assets/network)
@@ -1747,7 +1859,7 @@ def _build_campaign_report(campaign_id: str) -> ScanReport:
             if any(_covers(a.target, h) for h in hosts)
         ],
         triage=state.triage_for(list({f.fingerprint for f in findings})),
-        prepared_for=campaign["client"] or os.environ.get("DAST_REPORT_PREPARED_FOR", "").strip(),
+        prepared_for=campaign["client"] or _prepared_for_default(),
         **_branding(),
         stats={
             "started_at": _iso(min(starts)) if starts else None,
@@ -1773,33 +1885,72 @@ def _build_campaign_report(campaign_id: str) -> ScanReport:
 
 
 # ------------------------------------------------------------- human login/users
+def _client_ip(request: Request) -> str | None:
+    return request.client.host if request.client else None
+
+
+def _auth_http_error(exc: AuthError) -> HTTPException:
+    headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+    return HTTPException(status_code=exc.status, detail=exc.detail, headers=headers)
+
+
 @app.post("/login", response_model=LoginResp)
-async def login(payload: LoginIn2) -> LoginResp:
-    # Public endpoint: verify username+password, return a session API token.
-    result = state.login(payload.username, payload.password)
-    if result is None:
-        raise HTTPException(status_code=401, detail="invalid username or password")
-    return LoginResp(**result)
+async def login(payload: LoginIn2, request: Request) -> LoginResp:
+    """Public. Password sign-in. Returns a session, or ``mfa_required`` with a
+    single-use ``mfa_token`` for ``POST /login/mfa``. Any failure is the same
+    generic 401 (with Retry-After while the username is locked out); with
+    DAST_SSO_ONLY on, non-break-glass accounts get 403."""
+    try:
+        result = state.authenticate_password(
+            payload.username, payload.password, client=_client_ip(request)
+        )
+    except AuthError as exc:
+        raise _auth_http_error(exc) from exc
+    return LoginResp(**{k: v for k, v in result.items() if k in LoginResp.model_fields})
+
+
+def _user_out(u: dict) -> UserOut:
+    now = auth_identity.utcnow()
+    locked_until = u.get("locked_until")
+    locked = locked_until is not None and locked_until > now
+    return UserOut(
+        id=u["id"], username=u["username"], role=u["role"], disabled=u["disabled"],
+        created_at=u["created_at"], auth_source=u.get("auth_source") or "local",
+        email=u.get("email"), mfa_enabled=u.get("mfa_enabled", False),
+        break_glass=u.get("break_glass", False), locked=locked,
+        locked_until=locked_until if locked else None,
+        failed_logins=u.get("failed_logins", 0),
+    )
 
 
 @app.post("/users", response_model=UserOut, status_code=201)
-async def create_user(payload: UserIn) -> UserOut:
+async def create_user(payload: UserIn, request: Request) -> UserOut:
     try:
-        user_id = state.create_user(payload.username, payload.password, role=payload.role)
+        user_id = state.create_user(
+            payload.username, payload.password, role=payload.role,
+            email=(payload.email or "").strip().lower() or None,
+        )
+    except PasswordPolicyError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return UserOut(id=user_id, username=payload.username.strip().lower(), role=payload.role,
-                   disabled=False, created_at=datetime.now(UTC))
+    user = state.repo.get_user(user_id)
+    state.audit.record(
+        "user.created", actor=_caller(request)["id"], user_id=user_id,
+        username=user["username"], role=user["role"],
+    )
+    return _user_out(user)
 
 
 @app.get("/users", response_model=list[UserOut])
 async def list_users() -> list[UserOut]:
-    return [UserOut(**u) for u in state.list_users()]
+    return [_user_out(u) for u in state.list_users()]
 
 
 @app.delete("/users/{user_id}", status_code=204)
-async def delete_user(user_id: str) -> None:
-    if not state.delete_user(user_id):
+async def delete_user(user_id: str, request: Request) -> None:
+    """Deletes the account with its sessions, recovery codes and memberships."""
+    if not state.delete_user(user_id, actor=_caller(request)["id"]):
         raise HTTPException(status_code=404, detail="user not found")
 
 
@@ -1820,8 +1971,23 @@ async def get_audit(
 
 # Route groups kept in their own modules. Imported last: they reach back into this
 # module (state, _caller, visibility helpers) at request time.
-from . import routes_integrations, routes_tenancy, routes_verification  # noqa: E402
+from . import (  # noqa: E402
+    routes_auth,
+    routes_integrations,
+    routes_reporting,
+    routes_scim,
+    routes_settings,
+    routes_sharing,
+    routes_tenancy,
+    routes_verification,
+)
 
 app.include_router(routes_tenancy.router)
+app.include_router(routes_auth.router)
+app.include_router(routes_scim.router)
+app.add_exception_handler(routes_scim.ScimError, routes_scim.scim_error_handler)  # type: ignore[arg-type]
 app.include_router(routes_verification.router)
 app.include_router(routes_integrations.router)
+app.include_router(routes_sharing.router)
+app.include_router(routes_reporting.router)
+app.include_router(routes_settings.router)

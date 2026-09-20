@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { api, hasRole } from '../api'
 import type { Issue, Scan } from '../types'
 import { SEVERITIES } from '../types'
+import { TrendPanel } from './TrendChart'
 import {
   Card, Empty, Icon, Notice, SevBar, SevChips, StatusPill, clickableProps, relTime, usePolling,
 } from '../ui'
@@ -39,6 +40,9 @@ export function Overview() {
         <Card pad={false}><div className="kpi"><div className="l">Total scans</div><div className="n">{scans.length}</div></div></Card>
         <Card pad={false}><div className="kpi"><div className="l">Running</div><div className="n">{running || '—'}</div></div></Card>
       </div>
+
+      <div style={{ height: 16 }} />
+      <TrendPanel />
 
       <div style={{ height: 16 }} />
       <div className="grid g-2">

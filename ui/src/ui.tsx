@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type ReactNode, useEffect, useState } from 'react'
+import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import { SEVERITIES } from './types'
 
 /* ------------------------------------------------------------------ icons */
@@ -237,4 +237,37 @@ export function relWhen(iso: string | null | undefined): string {
   if (diff < 3600) return `in ${Math.floor(diff / 60)}m`
   if (diff < 86400) return `in ${Math.floor(diff / 3600)}h`
   return `in ${Math.floor(diff / 86400)}d`
+}
+
+/** A modal confirmation built on the native <dialog> (focus trap, Escape to cancel),
+ *  used instead of window.confirm(). */
+export function ConfirmDialog({ open, title, children, confirmLabel = 'Confirm', busy = false, error, onConfirm, onCancel }: {
+  open: boolean; title: string; children?: ReactNode; confirmLabel?: string; busy?: boolean
+  error?: string | null; onConfirm: () => void; onCancel: () => void
+}) {
+  const ref = useRef<HTMLDialogElement>(null)
+  const titleId = useId()
+  useEffect(() => {
+    const d = ref.current
+    if (!d) return
+    if (open && !d.open) {
+      if (typeof d.showModal === 'function') d.showModal()
+      else d.setAttribute('open', '')
+    }
+    if (!open && d.open) d.close()
+  }, [open])
+  return (
+    <dialog ref={ref} className="dialog" aria-labelledby={titleId}
+      onCancel={(e) => { e.preventDefault(); if (!busy) onCancel() }}>
+      <h3 id={titleId}>{title}</h3>
+      {children && <div className="dialog-b">{children}</div>}
+      <Notice error={error} />
+      <div className="dialog-f">
+        <button type="button" className="ghost" onClick={onCancel} disabled={busy}>Cancel</button>
+        <button type="button" onClick={onConfirm} disabled={busy}>
+          {busy ? <><span className="spinner" /> Working…</> : confirmLabel}
+        </button>
+      </div>
+    </dialog>
+  )
 }

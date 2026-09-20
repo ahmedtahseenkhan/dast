@@ -5,10 +5,16 @@ Roles (enforced by the auth middleware's ``_required_role``): managing
 ``POST /integrations/sync-tickets`` and ``POST /findings/{fp}/ticket`` are operator.
 
 Secrets never leave the server: every response redacts config values whose key
-names a credential (token / secret / password / api_key / key), plus channel URLs
-that are credentials in themselves (Slack / Teams incoming webhooks), to their last
-four characters. A PATCH that sends a redacted value back unchanged keeps the stored
-secret, so an edit form can round-trip what it was given.
+names a credential (token / secret / password / api_key / key, which covers the
+SIEM ``shared_key``), every ``headers`` value, plus channel URLs that are
+credentials in themselves (Slack / Teams incoming webhooks), to their last four
+characters. A PATCH that sends a redacted value back unchanged keeps the stored
+secret (header by header too), so an edit form can round-trip what it was given.
+
+SIEM destinations (splunk_hec / syslog / http_ndjson / elastic / sentinel) are
+integrations too: ``config`` is the sink config of integrations/siem.py (``kind``
+implied), ``rules`` = {events, min_severity, workspace_id} where events is a subset
+of :data:`SIEM_EVENTS`.
 """
 
 from __future__ import annotations
@@ -20,7 +26,11 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
-from storage.repository import CHANNEL_INTEGRATION_KINDS, TRACKER_INTEGRATION_KINDS
+from storage.repository import (
+    CHANNEL_INTEGRATION_KINDS,
+    SIEM_INTEGRATION_KINDS,
+    TRACKER_INTEGRATION_KINDS,
+)
 
 from .schemas import (
     IntegrationIn,
@@ -37,6 +47,13 @@ router = APIRouter()
 _SECRET_MARKERS = ("token", "secret", "password", "api_key", "key")
 # Channels whose URL *is* the credential (anyone holding it can post).
 _SECRET_URL_KINDS = ("slack", "teams")
+# Kinds whose URL path/query may carry a token: show the origin only.
+_PATH_SECRET_URL_KINDS = ("webhook", "http_ndjson")
+SIEM_EVENTS = (
+    "scan.completed", "scan.failed", "finding.new_high", "finding.regressed",
+    "sla.breached", "finding.all",
+)
+_SEVERITIES = ("critical", "high", "medium", "low", "info")
 
 
 def _m():  # type: ignore[no-untyped-def]
@@ -62,7 +79,7 @@ def _redact_url(kind: str, url: Any) -> Any:
         return url
     if kind in _SECRET_URL_KINDS:
         return _mask(url)
-    if kind == "webhook":
+    if kind in _PATH_SECRET_URL_KINDS:
         parts = urlsplit(url)
         # The endpoint's origin is useful to see; its path/query may carry a token.
         if parts.path.strip("/") or parts.query:
@@ -105,6 +122,17 @@ def _merge_config(kind: str, stored: dict, incoming: dict) -> dict:
     redacted = redact_config(kind, stored) or {}
     merged = dict(stored)
     for key, value in incoming.items():
+        if (
+            key.lower() == "headers"
+            and isinstance(value, dict)
+            and isinstance(stored.get(key), dict)
+        ):
+            old, masked = stored[key], redacted.get(key) or {}
+            merged[key] = {
+                hk: (old[hk] if hk in old and hv == masked.get(hk) and hv != old[hk] else hv)
+                for hk, hv in value.items()
+            }
+            continue
         if key in stored and value == redacted.get(key) and value != stored[key]:
             continue  # the placeholder we handed out: keep the real value
         merged[key] = value
@@ -112,9 +140,12 @@ def _merge_config(kind: str, stored: dict, incoming: dict) -> dict:
 
 
 def _out(row: dict) -> IntegrationOut:
+    config = row["config"]
+    if config is not None and row["kind"] in SIEM_INTEGRATION_KINDS:
+        config = {k: v for k, v in config.items() if k != "kind"}
     return IntegrationOut(
         id=row["id"], kind=row["kind"], name=row["name"],
-        config=redact_config(row["kind"], row["config"]), rules=row["rules"] or {},
+        config=redact_config(row["kind"], config), rules=row["rules"] or {},
         enabled=row["enabled"], created_at=row["created_at"], updated_at=row["updated_at"],
     )
 
@@ -133,6 +164,8 @@ def _validate(kind: str, name: str, config: dict, rules: dict, enabled: bool) ->
         except (ValueError, TypeError, AttributeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return stored
+    if kind in SIEM_INTEGRATION_KINDS:
+        return _validate_siem(kind, config, rules)
     if kind in CHANNEL_INTEGRATION_KINDS:
         try:
             channel_rule_from_integration({
@@ -143,6 +176,34 @@ def _validate(kind: str, name: str, config: dict, rules: dict, enabled: bool) ->
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return dict(config)
     raise HTTPException(status_code=422, detail=f"unknown integration kind {kind!r}")
+
+
+def _validate_siem(kind: str, config: dict, rules: dict) -> dict:
+    from integrations.siem import sink_from_config
+
+    stored = {k: v for k, v in config.items() if k != "kind"}
+    stored["kind"] = kind
+    try:
+        sink_from_config(stored)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    events = (rules or {}).get("events")
+    if events is not None:
+        if not isinstance(events, list) or not events:
+            raise HTTPException(status_code=422, detail="rules.events must be a non-empty list")
+        unknown = sorted({str(e) for e in events} - set(SIEM_EVENTS))
+        if unknown:
+            raise HTTPException(
+                status_code=422,
+                detail=f"unknown SIEM event(s) {unknown}; expected a subset of "
+                f"{list(SIEM_EVENTS)}",
+            )
+    min_sev = (rules or {}).get("min_severity")
+    if min_sev is not None and str(min_sev).lower() not in _SEVERITIES:
+        raise HTTPException(
+            status_code=422, detail=f"rules.min_severity must be one of {list(_SEVERITIES)}"
+        )
+    return stored
 
 
 def _require_integration(integration_id: str) -> dict:
@@ -181,6 +242,7 @@ async def create_integration(payload: IntegrationIn, request: Request) -> Integr
         rules=payload.rules, enabled=payload.enabled,
     )
     m.state.rebuild_notifier()
+    m.state.rebuild_siem_sinks()
     m.state.audit.record(
         "integration.created", integration_id=row["id"], kind=row["kind"], name=row["name"],
         actor=m._caller(request)["id"],
@@ -225,6 +287,7 @@ async def update_integration(
         enabled=fields.get("enabled"),
     )
     m.state.rebuild_notifier()
+    m.state.rebuild_siem_sinks()
     m.state.audit.record(
         "integration.updated", integration_id=integration_id, fields=sorted(fields),
         actor=m._caller(request)["id"],
@@ -238,6 +301,7 @@ async def delete_integration(integration_id: str, request: Request) -> Response:
     if not m.state.repo.delete_integration(integration_id):
         raise HTTPException(status_code=404, detail="integration not found")
     m.state.rebuild_notifier()
+    m.state.rebuild_siem_sinks()
     m.state.audit.record(
         "integration.deleted", integration_id=integration_id, actor=m._caller(request)["id"]
     )
@@ -257,6 +321,8 @@ async def test_integration(integration_id: str) -> IntegrationTestOut:
     row = _require_integration(integration_id)
     if row["config"] is None:
         raise _undecryptable(row)
+    if row["kind"] in SIEM_INTEGRATION_KINDS:
+        return await _test_siem(row)
     if row["kind"] in TRACKER_INTEGRATION_KINDS:
         _validate(row["kind"], row["name"], row["config"], row["rules"], True)
         return IntegrationTestOut(ok=True, detail="configuration accepted")
@@ -285,6 +351,33 @@ async def test_integration(integration_id: str) -> IntegrationTestOut:
         ok=sent > 0 and not errors,
         detail="test notification delivered" if sent and not errors else "delivery failed",
         sent=sent, errors=errors,
+    )
+
+
+async def _test_siem(row: dict) -> IntegrationTestOut:
+    """Send one synthetic ``scan.completed`` summary event through this sink."""
+    from integrations.siem import siem_events, sink_from_config
+
+    try:
+        sink = sink_from_config({**row["config"], "kind": row["kind"]})
+    except (ValueError, TypeError) as exc:
+        return IntegrationTestOut(ok=False, detail=f"invalid configuration: {exc}", sent=0)
+    now = datetime.now(UTC)
+    scan = {
+        "id": "novascan-test", "target": "example.com", "seed_url": "https://example.com/",
+        "status": "completed", "started_at": now, "finished_at": now,
+    }
+    events = siem_events(scan, [], event="scan.completed")
+    try:
+        result = await sink.send(events)
+    except Exception as exc:  # noqa: BLE001 — sinks never raise, but be safe
+        return IntegrationTestOut(ok=False, detail="delivery failed", sent=0,
+                                  errors=[type(exc).__name__])
+    errors = [str(e) for e in result.errors]
+    ok = result.sent > 0 and not errors
+    return IntegrationTestOut(
+        ok=ok, detail="test event delivered" if ok else "delivery failed",
+        sent=result.sent, errors=errors,
     )
 
 

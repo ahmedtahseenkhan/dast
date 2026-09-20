@@ -40,6 +40,16 @@ def test_healthz(client: TestClient) -> None:
     assert isinstance(body["browser_available"], bool)
 
 
+def test_cors_exposes_retry_after_and_content_disposition() -> None:
+    from fastapi.testclient import TestClient
+
+    r = TestClient(apimain.app).get(
+        "/healthz", headers={"Origin": "http://localhost:45173"}
+    )
+    exposed = {h.strip().lower() for h in r.headers["access-control-expose-headers"].split(",")}
+    assert {"retry-after", "content-disposition"} <= exposed
+
+
 def test_cors_default_is_not_permissive() -> None:
     # An install that never set DAST_CORS_ORIGINS must not let any web page drive the
     # control plane cross-origin; only the local dashboard is allowed.

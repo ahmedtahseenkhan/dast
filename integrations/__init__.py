@@ -1,4 +1,5 @@
-"""Outbound integrations — notifications, issue trackers, SLA policy."""
+"""Outbound integrations — notifications, issue trackers, SLA policy, SIEM export,
+report email delivery."""
 
 from __future__ import annotations
 
@@ -15,6 +16,29 @@ from .notifications import (
     severity_counts,
     sign_payload,
     verify_signature,
+)
+from .report_delivery import (
+    DeliveryResult,
+    build_report_email,
+    deliver_report,
+    fill_link_placeholder,
+    render_report_summary,
+)
+from .siem import (
+    ElasticBulkSink,
+    HttpNdjsonSink,
+    SentinelSink,
+    SiemSink,
+    SinkResult,
+    SplunkHecSink,
+    SyslogSink,
+    export_ndjson,
+    siem_events,
+    sink_from_config,
+    to_cef,
+    to_ecs,
+    to_leef,
+    to_ndjson,
 )
 from .sla import DEFAULT_SLA, days_remaining, due_date, is_breached
 from .trackers import (
@@ -33,28 +57,47 @@ from .trackers import (
 __all__ = [
     "DEFAULT_SLA",
     "EVENTS",
+    "DeliveryResult",
+    "ElasticBulkSink",
     "GitHubClient",
     "GitLabClient",
+    "HttpNdjsonSink",
     "JiraClient",
     "LinearClient",
     "NotificationRule",
     "Notifier",
+    "SentinelSink",
+    "SiemSink",
+    "SinkResult",
+    "SplunkHecSink",
+    "SyslogSink",
     "TrackerClient",
     "TrackerError",
     "TrackerIssue",
     "build_event_payload",
+    "build_report_email",
     "build_slack_message",
     "build_slack_payload",
     "build_teams_message",
     "build_webhook_payload",
     "days_remaining",
+    "deliver_report",
     "due_date",
+    "export_ndjson",
+    "fill_link_placeholder",
     "finding_to_dict",
     "is_breached",
     "is_closed_status",
     "render_issue",
+    "render_report_summary",
     "severity_counts",
+    "siem_events",
     "sign_payload",
+    "sink_from_config",
+    "to_cef",
+    "to_ecs",
+    "to_leef",
+    "to_ndjson",
     "tracker_from_config",
     "verify_signature",
 ]

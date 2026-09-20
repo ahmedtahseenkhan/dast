@@ -2,6 +2,7 @@ import { type FormEvent, useCallback, useEffect, useState } from 'react'
 import { api, hasRole } from '../api'
 import type { Schedule, ScheduleBody, Workspace } from '../types'
 import { Card, Empty, Icon, Notice, errText, fmtDateTime, relTime, relWhen } from '../ui'
+import { ReportSchedules } from './ReportSchedules'
 
 function cadence(s: Schedule): string {
   if (s.cron) return `cron ${s.cron}`
@@ -13,8 +14,29 @@ function cadence(s: Schedule): string {
   return `every ${secs}s`
 }
 
-/** Recurring scans: what runs, how often, and when it next fires. */
+/** Recurring work: scans, and (operators) report emails. */
 export function Schedules() {
+  const canReports = hasRole('operator')
+  const [tab, setTab] = useState<'scans' | 'reports'>('scans')
+  return (
+    <>
+      <div className="page-head">
+        <h2>Schedules</h2>
+        <p>Recurring scans and report emails that run unattended. Times are computed by the server in UTC.</p>
+      </div>
+      {canReports && (
+        <div className="seg" role="tablist" style={{ marginBottom: 16 }}>
+          <button role="tab" aria-selected={tab === 'scans'} className={tab === 'scans' ? 'on' : ''} onClick={() => setTab('scans')}>Scans</button>
+          <button role="tab" aria-selected={tab === 'reports'} className={tab === 'reports' ? 'on' : ''} onClick={() => setTab('reports')}>Report emails</button>
+        </div>
+      )}
+      {tab === 'reports' && canReports ? <ReportSchedules /> : <ScanSchedules />}
+    </>
+  )
+}
+
+/** Recurring scans: what runs, how often, and when it next fires. */
+function ScanSchedules() {
   const canWrite = hasRole('operator')
   const [items, setItems] = useState<Schedule[]>([])
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
@@ -47,10 +69,6 @@ export function Schedules() {
 
   return (
     <>
-      <div className="page-head">
-        <h2>Schedules</h2>
-        <p>Recurring scans that run unattended. Times are computed by the server in UTC.</p>
-      </div>
       <div className="grid">
         {canWrite && <ScheduleForm workspaces={workspaces} onCreated={load} />}
         <Notice error={err} />

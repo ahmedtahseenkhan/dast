@@ -8,12 +8,14 @@ from fastapi.testclient import TestClient
 import api.main as apimain
 from api.state import AppState
 
+BOB_PW = "Viewer-Pass-2026"
+
 
 @pytest.fixture
 def client_admin() -> tuple[TestClient, str]:
     apimain.state = AppState(audit_path=None, auth_enabled=True)
-    apimain.state.create_user("alice", "s3cret-pw", role="admin")
-    return TestClient(apimain.app), "s3cret-pw"
+    apimain.state.create_user("alice", "Correct-Horse-42", role="admin")
+    return TestClient(apimain.app), "Correct-Horse-42"
 
 
 def test_login_is_public_and_returns_a_working_token(client_admin) -> None:  # type: ignore[no-untyped-def]
@@ -45,11 +47,11 @@ def test_user_management_is_admin_only(client_admin) -> None:  # type: ignore[no
     ah = {"Authorization": f"Bearer {admin_tok}"}
 
     # admin creates a viewer account
-    created = client.post("/users", json={"username": "bob", "password": "pw", "role": "viewer"},
-                          headers=ah)
+    created = client.post("/users", json={"username": "bob", "password": BOB_PW,
+                                          "role": "viewer"}, headers=ah)
     assert created.status_code == 201
 
-    bob_tok = client.post("/login", json={"username": "bob", "password": "pw"}).json()["token"]
+    bob_tok = client.post("/login", json={"username": "bob", "password": BOB_PW}).json()["token"]
     bh = {"Authorization": f"Bearer {bob_tok}"}
     # viewer can read but not manage users
     assert client.get("/scope", headers=bh).status_code == 200

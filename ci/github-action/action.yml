@@ -25,6 +25,18 @@ inputs:
     description: "Path to write the SARIF report."
     required: false
     default: "dast-results.sarif"
+  server:
+    description: "NovaScan server URL. When set, the scan runs on that server (remote mode) and the runner only polls it."
+    required: false
+    default: ""
+  token:
+    description: "NovaScan API token for remote mode. Pass a secret (secrets.NOVASCAN_TOKEN), never a literal."
+    required: false
+    default: ""
+  timeout:
+    description: "Remote mode: seconds to wait before cancelling the server-side scan and failing."
+    required: false
+    default: "3600"
 
 runs:
   using: "composite"
@@ -38,15 +50,24 @@ runs:
       shell: bash
       run: |
         pip install "dast-scanner @ git+https://github.com/your-org/dast-scanner@main"
-        if [ "${{ inputs.dynamic }}" = "true" ]; then
+        # In remote mode the server renders JavaScript; the runner needs no browser.
+        if [ "${{ inputs.dynamic }}" = "true" ] && [ -z "${{ inputs.server }}" ]; then
           pip install "dast-scanner[browser] @ git+https://github.com/your-org/dast-scanner@main"
           python -m playwright install --with-deps chromium
         fi
 
     - name: Run scan
       shell: bash
+      env:
+        # Env, not flags: a --token flag would be echoed into the job log.
+        NOVASCAN_SERVER: ${{ inputs.server }}
+        NOVASCAN_TOKEN: ${{ inputs.token }}
       run: |
-        dast-scan "${{ inputs.target }}" \
+        remote_args=()
+        if [ -n "$NOVASCAN_SERVER" ]; then
+          remote_args=(--timeout "${{ inputs.timeout }}")
+        fi
+        dast-scan "${{ inputs.target }}" "${remote_args[@]}" \
           --authorized-by "${{ inputs.authorized-by }}" \
           --fail-on "${{ inputs.fail-on }}" \
           --max-depth "${{ inputs.max-depth }}" \

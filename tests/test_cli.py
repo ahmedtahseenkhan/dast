@@ -9,9 +9,18 @@ from __future__ import annotations
 import json
 
 import httpx
+import pytest
 import respx
 
 from cli.main import main
+
+
+@pytest.fixture(autouse=True)
+def _local_mode(monkeypatch):  # type: ignore[no-untyped-def]
+    """These tests exercise the in-process scanner: a NOVASCAN_SERVER exported in the
+    developer's shell must not silently switch them to remote mode."""
+    monkeypatch.delenv("NOVASCAN_SERVER", raising=False)
+    monkeypatch.delenv("NOVASCAN_TOKEN", raising=False)
 
 HTML = {"content-type": "text/html"}
 TARGET = "https://app.example.com/search?q=1"
@@ -243,3 +252,11 @@ def test_compliance_pdf_format_needs_chromium(tmp_path, monkeypatch) -> None:  #
             "--compliance", str(tmp_path / "c.pdf"), "--compliance-format", "pdf",
         ])
     assert code == 2
+
+
+def test_empty_server_flag_forces_local_mode(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    monkeypatch.setenv("NOVASCAN_SERVER", "https://novascan.example.com")
+    with respx.mock:  # only the target is routed: a call to the server would fail
+        respx.route(host="app.example.com").mock(side_effect=_safe)
+        code = main(["--server", "", TARGET, "--authorized-by", "t", "--quiet", "--passive"])
+    assert code == 0
