@@ -1,0 +1,53 @@
+// NovaScan DAST — Jenkins declarative pipeline (remote mode)
+//
+// Runs the NovaScan CLI against a running NovaScan server: this stage starts the
+// scan over the REST API, polls it, downloads the reports and gates the build. The
+// agent never runs the scanner itself, so it needs no headless browser.
+//
+// Prerequisites:
+//   * A "Secret text" credential holding an operator-role API token, with the
+//     credential ID `novascan-token` (Manage Jenkins → Credentials). It is bound to
+//     the NOVASCAN_TOKEN environment variable below and masked in the build log; the
+//     CLI reads it from the environment and it is never passed as a --token flag.
+//   * NOVASCAN_SERVER — the NovaScan server base URL. Set it as a global/folder
+//     environment variable or edit the value below.
+//   * DAST_TARGET — the seed URL to scan.
+//
+// The gate: `--fail-on-new high` makes the CLI exit non-zero (failing the build) when
+// the server's diff marks a finding new or regressed at High or above. Swap for
+// `--fail-on high` to gate on the absolute severity instead.
+
+pipeline {
+    agent any
+
+    environment {
+        NOVASCAN_SERVER = 'https://novascan.internal.example.com'
+        NOVASCAN_TOKEN  = credentials('novascan-token')
+        DAST_TARGET     = 'https://staging.example.com/'
+    }
+
+    stages {
+        stage('DAST scan') {
+            steps {
+                sh '''
+                    pip install "dast-scanner @ git+https://github.com/your-org/dast-scanner@main"
+                    # NOVASCAN_SERVER / NOVASCAN_TOKEN come from the environment above
+                    # (the token from Jenkins credentials); no --token flag is used.
+                    dast-scan "$DAST_TARGET" \
+                        --authorized-by "$BUILD_URL" \
+                        --fail-on-new high \
+                        --timeout 1800 \
+                        --sarif dast-results.sarif \
+                        --json dast-results.json
+                '''
+            }
+        }
+    }
+
+    post {
+        always {
+            archiveArtifacts artifacts: 'dast-results.sarif,dast-results.json',
+                             allowEmptyArchive: true
+        }
+    }
+}

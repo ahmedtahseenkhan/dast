@@ -100,16 +100,17 @@ def test_reconciler_adds_tenancy_and_lifecycle_columns_to_legacy_db(tmp_path) ->
             "integration_settings", "target_verifications", "finding_triage_history",
             "retest_outcomes", "login_attempts", "mfa_recovery_codes", "sso_configs",
             "sso_requests", "sso_exchange_codes", "report_shares",
-            "report_schedules", "settings"} <= tables
+            "report_schedules", "settings",
+            "intel_cve_records", "intel_feed_meta"} <= tables
     conn.close()
 
 
-def test_head_is_the_report_sharing_migration(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+def test_head_is_the_intel_feed_migration(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     from alembic.script import ScriptDirectory
 
     cfg = _alembic(monkeypatch, tmp_path / "h.db")
     heads = ScriptDirectory.from_config(cfg).get_heads()
-    assert heads == ["d5f8a3c1e7b4"]
+    assert heads == ["b3d9f1a7c2e5"]
 
 
 def test_scan_config_columns_fall_back_to_legacy_json_when_null() -> None:

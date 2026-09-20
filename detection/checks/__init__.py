@@ -73,7 +73,7 @@ from .deserialization_active import ActiveDeserializationCheck
 from .dom_xss import DomRenderer, DomXssCheck
 from .file_upload import FileUploadCheck
 from .flash_content import FlashContentCheck
-from .graphql import GraphqlIntrospectionCheck
+from .graphql import GraphqlInjectionCheck, GraphqlIntrospectionCheck
 from .host_validation import HostHeaderCheck
 from .hpp import HttpParameterPollutionCheck
 from .http_methods import HttpMethodsCheck
@@ -88,6 +88,7 @@ from .info_disclosure import (
     SensitiveDataExposureCheck,
     ServerBannerCheck,
 )
+from .jwt_active import JwtActiveVerificationCheck
 from .jwt_flaws import JwtFlawsCheck
 from .known_components import KnownComponentsCheck
 from .ldap_injection import LdapInjectionCheck
@@ -109,6 +110,7 @@ from .security_headers import SecurityHeadersCheck
 from .sensitive_files import SensitiveFilesCheck
 from .server_config import ServerConfigCheck
 from .session_hygiene import SessionHygieneCheck
+from .session_token_quality import SessionTokenQualityCheck
 from .sqli import SqlInjectionCheck
 from .sri import SriCheck
 from .ssrf import SsrfCheck
@@ -149,6 +151,7 @@ __all__ = [
     "FileUploadCheck",
     "FlashContentCheck",
     "FlowCheck",
+    "GraphqlInjectionCheck",
     "GraphqlIntrospectionCheck",
     "HostHeaderCheck",
     "HtmlCommentDisclosureCheck",
@@ -161,6 +164,7 @@ __all__ = [
     "InsecureTransportCheck",
     "InternalIpDisclosureCheck",
     "JsCodeInjectionCheck",
+    "JwtActiveVerificationCheck",
     "JwtFlawsCheck",
     "KnownComponentsCheck",
     "LdapInjectionCheck",
@@ -184,6 +188,7 @@ __all__ = [
     "SecretInUrlCheck",
     "SecurityHeadersCheck",
     "SessionHygieneCheck",
+    "SessionTokenQualityCheck",
     "SensitiveDataExposureCheck",
     "SensitiveFilesCheck",
     "ServerBannerCheck",

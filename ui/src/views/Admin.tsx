@@ -1,7 +1,7 @@
 import { type FormEvent, Fragment, useCallback, useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api, ApiError } from '../api'
-import type { ApiToken, AuditEvent, Role, SessionInfo, User } from '../types'
+import type { ApiToken, AuditEvent, IntelRefreshResult, IntelSourceStatus, Role, SessionInfo, User } from '../types'
 import { Card, ConfirmDialog, CopyButton, Empty, fmtDateTime, Icon, Notice, relTime, relWhen } from '../ui'
 import { AUTH_SOURCE_LABEL, SessionTable } from './Account'
 import { AdminBranding } from './AdminBranding'
@@ -9,7 +9,7 @@ import { AdminSso } from './AdminSso'
 import { Integrations } from './Integrations'
 
 const ROLES: Role[] = ['viewer', 'operator', 'admin']
-const TABS = ['users', 'tokens', 'sso', 'integrations', 'branding', 'audit'] as const
+const TABS = ['users', 'tokens', 'sso', 'integrations', 'branding', 'intel', 'audit'] as const
 type Tab = (typeof TABS)[number]
 const errText = (e: unknown) => String(e instanceof Error ? e.message : e)
 
@@ -28,7 +28,7 @@ export function Admin() {
       <div className="seg" role="tablist" style={{ marginBottom: 16 }}>
         {TABS.map((t) => (
           <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? 'on' : ''} onClick={() => setTab(t)}>
-            {t === 'users' ? 'Users' : t === 'tokens' ? 'API tokens' : t === 'sso' ? 'Single sign-on' : t === 'branding' ? 'Branding' : t === 'integrations' ? 'Integrations' : 'Audit log'}
+            {t === 'users' ? 'Users' : t === 'tokens' ? 'API tokens' : t === 'sso' ? 'Single sign-on' : t === 'branding' ? 'Branding' : t === 'integrations' ? 'Integrations' : t === 'intel' ? 'Intel feed' : 'Audit log'}
           </button>
         ))}
       </div>
@@ -37,6 +37,7 @@ export function Admin() {
       {tab === 'sso' && <AdminSso />}
       {tab === 'branding' && <AdminBranding />}
       {tab === 'integrations' && <Integrations />}
+      {tab === 'intel' && <IntelFeed />}
       {tab === 'audit' && <Audit />}
     </>
   )
@@ -462,5 +463,91 @@ function Audit() {
         </table>
       )}
     </Card>
+  )
+}
+
+/** Vulnerability-intelligence feed: per-source freshness and a manual refresh from
+ *  OSV.dev and NVD. Offline installs keep the bundled seed data. Admin only. */
+function IntelFeed() {
+  const [sources, setSources] = useState<IntelSourceStatus[]>([])
+  const [err, setErr] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [only, setOnly] = useState('')
+  const [summary, setSummary] = useState<IntelRefreshResult | null>(null)
+
+  const load = useCallback(async () => {
+    try { setSources(await api.intelStatus().then((s) => s.sources)); setErr(null) }
+    catch (e) { setErr(errText(e)) }
+  }, [])
+  useEffect(() => { load() }, [load])
+
+  const refresh = async () => {
+    setBusy(true); setErr(null); setSummary(null)
+    const products = only.split(',').map((p) => p.trim()).filter(Boolean)
+    try {
+      const res = await api.intelRefresh(products.length ? products : undefined)
+      setSummary(res)
+      setSources(res.sources)
+    } catch (e) { setErr(errText(e)) } finally { setBusy(false) }
+  }
+
+  const errorCount = Object.keys(summary?.errors ?? {}).length
+
+  return (
+    <div className="grid">
+      <Card title="Refresh the feed">
+        <p className="muted" style={{ marginTop: 0 }}>
+          A manual refresh reaches out to <b>OSV.dev</b> (package ecosystems) and <b>NVD</b>
+          {' '}(server software) and merges fresh component→CVE data so later scans correlate
+          against it. It degrades gracefully offline: a source that cannot be reached keeps its
+          bundled data and is recorded below — the refresh still succeeds. Air-gapped installs
+          run on the bundled seed and never need this.
+        </p>
+        <label className="fld" htmlFor="intel-only">Limit to products <span className="muted">(optional, comma-separated)</span></label>
+        <input id="intel-only" type="text" value={only} placeholder="e.g. jQuery, nginx — blank refreshes every product"
+          onChange={(e) => setOnly(e.target.value)} style={{ maxWidth: 420 }} />
+        <p className="hint">Restricts the pull to these product names; leave blank to refresh everything.</p>
+        <button onClick={refresh} disabled={busy} style={{ marginTop: 10 }}>
+          {busy ? <><span className="spinner" /> Refreshing…</> : <><Icon.refresh /> Refresh now</>}
+        </button>
+        {summary && (
+          <div className={`notice ${errorCount ? '' : 'ok'}`} role="status" style={{ marginTop: 12 }}>
+            {summary.changed ? 'Feed updated.' : 'Feed already current — no change.'}{' '}
+            {summary.records} record{summary.records === 1 ? '' : 's'} across {summary.products} product{summary.products === 1 ? '' : 's'}.
+            {errorCount > 0 && (
+              <div style={{ marginTop: 6, color: 'var(--crit)' }}>
+                {errorCount} source{errorCount === 1 ? '' : 's'} could not be reached:{' '}
+                {Object.entries(summary.errors).map(([s, m]) => `${s}: ${m}`).join('; ')}
+              </div>
+            )}
+          </div>
+        )}
+        <div aria-live="polite"><Notice error={err} /></div>
+      </Card>
+
+      <Card title="Sources" pad={false} right={<button className="ghost sm" onClick={load}><Icon.refresh /> Refresh status</button>}>
+        {sources.length === 0 ? <Empty>No feed metadata yet — run a refresh.</Empty> : (
+          <div style={{ overflowX: 'auto' }}>
+            <table className="tbl">
+              <thead>
+                <tr><th>Source</th><th>Records</th><th>Last fetched</th><th>Last success</th><th>Content hash</th><th>Last error</th></tr>
+              </thead>
+              <tbody>
+                {sources.map((s) => (
+                  <tr key={s.source}>
+                    <td style={{ fontWeight: 600 }}>{s.source}</td>
+                    <td>{s.record_count}</td>
+                    <td className="muted" title={fmtDateTime(s.last_fetched_at)}>{relTime(s.last_fetched_at)}</td>
+                    <td className="muted" title={fmtDateTime(s.last_success_at)}>{relTime(s.last_success_at)}</td>
+                    <td className="mono" style={{ fontSize: 12 }}>{s.content_hash ? `${s.content_hash.slice(0, 12)}…` : '—'}</td>
+                    <td style={{ color: s.last_error ? 'var(--crit)' : undefined }}>{s.last_error || <span className="muted">—</span>}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+    </div>
   )
 }

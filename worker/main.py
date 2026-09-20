@@ -48,6 +48,9 @@ async def _startup(ctx: dict) -> None:
         oast_base_url=os.environ.get("DAST_OAST_BASE_URL", "http://localhost:48000/oast"),
     )
     ctx["state"] = state
+    # Register the DB-backed intelligence feed for this worker (and seed an empty
+    # table), so scans it runs correlate components against the persisted CVE feed.
+    state.install_intel_feed()
     # Sweep first thing rather than waiting up to five minutes for the cron tick:
     # a restart is the most common way scans get orphaned in the first place.
     for scan_id in state.reap_stale_scans():

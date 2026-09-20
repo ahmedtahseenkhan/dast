@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from detection.checks import GraphqlIntrospectionCheck
+from detection.checks import GraphqlInjectionCheck, GraphqlIntrospectionCheck
 from scanner.transport import HttpTransaction, ProbeRequest, ProbeResult
 
 
@@ -77,3 +77,51 @@ async def test_no_graphql_endpoint_is_quiet() -> None:
             return ProbeResult(probe, _tx(probe.url, "not found", 404))
 
     assert await GraphqlIntrospectionCheck().scan("https://app/", [], _NoGql()) == []
+
+
+# ----------------------------------------------------------- GraphQL injection
+class _GqlInjectionServer:
+    """A /graphql endpoint whose 'user(id: …)' resolver concatenates the argument
+    into a SQL query (when ``vulnerable``), so a stray quote raises a DB error."""
+
+    def __init__(self, *, vulnerable: bool = True) -> None:
+        self._vulnerable = vulnerable
+
+    async def send(self, probe: ProbeRequest) -> ProbeResult:
+        if not probe.url.endswith("/graphql"):
+            return ProbeResult(probe, _tx(probe.url, "not found", 404))
+        content = probe.content or ""
+        if "dast1'" in content and self._vulnerable:
+            body = '{"errors":[{"message":"You have an error in your SQL syntax near \\"\'\\""}]}'
+        elif "dast1" in content:
+            body = '{"data":{"user":null}}'  # benign value → clean response
+        else:
+            body = '{"data":{"__typename":"Query"}}'  # endpoint probe
+        return ProbeResult(probe, _tx(probe.url, body))
+
+
+async def _run_injection(**kw):
+    return await GraphqlInjectionCheck().scan("https://app/", [], _GqlInjectionServer(**kw))
+
+
+async def test_graphql_injection_detected() -> None:
+    findings = await _run_injection(vulnerable=True)
+    f = next(f for f in findings if f.check_id == "graphql-injection")
+    assert f.cwe == "CWE-89"
+    assert f.severity.value == "high"
+    assert f.verified is True
+    assert f.evidence["field"] == "user"
+    assert "sql syntax" in f.evidence["error_signature"].lower()
+
+
+async def test_graphql_injection_quiet_when_sanitised() -> None:
+    # A benign value never errors and the quote also comes back clean → no finding.
+    assert await _run_injection(vulnerable=False) == []
+
+
+async def test_graphql_injection_no_endpoint_is_quiet() -> None:
+    class _NoGql:
+        async def send(self, probe: ProbeRequest) -> ProbeResult:
+            return ProbeResult(probe, _tx(probe.url, "not found", 404))
+
+    assert await GraphqlInjectionCheck().scan("https://app/", [], _NoGql()) == []

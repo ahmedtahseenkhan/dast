@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl, urlsplit
 
 from scanner.importers.openapi import ImportResult
@@ -20,6 +21,9 @@ from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
 
 from .apk import Apk
 from .axml import AxmlError, parse_axml
+
+if TYPE_CHECKING:
+    from .ipa import Ipa
 
 _URL_RE = re.compile(r"https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%\-\[\]]+")
 _MAX_ENDPOINTS = 200
@@ -32,6 +36,10 @@ _NOISE_HOSTS = {
     "goo.gl", "developer.android.com", "play.google.com", "www.googleapis.com",
     "fonts.gstatic.com", "fonts.googleapis.com", "schemas.microsoft.com",
     "www.w3.org/2000/svg", "maven.apache.org",
+    # iOS / Apple framework hosts that appear in every IPA and are never the backend.
+    "www.apple.com", "apple.com", "developer.apple.com", "itunes.apple.com",
+    "developerid.apple.com", "developer.apple.com/library", "help.apple.com",
+    "ns.apple.com", "www.apple.com/DTDs", "swift.org",
 }
 
 
@@ -78,10 +86,12 @@ def _is_noise(host: str, path: str) -> bool:
     if host in _NOISE_HOSTS:
         return True
     # XML-namespace-looking URLs (schemas, DTDs) are not endpoints.
-    return host.endswith((".w3.org", "android.com")) or path.endswith((".dtd", ".xsd"))
+    return host.endswith((".w3.org", "android.com", ".apple.com")) or path.endswith(
+        (".dtd", ".xsd", ".plist")
+    )
 
 
-def extract_endpoints(apk: Apk, package: str | None) -> MobileEndpoints:
+def extract_endpoints(apk: Apk | Ipa, package: str | None) -> MobileEndpoints:
     domain = package_domain(package)
     first_party: list[str] = []
     seen_urls: set[str] = set()
@@ -121,3 +131,30 @@ def extract_scan_seeds(path: str | Path) -> ImportResult:
         except (AxmlError, KeyError, OSError):
             pass
         return extract_endpoints(apk, package).to_import_result()
+
+
+def extract_ios_endpoints(ipa: Ipa, bundle_id: str | None) -> MobileEndpoints:
+    """iOS counterpart of :func:`extract_endpoints`.
+
+    The bundle id is reverse-DNS (``com.example.app``) exactly like an Android package,
+    so :func:`package_domain` infers the first-party backend domain identically. The
+    extraction itself is package-agnostic — it consumes the intake's ``entries`` /
+    ``iter_strings`` interface, which :class:`mobile.ipa.Ipa` shares with the APK reader.
+    """
+    return extract_endpoints(ipa, bundle_id)
+
+
+def extract_scan_seeds_ios(path: str | Path) -> ImportResult:
+    """Open an IPA and return its first-party backend endpoints as scan seeds, ready
+    for ``create_scan(imported_inputs=…, imported_endpoints=…)`` — the iOS twin of
+    :func:`extract_scan_seeds`."""
+    from .ipa import Ipa
+    from .plist import PlistError, parse_info_plist
+
+    with Ipa(path) as ipa:
+        bundle_id = None
+        try:
+            bundle_id = parse_info_plist(ipa.read(ipa.info_plist_name)).bundle_id
+        except (PlistError, KeyError, OSError):
+            pass
+        return extract_ios_endpoints(ipa, bundle_id).to_import_result()

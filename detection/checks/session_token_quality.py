@@ -1,0 +1,257 @@
+"""Site check: session-identifier quality — predictability, entropy, and lifetime.
+
+The passive :class:`~detection.checks.session_hygiene.SessionHygieneCheck` judges a
+session cookie from a *single* response: is it persistent, is the response cacheable.
+Two of the checklist's session items need more than one observation and so cannot be
+passive:
+
+  * **predictable / low-entropy session identifier (CWE-330)** — a session id is only
+    a secret if it is unguessable. Judged across *several* freshly-issued identifiers:
+    a value that repeats verbatim, or that increments in small steps, is *proven*
+    predictable; a short or small-alphabet value is reported inferentially.
+  * **insufficient session expiry (CWE-613)** — a session identifier whose absolute
+    lifetime is measured in days (or, for a JWT session, that carries no ``exp``)
+    keeps a stolen session usable long after it should have lapsed.
+
+It GETs a bounded set of the host's pages through the scope-guarded prober and reads
+only ``Set-Cookie`` — no state is changed. Where the server re-issues a fresh session
+identifier per response we can compare them; where it does not, the single observed
+value is still judged on its intrinsic entropy. Findings that cannot be proven
+outright are emitted ``verified=False`` with the evidence note that says so.
+"""
+
+from __future__ import annotations
+
+import re
+
+from scanner.inputs import canonical_endpoint
+from scanner.transport import HttpTransaction, Prober, ProbeRequest
+
+from ..cvss import CREDENTIAL_ATTACK_ENABLER, WEAK_HARDENING
+from ..engine import Finding, Severity
+from .base import SiteCheck
+from .session_hygiene import _session_setcookies
+
+_MAX_PAGES = 8
+#: Below this length (or this few distinct characters) a session id is too small to
+#: resist guessing — reported inferentially, since a short value is not proof of a
+#: weak generator, only a strong hint.
+_MIN_TOKEN_LEN = 16
+_MIN_CHARSET = 8
+#: A session identifier whose absolute lifetime is at least this long (1 day) keeps a
+#: stolen session alive far longer than an idle/absolute timeout should allow.
+_LONG_LIFETIME_SECONDS = 24 * 60 * 60
+
+_MAXAGE_RE = re.compile(r";\s*max-age\s*=\s*(-?\d+)", re.IGNORECASE)
+_JWT_LIKE_RE = re.compile(r"^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$")
+
+_REMEDIATION_ENTROPY = (
+    "Generate session identifiers from a cryptographically-secure RNG with at least "
+    "128 bits of entropy, so they are unique per session and cannot be guessed or "
+    "predicted. Do not derive them from a counter, timestamp, or user attribute."
+)
+_REMEDIATION_EXPIRY = (
+    "Give session identifiers a short absolute and idle timeout enforced server-side, "
+    "and expire them on logout. For JWT sessions include a short-lived `exp` claim and "
+    "validate it on every request, pairing long-lived access with revocable refresh "
+    "tokens."
+)
+
+
+def _cookie_value(setcookie: str) -> tuple[str, str]:
+    """``(name, value)`` from one ``Set-Cookie`` value (attributes stripped)."""
+    pair = setcookie.split(";", 1)[0]
+    name, _, value = pair.partition("=")
+    return name.strip(), value.strip()
+
+
+def _lifetime_seconds(setcookie: str) -> int | None:
+    """The cookie's absolute lifetime in seconds from ``Max-Age`` (deterministic),
+    or None when it carries no ``Max-Age`` (a pure session cookie, or Expires-only)."""
+    m = _MAXAGE_RE.search(setcookie)
+    return int(m.group(1)) if m else None
+
+
+class SessionTokenQualityCheck(SiteCheck):
+    check_id = "session-token-quality"
+    name = "Session identifier predictability and lifetime"
+    cwe = "CWE-330"
+    owasp = "A07:2021 Identification and Authentication Failures"
+    severity = Severity.MEDIUM
+    cvss = CREDENTIAL_ATTACK_ENABLER
+
+    async def scan(
+        self, base_url: str, endpoints: list[str], prober: Prober
+    ) -> list[Finding]:
+        # name -> observed Set-Cookie strings, in issue order (dedup pages first).
+        observed: dict[str, list[str]] = {}
+        proof_tx: HttpTransaction | None = None
+        seen: set[str] = set()
+        for url in [base_url, *endpoints]:
+            endpoint = canonical_endpoint(url)
+            if endpoint in seen:
+                continue
+            seen.add(endpoint)
+            if len(seen) > _MAX_PAGES:
+                break
+            res = await prober.send(ProbeRequest("GET", url))
+            if not res.ok or res.transaction is None:
+                continue
+            for setcookie in _session_setcookies(res.transaction):
+                name, _ = _cookie_value(setcookie)
+                observed.setdefault(name, []).append(setcookie)
+                proof_tx = res.transaction
+        if not observed:
+            return []
+        findings: list[Finding] = []
+        for name, setcookies in observed.items():
+            findings += self._judge(name, setcookies, base_url, proof_tx)
+        return findings
+
+    def _judge(
+        self, name: str, setcookies: list[str], base_url: str, proof_tx: HttpTransaction | None
+    ) -> list[Finding]:
+        values = [_cookie_value(sc)[1] for sc in setcookies if _cookie_value(sc)[1]]
+        if not values:
+            return []
+        findings: list[Finding] = []
+        entropy = self._entropy_finding(name, values, base_url, proof_tx)
+        if entropy is not None:
+            findings.append(entropy)
+        expiry = self._expiry_finding(name, setcookies, values, base_url)
+        if expiry is not None:
+            findings.append(expiry)
+        return findings
+
+    def _entropy_finding(
+        self, name: str, values: list[str], base_url: str, proof_tx: HttpTransaction | None
+    ) -> Finding | None:
+        verdict = self._judge_entropy(values)
+        if verdict is None:
+            return None
+        issue, verified, detail = verdict
+        return Finding(
+            check_id="session-token-entropy",
+            title="Predictable or low-entropy session identifier",
+            severity=Severity.HIGH if verified else Severity.MEDIUM,
+            confidence=0.85 if verified else 0.5,
+            cwe="CWE-330",
+            cvss=CREDENTIAL_ATTACK_ENABLER,
+            target_url=base_url,
+            param=name,
+            location="cookie",
+            method="GET",
+            owasp=self.owasp,
+            evidence={
+                "subtype": "entropy",
+                "cookie": name,
+                "issue": issue,
+                "identifiers_observed": len(values),
+                "shortest_length": min(len(v) for v in values),
+                "distinct_characters": len(set("".join(values))),
+                "detail": detail,
+                **(
+                    {}
+                    if verified
+                    else {
+                        "verification": "Collect more freshly-issued identifiers and "
+                        "confirm the low entropy / structure before treating it as "
+                        "guessable."
+                    }
+                ),
+            },
+            remediation=_REMEDIATION_ENTROPY,
+            transaction=proof_tx if verified else None,
+            verified=verified,
+        )
+
+    @staticmethod
+    def _judge_entropy(values: list[str]) -> tuple[str, bool, str] | None:
+        """The strongest predictability weakness the values show, or None if strong.
+        Verified only when *proven* (a reused or sequential identifier)."""
+        unique = list(dict.fromkeys(values))
+        if len(unique) < len(values):
+            return (
+                "reused",
+                True,
+                "The same session identifier was issued on independent requests, so "
+                "identifiers are not unique per session.",
+            )
+        if len(values) >= 2 and all(v.isdigit() for v in values):
+            nums = sorted(int(v) for v in values)
+            if all(0 < b - a <= 1000 for a, b in zip(nums, nums[1:], strict=False)):
+                return (
+                    "sequential",
+                    True,
+                    "Session identifiers are numeric and increase in small, "
+                    "predictable steps, so an attacker can guess other users' sessions.",
+                )
+        shortest = min(len(v) for v in values)
+        charset = len(set("".join(values)))
+        if shortest < _MIN_TOKEN_LEN or charset < _MIN_CHARSET:
+            return (
+                "low-entropy",
+                False,
+                f"The session identifier is short/low-entropy (min length {shortest}, "
+                f"{charset} distinct characters observed), so brute-forcing a valid "
+                "session is feasible.",
+            )
+        return None
+
+    def _expiry_finding(
+        self, name: str, setcookies: list[str], values: list[str], base_url: str
+    ) -> Finding | None:
+        lifetimes = [lt for sc in setcookies if (lt := _lifetime_seconds(sc)) is not None]
+        long_lived = max(lifetimes) if lifetimes else None
+        jwt_no_exp = any(_JWT_LIKE_RE.match(v) and self._jwt_missing_exp(v) for v in values)
+        if not (jwt_no_exp or (long_lived is not None and long_lived >= _LONG_LIFETIME_SECONDS)):
+            return None
+        if jwt_no_exp:
+            detail = (
+                "The session identifier is a JWT with no exp claim, so the session "
+                "never expires — a stolen token is valid forever."
+            )
+        else:
+            days = long_lived / 86400  # type: ignore[operator]
+            detail = (
+                f"The session identifier has an absolute lifetime of ~{days:.1f} days "
+                f"(Max-Age={long_lived}), far longer than an idle/absolute session "
+                "timeout should allow, so a stolen session stays usable for that long."
+            )
+        return Finding(
+            check_id="session-token-expiry",
+            title="Session identifier has insufficient (over-long) expiry",
+            severity=Severity.LOW,
+            confidence=0.6,
+            cwe="CWE-613",
+            cvss=WEAK_HARDENING,
+            target_url=base_url,
+            param=name,
+            location="cookie",
+            method="GET",
+            owasp=self.owasp,
+            evidence={
+                "subtype": "expiry",
+                "cookie": name,
+                "max_age_seconds": long_lived,
+                "jwt_without_exp": jwt_no_exp,
+                "detail": detail,
+                "verification": "Confirm the server enforces an idle/absolute timeout "
+                "independent of the cookie lifetime before relying on this.",
+            },
+            remediation=_REMEDIATION_EXPIRY,
+            verified=False,  # a long cookie lifetime does not prove no server-side timeout
+        )
+
+    @staticmethod
+    def _jwt_missing_exp(value: str) -> bool:
+        from .jwt_flaws import _decode_json
+
+        parts = value.split(".")
+        if len(parts) != 3:
+            return False
+        header = _decode_json(parts[0])
+        claims = _decode_json(parts[1])
+        if not isinstance(header, dict) or "alg" not in header or not isinstance(claims, dict):
+            return False
+        return "exp" not in claims

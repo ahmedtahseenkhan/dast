@@ -27,11 +27,18 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
 _DATA_PATH = Path(__file__).parent / "data" / "components.json"
+
+# A callable the application registers to serve the *live* (DB-backed) feed. When
+# set, :func:`default_feed` prefers it and falls back to the bundled seed only if it
+# returns None or raises. Left unset in unit tests, a CLI scan, or an air-gapped
+# install, so those transparently use the seed. Never does network I/O.
+_FEED_PROVIDER: Callable[[], IntelFeed | None] | None = None
 
 
 _LETTER_SUFFIX = re.compile(r"^\s*(\d[\d.]*)([a-z])\b", re.I)
@@ -146,14 +153,43 @@ def load_feed(path: str | Path) -> IntelFeed:
         return parse_feed(json.load(fh))
 
 
-@lru_cache(maxsize=1)
-def default_feed() -> IntelFeed:
-    """The active feed: ``DAST_INTEL_FEED`` if set, else the bundled seed feed.
-
-    Cached — call :func:`default_feed.cache_clear` after swapping the feed file.
-    """
+def seed_feed() -> IntelFeed:
+    """The bundled offline seed feed: ``DAST_INTEL_FEED`` if set, else the shipped
+    ``data/components.json``. Never consults the provider, so it is the guaranteed
+    fallback for the DB-backed accessor and for air-gapped installs."""
     override = os.environ.get("DAST_INTEL_FEED")
     return load_feed(override or _DATA_PATH)
+
+
+def set_feed_provider(provider: Callable[[], IntelFeed | None] | None) -> None:
+    """Register (or clear, with ``None``) the live feed provider and drop the cache.
+
+    The application wires this at startup to a repository-backed accessor (see
+    :func:`detection.intel.store.load_feed_from_repository`); nothing else has to
+    change because :func:`default_feed` — which every check calls — then reads the
+    DB table first and falls back to the seed on its own."""
+    global _FEED_PROVIDER
+    _FEED_PROVIDER = provider
+    default_feed.cache_clear()
+
+
+@lru_cache(maxsize=1)
+def default_feed() -> IntelFeed:
+    """The active feed the scanner correlates against.
+
+    Prefers the registered live (DB-backed) provider and falls back to the bundled
+    seed when no provider is set or the provider fails. Cached — call
+    :func:`default_feed.cache_clear` after a refresh, or use :func:`set_feed_provider`
+    which clears it for you.
+    """
+    if _FEED_PROVIDER is not None:
+        try:
+            feed = _FEED_PROVIDER()
+        except Exception:  # noqa: BLE001 — a broken provider must never fail a scan
+            feed = None
+        if feed is not None:
+            return feed
+    return seed_feed()
 
 
 def ingest_osv(osv_records: list[dict]) -> list[dict]:

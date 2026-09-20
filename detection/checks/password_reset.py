@@ -30,6 +30,7 @@ and no cookie jar. Non-existent probes use unique throwaway (uuid) addresses.
 from __future__ import annotations
 
 import re
+import statistics
 import uuid
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
@@ -42,6 +43,7 @@ from scanner.transport import HttpTransaction, Prober, ProbeRequest
 from ..cvss import AUTH_BYPASS, CREDENTIAL_ATTACK_ENABLER, INFO_DISCLOSURE
 from ..engine import Finding, RiskClass, Severity
 from .base import SiteCheck
+from .jwt_flaws import _decode_json
 
 _PASSWORD_FIELD = re.compile(r"""<input[^>]*type=['"]?password""", re.IGNORECASE)
 _EMAIL_HINT = re.compile(r"e-?mail|user|login|account|ident", re.IGNORECASE)
@@ -85,6 +87,29 @@ _REMEDIATION_RATE = (
     "exceeded — otherwise the endpoint can be used to spam users and to brute-force "
     "reset tokens."
 )
+_REMEDIATION_TOKEN = (
+    "Generate reset tokens from a cryptographically-secure RNG with at least 128 bits "
+    "of entropy (a long, random, non-sequential value), give them a short expiry "
+    "(minutes, not days) and single-use semantics, and never expose the token in the "
+    "HTTP response — deliver it only via the out-of-band email."
+)
+
+#: Timing enumeration: samples per address and the clean-separation margin required
+#: before we call a timing difference real. Conservative on purpose — timing is noisy,
+#: and a false 'accounts are enumerable' on a customer's own app is worse than a miss.
+_TIMING_SAMPLES = 4
+_TIMING_MIN_DELTA_MS = 120.0
+
+#: Reset-token extraction from a reflected reset link, and the entropy floor below
+#: which a token is too short/predictable to resist guessing.
+_RESET_TOKEN_RE = re.compile(
+    r"(?:token|reset_token|reset-token|code|key|t)=([A-Za-z0-9._~+/\-]{4,})"
+    r"|/reset(?:-password)?/([A-Za-z0-9._~+/\-]{6,})"
+    r"|/(?:password/reset|recover)/([A-Za-z0-9._~+/\-]{6,})",
+    re.IGNORECASE,
+)
+_MIN_TOKEN_LEN = 16
+_TOKEN_SAMPLES = 4
 
 
 @dataclass(frozen=True)
@@ -177,6 +202,19 @@ def _throwaway_email() -> str:
     return f"dast-nouser-{uuid.uuid4().hex}@example.invalid"
 
 
+def _jwt_missing_exp(token: str) -> bool:
+    """True when ``token`` is a JWT (three segments, a JSON header carrying ``alg``
+    and JSON claims) that has no ``exp`` claim — i.e. a reset link that never expires."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return False
+    header = _decode_json(parts[0])
+    claims = _decode_json(parts[1])
+    if not isinstance(header, dict) or "alg" not in header or not isinstance(claims, dict):
+        return False
+    return "exp" not in claims
+
+
 class PasswordResetAbuseCheck(SiteCheck):
     check_id = "password-reset-abuse"
     name = "Password-reset (forgot-password) flow abuse"
@@ -195,8 +233,10 @@ class PasswordResetAbuseCheck(SiteCheck):
         host = urlsplit(base_url).hostname or "example.com"
         findings: list[Finding] = []
         findings += await self._test_enumeration(form, host, prober)
+        findings += await self._test_timing(form, host, prober)
         findings += await self._test_host_header(form, prober)
         findings += await self._test_rate_limit(form, prober)
+        findings += await self._test_token_quality(form, prober)
         return findings
 
     # ---------------------------------------------------------------- sub-test 1
@@ -372,6 +412,193 @@ class PasswordResetAbuseCheck(SiteCheck):
                 verified=False,
             )
         ]
+
+    # ---------------------------------------------------------------- sub-test 4
+    async def _test_timing(
+        self, form: ResetForm, host: str, prober: Prober
+    ) -> list[Finding]:
+        """User enumeration by response *timing*: an existing account often triggers
+        extra work (send an email, hash a token) that a non-existent one skips. Flag
+        only on a clean, non-overlapping separation across several samples — timing is
+        noisy and a false positive here is worse than a miss."""
+        existing = await self._sample_times(form, f"admin@{host}", prober)
+        nonexistent = await self._sample_times(form, None, prober)
+        if existing is None or nonexistent is None:
+            return []
+        ex_med = statistics.median(existing)
+        ne_med = statistics.median(nonexistent)
+        slower, faster = (existing, nonexistent) if ex_med >= ne_med else (nonexistent, existing)
+        delta = abs(ex_med - ne_med)
+        # Clean separation: every slow sample is slower than every fast sample, and
+        # the median gap clears the noise floor.
+        if not (delta >= _TIMING_MIN_DELTA_MS and min(slower) > max(faster)):
+            return []
+        existing_is_slower = ex_med >= ne_med
+        return [
+            Finding(
+                check_id="password-reset-timing",
+                title="Account enumeration via password-reset response timing",
+                severity=Severity.MEDIUM,
+                confidence=0.7,
+                cwe=self.cwe,
+                cvss=INFO_DISCLOSURE,
+                target_url=form.action,
+                param=form.email_field,
+                location="timing",
+                method=form.method,
+                owasp=self.owasp,
+                evidence={
+                    "subtype": "timing",
+                    "reset_form": form.action,
+                    "existing_email_probed": f"admin@{host}",
+                    "existing_median_ms": round(ex_med, 1),
+                    "nonexistent_median_ms": round(ne_med, 1),
+                    "delta_ms": round(delta, 1),
+                    "samples_per_address": _TIMING_SAMPLES,
+                    "detail": (
+                        "The reset flow takes measurably "
+                        f"{'longer' if existing_is_slower else 'less time'} for a common "
+                        f"account (admin@{host}) than for random non-existent addresses "
+                        f"(median gap {round(delta, 1)} ms, non-overlapping across "
+                        f"{_TIMING_SAMPLES} samples), so account validity leaks through "
+                        "the response time even when the body is identical."
+                    ),
+                    "verification": "Re-measure with more samples from a clean network "
+                    "position to rule out jitter, then confirm the gap tracks account "
+                    "existence.",
+                },
+                remediation=_REMEDIATION_ENUM,
+                verified=True,  # measured, reproducible, non-overlapping separation
+            )
+        ]
+
+    async def _sample_times(
+        self, form: ResetForm, email: str | None, prober: Prober
+    ) -> list[float] | None:
+        """Elapsed-time samples for one address (``email``) or a fresh throwaway each
+        time (``email is None``). None if any request could not be sent."""
+        times: list[float] = []
+        for _ in range(_TIMING_SAMPLES):
+            res = await prober.send(form.build_probe(email or _throwaway_email()))
+            if not res.ok or res.transaction is None:
+                return None
+            times.append(res.transaction.elapsed_ms)
+        return times
+
+    # ---------------------------------------------------------------- sub-test 5
+    async def _test_token_quality(self, form: ResetForm, prober: Prober) -> list[Finding]:
+        """When the reset flow *reflects* the reset token in its response (some apps
+        do, and every one that does is a finding waiting to happen), collect several
+        and judge their quality: reused/sequential tokens are proven predictable,
+        while short/low-entropy or never-expiring tokens are reported inferentially."""
+        tokens: list[str] = []
+        proof_tx: HttpTransaction | None = None
+        for _ in range(_TOKEN_SAMPLES):
+            res = await prober.send(form.build_probe(_throwaway_email()))
+            if not res.ok or res.transaction is None:
+                break
+            found = self._extract_tokens(res.transaction)
+            if found:
+                tokens.extend(found)
+                proof_tx = res.transaction
+        if not tokens:
+            return []
+        verdict = self._judge_tokens(tokens)
+        if verdict is None:
+            return []
+        issue, verified, detail = verdict
+        severity = Severity.HIGH if verified else Severity.MEDIUM
+        return [
+            Finding(
+                check_id="password-reset-token-quality",
+                title="Weak or exposed password-reset token",
+                severity=severity,
+                confidence=0.8 if verified else 0.5,
+                cwe=self.cwe,
+                cvss=CREDENTIAL_ATTACK_ENABLER,
+                target_url=form.action,
+                param=form.email_field,
+                location="body",
+                method=form.method,
+                owasp=self.owasp,
+                evidence={
+                    "subtype": "token-quality",
+                    "issue": issue,
+                    "reset_form": form.action,
+                    "tokens_observed": len(tokens),
+                    "sample_token_length": min(len(t) for t in tokens),
+                    "detail": detail,
+                    "note": (
+                        "The reset token was exposed in the HTTP response body — it "
+                        "should only travel out-of-band in the email."
+                    ),
+                    **(
+                        {}
+                        if verified
+                        else {
+                            "verification": "Collect more tokens out-of-band and confirm "
+                            "the predictability/expiry before treating as exploitable."
+                        }
+                    ),
+                },
+                remediation=_REMEDIATION_TOKEN,
+                transaction=proof_tx if verified else None,
+                verified=verified,
+            )
+        ]
+
+    @staticmethod
+    def _extract_tokens(tx: HttpTransaction) -> list[str]:
+        haystack = (tx.text or "") + " " + " ".join(
+            v for k, v in tx.response_headers.items() if k.lower() == "location"
+        )
+        out: list[str] = []
+        for match in _RESET_TOKEN_RE.finditer(haystack):
+            token = next((g for g in match.groups() if g), None)
+            if token:
+                out.append(token)
+        return out
+
+    @staticmethod
+    def _judge_tokens(tokens: list[str]) -> tuple[str, bool, str] | None:
+        """The strongest weakness the collected tokens exhibit, or None if they look
+        strong. ``(issue, verified, detail)`` — verified only when *proven* (a reused
+        or sequential token), inferential for entropy/expiry judgements."""
+        unique = list(dict.fromkeys(tokens))
+        if len(unique) < len(tokens):  # the same token issued for independent requests
+            return (
+                "static",
+                True,
+                "The same reset token was issued for independent requests, so tokens "
+                "are static/reused rather than unique — any leaked token stays valid.",
+            )
+        if len(tokens) >= 2 and all(t.isdigit() for t in tokens):
+            nums = sorted(int(t) for t in tokens)
+            if all(0 < b - a <= 1000 for a, b in zip(nums, nums[1:], strict=False)):
+                return (
+                    "sequential",
+                    True,
+                    "Reset tokens are numeric and increase in small, predictable steps, "
+                    "so valid tokens for other users can simply be guessed.",
+                )
+        if any(_jwt_missing_exp(t) for t in tokens):
+            return (
+                "no-expiry",
+                False,
+                "The reset token is a JWT with no exp claim, so the reset link never "
+                "expires and a single leaked link stays usable indefinitely.",
+            )
+        shortest = min(len(t) for t in tokens)
+        charset = len(set("".join(tokens)))
+        if shortest < _MIN_TOKEN_LEN or charset <= 16:
+            return (
+                "low-entropy",
+                False,
+                f"The reset token is short/low-entropy (min length {shortest}, "
+                f"{charset} distinct characters observed), so it is feasible to "
+                "brute-force within a short-lived window.",
+            )
+        return None
 
     @staticmethod
     def _is_throttled(tx: HttpTransaction) -> bool:

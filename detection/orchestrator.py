@@ -53,6 +53,7 @@ from .checks import (
     FileUploadCheck,
     FlashContentCheck,
     FlowCheck,
+    GraphqlInjectionCheck,
     GraphqlIntrospectionCheck,
     HostHeaderCheck,
     HtmlCommentDisclosureCheck,
@@ -62,6 +63,7 @@ from .checks import (
     InsecureTransportCheck,
     InternalIpDisclosureCheck,
     JsCodeInjectionCheck,
+    JwtActiveVerificationCheck,
     JwtFlawsCheck,
     KnownComponentsCheck,
     LdapInjectionCheck,
@@ -92,6 +94,7 @@ from .checks import (
     ServerBannerCheck,
     ServerConfigCheck,
     SessionHygieneCheck,
+    SessionTokenQualityCheck,
     SiteCheck,
     SqlInjectionCheck,
     SriCheck,
@@ -430,6 +433,7 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         CssInjectionCheck(),
         MailHeaderInjectionCheck(),
         MalformedInputCheck(),
+        JwtActiveVerificationCheck(),
     ]
     if oast is not None:
         active.append(SsrfCheck(oast))
@@ -447,12 +451,14 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         CachePoisoningCheck(),
         UserEnumerationCheck(),
         GraphqlIntrospectionCheck(),
+        GraphqlInjectionCheck(),
         ServerConfigCheck(),
         ApiDocsExposureCheck(),
         ContentDiscoveryCheck(),
         CsrfTokenStrengthCheck(),
         AspxCookielessXssCheck(),
         HttpMethodsCheck(),
+        SessionTokenQualityCheck(),
     ]
     if allow_destructive:
         site_checks.append(DefaultCredentialsCheck())

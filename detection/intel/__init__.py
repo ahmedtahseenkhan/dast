@@ -18,7 +18,10 @@ from .feed import (
     load_feed,
     parse_feed,
     parse_version,
+    seed_feed,
+    set_feed_provider,
 )
+from .store import load_feed_from_repository
 
 __all__ = [
     "CveRecord",
@@ -27,6 +30,9 @@ __all__ = [
     "default_feed",
     "ingest_osv",
     "load_feed",
+    "load_feed_from_repository",
     "parse_feed",
     "parse_version",
+    "seed_feed",
+    "set_feed_provider",
 ]

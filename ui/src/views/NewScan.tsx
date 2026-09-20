@@ -35,7 +35,7 @@ export function NewScan() {
 
   const preLogin = pre?.login ?? null
   const [useLogin, setUseLogin] = useState(Boolean(preLogin))
-  const [authMode, setAuthMode] = useState<'form' | 'cookie' | 'token'>(preLogin?.mode ?? 'form')
+  const [authMode, setAuthMode] = useState<'form' | 'cookie' | 'token' | 'digest'>(preLogin?.mode ?? 'form')
   const [sessionCookie, setSessionCookie] = useState('')
   const [headerName, setHeaderName] = useState('Authorization')
   const [headerValue, setHeaderValue] = useState('')
@@ -100,6 +100,7 @@ export function NewScan() {
     if (!authBy.trim()) { setErr('Enter who is authorizing this scan.'); return }
     const tokenMode = useLogin && authMode === 'token'
     if (tokenMode && !headerValue.trim()) { setErr('Paste the API token to send.'); return }
+    if (useLogin && authMode === 'digest' && !login.login_url.trim()) { setErr('Enter the URL that requires HTTP Digest authentication.'); return }
     let rps: number | undefined
     if (rateLimit.trim()) {
       rps = Number(rateLimit)
@@ -121,7 +122,18 @@ export function NewScan() {
                 verify_url: login.verify_url || null,
                 success_contains: login.success_contains || null,
               }
-            : {
+            : authMode === 'digest'
+              ? {
+                  mode: 'digest' as const,
+                  login_url: login.login_url,
+                  username: login.username,
+                  password: login.password,
+                  username_field: login.username_field,
+                  password_field: login.password_field,
+                  success_contains: login.success_contains || null,
+                  failure_contains: login.failure_contains || null,
+                }
+              : {
                 ...login,
                 csrf_field: login.csrf_field || null,
                 verify_url: login.verify_url || null,
@@ -251,6 +263,8 @@ export function NewScan() {
                   onClick={() => setAuthMode('cookie')}>Session cookie (OTP / 2FA / SSO)</button>
                 <button type="button" className={authMode === 'token' ? 'on' : ''}
                   onClick={() => setAuthMode('token')}>API token (Bearer / JWT)</button>
+                <button type="button" className={authMode === 'digest' ? 'on' : ''}
+                  onClick={() => setAuthMode('digest')}>HTTP Digest</button>
               </div>
 
               {authMode === 'token' ? (
@@ -303,6 +317,31 @@ export function NewScan() {
                       <input type="text" value={login.success_contains || ''} placeholder="Logout / your name"
                         onChange={set('success_contains')} /></div>
                   </div>
+                </>
+              ) : authMode === 'digest' ? (
+                <>
+                  <p className="muted" style={{ marginTop: 0 }}>
+                    For sites protected by HTTP Digest access authentication (the browser&apos;s
+                    native username/password dialog, <code>WWW-Authenticate: Digest</code>). The
+                    scanner performs the digest handshake against the URL below and reuses those
+                    credentials on every request.
+                  </p>
+                  <label className="fld">URL requiring Digest auth</label>
+                  <input type="text" value={login.login_url} placeholder="https://…/protected"
+                    onChange={set('login_url')} />
+                  <div className="row" style={{ marginTop: 12 }}>
+                    <div><label className="fld">Username</label>
+                      <input type="text" value={login.username} onChange={set('username')} /></div>
+                    <div><label className="fld">Password</label>
+                      <input type="password" value={login.password} onChange={set('password')} /></div>
+                  </div>
+                  <details className="adv" style={{ marginTop: 12 }}>
+                    <summary>Advanced (refine the success check)</summary>
+                    <label className="fld">Success text (a string the protected page contains)</label>
+                    <input type="text" value={login.success_contains || ''} placeholder="Logout / your name" onChange={set('success_contains')} />
+                    <label className="fld">Failure text (shown when the credentials are wrong)</label>
+                    <input type="text" value={login.failure_contains || ''} placeholder="Unauthorized" onChange={set('failure_contains')} />
+                  </details>
                 </>
               ) : (
                 <>

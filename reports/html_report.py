@@ -1184,6 +1184,23 @@ def _footer(report: ScanReport) -> str:
     note above.</div>"""
 
 
+def _is_mobile_report(report: ScanReport) -> bool:
+    """A mobile scan is seeded ``apk://`` / ``ipa://`` (its findings carry MASVS
+    controls). Detected off the seed so non-mobile reports are untouched."""
+    seed = (report.seed_url or "").lower()
+    return seed.startswith(("apk://", "ipa://"))
+
+
+def _masvs_panel(report: ScanReport) -> str:
+    """The MASVS coverage section for a mobile scan, else empty for a web scan."""
+    if not _is_mobile_report(report):
+        return ""
+    from reports.mobile_report import render_masvs_section
+
+    section = render_masvs_section(report.findings, package_ref=report.seed_url)
+    return f'<div class="panel">{section}</div>'
+
+
 def render_html(report: ScanReport) -> str:
     summary = report.summary()
     total = summary.get("total", 0)
@@ -1275,6 +1292,7 @@ def render_html(report: ScanReport) -> str:
   {_coverage_panel(report)}
   {filters_html}
 
+  {_masvs_panel(report)}
   {findings_html}
   {_metadata_panel(report)}
 

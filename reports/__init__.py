@@ -2,7 +2,18 @@
 
 from __future__ import annotations
 
-from .diff import ScanDiff, SeverityChange, compute_diff, render_diff_html, to_diff_json
+from .diff import (
+    ScanDiff,
+    SeverityChange,
+    SurfaceDiff,
+    SurfaceEntry,
+    compute_diff,
+    compute_surface_diff,
+    render_diff_html,
+    render_surface_diff_html,
+    to_diff_json,
+    to_surface_diff_json,
+)
 from .html_report import render_html
 from .json_report import to_json
 from .junit_report import to_junit
@@ -24,9 +35,12 @@ __all__ = [
     "ScanDiff",
     "ScanReport",
     "SeverityChange",
+    "SurfaceDiff",
+    "SurfaceEntry",
     "TrendPoint",
     "clamp_expiry",
     "compute_diff",
+    "compute_surface_diff",
     "compute_trend",
     "constant_time_matches",
     "curl_command",
@@ -42,9 +56,11 @@ __all__ = [
     "render_diff_html",
     "render_html",
     "render_pdf",
+    "render_surface_diff_html",
     "reproduction_notes",
     "share_response_headers",
     "to_diff_json",
+    "to_surface_diff_json",
     "to_json",
     "to_junit",
     "to_sarif",

@@ -307,6 +307,23 @@ GitHub Actions, with the server URL and token stored as repository secrets (or u
       --fail-on high --timeout 1800 --sarif dast-results.sarif
 ```
 
+## GitLab CI and Jenkins
+
+The same remote-mode gate ships as ready-to-copy configs for other CI systems, each
+running `dast-scan` against a NovaScan server, gating on `--fail-on-new high` and
+archiving the SARIF/JSON report:
+
+- [ci/gitlab/.gitlab-ci.yml](ci/gitlab/.gitlab-ci.yml) — set `NOVASCAN_SERVER` and a
+  **masked** `NOVASCAN_TOKEN` as CI/CD variables (and `DAST_TARGET`); the SARIF report
+  is exposed as a `sast` report artifact.
+- [ci/jenkins/Jenkinsfile](ci/jenkins/Jenkinsfile) — a declarative pipeline that takes
+  the token from a `novascan-token` Jenkins credential, sets `NOVASCAN_SERVER` /
+  `DAST_TARGET` in `environment`, and archives the report in `post`.
+
+Both keep secrets out of the file: the token is read from the environment (never a
+`--token` flag, which would land in the build log), sourced from a masked CI variable
+or a Jenkins credential.
+
 ## Database migrations (production)
 
 Dev and tests create the schema automatically (`create_all`). In production, manage

@@ -1,0 +1,48 @@
+# NovaScan DAST — GitLab CI job (remote mode)
+#
+# Runs the NovaScan CLI against a running NovaScan server: the CI runner starts the
+# scan over the REST API, polls it, downloads the reports and gates the pipeline.
+# The runner never runs the scanner itself, so it needs no headless browser.
+#
+# CI/CD variables to set (Settings → CI/CD → Variables):
+#   NOVASCAN_SERVER  the NovaScan server base URL, e.g. https://novascan.internal.example.com
+#                    (a plain, non-masked variable is fine)
+#   NOVASCAN_TOKEN   an operator-role API token — mark it **Masked** and **Protected**
+#                    so it never appears in job logs. The CLI reads it from the
+#                    environment; it is never passed as a --token flag (that would land
+#                    in the job log and shell history).
+#   DAST_TARGET      the seed URL to scan, e.g. https://staging.example.com/
+#                    (set per-project, or hard-code it in the `script` below)
+#
+# The gate: --fail-on-new high fails the pipeline when the server's diff marks a
+# finding new or regressed at High or above (findings that already existed do not
+# break the build). Swap for --fail-on high to gate on the absolute severity instead.
+
+dast:
+  stage: test
+  image: python:3.12-slim
+  variables:
+    DAST_TARGET: "https://staging.example.com/"
+  script:
+    - pip install "dast-scanner @ git+https://github.com/your-org/dast-scanner@main"
+    # NOVASCAN_SERVER / NOVASCAN_TOKEN come from the masked CI/CD variables above;
+    # the CLI picks them up from the environment (no --token flag).
+    - >
+      dast-scan "$DAST_TARGET"
+      --authorized-by "$GITLAB_USER_LOGIN"
+      --fail-on-new high
+      --timeout 1800
+      --sarif dast-results.sarif
+      --json dast-results.json
+  artifacts:
+    when: always
+    paths:
+      - dast-results.sarif
+      - dast-results.json
+    reports:
+      # GitLab Ultimate renders SARIF in the pipeline's security dashboard.
+      sast: dast-results.sarif
+    expire_in: 30 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

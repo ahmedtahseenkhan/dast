@@ -74,6 +74,13 @@ class AuthorizationOut(BaseModel):
 
 class LoginIn(BaseModel):
     # All optional so "session cookie" mode can omit the form fields entirely.
+    mode: Literal["form", "cookie", "digest"] | None = Field(
+        default=None,
+        description="Login mechanism. Omitted/'form' is a form POST (or 'cookie' when "
+        "session_cookie is set). 'digest' does an HTTP Digest handshake against "
+        "``login_url`` with {username, password}; ``success_contains`` / "
+        "``failure_contains`` refine the success check.",
+    )
     login_url: str = ""
     username_field: str = "username"
     password_field: str = "password"

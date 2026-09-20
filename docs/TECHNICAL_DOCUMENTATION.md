@@ -172,8 +172,33 @@ and automatically sets *fixed* or *confirmed*.
 | Authenticated scanning | Form login with success assertion; session cookie reused across the crawl. Multi-identity mode supplies a second credential set for access-control differential testing |
 | Auth coverage differential | Compares authenticated vs unauthenticated reachable surface and reports the delta |
 | API discovery | GraphQL introspection, exposed API documentation endpoints, admin interface discovery |
-| Mobile | APK static analysis extracts backend endpoints, which are then scanned as web targets |
+| Mobile | Android APK and iOS IPA static analysis (secrets, cleartext traffic, weak crypto, insecure config, exported components); extracts the app's first-party backend endpoints, which can then be scanned as web targets |
 | Recon | Subdomain discovery, port/service scan, TLS inspection, SPF/DMARC, public cloud-storage buckets |
+
+### 5.1 Mobile app scanning
+
+`POST /mobile/scan` (operator) statically analyses an uploaded mobile package. The
+package is sent as the **raw request body** (`application/octet-stream`); the
+attestation and options are query parameters — `authorized_by`, `confirm=true`
+(required, same attestation as any scan), `filename` (`.apk` / `.ipa`, used for the
+`apk://` / `ipa://` reference), `scan_backend`, `override_verification` and optional
+`workspace_id`. The upload is streamed to a temp file under a hard size cap
+(`DAST_MOBILE_MAX_UPLOAD_MB`, default 200 → `413`), analysed off the event loop, and the
+temp file is always deleted. A file that is neither a readable APK nor IPA returns `422`.
+
+The findings are persisted through the **normal findings path** as a completed scan of
+kind `mobile` (seed `apk://<name>` / `ipa://<name>`), so they appear in the issue list,
+`GET /scans/{id}/findings`, and the reports — where the HTML report gains an **OWASP
+MASVS** coverage section grouping the mobile findings by MSTG category. The response is
+the mobile result view (platform, package reference, MASVS summary, findings), also
+retrievable at `GET /mobile/scan/{id}` (viewer, visible scans).
+
+When the app exposes first-party backend endpoints and the caller passes
+`scan_backend=true`, a real backend DAST scan is auto-launched from the app's discovered
+endpoints and inputs; its id is returned as `backend_scan_id`. Every discovered host
+first passes the **normal scope / authorization / egress / verification gates**
+(`DAST_REQUIRE_TARGET_VERIFICATION` respected) under the caller's `authorized_by`
+attestation — the bridge can never scan a host the operator has not attested to.
 
 ---
 
@@ -257,6 +282,49 @@ switched on before an evaluation or acceptance run, or they will appear absent:
 | Brute-force, rate-limit, smuggling, business-logic checks | `--allow-destructive` |
 | Blind SSRF / RFI / OOB SQLi / OOB command injection / OOB XXE | An OAST collaborator URL reachable from the target (`DAST_OAST_BASE_URL`) |
 | IDOR / BOLA | A second set of credentials for the cross-account differential |
+
+---
+
+### 6.6 Vulnerability intelligence feed
+
+Component-version checks correlate detected software (jQuery, nginx, Django, …) against
+a **persisted, versioned CVE feed** rather than a hard-coded table. The feed is seeded
+from bundled data on first run and refreshed from OSV.dev (package ecosystems) and
+NVD 2.0 (server software). At API and worker startup the process registers a DB-backed
+feed provider (`set_feed_provider`) and seeds an empty table, so every check reads the
+current feed for that database.
+
+| Route | Role | Purpose |
+|---|---|---|
+| `POST /intel/refresh` | admin | Refresh the feed (optional `{ "only": ["jQuery", …] }`); runs off the event loop, then clears the feed cache. Returns `{changed, records, products, errors, content_hash, sources}` |
+| `GET /intel/status` | admin | Per-source freshness: `last_fetched_at`, `last_success_at`, `record_count`, `content_hash`, `last_error` |
+
+The refresh is **idempotent** (skips the write when the upstream content hash is
+unchanged) and **degrades gracefully offline** — a source that cannot be reached is
+recorded in `last_error` and its existing coverage is preserved, so a transient outage
+never shrinks coverage. Set `DAST_INTEL_REFRESH_HOURS` (default off/`0`) to have the
+scheduler-lease holder refresh periodically; `NVD_API_KEY` raises NVD's rate limit. A
+one-off refresh is also available as `python -m detection.intel.update`.
+
+### 6.7 HTTP Digest authentication
+
+In addition to form login, session-cookie reuse, static auth headers and OAuth2, a scan
+may authenticate with **HTTP Digest**. In the scan login block set `mode: "digest"` with
+`login_url` (a Digest-protected URL), `username` and `password` (and optional
+`success_contains` / `failure_contains`). The password is encrypted at rest exactly like
+a form-login password and is **never returned** (the login summary reports `mode:
+"digest"` without it); the `login_url` host is scope- and authorization-checked like any
+credentialed endpoint, and its TLS certificate is verified.
+
+Before the crawl the scanner performs the challenge-response handshake (fetch the `401`
+challenge, compute the credentialed header, re-request) and, on success, installs the
+`Authorization` header on the engine; a `SessionKeeper` re-runs the handshake if the
+session is lost mid-scan. **Limit:** Digest binds each response to the nonce, method and
+URI, but the guarded HTTP engine exposes only a single default-header hook (no
+per-request header callback), so the installed header is the one computed for a `GET` of
+the seed URL — valid where the server accepts nonce reuse (`qop=auth`); strict per-URI
+servers rely on the re-auth path. Full per-request Digest signing would require an engine
+request hook that is intentionally not added here.
 
 ---
 
@@ -446,7 +514,8 @@ and `since` filters; the dashboard shows it under Administration.
 | SARIF 2.1.0 | `/scans/{id}/report.sarif` | GitHub code scanning and other SARIF consumers. Carries `partialFingerprints` for cross-run alert tracking, rule help text, invocations with coverage notifications, and a curl reproduction per result |
 | JUnit XML | `/scans/{id}/report.junit` | Pipeline test-result reporting |
 | Compliance | `/scans/{id}/report/compliance.{json,html,csv,pdf}` | Control-by-control mapping; each control drills down to its findings |
-| Diff | `/scans/{id}/report/diff` and `diff.html` | New, regressed, severity-increased, fixed and unchanged versus a previous scan |
+| Diff | `/scans/{id}/report/diff` and `diff.html` | New, regressed, severity-increased, fixed and unchanged **findings** versus a previous scan |
+| Surface diff | `/scans/{id}/report/surface-diff` and `surface-diff.html` | Added, removed and unchanged **reachable surface** (endpoints + injectable inputs, URL-templated) versus a baseline scan — explains a finding diff by showing which routes newly became reachable |
 | Campaign | `/campaigns/{id}/report.{html,json}` | Roll-up across multiple targets |
 | Share link | `/share/{token}` (public) | Read-only copy of one scan's report for a recipient without an account |
 

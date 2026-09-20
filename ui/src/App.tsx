@@ -11,6 +11,7 @@ import { Login } from './views/Login'
 import { MfaEnrollScreen } from './views/MfaEnroll'
 import { Overview } from './views/Overview'
 import { NewScan } from './views/NewScan'
+import { MobileScan } from './views/MobileScan'
 import { Scans } from './views/Scans'
 import { ScanDetail } from './views/ScanDetail'
 import { Issues } from './views/Issues'
@@ -20,6 +21,7 @@ import { Schedules } from './views/Schedules'
 const TITLES: Record<string, string> = {
   '/': 'Overview',
   '/new': 'New scan',
+  '/mobile': 'Mobile app scan',
   '/scans': 'Scans',
   '/issues': 'Issues',
   '/schedules': 'Schedules',
@@ -172,6 +174,7 @@ export default function App() {
         <nav className="nav">
           <NavLink to="/" end><Icon.overview /> Overview</NavLink>
           {hasRole('operator') && <NavLink to="/new"><Icon.scan /> New scan</NavLink>}
+          {hasRole('operator') && <NavLink to="/mobile"><Icon.bug /> Mobile app scan</NavLink>}
           <NavLink to="/scans"><Icon.list /> Scans</NavLink>
           <NavLink to="/issues"><Icon.bug /> Issues</NavLink>
           <NavLink to="/schedules"><Icon.clock /> Schedules</NavLink>
@@ -195,6 +198,7 @@ export default function App() {
           <Routes>
             <Route path="/" element={<Overview />} />
             <Route path="/new" element={hasRole('operator') ? <NewScan /> : <Navigate to="/" replace />} />
+            <Route path="/mobile" element={hasRole('operator') ? <MobileScan /> : <Navigate to="/" replace />} />
             <Route path="/scans" element={<Scans />} />
             {/* The intuitive URL for the form. Without this it matched /scans/:id and
                 showed "scan not found". */}

@@ -1,7 +1,7 @@
 import { Fragment, type KeyboardEvent, useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, hasRole } from '../api'
-import type { ComplianceReport, ComplianceStandard, DiffRow, Finding, Scan, ScanDiff } from '../types'
+import type { ComplianceReport, ComplianceStandard, DiffRow, Finding, Scan, ScanDiff, SurfaceDiff, SurfaceDiffRow } from '../types'
 import { TRIAGE_STATUSES } from '../types'
 import {
   Card, CopyButton, Empty, Icon, Notice, SevBar, SeverityBadge, StatusPill, SEV_RANK, friendlyError,
@@ -249,6 +249,7 @@ export function ScanDetail() {
 
           <div style={{ height: 16 }} />
           <DiffPanel scanId={scan.id} />
+          <SurfaceDiffPanel scanId={scan.id} />
 
           <FindingsPanel findings={findings} onChange={loadFindings} canTriage={canOperate} />
 
@@ -468,6 +469,85 @@ function DiffPanel({ scanId }: { scanId: string }) {
               </ul>
             )}
           </>
+        )}
+      </Card>
+      <div style={{ height: 16 }} />
+    </>
+  )
+}
+
+/** How the reachable attack surface (endpoints + injectable inputs) changed since
+ *  the baseline scan. Rendered only when there is a baseline; collapsed by default
+ *  so it sits quietly beneath the finding diff. Added endpoints are marked "+" and
+ *  removed ones "−" so the change never rides on colour alone. */
+function SurfaceDiffPanel({ scanId }: { scanId: string }) {
+  const [diff, setDiff] = useState<SurfaceDiff | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const [open, setOpen] = useState<'added' | 'removed' | null>(null)
+
+  useEffect(() => {
+    let stop = false
+    api.surfaceDiff(scanId)
+      .then((d) => { if (!stop) setDiff(d) })
+      .catch((e) => { if (!stop) setErr(String(e instanceof Error ? e.message : e)) })
+    return () => { stop = true }
+  }, [scanId])
+
+  if (err) return <><Notice error={`Surface comparison unavailable: ${err}`} /><div style={{ height: 16 }} /></>
+  // No baseline to compare against, or nothing changed: stay out of the way.
+  if (!diff || diff.baseline_scan_id === null) return null
+  const s = diff.summary
+  if (s.added === 0 && s.removed === 0) return null
+
+  const rows = open ? diff[open] : []
+  const where = (r: SurfaceDiffRow) =>
+    `${r.url_template.replace(/^https?:\/\//, '')}${r.param ? ` · ${r.param}${r.location ? ` (${r.location})` : ''}` : ''}`
+
+  return (
+    <>
+      <Card title="Surface changes" right={
+        <button className="ghost sm" title="Open the reachable-surface comparison as a report"
+          onClick={() => api.openSurfaceDiffHtml(scanId, diff.baseline_scan_id ?? undefined).catch((e) => setErr(String(e instanceof Error ? e.message : e)))}>
+          <Icon.external /> Surface diff (HTML)
+        </button>
+      }>
+        <p className="hint" style={{ marginTop: 0 }}>
+          Endpoints and inputs the crawler reached this time versus the previous scan. {s.unchanged} unchanged.
+        </p>
+        <div className="grid g-2">
+          <button type="button" className={`ghost ${open === 'added' ? 'on' : ''}`} aria-expanded={open === 'added'}
+            disabled={s.added === 0} onClick={() => setOpen(open === 'added' ? null : 'added')}
+            style={{ display: 'block', textAlign: 'left', padding: '10px 12px', height: 'auto' }}
+            title="Reachable now, not in the previous scan">
+            <div style={{ fontSize: 11.5, fontWeight: 600, textTransform: 'uppercase', color: 'var(--high)' }}>
+              <span aria-hidden="true">+</span> Added
+            </div>
+            <div style={{ fontSize: 22, fontWeight: 700 }}>{s.added}</div>
+          </button>
+          <button type="button" className={`ghost ${open === 'removed' ? 'on' : ''}`} aria-expanded={open === 'removed'}
+            disabled={s.removed === 0} onClick={() => setOpen(open === 'removed' ? null : 'removed')}
+            style={{ display: 'block', textAlign: 'left', padding: '10px 12px', height: 'auto' }}
+            title="In the previous scan, not reachable now">
+            <div style={{ fontSize: 11.5, fontWeight: 600, textTransform: 'uppercase', color: 'var(--ok)' }}>
+              <span aria-hidden="true">−</span> Removed
+            </div>
+            <div style={{ fontSize: 22, fontWeight: 700 }}>{s.removed}</div>
+          </button>
+        </div>
+        {open && (
+          <ul style={{ listStyle: 'none', padding: 0, margin: '10px 0 0', display: 'grid', gap: 6 }}>
+            {rows.map((r, i) => (
+              <li key={`${open}|${r.method}|${r.url_template}|${r.param ?? ''}|${i}`}
+                style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                <span className="chip" aria-label={open === 'added' ? 'added' : 'removed'}
+                  style={{ color: open === 'added' ? 'var(--high)' : 'var(--ok)', fontWeight: 700 }}>
+                  <span aria-hidden="true">{open === 'added' ? '+' : '−'}</span> {open}
+                </span>
+                <span className="chip mono">{r.method}</span>
+                <span className="mono" style={{ fontSize: 12 }}>{where(r)}</span>
+              </li>
+            ))}
+          </ul>
         )}
       </Card>
       <div style={{ height: 16 }} />

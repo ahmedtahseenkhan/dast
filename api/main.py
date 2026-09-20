@@ -151,6 +151,13 @@ async def _lifespan(_app: FastAPI):  # type: ignore[no-untyped-def]
         else:
             print(f"[dast] LICENSE valid for '{status.client}'", flush=True)
 
+    # Register the DB-backed vulnerability-intelligence feed for this process (and
+    # seed an empty table from the bundled JSON) so component-version checks correlate
+    # against the persisted feed.
+    seeded = state.install_intel_feed()
+    if seeded:
+        print(f"[dast] seeded {seeded} intel feed record(s) from the bundled data", flush=True)
+
     # Close out scans a previous process left marked running when it was killed —
     # otherwise they poll forever in the dashboard with a frozen progress bar.
     for scan_id in state.reap_stale_scans():
@@ -257,7 +264,7 @@ def _required_role(method: str, path: str) -> str:
     # password and MFA (each route checks it acts on the caller only).
     if path in ("/logout", "/me") or path.startswith(("/me/", "/sessions")):
         return "viewer"
-    if path.startswith(("/tokens", "/users", "/audit", "/auth/")):
+    if path.startswith(("/tokens", "/users", "/audit", "/auth/", "/intel")):
         return "admin"
     # Integration settings hold third-party credentials: admin. Pulling ticket
     # status is routine operator work.
@@ -701,6 +708,14 @@ def _login_summary(record: ScanRecord) -> LoginSummaryOut | None:
     if login is None:
         return None
     get = login.get if isinstance(login, dict) else lambda k, d=None: getattr(login, k, d)
+    # A digest login shares the encrypted login store, tagged mode="digest"; summarise
+    # it without ever surfacing the password.
+    if get("mode") == "digest":
+        return LoginSummaryOut(
+            mode="digest", login_url=get("login_url", "") or "",
+            username=get("username", "") or "",
+            success_contains=get("success_contains"),
+        )
     return LoginSummaryOut(
         mode="cookie" if get("session_cookie") else "form",
         login_url=get("login_url", "") or "",
@@ -845,6 +860,7 @@ async def start_scan(payload: ScanStartIn, request: Request) -> ScanOut:
     )
 
     login = _login_from(payload.login)
+    digest = _digest_from(payload.login)
     oauth = _oauth_from(payload.oauth)
     record = state.create_scan(
         payload.seed_url,
@@ -856,6 +872,7 @@ async def start_scan(payload: ScanStartIn, request: Request) -> ScanOut:
         profile=payload.profile,
         auth_headers=payload.auth_headers,
         login=login,
+        digest=digest,
         oauth=oauth,
         owner=caller["id"],
         workspace_id=workspace_id,
@@ -890,8 +907,36 @@ def _apply_gateway(url: str | None) -> str | None:
     return urlunsplit((parts.scheme, netloc, parts.path or "", parts.query, parts.fragment))
 
 
+def _digest_from(login_in):  # type: ignore[no-untyped-def]
+    """Build a DigestLoginConfig when the login block requests Digest auth, else None.
+
+    The login URL (a Digest-protected page) must be in scope and authorized, exactly
+    like a form login's login/verify URL — the handshake is a real outbound request."""
+    if login_in is None or getattr(login_in, "mode", None) != "digest":
+        return None
+    from scanner.http_engine.auth import DigestLoginConfig
+
+    login_url = _apply_gateway(login_in.login_url) or login_in.login_url
+    if not login_url:
+        raise HTTPException(status_code=422, detail="digest login requires a login_url")
+    if (
+        not state.scope.evaluate(login_url).allowed
+        or not state.scope.is_authorized(host_of(login_url) or "")
+    ):
+        raise HTTPException(
+            status_code=403, detail="digest login URL out of scope or not authorized"
+        )
+    return DigestLoginConfig(
+        login_url=login_url,
+        username=login_in.username,
+        password=login_in.password,
+        success_contains=login_in.success_contains,
+        failure_contains=login_in.failure_contains,
+    )
+
+
 def _login_from(login_in):  # type: ignore[no-untyped-def]
-    if login_in is None:
+    if login_in is None or getattr(login_in, "mode", None) == "digest":
         return None
     login = FormLoginConfig(
         login_url=_apply_gateway(login_in.login_url),
@@ -1033,6 +1078,7 @@ async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
         caller, payload.override_verification, payload.exclude_paths,
     )
     login = _login_from(payload.login)
+    digest = _digest_from(payload.login)
     record = state.create_scan(
         target_url,
         max_depth=payload.max_depth,
@@ -1043,6 +1089,7 @@ async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
         profile=payload.profile,
         auth_headers=payload.auth_headers,
         login=login,
+        digest=digest,
         owner=caller["id"],
         workspace_id=workspace_id,
         rate_limit_rps=payload.rate_limit_rps,
@@ -1232,6 +1279,7 @@ async def rerun_scan(scan_id: str, request: Request) -> ScanOut:
         profile=old.profile,
         auth_headers=old.auth_headers,
         login=login,
+        digest=old.digest,
         oauth=old.oauth,
         owner=caller["id"],
         workspace_id=old.workspace_id,
@@ -1404,6 +1452,64 @@ async def get_report_diff_html(
     if diff is None:
         return JSONResponse(status_code=404, content={"detail": "scan not found"})
     return HTMLResponse(render_diff_html(diff))
+
+
+def _surface_entries(scan_id: str) -> list[dict]:
+    """A scan's discovered injectable inputs as surface-diff endpoint dicts: the URL
+    templated (identifier path segments → placeholders), the method, and the
+    parameter's name and location."""
+    from scanner.inputs import template_url
+
+    return [
+        {
+            "url_template": template_url(i.url) or i.url,
+            "method": i.method,
+            "param": i.name,
+            "location": str(i.location),
+        }
+        for i in state.repo.get_inputs(scan_id)
+    ]
+
+
+def _compute_surface_diff(scan_id: str, baseline: str | None):  # type: ignore[no-untyped-def]
+    """Surface diff of a scan against a baseline, picking the baseline the way the
+    finding diff does (the most recent earlier completed scan of the same target)."""
+    from reports.diff import compute_surface_diff
+
+    current = state.repo.get_scan(scan_id)
+    baseline_id = baseline if baseline is not None else (
+        state._auto_baseline(current) if current is not None else None
+    )
+    previous = _surface_entries(baseline_id) if baseline_id else []
+    return baseline_id, compute_surface_diff(previous, _surface_entries(scan_id))
+
+
+@app.get("/scans/{scan_id}/report/surface-diff")
+async def get_report_surface_diff(
+    scan_id: str, request: Request, baseline: str | None = None
+) -> JSONResponse:
+    """The reachable-surface diff (endpoints + injectable inputs) of a scan vs. a
+    baseline, as JSON. Mirrors the finding diff; viewer role, visible scans."""
+    from reports.diff import to_surface_diff_json
+
+    _require_scan(scan_id, request)  # 404 if unknown / not visible
+    if baseline is not None:
+        _require_scan(baseline, request)
+    baseline_id, diff = _compute_surface_diff(scan_id, baseline)
+    return JSONResponse(to_surface_diff_json(diff) | {"baseline_scan_id": baseline_id})
+
+
+@app.get("/scans/{scan_id}/report/surface-diff.html", response_class=HTMLResponse)
+async def get_report_surface_diff_html(
+    scan_id: str, request: Request, baseline: str | None = None
+) -> Response:
+    from reports.diff import render_surface_diff_html
+
+    _require_scan(scan_id, request)  # 404 if unknown / not visible
+    if baseline is not None:
+        _require_scan(baseline, request)
+    _, diff = _compute_surface_diff(scan_id, baseline)
+    return HTMLResponse(render_surface_diff_html(diff))
 
 
 @app.get("/scans/{scan_id}/report.pdf")
@@ -1974,6 +2080,8 @@ async def get_audit(
 from . import (  # noqa: E402
     routes_auth,
     routes_integrations,
+    routes_intel,
+    routes_mobile,
     routes_reporting,
     routes_scim,
     routes_settings,
@@ -1991,3 +2099,5 @@ app.include_router(routes_integrations.router)
 app.include_router(routes_sharing.router)
 app.include_router(routes_reporting.router)
 app.include_router(routes_settings.router)
+app.include_router(routes_intel.router)
+app.include_router(routes_mobile.router)

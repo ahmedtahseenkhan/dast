@@ -547,3 +547,65 @@ class SettingRow(Base):
     value: Mapped[dict] = mapped_column(JSON, default=dict)
     updated_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class IntelCveRow(Base):
+    """One component→CVE record of the vulnerability-intelligence feed.
+
+    The persisted form of what used to live only in the bundled ``components.json``:
+    the fingerprint name a check emits (``component``), its ecosystem, the affected
+    version ranges (OSV-style ``introduced``/``fixed``/``last_affected`` dicts, in
+    ``ranges``), the CVE id, severity/CVSS, dates, provenance (``source``) and the
+    advisory links. Matching against a detected version reuses the pure logic in
+    :mod:`detection.intel.feed`. Rows are unique per (component, cve, source) so the
+    same CVE can arrive from more than one upstream without clobbering.
+
+    All non-key columns are nullable or carry a server default so the ``create_all``
+    reconciler in :mod:`storage.db` can add the table (and later columns) to an
+    existing SQLite database with no migration.
+    """
+
+    __tablename__ = "intel_cve_records"
+    __table_args__ = (
+        UniqueConstraint("component", "cve", "source", name="uq_intel_component_cve_source"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    component: Mapped[str] = mapped_column(String(255), index=True)
+    ecosystem: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cve: Mapped[str] = mapped_column(String(64), index=True)
+    severity: Mapped[str] = mapped_column(
+        String(16), default="medium", server_default="medium"
+    )
+    cvss: Mapped[float | None] = mapped_column(Float, nullable=True)
+    summary: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # OSV-style range dicts and advisory URLs. JSON so the flexible bits are not
+    # over-normalised; nullable because a new column added to an existing table
+    # cannot be NOT NULL without a server default (see storage/db.py).
+    ranges: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
+    reference_urls: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    modified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    source: Mapped[str] = mapped_column(
+        String(16), default="seed", server_default="seed", index=True
+    )
+
+
+class IntelFeedMetaRow(Base):
+    """Per-source bookkeeping for the intelligence feed refresh job.
+
+    One row per source ("osv", "nvd", "seed", and an aggregate "feed" row). The
+    ``content_hash`` is what makes a refresh idempotent: re-running when the upstream
+    is unchanged leaves the hash equal and writes nothing. ``last_error`` records a
+    degraded (e.g. offline) run without ever crashing the app."""
+
+    __tablename__ = "intel_feed_meta"
+    source: Mapped[str] = mapped_column(String(32), primary_key=True)
+    last_fetched_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_success_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    record_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -297,3 +297,227 @@ def render_diff_html(diff: ScanDiff) -> str:
         f'<div style="display:flex;gap:8px;flex-wrap:wrap">{chips}</div>'
         f"{sections}</div>"
     )
+
+
+# ====================================================================================
+# Attack-surface diff — the *reachable surface* of two scans, not their findings.
+#
+# The finding diff above answers "what changed in what we found". This answers "what
+# changed in what we could reach": the set of endpoints and injectable inputs the
+# crawler discovered. It is the reporting half of surface-fingerprint incremental
+# scanning (re-test only the inputs that appeared or changed since last time) and it
+# explains a finding diff — a wave of "new" findings on a route that only just became
+# reachable reads very differently from new findings on a route that was always there.
+#
+# A surface *entry* is one injectable input point, identified by
+# (method, url_template, param, location) — exactly the tuple that names where a
+# payload goes. An endpoint the crawler reached but found no injectable input on is
+# still an entry, with ``param``/``location`` left ``None``, so "the route exists" and
+# "the route takes this parameter" are both representable.
+#
+# Inputs arrive as plain lists/dicts (typically one scan's crawl result / discovered
+# ``InjectableInput`` rows converted to dicts), so this stays pure and testable with no
+# scan, DB or scanner import. Accepted per-endpoint shapes, most to least specific:
+#
+#   {"url_template"|"url": str, "method": str,
+#    "inputs"|"params": [ {"name": str, "location": str} | "name", ... ]}
+#   {"url_template"|"url": str, "method": str, "param": str, "location": str}
+#   {"url_template"|"url": str, "method": str}          # endpoint, no injectable input
+#
+# ``method`` defaults to ``GET`` and is upper-cased; a missing ``location`` is ``None``.
+
+
+@dataclass(frozen=True)
+class SurfaceEntry:
+    """One point on the reachable attack surface.
+
+    ``param``/``location`` are ``None`` for an endpoint reached with no injectable
+    input discovered on it.
+    """
+
+    method: str
+    url_template: str
+    param: str | None = None
+    location: str | None = None
+
+    @property
+    def key(self) -> tuple[str, str, str, str]:
+        """Stable identity for set membership across scans."""
+        return (self.method, self.url_template, self.param or "", self.location or "")
+
+    @property
+    def is_endpoint_only(self) -> bool:
+        return self.param is None
+
+
+@dataclass(frozen=True)
+class SurfaceDiff:
+    """Added / removed / unchanged surface entries between two scans."""
+
+    added: list[SurfaceEntry] = field(default_factory=list)
+    removed: list[SurfaceEntry] = field(default_factory=list)
+    unchanged: list[SurfaceEntry] = field(default_factory=list)
+
+    def summary(self) -> dict[str, int]:
+        return {
+            "added": len(self.added),
+            "removed": len(self.removed),
+            "unchanged": len(self.unchanged),
+            "total_previous": len(self.removed) + len(self.unchanged),
+            "total_current": len(self.added) + len(self.unchanged),
+        }
+
+
+def _normalize_surface(endpoints: list | None) -> dict[tuple, SurfaceEntry]:
+    """Flatten an endpoint list (any accepted shape) into ``{key: SurfaceEntry}``.
+
+    Deduplicates by :attr:`SurfaceEntry.key`; the first occurrence wins. An endpoint
+    carrying injectable inputs contributes one entry per input (and no bare
+    endpoint-only entry); an endpoint with none contributes a single endpoint-only
+    entry.
+    """
+    out: dict[tuple, SurfaceEntry] = {}
+
+    def add(entry: SurfaceEntry) -> None:
+        out.setdefault(entry.key, entry)
+
+    for ep in endpoints or ():
+        if not isinstance(ep, dict):
+            continue
+        url = str(ep.get("url_template") or ep.get("url") or "")
+        if not url:
+            continue
+        method = str(ep.get("method") or "GET").upper()
+        raw_inputs = ep.get("inputs")
+        if raw_inputs is None:
+            raw_inputs = ep.get("params")
+        # A flat single-input endpoint: {"param": ..., "location": ...}
+        if raw_inputs is None and ep.get("param") is not None:
+            raw_inputs = [{"name": ep.get("param"), "location": ep.get("location")}]
+
+        if not raw_inputs:
+            add(SurfaceEntry(method=method, url_template=url))
+            continue
+        for inp in raw_inputs:
+            if isinstance(inp, dict):
+                name = inp.get("name")
+                loc = inp.get("location")
+            else:
+                name, loc = inp, None
+            if name is None or name == "":
+                add(SurfaceEntry(method=method, url_template=url))
+            else:
+                add(SurfaceEntry(
+                    method=method, url_template=url,
+                    param=str(name), location=str(loc) if loc is not None else None,
+                ))
+    return out
+
+
+def _surface_sorted(entries: list[SurfaceEntry]) -> list[SurfaceEntry]:
+    return sorted(
+        entries,
+        key=lambda e: (e.url_template, e.method, e.param or "", e.location or ""),
+    )
+
+
+def compute_surface_diff(
+    previous_endpoints: list | None,
+    current_endpoints: list | None,
+) -> SurfaceDiff:
+    """Compare the reachable surface of two scans.
+
+    Pure and deterministic: takes the two crawl results as plain lists of endpoint
+    dicts (see the module note for accepted shapes) and partitions the union of their
+    surface entries into ``added`` (only in current), ``removed`` (only in previous)
+    and ``unchanged`` (in both). Order is stable (URL template, then method, param,
+    location).
+    """
+    prev = _normalize_surface(previous_endpoints)
+    curr = _normalize_surface(current_endpoints)
+    prev_keys = set(prev)
+    curr_keys = set(curr)
+    return SurfaceDiff(
+        added=_surface_sorted([curr[k] for k in curr_keys - prev_keys]),
+        removed=_surface_sorted([prev[k] for k in prev_keys - curr_keys]),
+        unchanged=_surface_sorted([curr[k] for k in curr_keys & prev_keys]),
+    )
+
+
+def _surface_row(e: SurfaceEntry) -> dict:
+    return {
+        "method": e.method,
+        "url_template": e.url_template,
+        "param": e.param,
+        "location": e.location,
+    }
+
+
+def to_surface_diff_json(diff: SurfaceDiff) -> dict:
+    return {
+        "summary": diff.summary(),
+        "added": [_surface_row(e) for e in diff.added],
+        "removed": [_surface_row(e) for e in diff.removed],
+        "unchanged": [_surface_row(e) for e in diff.unchanged],
+    }
+
+
+# ------------------------------------------------------------ HTML fragment
+_SURFACE_COLOR = {"added": "#ec835a", "removed": "#0ca30c", "unchanged": "#898781"}
+
+
+def _surface_where(e: SurfaceEntry) -> str:
+    where = (
+        f'<span class="badge" style="background:#898781;color:#fff">{escape(e.method)}</span> '
+        f'<code style="word-break:break-all">{escape(e.url_template)}</code>'
+    )
+    if e.param is not None:
+        loc = f" ({escape(e.location)})" if e.location else ""
+        where += f' · <code>{escape(e.param)}</code>{loc}'
+    else:
+        where += ' · <span class="muted" style="font-size:12px">endpoint</span>'
+    return where
+
+
+def _surface_list(heading: str, key: str, entries: list[SurfaceEntry]) -> str:
+    if not entries:
+        return ""
+    color = _SURFACE_COLOR[key]
+    rows = "".join(f"<tr><td>{_surface_where(e)}</td></tr>" for e in entries)
+    return (
+        f'<div class="chart-head" style="margin-top:14px">'
+        f'<span style="display:inline-block;width:10px;height:10px;border-radius:3px;'
+        f'background:{color};margin-right:7px"></span>{escape(heading)} '
+        f'<span class="muted" style="font-weight:400">({len(entries)})</span></div>'
+        f'<table class="brk"><tr><th>Endpoint / input</th></tr>{rows}</table>'
+    )
+
+
+def render_surface_diff_html(diff: SurfaceDiff) -> str:
+    """An HTML *fragment* (no document shell) summarising the surface diff, in the
+    same style as :func:`render_diff_html`. Every value is escaped — URL templates and
+    parameter names are attacker-influenced like everything else the crawler sees."""
+    s = diff.summary()
+    lead = (
+        f"Reachable surface vs. the previous scan: <b>{s['added']}</b> added, "
+        f"<b>{s['removed']}</b> removed, <b>{s['unchanged']}</b> unchanged "
+        f"(now {s['total_current']} entries, was {s['total_previous']})."
+    )
+    chips = "".join(
+        f'<span class="chip" style="background:{_SURFACE_COLOR[key]};color:#fff">'
+        f"{s[key]} {escape(label)}</span> "
+        for key, label in (("added", "added"), ("removed", "removed"), ("unchanged", "unchanged"))
+    )
+    sections = (
+        _surface_list("Added — reachable now, not before", "added", diff.added)
+        + _surface_list("Removed — reachable before, not now", "removed", diff.removed)
+        + _surface_list("Unchanged — reachable in both", "unchanged", diff.unchanged)
+    )
+    if not sections:
+        sections = '<p class="none" style="margin-top:12px">No surface discovered.</p>'
+    return (
+        f'<div class="surface-diff">'
+        f'<p class="desc" style="margin:0 0 10px">{lead}</p>'
+        f'<div style="display:flex;gap:8px;flex-wrap:wrap">{chips}</div>'
+        f"{sections}</div>"
+    )

@@ -25,6 +25,7 @@ NVD rate-limits anonymous callers (5 requests / 30s). Set ``NVD_API_KEY`` to rai
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import time
@@ -304,25 +305,215 @@ def build_feed(
     }
 
 
+# --------------------------------------------------------------- DB refresh job
+def _load_seed_records() -> list[dict]:
+    """The bundled seed records, used to populate an empty table on first run."""
+    if not _DATA_PATH.exists():
+        return []
+    with open(_DATA_PATH, encoding="utf-8") as fh:
+        return list((json.load(fh) or {}).get("records", []))
+
+
+def _content_hash(records: list[dict]) -> str:
+    """A hash over the *detection-relevant* content of a record set (product, cve,
+    severity, ranges), stable across runs regardless of provenance/date noise. This
+    is what makes a refresh idempotent: an unchanged upstream yields an equal hash."""
+    canonical = sorted(
+        json.dumps(
+            [r.get("product", ""), r.get("cve", ""), str(r.get("severity", "")),
+             r.get("ranges") or []],
+            sort_keys=True, separators=(",", ":"),
+        )
+        for r in records
+    )
+    return hashlib.sha256("\n".join(canonical).encode("utf-8")).hexdigest()
+
+
+def _fetch_all(
+    only: set[str] | None,
+    fetch_osv: Any,
+    fetch_nvd: Any,
+    log: Any,
+) -> tuple[list[dict], set[str], dict[str, str]]:
+    """Fetch and normalise every registered product. Returns (records, refreshed
+    product names, per-source error message). One product failing never aborts the
+    run — its coverage is preserved from the existing table by the caller."""
+    records: list[dict] = []
+    refreshed: set[str] = set()
+    errors: dict[str, str] = {}
+
+    for product, (ecosystem, package) in OSV_PRODUCTS.items():
+        if only and product not in only:
+            continue
+        try:
+            vulns = fetch_osv(ecosystem, package)
+            new = [
+                r | {"product": product, "source": "osv", "ecosystem": ecosystem}
+                for r in ingest_osv(vulns)
+                if r.get("product", "").lower() == package.lower() and r.get("ranges")
+            ]
+            records.extend(new)
+            refreshed.add(product)
+            log(f"  OSV  {product:<14} {len(new):>4} records")
+        except Exception as exc:  # noqa: BLE001 — one product must not fail the run
+            errors["osv"] = f"{product}: {type(exc).__name__}"
+            log(f"  OSV  {product:<14} FAILED ({type(exc).__name__}) — keeping stored data")
+
+    for product, cpe in NVD_PRODUCTS.items():
+        if only and product not in only:
+            continue
+        try:
+            vulns = fetch_nvd(cpe)
+            new = ingest_nvd(vulns, product, cpe)
+            for r in new:
+                r["source"] = "nvd"
+            records.extend(new)
+            refreshed.add(product)
+            log(f"  NVD  {product:<14} {len(new):>4} records")
+        except Exception as exc:  # noqa: BLE001
+            errors["nvd"] = f"{product}: {type(exc).__name__}"
+            log(f"  NVD  {product:<14} FAILED ({type(exc).__name__}) — keeping stored data")
+
+    return records, refreshed, errors
+
+
+def refresh_feed(
+    repo: Any,
+    *,
+    only: set[str] | None = None,
+    keep_existing: bool = True,
+    fetch_osv: Any = fetch_osv,
+    fetch_nvd: Any = fetch_nvd,
+    seed_records: list[dict] | None = None,
+    now: datetime | None = None,
+    verbose: bool = False,
+) -> dict:
+    """Refresh the persisted component-CVE feed from OSV.dev and NVD.
+
+    * Seeds an empty table from the bundled JSON first, so an air-gapped install has
+      working data even before it ever reaches the network.
+    * Fetches (via the injected ``fetch_*`` callables — the seam tests drive with
+      respx), normalises, and preserves stored records for any product that failed to
+      refresh, so a transient outage can never *shrink* coverage.
+    * Idempotent: computes a content hash and skips the record write when the upstream
+      is unchanged. Records per-source and aggregate metadata either way.
+    * Never raises: a fetch/parse failure is recorded in ``last_error`` and the stored
+      feed is left intact.
+
+    Returns a summary dict: ``changed``, ``records``, ``products``, ``errors``,
+    ``content_hash``.
+    """
+    now = now or datetime.now(UTC)
+
+    def log(msg: str) -> None:
+        if verbose:
+            print(msg, flush=True)
+
+    try:
+        repo.seed_intel_if_empty(_load_seed_records() if seed_records is None else seed_records)
+    except Exception as exc:  # noqa: BLE001 — seeding must never crash the job
+        log(f"  seed failed ({type(exc).__name__})")
+
+    records, refreshed, errors = _fetch_all(only, fetch_osv, fetch_nvd, log)
+
+    # Keep stored records for products we did not (or could not) refresh: coverage
+    # never regresses on a partial or offline run.
+    if keep_existing:
+        for rec in repo.get_intel_records():
+            if rec.get("product") not in refreshed:
+                records.append(rec)
+
+    # De-duplicate on (product, cve); a fetched record wins over a stored one.
+    seen: set[tuple[str, str]] = set()
+    deduped: list[dict] = []
+    for rec in records:
+        key = (rec.get("product", ""), rec.get("cve", ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        rec["summary"] = str(rec.get("summary", ""))[:300]
+        rec["references"] = list(rec.get("references") or rec.get("reference_urls") or [])[:4]
+        deduped.append(rec)
+
+    content_hash = _content_hash(deduped)
+    meta = repo.get_intel_metadata("feed") or {}
+    changed = content_hash != meta.get("content_hash")
+
+    if changed:
+        repo.replace_intel_records(deduped)
+
+    # Aggregate metadata is always refreshed (a run happened); last_success_at only
+    # advances on a clean run, so a stuck feed is visible as a stale success time.
+    last_success = now if not errors else meta.get("last_success_at") or now
+    repo.update_intel_metadata(
+        "feed",
+        last_fetched_at=now,
+        last_success_at=last_success,
+        record_count=len(deduped),
+        content_hash=content_hash,
+        last_error="; ".join(f"{k}: {v}" for k, v in errors.items()) if errors else None,
+    )
+    for source in ("osv", "nvd"):
+        count = sum(1 for r in deduped if r.get("source") == source)
+        repo.update_intel_metadata(
+            source,
+            last_fetched_at=now,
+            last_success_at=None if source in errors else now,
+            record_count=count,
+            last_error=errors.get(source),
+        )
+
+    products = len({r.get("product", "") for r in deduped})
+    log(
+        f"\n{'changed' if changed else 'unchanged'}: {len(deduped)} records across "
+        f"{products} products" + (f" ({len(errors)} source error(s))" if errors else "")
+    )
+    return {
+        "changed": changed,
+        "records": len(deduped),
+        "products": products,
+        "errors": errors,
+        "content_hash": content_hash,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Refresh the component CVE feed.")
-    parser.add_argument("--out", default=str(_DATA_PATH), help="output feed path")
     parser.add_argument("--only", default="", help="comma-separated product subset")
     parser.add_argument(
-        "--no-seed", action="store_true", help="do not retain existing records"
+        "--no-seed", action="store_true", help="do not retain existing/stored records"
     )
+    parser.add_argument(
+        "--out", default="", help="legacy: write a feed JSON file instead of the DB "
+        "(used to regenerate the bundled seed)",
+    )
+    parser.add_argument("--db-url", default="", help="override DAST_DATABASE_URL")
     args = parser.parse_args(argv)
 
     only = {p.strip() for p in args.only.split(",") if p.strip()} or None
-    print("Refreshing component CVE intelligence…", flush=True)
-    doc = build_feed(only=only, keep_seed=not args.no_seed)
 
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh, indent=1, ensure_ascii=False)
-    products = len({r["product"] for r in doc["records"]})
-    print(f"\nWrote {len(doc['records'])} records across {products} products → {out}")
+    # Legacy JSON mode: regenerate a bundled seed file. Kept so the seed can still be
+    # rebuilt; the default (no --out) is the DB-persisted refresh.
+    if args.out:
+        print("Refreshing component CVE intelligence → JSON…", flush=True)
+        doc = build_feed(only=only, keep_seed=not args.no_seed)
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with open(out, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1, ensure_ascii=False)
+        products = len({r["product"] for r in doc["records"]})
+        print(f"\nWrote {len(doc['records'])} records across {products} products → {out}")
+        return 0
+
+    # DB mode (default): persist into the intelligence-feed table and record metadata.
+    from storage import Database, Repository
+
+    db = Database(args.db_url or None)
+    repo = Repository(db)
+    print("Refreshing component CVE intelligence → database…", flush=True)
+    summary = refresh_feed(repo, only=only, keep_existing=not args.no_seed, verbose=True)
+    if summary["errors"]:
+        print(f"warning: some sources failed: {summary['errors']}", flush=True)
     return 0
 
 

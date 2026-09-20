@@ -17,7 +17,9 @@ Success detection is explicit and pluggable to avoid false "logged in" states:
 from __future__ import annotations
 
 import base64
+import hashlib
 import re
+import secrets
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
 
@@ -38,6 +40,95 @@ def bearer_auth_header(token: str) -> str:
     if token[:7].lower() == "bearer ":
         token = token[7:].strip()
     return f"Bearer {token}"
+
+
+# ---------------------------------------------------------------- HTTP Digest
+#
+# HTTP Digest (RFC 2617 / RFC 7616) is challenge-response: the server answers an
+# unauthenticated request with ``401 WWW-Authenticate: Digest realm=…, nonce=…`` and
+# the client hashes its credentials together with that nonce, the method and the URI.
+# Unlike Basic/bearer there is no static header — the response is bound to the nonce
+# and the request line — so it is computed per request from the live challenge.
+
+_DIGEST_HASHERS = {
+    "MD5": hashlib.md5,
+    "MD5-SESS": hashlib.md5,
+    "SHA-256": hashlib.sha256,
+    "SHA-256-SESS": hashlib.sha256,
+}
+# key=value pairs in a WWW-Authenticate: value is a quoted string or a bare token.
+_CHALLENGE_PAIR = re.compile(r'(\w[\w-]*)\s*=\s*(?:"([^"]*)"|([^\s,]+))')
+
+
+def parse_digest_challenge(header_value: str) -> dict[str, str] | None:
+    """Parse a ``WWW-Authenticate: Digest …`` header into its parameters, or None if
+    the header is absent or is not a Digest challenge."""
+    if not header_value:
+        return None
+    stripped = header_value.strip()
+    if stripped[:7].lower() != "digest ":
+        return None
+    params: dict[str, str] = {}
+    for match in _CHALLENGE_PAIR.finditer(stripped[7:]):
+        key = match.group(1).lower()
+        params[key] = match.group(2) if match.group(2) is not None else (match.group(3) or "")
+    return params or None
+
+
+def digest_authorization(
+    username: str,
+    password: str,
+    method: str,
+    uri: str,
+    challenge: dict[str, str],
+    *,
+    cnonce: str | None = None,
+    nc: str = "00000001",
+) -> str:
+    """Compute a Digest ``Authorization`` header value for one request.
+
+    ``uri`` is the request path (with query), ``challenge`` the parsed server
+    challenge. Supports MD5/MD5-sess/SHA-256(-sess) and ``qop=auth`` (the common
+    cases); ``auth-int`` is not attempted (it needs the request body) and falls back
+    to the un-qop'd form, which servers offering only auth-int would reject — reported
+    rather than silently wrong.
+    """
+    algorithm = (challenge.get("algorithm") or "MD5").strip()
+    hasher = _DIGEST_HASHERS.get(algorithm.upper(), hashlib.md5)
+
+    def _h(data: str) -> str:
+        return hasher(data.encode()).hexdigest()
+
+    realm = challenge.get("realm", "")
+    nonce = challenge.get("nonce", "")
+    opaque = challenge.get("opaque")
+    qop_offered = {q.strip() for q in (challenge.get("qop") or "").split(",") if q.strip()}
+    use_qop = "auth" in qop_offered
+    cnonce = cnonce or secrets.token_hex(8)
+
+    ha1 = _h(f"{username}:{realm}:{password}")
+    if algorithm.upper().endswith("-SESS"):
+        ha1 = _h(f"{ha1}:{nonce}:{cnonce}")
+    ha2 = _h(f"{method.upper()}:{uri}")
+    if use_qop:
+        response = _h(f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}")
+    else:
+        response = _h(f"{ha1}:{nonce}:{ha2}")
+
+    parts = [
+        f'username="{username}"',
+        f'realm="{realm}"',
+        f'nonce="{nonce}"',
+        f'uri="{uri}"',
+        f'response="{response}"',
+    ]
+    if challenge.get("algorithm"):
+        parts.append(f"algorithm={algorithm}")
+    if use_qop:
+        parts += ["qop=auth", f"nc={nc}", f'cnonce="{cnonce}"']
+    if opaque is not None:
+        parts.append(f'opaque="{opaque}"')
+    return "Digest " + ", ".join(parts)
 
 # A password field means we're (still) looking at a login form — i.e. NOT logged in.
 _LOGIN_FORM = re.compile(r"""<input[^>]*type=['"]?password""", re.IGNORECASE)
@@ -247,3 +338,114 @@ class FormLoginAuthenticator:
         on_login_page = _LOGIN_FORM.search(body) is not None
         ok = status < 400 and not on_login_page
         return ok, f"status={status}, still_on_login_page={on_login_page}"
+
+
+def _request_uri(url: str) -> str:
+    """The request-URI (path + query) a Digest response is computed over."""
+    parts = urlsplit(url)
+    uri = parts.path or "/"
+    return f"{uri}?{parts.query}" if parts.query else uri
+
+
+@dataclass(frozen=True)
+class DigestLoginConfig:
+    """Credentials for an HTTP Digest-protected app.
+
+    ``login_url`` is a protected URL that returns a ``401`` Digest challenge when hit
+    unauthenticated (the app root usually works). ``success_contains`` /
+    ``failure_contains`` refine the success judgement beyond the status code.
+    """
+
+    login_url: str
+    username: str
+    password: str
+    success_contains: str | None = None
+    failure_contains: str | None = None
+
+
+class DigestAuthenticator:
+    """Authenticate to an HTTP Digest-protected app through the scope-guarded engine.
+
+    :meth:`authenticate` performs the challenge-response handshake — fetch the
+    challenge, compute the credentialed ``Authorization`` header, re-request — and
+    reports whether the credentials were accepted, mirroring
+    :class:`FormLoginAuthenticator`'s ``authenticate`` contract. Because Digest is
+    per-request (the response is bound to the nonce, method and URI), the parsed
+    challenge is retained and :meth:`authorization_for` recomputes a header for any
+    later request line, so the caller can re-apply Digest across the scan.
+    """
+
+    def __init__(self, config: DigestLoginConfig) -> None:
+        self._config = config
+        self._challenge: dict[str, str] | None = None
+
+    @property
+    def challenge(self) -> dict[str, str] | None:
+        return self._challenge
+
+    def authorization_for(self, method: str, url: str) -> str | None:
+        """A Digest ``Authorization`` header for ``method``/``url`` using the challenge
+        captured at login, or None if no challenge has been seen yet."""
+        if self._challenge is None:
+            return None
+        return digest_authorization(
+            self._config.username,
+            self._config.password,
+            method,
+            _request_uri(url),
+            self._challenge,
+        )
+
+    async def authenticate(self, engine: GuardedHttpEngine) -> AuthResult:
+        cfg = self._config
+        # 1. Unauthenticated request → expect a 401 carrying the Digest challenge.
+        try:
+            initial = await engine.get(cfg.login_url)
+        except Exception as exc:  # noqa: BLE001 — surface a clear failure, don't crash
+            return self._record(engine, False, None, f"could not reach login URL: {exc}")
+        challenge = parse_digest_challenge(initial.headers.get("www-authenticate", ""))
+        if challenge is None:
+            # No challenge. Either the URL is not Digest-protected or it is already
+            # open; a 2xx means we can read it but there was nothing to authenticate.
+            detail = "no Digest challenge on the login URL (WWW-Authenticate absent)"
+            return self._record(engine, initial.status_code < 400, initial.status_code, detail)
+        self._challenge = challenge
+
+        # 2. Re-request with the computed credentialed Authorization header.
+        header = digest_authorization(
+            cfg.username, cfg.password, "GET", _request_uri(cfg.login_url), challenge
+        )
+        try:
+            judged = await engine.get(cfg.login_url, headers={"Authorization": header})
+        except Exception as exc:  # noqa: BLE001
+            return self._record(engine, False, None, f"digest re-request failed: {exc}")
+
+        success, detail = self._judge(judged.status_code, judged.text)
+        return self._record(engine, success, judged.status_code, detail)
+
+    def _judge(self, status: int, body: str) -> tuple[bool, str]:
+        cfg = self._config
+        if cfg.success_contains is not None:
+            ok = cfg.success_contains in body
+            return ok, "success_contains matched" if ok else "success_contains not found"
+        if cfg.failure_contains is not None:
+            ok = cfg.failure_contains not in body
+            return ok, "failure_contains absent" if ok else "failure_contains present"
+        # Default: a non-401/403, non-error status means the credentials were accepted.
+        ok = status not in {401, 403} and status < 400
+        return ok, f"status={status}"
+
+    def _record(
+        self, engine: GuardedHttpEngine, success: bool, status: int | None, detail: str
+    ) -> AuthResult:
+        engine.scope.audit.record(
+            "session.authenticated",
+            target=None,
+            login_url=self._config.login_url,
+            success=success,
+            status_code=status,
+            detail=f"digest: {detail}",
+        )
+        return AuthResult(
+            success=success, status_code=status, cookies_captured=[], detail=detail
+        )

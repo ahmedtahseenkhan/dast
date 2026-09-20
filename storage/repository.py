@@ -32,6 +32,8 @@ from .models import (
     FindingTriageRow,
     InputRow,
     IntegrationSettingRow,
+    IntelCveRow,
+    IntelFeedMetaRow,
     LoginAttemptRow,
     MfaRecoveryCodeRow,
     OastInteractionRow,
@@ -1966,3 +1968,185 @@ class Repository:
                 row.value = dict(value)
                 row.updated_by = updated_by
                 row.updated_at = at or _utcnow()
+
+    # ----------------------------------------------------- intelligence feed
+    # The persisted component→CVE feed. Records are stored in the same shape the
+    # pure matcher in ``detection.intel.feed`` consumes (``product``/``ranges``/…),
+    # so building an ``IntelFeed`` from the table is a straight ``parse_feed`` and the
+    # (component, version) lookup reuses the same ``VersionRange`` logic. Feeding the
+    # scanner is read-only and never touches the network; the refresh job owns writes.
+    @staticmethod
+    def _parse_dt(value: Any) -> datetime | None:
+        if value in (None, ""):
+            return None
+        if isinstance(value, datetime):
+            return _aware(value)
+        try:
+            return _aware(datetime.fromisoformat(str(value).replace("Z", "+00:00")))
+        except ValueError:
+            return None
+
+    @classmethod
+    def _intel_values(cls, r: dict, component: str, cve: str, source: str) -> dict:
+        cvss = r.get("cvss")
+        return {
+            "component": component,
+            "cve": cve,
+            "source": source,
+            "ecosystem": r.get("ecosystem"),
+            "severity": str(r.get("severity", "medium")).lower(),
+            "cvss": float(cvss) if cvss is not None else None,
+            "summary": str(r.get("summary", ""))[:1000],
+            "ranges": list(r.get("ranges") or []),
+            "reference_urls": list(r.get("references") or r.get("reference_urls") or []),
+            "published_at": cls._parse_dt(r.get("published") or r.get("published_at")),
+            "modified_at": cls._parse_dt(r.get("modified") or r.get("modified_at")),
+        }
+
+    @staticmethod
+    def _intel_record_dict(row: IntelCveRow) -> dict:
+        """A feed-record dict, keyed the way ``detection.intel.feed.parse_feed`` wants."""
+        return {
+            "product": row.component,
+            "ecosystem": row.ecosystem,
+            "cve": row.cve,
+            "severity": row.severity,
+            "cvss": row.cvss,
+            "summary": row.summary or "",
+            "ranges": list(row.ranges or []),
+            "references": list(row.reference_urls or []),
+            "source": row.source,
+            "published": _aware(row.published_at).isoformat() if row.published_at else None,
+            "modified": _aware(row.modified_at).isoformat() if row.modified_at else None,
+        }
+
+    def upsert_intel_records(self, records: list[dict], *, default_source: str = "seed") -> int:
+        """Bulk upsert feed records, keyed by (component, cve, source). Returns the
+        number of records written (inserted or updated)."""
+        if not records:
+            return 0
+        sources = {r.get("source") or default_source for r in records}
+        with self._db.Session() as s, s.begin():
+            existing: dict[tuple[str, str, str], IntelCveRow] = {}
+            for row in s.scalars(
+                select(IntelCveRow).where(IntelCveRow.source.in_(sources))
+            ).all():
+                existing[(row.component, row.cve, row.source)] = row
+            written = 0
+            for r in records:
+                component = r.get("product") or r.get("component") or ""
+                cve = r.get("cve") or ""
+                if not component or not cve:
+                    continue
+                source = r.get("source") or default_source
+                vals = self._intel_values(r, component, cve, source)
+                row = existing.get((component, cve, source))
+                if row is None:
+                    row = IntelCveRow(**vals)
+                    s.add(row)
+                    existing[(component, cve, source)] = row
+                else:
+                    for k, v in vals.items():
+                        setattr(row, k, v)
+                written += 1
+            return written
+
+    def replace_intel_records(
+        self, records: list[dict], *, sources: list[str] | None = None,
+        default_source: str = "seed",
+    ) -> int:
+        """Replace the feed table (or just the given ``sources``) with ``records`` in
+        one transaction. Used by the refresh job so stale CVEs never linger."""
+        with self._db.Session() as s, s.begin():
+            stmt = delete(IntelCveRow)
+            if sources is not None:
+                stmt = stmt.where(IntelCveRow.source.in_(sources))
+            s.execute(stmt)
+            written = 0
+            for r in records:
+                component = r.get("product") or r.get("component") or ""
+                cve = r.get("cve") or ""
+                if not component or not cve:
+                    continue
+                source = r.get("source") or default_source
+                s.add(IntelCveRow(**self._intel_values(r, component, cve, source)))
+                written += 1
+            return written
+
+    def count_intel_records(self, source: str | None = None) -> int:
+        from sqlalchemy import func
+
+        with self._db.Session() as s:
+            stmt = select(func.count()).select_from(IntelCveRow)
+            if source is not None:
+                stmt = stmt.where(IntelCveRow.source == source)
+            return int(s.scalar(stmt) or 0)
+
+    def get_intel_records(self, component: str | None = None) -> list[dict]:
+        """All feed records (or those for one component) as feed-record dicts."""
+        with self._db.Session() as s:
+            stmt = select(IntelCveRow)
+            if component is not None:
+                stmt = stmt.where(IntelCveRow.component == component)
+            return [self._intel_record_dict(r) for r in s.scalars(stmt).all()]
+
+    def match_component_cves(self, component: str, version: Any) -> list[dict]:
+        """CVEs affecting ``(component, version)`` — the same version-range match
+        ``detection.intel.feed`` does, run against the DB rows for that component.
+
+        ``version`` may be a raw string ("2.4.49") or an already-parsed tuple."""
+        from detection.intel.feed import CveRecord, parse_version
+
+        parsed = parse_version(version) if isinstance(version, str) else version
+        out: list[dict] = []
+        for rec in self.get_intel_records(component):
+            if CveRecord.from_dict(rec).affects(parsed):
+                out.append(rec)
+        return out
+
+    @staticmethod
+    def _intel_meta_dict(row: IntelFeedMetaRow) -> dict:
+        return {
+            "source": row.source,
+            "last_fetched_at": _aware(row.last_fetched_at),
+            "last_success_at": _aware(row.last_success_at),
+            "record_count": int(row.record_count or 0),
+            "content_hash": row.content_hash,
+            "last_error": row.last_error,
+        }
+
+    def get_intel_metadata(self, source: str | None = None) -> Any:
+        """One source's metadata dict (or None), or every row when ``source`` is None."""
+        with self._db.Session() as s:
+            if source is not None:
+                row = s.get(IntelFeedMetaRow, source)
+                return self._intel_meta_dict(row) if row else None
+            return [self._intel_meta_dict(r) for r in s.scalars(select(IntelFeedMetaRow)).all()]
+
+    def update_intel_metadata(self, source: str, **fields: Any) -> dict:
+        """Create or update a source's feed metadata. Only the passed fields change."""
+        allowed = {"last_fetched_at", "last_success_at", "record_count",
+                   "content_hash", "last_error"}
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"unknown intel metadata field(s) {sorted(unknown)}")
+        with self._db.Session() as s, s.begin():
+            row = s.get(IntelFeedMetaRow, source)
+            if row is None:
+                row = IntelFeedMetaRow(source=source, record_count=0)
+                s.add(row)
+            for k, v in fields.items():
+                setattr(row, k, v)
+            s.flush()
+            return self._intel_meta_dict(row)
+
+    def seed_intel_if_empty(self, records: list[dict]) -> int:
+        """Load the bundled seed into an empty feed table (air-gapped first run).
+
+        Returns the number of rows seeded (0 when the table already has data), so a
+        caller can tell a fresh install from a populated one."""
+        if self.count_intel_records() > 0:
+            return 0
+        written = self.upsert_intel_records(records, default_source="seed")
+        self.update_intel_metadata("seed", record_count=written)
+        return written

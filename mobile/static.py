@@ -105,14 +105,14 @@ def analyze_apk(path: str | Path) -> list[Finding]:
     return findings
 
 
-def _secret_finding(rule: _SecretRule, entry: str, secret: str) -> Finding:
+def _secret_finding(rule: _SecretRule, entry: str, secret: str, scheme: str = "apk") -> Finding:
     return Finding(
         check_id=f"mobile-{rule.rule_id}",
         title=rule.title,
         severity=rule.severity,
         confidence=0.85,
         cwe="CWE-798",
-        target_url=f"apk://{entry}",
+        target_url=f"{scheme}://{entry}",
         location="mobile",
         method="STATIC",
         owasp="A02:2021 Cryptographic Failures",

@@ -25,6 +25,9 @@ from urllib.parse import urlsplit
 
 from detection import Finding, cvss, reverify
 from detection.engine import Severity
+from detection.intel import load_feed_from_repository, set_feed_provider
+from detection.intel.feed import default_feed
+from detection.intel.update import _load_seed_records
 from detection.orchestrator import LocalDetectionEngine, build_default_engine
 from integrations import NotificationRule, Notifier, finding_to_dict
 from oast import DbCollaborator
@@ -46,6 +49,7 @@ from scanner.http_engine import (
     OAuth2Config,
     SessionKeeper,
 )
+from scanner.http_engine.auth import DigestAuthenticator, DigestLoginConfig
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.scope import (
     AuditLog,
@@ -278,6 +282,7 @@ class ScanRecord:
     login: FormLoginConfig | None = None
     secondary_login: FormLoginConfig | None = None
     oauth: OAuth2Config | None = None  # OAuth2 machine-to-machine auth (fetched token)
+    digest: DigestLoginConfig | None = None  # HTTP Digest auth (challenge-response)
     imported_inputs: list[InjectableInput] | None = None
     imported_endpoints: list[str] | None = None
     status: str = "queued"
@@ -322,6 +327,32 @@ def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+class _DigestReauthenticator:
+    """Adapts :class:`DigestAuthenticator` to the SessionKeeper reauthenticator
+    protocol: re-run the Digest handshake and re-install the (seed-line) credential.
+
+    Digest is per-request — the ``response`` is bound to the nonce, method and URI —
+    but the guarded engine exposes only ``set_default_header`` (no per-request header
+    hook), so the installed ``Authorization`` is computed for a GET of the seed URL.
+    That authenticates request lines the server accepts under nonce reuse (``qop=auth``);
+    where a server binds strictly per-URI, this reauth restores the session on a
+    logged-out signal rather than pre-signing every probe. See the wiring note in
+    ``run_scan`` and docs/TECHNICAL_DOCUMENTATION.md §6.
+    """
+
+    def __init__(self, authenticator: DigestAuthenticator, seed_url: str) -> None:
+        self._auth = authenticator
+        self._seed_url = seed_url
+
+    async def reauthenticate(self, engine: GuardedHttpEngine) -> bool:
+        result = await self._auth.authenticate(engine)
+        if result.success:
+            header = self._auth.authorization_for("GET", self._seed_url)
+            if header:
+                engine.set_default_header("Authorization", header)
+        return result.success
+
+
 class AppState(IdentityMixin):
     def __init__(
         self,
@@ -357,6 +388,7 @@ class AppState(IdentityMixin):
         self.siem_targets: list[tuple[dict, Any]] = self.rebuild_siem_sinks()
         self._siem_tasks: set[asyncio.Task[None]] = set()
         self._last_maintenance: datetime | None = None
+        self._last_intel_refresh: datetime | None = None
         # Schedules live in the ``schedules`` table. This maps ids to the Schedule
         # objects *this process* handed out, so a caller holding one sees its
         # next/last run advance when the schedule fires; the DB stays the truth.
@@ -512,6 +544,7 @@ class AppState(IdentityMixin):
         login: FormLoginConfig | None = None,
         secondary_login: FormLoginConfig | None = None,
         oauth: OAuth2Config | None = None,
+        digest: DigestLoginConfig | None = None,
         imported_inputs: list[InjectableInput] | None = None,
         imported_endpoints: list[str] | None = None,
         owner: str | None = None,
@@ -540,6 +573,7 @@ class AppState(IdentityMixin):
             login=login,
             secondary_login=secondary_login,
             oauth=oauth,
+            digest=digest,
             imported_inputs=imported_inputs,
             imported_endpoints=imported_endpoints,
             created_at=_utcnow(),
@@ -576,6 +610,12 @@ class AppState(IdentityMixin):
         # re-entering or queueing secrets.
         if login is not None:
             self.repo.save_scan_login(record.id, asdict(login))
+        elif digest is not None:
+            # Digest shares the per-scan (encrypted) login store — a scan uses form
+            # OR digest, never both — tagged with a ``mode`` discriminator so
+            # ``load_scan_for_run`` rebuilds the right config. The password is
+            # encrypted at rest exactly like a form password and never returned.
+            self.repo.save_scan_login(record.id, {"mode": "digest", **asdict(digest)})
         if record.auth_headers or oauth is not None:
             payload: dict[str, Any] = {}
             if record.auth_headers:
@@ -628,7 +668,12 @@ class AppState(IdentityMixin):
         record = self._record_from_dict(d)
         login_dict = self.stored_login(scan_id)
         if login_dict is not None:
-            record.login = FormLoginConfig(**login_dict)
+            if login_dict.get("mode") == "digest":
+                record.digest = DigestLoginConfig(
+                    **{k: v for k, v in login_dict.items() if k != "mode"}
+                )
+            else:
+                record.login = FormLoginConfig(**login_dict)
         creds = self.repo.get_scan_credentials(scan_id)
         if creds is not None:
             payload = creds.get("payload") or {}
@@ -636,6 +681,105 @@ class AppState(IdentityMixin):
                 record.auth_headers = dict(payload["auth_headers"])
             if payload.get("oauth"):
                 record.oauth = OAuth2Config(**payload["oauth"])
+        return record
+
+    # ----------------------------------------------------- intelligence feed
+    def install_intel_feed(self) -> int:
+        """Register this process's DB-backed vulnerability-intelligence provider and
+        seed an empty feed table from the bundled JSON.
+
+        After this, ``detection.intel.default_feed()`` — and therefore every
+        component-version check — reads the persisted feed for this repository. Called
+        at API and worker startup. Returns the number of seed rows written (0 when the
+        table already has data). Best-effort: a failure never blocks startup."""
+        try:
+            set_feed_provider(lambda: load_feed_from_repository(self.repo))
+            seeded = self.repo.seed_intel_if_empty(_load_seed_records())
+            default_feed.cache_clear()
+            return seeded
+        except Exception as exc:  # noqa: BLE001 — intel must never block boot
+            self.audit.record("intel.install_failed", error=f"{type(exc).__name__}: {exc}")
+            return 0
+
+    def create_mobile_scan(
+        self,
+        result: Any,
+        *,
+        owner: str | None = None,
+        workspace_id: str | None = None,
+        authorized_by: str = "",
+        backend_scan_id: str | None = None,
+    ) -> ScanRecord:
+        """Persist a completed mobile static analysis as a scan of kind ``mobile``.
+
+        The findings go through the normal findings path (``save_findings``) so they
+        appear in ``/scans/{id}/findings``, the issue list and the reports. The result
+        JSON carries the mobile view (platform, package_ref, MASVS summary and the
+        auto-launched backend scan id, if any). Marked ``completed`` immediately —
+        there is nothing to run, the analysis already happened on the uploaded file.
+        """
+        from reports.mobile_report import masvs_summary
+
+        now = _utcnow()
+        target = host_of(result.package_ref)
+        masvs = masvs_summary(result)
+        record = ScanRecord(
+            id=uuid.uuid4().hex,
+            seed_url=result.package_ref,
+            target=target,
+            active=False,
+            dynamic=False,
+            profile="mobile",
+            status="completed",
+            created_at=now,
+            started_at=now,
+            finished_at=now,
+            owner=owner,
+            workspace_id=workspace_id,
+            findings=list(result.findings),
+        )
+        record.result = {
+            "kind": "mobile",
+            "platform": result.platform,
+            "package_ref": result.package_ref,
+            "has_backend_endpoints": bool(result.has_backend_endpoints),
+            "backend_endpoint_count": len(result.scan_seeds.endpoints),
+            "backend_scan_id": backend_scan_id,
+            "authorized_by": authorized_by,
+            "masvs": masvs,
+            "findings": len(result.findings),
+            "findings_by_severity": _severity_counts(list(result.findings)),
+        }
+        self.scans[record.id] = record
+        self.repo.create_scan({
+            "id": record.id,
+            "seed_url": record.seed_url,
+            "target": record.target,
+            "status": record.status,
+            "max_depth": record.max_depth,
+            "max_pages": record.max_pages,
+            "active": record.active,
+            "created_at": record.created_at,
+            "result": record.result,
+            "owner": owner,
+            "workspace_id": workspace_id,
+            "asset_id": None,
+            "rate_limit_rps": None,
+            "dynamic": record.dynamic,
+            "allow_destructive": False,
+            "profile": record.profile,
+            "exclude_paths": None,
+        })
+        self.repo.update_scan(
+            record.id, status="completed", started_at=now, finished_at=now,
+            result=record.result,
+        )
+        self.repo.save_findings(record.id, record.findings)
+        self.audit.record(
+            "mobile.scanned", scan_id=record.id, target=result.package_ref,
+            platform=result.platform, findings=len(record.findings),
+            authorized_by=authorized_by, backend_scan_id=backend_scan_id,
+        )
         return record
 
     # ----------------------------------------------------------------- triage
@@ -1034,7 +1178,12 @@ class AppState(IdentityMixin):
                 "rendering for single-page applications. WebSocket endpoints are only "
                 "observed in this mode, so WebSocket security was not tested."
             )
-        if record.login is None and record.auth_headers is None and record.oauth is None:
+        if (
+            record.login is None
+            and record.auth_headers is None
+            and record.oauth is None
+            and record.digest is None
+        ):
             warnings.append(
                 "No credentials were provided — the authenticated-vs-unauthenticated "
                 "coverage comparison was skipped, and anything behind a login was not "
@@ -1871,7 +2020,9 @@ class AppState(IdentityMixin):
         discovered endpoints with a *fresh, unauthenticated* engine and reports how
         many were reachable only because credentials were supplied — the surface an
         unauthenticated scan would have missed. Informational; never fatal."""
-        authenticated = bool(record.login or record.auth_headers or record.oauth)
+        authenticated = bool(
+            record.login or record.auth_headers or record.oauth or record.digest
+        )
         if not authenticated or not endpoints:
             return []
         sample = endpoints[:15]
@@ -1963,6 +2114,8 @@ class AppState(IdentityMixin):
                 urls += [login.login_url, login.verify_url]
         if record.oauth is not None:
             urls.append(record.oauth.token_url)
+        if record.digest is not None:
+            urls.append(record.digest.login_url)
         target = (host_of(record.seed_url) or "").lower()
         hosts = {(url_host(u) or "").lower() for u in urls}
         return sorted(h for h in hosts if h and h != target)
@@ -2017,6 +2170,7 @@ class AppState(IdentityMixin):
             async with self._engine_for(record, headers=record.auth_headers or None) as engine:
                 authenticated = None
                 oauth_auth: OAuth2Authenticator | None = None
+                digest_auth: DigestAuthenticator | None = None
                 if record.oauth is not None:
                     # OAuth2 machine-to-machine: exchange credentials for a bearer
                     # token at the identity provider (scope-gated like every request)
@@ -2050,6 +2204,24 @@ class AppState(IdentityMixin):
                         record.status = "failed"
                         record.error = f"authentication_failed: {detail}"
                         return
+                elif record.digest is not None:
+                    # HTTP Digest: run the challenge-response handshake, then install
+                    # the credentialed Authorization header. Digest binds the response
+                    # to the nonce/method/URI and the engine has no per-request header
+                    # hook, so the installed header is computed for a GET of the seed
+                    # URL — valid where the server accepts nonce reuse (qop=auth); the
+                    # SessionKeeper below re-runs the handshake on a logged-out signal.
+                    self._set_phase(record, "authenticating")
+                    digest_auth = DigestAuthenticator(record.digest)
+                    auth = await digest_auth.authenticate(engine)
+                    authenticated = auth.success
+                    if not auth.success:
+                        record.status = "failed"
+                        record.error = f"authentication_failed: {auth.detail}"
+                        return
+                    header = digest_auth.authorization_for("GET", record.seed_url)
+                    if header:
+                        engine.set_default_header("Authorization", header)
 
                 if record.imported_inputs is not None:
                     # API scan: inputs come from the spec, not the spider.
@@ -2125,6 +2297,10 @@ class AppState(IdentityMixin):
                 if record.login is not None:
                     reauth = await FormLoginAuthenticator(record.login).authenticate(engine)
                     authenticated = reauth.success
+                elif record.digest is not None and digest_auth is not None:
+                    header = digest_auth.authorization_for("GET", record.seed_url)
+                    if header:
+                        engine.set_default_header("Authorization", header)
 
                 # Keep the session alive across the active pass. Form-login and OAuth2
                 # scans can re-authenticate and retry when a probe comes back logged
@@ -2139,6 +2315,10 @@ class AppState(IdentityMixin):
                 elif record.login is not None:
                     session_keeper = SessionKeeper(
                         prober, engine, FormLoginReauthenticator(record.login)
+                    )
+                elif record.digest is not None and digest_auth is not None:
+                    session_keeper = SessionKeeper(
+                        prober, engine, _DigestReauthenticator(digest_auth, record.seed_url)
                     )
                 elif record.auth_headers is not None:
                     session_keeper = SessionKeeper(prober, engine, reauthenticator=None)
@@ -2761,4 +2941,32 @@ class AppState(IdentityMixin):
             result["tickets"] = await self.sync_tickets()
         except Exception as exc:  # noqa: BLE001
             result["tickets_error"] = f"{type(exc).__name__}: {exc}"
+        intel = await self._maybe_refresh_intel(now)
+        if intel is not None:
+            result["intel"] = intel
         return result
+
+    async def _maybe_refresh_intel(self, now: datetime) -> dict | None:
+        """Refresh the CVE feed on a long interval when DAST_INTEL_REFRESH_HOURS is
+        set (>0; off by default). Runs under the caller's scheduler lease, in a
+        thread (the fetch is blocking), and never raises."""
+        hours = _env_int("DAST_INTEL_REFRESH_HOURS", 0)
+        if hours <= 0:
+            return None
+        last = self._last_intel_refresh
+        if last is not None and (now - last).total_seconds() < hours * 3600:
+            return None
+        self._last_intel_refresh = now
+        try:
+            from detection.intel.update import refresh_feed
+
+            summary = await asyncio.to_thread(refresh_feed, self.repo)
+            default_feed.cache_clear()
+            self.audit.record(
+                "intel.refreshed", changed=summary.get("changed"),
+                records=summary.get("records"), source="scheduler",
+            )
+            return summary
+        except Exception as exc:  # noqa: BLE001 — maintenance must not kill the loop
+            self.audit.record("intel.refresh_failed", error=f"{type(exc).__name__}: {exc}")
+            return {"error": f"{type(exc).__name__}: {exc}"}

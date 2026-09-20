@@ -519,6 +519,9 @@ export type SchedulePatch = Partial<Pick<Schedule,
 }
 
 export interface LoginConfig {
+  /** Login mechanism. Omitted/'form' is a form POST (or 'cookie' when session_cookie
+   *  is set); 'digest' does an HTTP Digest handshake against login_url. */
+  mode?: 'form' | 'cookie' | 'digest'
   login_url: string
   username_field: string
   password_field: string
@@ -529,6 +532,8 @@ export interface LoginConfig {
   cookies?: Record<string, string>
   verify_url?: string | null
   success_contains?: string | null
+  /** Refines the Digest success check when a bad password still returns 200. */
+  failure_contains?: string | null
   session_cookie?: string | null
 }
 
@@ -765,3 +770,94 @@ export interface Branding {
 }
 
 export type BrandingBody = Record<BrandingField, string>
+
+/* ------------------------------------------------ vulnerability intel feed */
+
+/** One row of GET /intel/status — a feed source's freshness. `feed` is the
+ *  aggregate; `osv` / `nvd` / `seed` are the per-source rows. */
+export interface IntelSourceStatus {
+  source: string
+  last_fetched_at: string | null
+  last_success_at: string | null
+  record_count: number
+  content_hash: string | null
+  last_error: string | null
+}
+
+/** GET /intel/status */
+export interface IntelStatus {
+  sources: IntelSourceStatus[]
+}
+
+/** POST /intel/refresh */
+export interface IntelRefreshResult {
+  changed: boolean
+  records: number
+  products: number
+  /** source name → error message; empty when every source was reached. */
+  errors: Record<string, string>
+  content_hash: string | null
+  sources: IntelSourceStatus[]
+}
+
+/* ---------------------------------------------------- mobile app scanning */
+
+/** One MASVS category in a mobile scan's coverage summary. */
+export interface MasvsCategory {
+  id: string
+  title: string
+  finding_count: number
+  severity_counts: Record<string, number>
+}
+
+export interface MasvsSummary {
+  categories: MasvsCategory[]
+  total_findings: number
+  severity_totals: Record<string, number>
+}
+
+/** POST /mobile/scan and GET /mobile/scan/{id}. */
+export interface MobileScanResult {
+  id: string
+  platform: string | null
+  package_ref: string
+  status: string
+  has_backend_endpoints: boolean
+  backend_endpoint_count: number
+  /** The auto-launched backend DAST scan id, when scan_backend was requested. */
+  backend_scan_id: string | null
+  authorized_by: string
+  masvs: MasvsSummary
+  created_at?: string | null
+  findings: Finding[]
+}
+
+/** Options for POST /mobile/scan (the package is the raw request body). */
+export interface MobileScanOptions {
+  authorizedBy: string
+  filename: string
+  scanBackend?: boolean
+  overrideVerification?: boolean
+  workspaceId?: string
+}
+
+/* --------------------------------------------------------- surface diff */
+
+/** One reachable-surface entry: an endpoint (param/location null) or an
+ *  injectable input on it. */
+export interface SurfaceDiffRow {
+  method: string
+  url_template: string
+  param: string | null
+  location: string | null
+}
+
+/** GET /scans/{id}/report/surface-diff — endpoints/inputs added or removed
+ *  against a baseline scan. */
+export interface SurfaceDiff {
+  summary: { added: number; removed: number; unchanged: number; total_previous: number; total_current: number }
+  added: SurfaceDiffRow[]
+  removed: SurfaceDiffRow[]
+  unchanged: SurfaceDiffRow[]
+  baseline_scan_id: string | null
+}

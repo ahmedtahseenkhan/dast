@@ -6,6 +6,7 @@ import type {
   Branding, BrandingBody, ReportSchedule, ReportScheduleBody, ReportSchedulePatch, Share, ShareBody,
   ShareCreated, Trend, TicketResult, TicketSyncResult, TriageResult, TriageStatus, User, UserCreateBody, UserPatch,
   Verification, VerificationCheck, VerificationMethod, Workspace, WorkspaceMember,
+  IntelStatus, IntelRefreshResult, MobileScanResult, MobileScanOptions, SurfaceDiff,
 } from './types'
 
 export type LicenseStatus = {
@@ -305,6 +306,12 @@ export const api = {
   getFindings: (id: string) => req<Finding[]>(`/scans/${id}/findings`),
   getDiff: (id: string, baseline?: string) =>
     req<ScanDiff>(`/scans/${id}/report/diff${baseline ? `?baseline=${encodeURIComponent(baseline)}` : ''}`),
+  /** Reachable-surface diff (endpoints + injectable inputs) vs. the baseline scan. */
+  surfaceDiff: (id: string, baseline?: string) =>
+    req<SurfaceDiff>(`/scans/${id}/report/surface-diff${baseline ? `?baseline=${encodeURIComponent(baseline)}` : ''}`),
+  /** Open the surface-diff HTML fragment in a new tab (fetched with the token). */
+  openSurfaceDiffHtml: (id: string, baseline?: string) =>
+    openHtml(`/scans/${id}/report/surface-diff.html${baseline ? `?baseline=${encodeURIComponent(baseline)}` : ''}`, `dast-surface-diff-${id}`),
 
   // ---- administration (admin role)
   listUsers: () => req<User[]>('/users'),
@@ -432,6 +439,38 @@ export const api = {
     saveDownload(`/scans/${id}/report/compliance.pdf`, `compliance-${id}.pdf`),
   openDiffHtml: (id: string, baseline?: string) =>
     openHtml(`/scans/${id}/report/diff.html${baseline ? `?baseline=${encodeURIComponent(baseline)}` : ''}`, `dast-diff-${id}`),
+
+  // ---- vulnerability intel feed (admin)
+  intelStatus: () => req<IntelStatus>('/intel/status'),
+  /** Refresh the CVE feed from OSV / NVD. `only` restricts to those product names;
+   *  omitted, every registered product is refreshed. */
+  intelRefresh: (only?: string[]) =>
+    req<IntelRefreshResult>('/intel/refresh', json('POST', only && only.length ? { only } : {})),
+
+  // ---- mobile app scanning (operator)
+  getMobileScan: (id: string) => req<MobileScanResult>(`/mobile/scan/${encodeURIComponent(id)}`),
+  /** Upload an .apk / .ipa as the raw request body; options ride in query params.
+   *  A 413 (over DAST_MOBILE_MAX_UPLOAD_MB) surfaces as a clear "file too large". */
+  mobileScan: async (file: File | Blob, opts: MobileScanOptions): Promise<MobileScanResult> => {
+    const qs = new URLSearchParams({ authorized_by: opts.authorizedBy, confirm: 'true', filename: opts.filename })
+    if (opts.scanBackend) qs.set('scan_backend', 'true')
+    if (opts.overrideVerification) qs.set('override_verification', 'true')
+    if (opts.workspaceId) qs.set('workspace_id', opts.workspaceId)
+    const res = await fetch(`${BASE}/mobile/scan?${qs}`, {
+      method: 'POST',
+      headers: authHeaders({ 'content-type': 'application/octet-stream' }),
+      body: file,
+    })
+    if (!res.ok) {
+      const err = await errorFrom(res)
+      if (res.status === 401) { logout('expired'); throw new ApiError(401, 'Session expired — please log in again.') }
+      if (res.status === 403 && err.mfaEnrollmentRequired) setMfaEnrollmentRequired(true)
+      if (res.status === 413) throw new ApiError(413, `File too large — ${err.message}`)
+      throw err
+    }
+    const text = await res.text()
+    return (text ? JSON.parse(text) : null) as MobileScanResult
+  },
 
   // ---- workspaces (writes: admin)
   listWorkspaces: () => req<Workspace[]>('/workspaces'),
