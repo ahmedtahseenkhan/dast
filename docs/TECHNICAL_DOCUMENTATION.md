@@ -82,7 +82,7 @@ dispute a finding — is covered in the companion document
 | `scanner/scope/` | Scope rules, authorization gate, append-only audit log |
 | `scanner/http_engine/` | Scope-guarded async HTTP sender, session/cookie persistence, form login, per-host rate limiting |
 | `scanner/crawler/` | Static HTML crawler + dynamic Playwright (headless Chromium) crawler |
-| `scanner/importers/` | HAR, OpenAPI/Swagger, and Postman collection ingestion |
+| `scanner/importers/` | API-definition ingestion (`definition.py` dispatcher): OpenAPI/Swagger, Postman, HAR |
 | `scanner/executor/` | Probe executor — the only thing that puts a payload on the wire |
 | `scanner/governor.py` | Scan-wide time budget, request budget, and cancellation |
 | `scanner/tls_probe.py`, `smuggling.py`, `raw_http.py`, `websocket.py` | Non-HTTP-engine probes (TLS, request smuggling, raw sockets, WebSocket) |
@@ -92,7 +92,7 @@ dispute a finding — is covered in the companion document
 | `oast/` | Self-hosted out-of-band collaborator for blind vulnerability confirmation |
 | `reports/` | All output formats plus compliance mapping and scan-to-scan diff |
 | `storage/`, `migrations/` | SQLAlchemy models and Alembic schema migrations |
-| `cli/`, `ci/github-action/` | Headless scanner agent for pipelines |
+| `cli/` (`novascan_ci.py`), `ci/` | Pipeline clients: the dependency-free CI client the server hands out, and templates for GitHub, GitLab, Jenkins, Azure DevOps and Bitbucket |
 | `integrations/` | Webhook and Slack notification delivery |
 | `scheduling/` | Recurring scan schedules |
 

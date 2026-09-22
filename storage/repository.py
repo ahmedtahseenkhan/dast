@@ -40,9 +40,11 @@ from .models import (
     ReportScheduleRow,
     ReportShareRow,
     RetestOutcomeRow,
+    ScanApiDefinitionRow,
     ScanCredentialsRow,
     ScanLoginRow,
     ScanRow,
+    ScanTargetRow,
     SchedulerLeaseRow,
     ScheduleRow,
     ScopeConfigRow,
@@ -61,7 +63,8 @@ WORKSPACE_ROLES = ("viewer", "operator", "admin")
 ASSET_ENVIRONMENTS = ("prod", "staging", "dev", "other")
 ASSET_CRITICALITIES = ("low", "medium", "high", "critical")
 RETEST_OUTCOMES = ("still_present", "absent", "error")
-SCAN_CREDENTIAL_KINDS = ("auth_headers", "oauth")
+# "identities": only a second identity (the IDOR check's) is stored for the scan.
+SCAN_CREDENTIAL_KINDS = ("auth_headers", "oauth", "identities")
 INTEGRATION_KINDS = (
     "slack", "webhook", "teams", "email",  # notification channels
     "jira", "github", "gitlab", "linear",  # issue trackers
@@ -277,6 +280,7 @@ class Repository:
             s.execute(delete(InputRow).where(InputRow.scan_id == scan_id))
             s.execute(delete(ScanLoginRow).where(ScanLoginRow.scan_id == scan_id))
             s.execute(delete(ScanCredentialsRow).where(ScanCredentialsRow.scan_id == scan_id))
+            s.execute(delete(ScanApiDefinitionRow).where(ScanApiDefinitionRow.scan_id == scan_id))
             # A share link never outlives the report it points at.
             s.execute(delete(ReportShareRow).where(ReportShareRow.scan_id == scan_id))
             s.delete(row)
@@ -291,6 +295,7 @@ class Repository:
             s.execute(delete(InputRow).where(InputRow.scan_id.in_(ids)))
             s.execute(delete(ScanLoginRow).where(ScanLoginRow.scan_id.in_(ids)))
             s.execute(delete(ScanCredentialsRow).where(ScanCredentialsRow.scan_id.in_(ids)))
+            s.execute(delete(ScanApiDefinitionRow).where(ScanApiDefinitionRow.scan_id.in_(ids)))
             s.execute(delete(ReportShareRow).where(ReportShareRow.scan_id.in_(ids)))
             s.execute(delete(ScanRow).where(ScanRow.id.in_(ids)))
             return len(ids)
@@ -343,6 +348,30 @@ class Repository:
                 return False
             s.delete(row)
             return True
+
+    def save_scan_api_definition(self, scan_id: str, fmt: str, definition: dict) -> None:
+        """Store the API definition a scan imports (``content`` plus optional
+        ``environment`` / ``filename``), encrypted at rest. Replaces any earlier one."""
+        ct = encrypt_json(definition)
+        with self._db.Session() as s, s.begin():
+            row = s.get(ScanApiDefinitionRow, scan_id)
+            if row is None:
+                s.add(ScanApiDefinitionRow(scan_id=scan_id, format=fmt, ciphertext=ct))
+            else:
+                row.format = fmt
+                row.ciphertext = ct
+
+    def get_scan_api_definition(self, scan_id: str) -> dict | None:
+        """``{"format": ..., "content": ..., ...}`` or None (none stored, or the key
+        rotated so it no longer decrypts)."""
+        with self._db.Session() as s:
+            row = s.get(ScanApiDefinitionRow, scan_id)
+            if row is None:
+                return None
+            payload = decrypt_json(row.ciphertext)
+            if payload is None:
+                return None
+            return {**payload, "format": row.format}
 
     def get_inputs(self, scan_id: str) -> list[InjectableInput]:
         with self._db.Session() as s:
@@ -1173,6 +1202,8 @@ class Repository:
             "allow_destructive": r.allow_destructive,
             "profile": r.profile,
             "exclude_paths": list(r.exclude_paths) if r.exclude_paths is not None else None,
+            "saved_target_id": r.saved_target_id,
+            "api_definition": dict(r.api_definition) if r.api_definition else None,
         }
 
     # ---------------------------------------------------------- workspaces
@@ -1393,6 +1424,7 @@ class Repository:
         allow_destructive: bool = False,
         rate_limit_rps: float | None = None,
         exclude_paths: list[str] | None = None,
+        target_id: str | None = None,
     ) -> dict:
         with self._db.Session() as s, s.begin():
             row = ScheduleRow(
@@ -1415,6 +1447,7 @@ class Repository:
                 allow_destructive=allow_destructive,
                 rate_limit_rps=rate_limit_rps,
                 exclude_paths=list(exclude_paths) if exclude_paths else None,
+                target_id=target_id,
             )
             s.add(row)
             return self._schedule_dict(row)
@@ -1441,6 +1474,7 @@ class Repository:
             "allow_destructive": bool(r.allow_destructive),
             "rate_limit_rps": r.rate_limit_rps,
             "exclude_paths": list(r.exclude_paths or []),
+            "target_id": r.target_id,
         }
 
     def get_schedule(self, schedule_id: str) -> dict | None:
@@ -1503,6 +1537,186 @@ class Repository:
                 .order_by(ScheduleRow.next_run_at)
             )
             return [self._schedule_dict(r) for r in s.scalars(stmt).all()]
+
+    # ------------------------------------------------------- saved targets
+    _TARGET_SETTINGS = (
+        "name", "seed_url", "workspace_id", "authorized_by", "notes", "max_depth",
+        "max_pages", "active", "dynamic", "profile", "allow_destructive",
+        "rate_limit_rps", "exclude_paths",
+    )
+
+    def create_target(
+        self,
+        target_id: str,
+        *,
+        name: str,
+        seed_url: str,
+        owner: str | None = None,
+        credentials: dict | None = None,
+        api_definition: dict | None = None,
+        api_summary: dict | None = None,
+        now: datetime | None = None,
+        **settings: Any,
+    ) -> dict:
+        """Register a target. ``credentials`` (login / auth_headers / oauth /
+        secondary_login) and ``api_definition`` (content, environment, filename) are
+        encrypted; ``api_summary`` is the non-secret description the list shows.
+        Raises ValueError when the name is already taken in that workspace."""
+        now = now or _utcnow()
+        unknown = set(settings) - set(self._TARGET_SETTINGS)
+        if unknown:
+            raise ValueError(f"unknown target field(s): {', '.join(sorted(unknown))}")
+        with self._db.Session() as s, s.begin():
+            self._check_target_name(s, name, settings.get("workspace_id"), None)
+            row = ScanTargetRow(
+                id=target_id,
+                name=name,
+                seed_url=seed_url,
+                owner=owner,
+                workspace_id=settings.get("workspace_id"),
+                authorized_by=settings.get("authorized_by", ""),
+                notes=settings.get("notes", ""),
+                max_depth=int(settings.get("max_depth", 2)),
+                max_pages=int(settings.get("max_pages", 50)),
+                active=bool(settings.get("active", True)),
+                dynamic=bool(settings.get("dynamic", False)),
+                profile=str(settings.get("profile") or "deep"),
+                allow_destructive=bool(settings.get("allow_destructive", False)),
+                rate_limit_rps=settings.get("rate_limit_rps"),
+                exclude_paths=list(settings.get("exclude_paths") or []) or None,
+                created_at=now,
+                updated_at=now,
+            )
+            self._apply_target_secrets(row, credentials, api_definition, api_summary)
+            s.add(row)
+            return self._target_dict(row)
+
+    @staticmethod
+    def _check_target_name(s: Any, name: str, workspace_id: str | None, own_id: str | None) -> None:
+        same_ws = (
+            ScanTargetRow.workspace_id.is_(None)
+            if workspace_id is None
+            else ScanTargetRow.workspace_id == workspace_id
+        )
+        stmt = select(ScanTargetRow.id).where(ScanTargetRow.name == name, same_ws)
+        if own_id is not None:
+            stmt = stmt.where(ScanTargetRow.id != own_id)
+        if s.scalars(stmt).first() is not None:
+            raise ValueError(f"a target named {name!r} already exists in this workspace")
+
+    @staticmethod
+    def _apply_target_secrets(
+        row: ScanTargetRow,
+        credentials: dict | None,
+        api_definition: dict | None,
+        api_summary: dict | None,
+    ) -> None:
+        if credentials is not None:
+            kept = {k: v for k, v in credentials.items() if v}
+            row.credentials_ciphertext = encrypt_json(kept) if kept else None
+            row.auth_kinds = sorted(kept) or None
+        if api_definition is not None:
+            if api_definition:
+                row.api_definition_ciphertext = encrypt_json(api_definition)
+                row.api_definition = dict(api_summary or {})
+            else:  # an explicit empty dict removes the definition
+                row.api_definition_ciphertext = None
+                row.api_definition = None
+
+    @staticmethod
+    def _target_dict(r: ScanTargetRow) -> dict:
+        return {
+            "id": r.id,
+            "name": r.name,
+            "seed_url": r.seed_url,
+            "owner": r.owner,
+            "workspace_id": r.workspace_id,
+            "authorized_by": r.authorized_by,
+            "notes": r.notes or "",
+            "max_depth": r.max_depth,
+            "max_pages": r.max_pages,
+            "active": r.active,
+            "dynamic": r.dynamic,
+            "profile": r.profile or "deep",
+            "allow_destructive": bool(r.allow_destructive),
+            "rate_limit_rps": r.rate_limit_rps,
+            "exclude_paths": list(r.exclude_paths or []),
+            "auth_kinds": list(r.auth_kinds or []),
+            "api_definition": dict(r.api_definition) if r.api_definition else None,
+            "created_at": _aware(r.created_at),
+            "updated_at": _aware(r.updated_at),
+        }
+
+    def get_target(self, target_id: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.get(ScanTargetRow, target_id)
+            return self._target_dict(row) if row else None
+
+    def list_targets(self, workspace_id: str | None = None) -> list[dict]:
+        with self._db.Session() as s:
+            stmt = select(ScanTargetRow).order_by(ScanTargetRow.name)
+            if workspace_id is not None:
+                stmt = stmt.where(ScanTargetRow.workspace_id == workspace_id)
+            return [self._target_dict(r) for r in s.scalars(stmt).all()]
+
+    def update_target(
+        self,
+        target_id: str,
+        *,
+        credentials: dict | None = None,
+        api_definition: dict | None = None,
+        api_summary: dict | None = None,
+        now: datetime | None = None,
+        **settings: Any,
+    ) -> dict | None:
+        """Partial update. ``credentials`` replaces the stored set (``{}`` clears it);
+        ``api_definition`` replaces the definition (``{}`` removes it)."""
+        unknown = set(settings) - set(self._TARGET_SETTINGS)
+        if unknown:
+            raise ValueError(f"unknown target field(s): {', '.join(sorted(unknown))}")
+        with self._db.Session() as s, s.begin():
+            row = s.get(ScanTargetRow, target_id)
+            if row is None:
+                return None
+            if "name" in settings or "workspace_id" in settings:
+                self._check_target_name(
+                    s, settings.get("name", row.name),
+                    settings.get("workspace_id", row.workspace_id), target_id,
+                )
+            for key, value in settings.items():
+                if key == "exclude_paths":
+                    value = list(value or []) or None
+                setattr(row, key, value)
+            self._apply_target_secrets(row, credentials, api_definition, api_summary)
+            row.updated_at = now or _utcnow()
+            return self._target_dict(row)
+
+    def get_target_credentials(self, target_id: str) -> dict:
+        """The decrypted credential set, or {} (none stored, or the key rotated)."""
+        with self._db.Session() as s:
+            row = s.get(ScanTargetRow, target_id)
+            if row is None or not row.credentials_ciphertext:
+                return {}
+            return decrypt_json(row.credentials_ciphertext) or {}
+
+    def get_target_api_definition(self, target_id: str) -> dict | None:
+        """``{"format", "content", "environment"?, "filename"?}`` or None."""
+        with self._db.Session() as s:
+            row = s.get(ScanTargetRow, target_id)
+            if row is None or not row.api_definition_ciphertext:
+                return None
+            return decrypt_json(row.api_definition_ciphertext)
+
+    def delete_target(self, target_id: str) -> bool:
+        """Delete a target. Scans keep their ``saved_target_id`` as history; schedules
+        that fired from it are deleted with it (they cannot run without it)."""
+        with self._db.Session() as s, s.begin():
+            row = s.get(ScanTargetRow, target_id)
+            if row is None:
+                return False
+            s.execute(delete(ScheduleRow).where(ScheduleRow.target_id == target_id))
+            s.delete(row)
+            return True
 
     # -------------------------------------------------------------- leases
     def acquire_lease(

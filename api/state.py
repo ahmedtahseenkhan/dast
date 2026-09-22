@@ -50,6 +50,7 @@ from scanner.http_engine import (
     SessionKeeper,
 )
 from scanner.http_engine.auth import DigestAuthenticator, DigestLoginConfig
+from scanner.importers import DefinitionError, parse_definition, resolved_format, summarize
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.scope import (
     AuditLog,
@@ -321,6 +322,16 @@ class ScanRecord:
     exclude_paths: list[str] | None = None
     # Rate-limit backoffs the engine recorded this run (runtime only).
     backoff_events: dict[str, int] = field(default_factory=dict)
+    # The saved target this scan was started from, if any.
+    saved_target_id: str | None = None
+    # The API definition this scan imports: {"format", "content", "environment"?,
+    # "filename"?}. Loaded for a run only (encrypted at rest, never listed).
+    api_definition: dict | None = None
+    # Non-secret summary of it (format, filename, endpoint/input counts), persisted.
+    api_summary: dict | None = None
+    # Set when a stored API definition could not be loaded for a run (a rotated
+    # encryption key, a corrupt row): the scan fails rather than silently crawling.
+    definition_error: str | None = None
 
 
 def _env_flag(name: str) -> bool:
@@ -434,6 +445,8 @@ class AppState(IdentityMixin):
             workspace_id=d.get("workspace_id"),
             asset_id=d.get("asset_id"),
             rate_limit_rps=d.get("rate_limit_rps"),
+            saved_target_id=d.get("saved_target_id"),
+            api_summary=d.get("api_definition"),
             status=d["status"],
             created_at=d["created_at"],
             started_at=d["started_at"],
@@ -551,7 +564,21 @@ class AppState(IdentityMixin):
         workspace_id: str | None = None,
         rate_limit_rps: float | None = None,
         exclude_paths: list[str] | None = None,
+        api_definition: dict | None = None,
+        saved_target_id: str | None = None,
     ) -> ScanRecord:
+        """Create (and persist) a queued scan.
+
+        ``api_definition`` ({"format", "content", "environment"?, "filename"?}) makes
+        it an API scan: the definition is parsed here — raising
+        :class:`DefinitionError` before anything is written when it is unusable —
+        and stored encrypted so a worker, a re-run or a schedule re-parses it.
+        """
+        api_summary = None
+        if api_definition is not None and imported_inputs is None:
+            imported_inputs, imported_endpoints, api_summary = self.parse_api_definition(
+                api_definition, seed_url
+            )
         target = host_of(seed_url)
         exclude_paths = list(dict.fromkeys(exclude_paths or [])) or None
         if exclude_paths:
@@ -582,6 +609,9 @@ class AppState(IdentityMixin):
             asset_id=asset["id"] if asset else None,
             rate_limit_rps=rate_limit_rps,
             exclude_paths=exclude_paths,
+            saved_target_id=saved_target_id,
+            api_definition=api_definition,
+            api_summary=api_summary,
         )
         self.scans[record.id] = record
         self.repo.create_scan(
@@ -603,8 +633,15 @@ class AppState(IdentityMixin):
                 "allow_destructive": record.allow_destructive,
                 "profile": record.profile,
                 "exclude_paths": exclude_paths,
+                "saved_target_id": saved_target_id,
+                "api_definition": api_summary,
             }
         )
+        if api_definition is not None and api_summary is not None:
+            self.repo.save_scan_api_definition(
+                record.id, api_summary["format"],
+                {k: v for k, v in api_definition.items() if k != "format"},
+            )
         # Persist the login and any static/OAuth credentials (encrypted) so this
         # scan can be re-run, or picked up by a worker, authenticated — without
         # re-entering or queueing secrets.
@@ -616,15 +653,41 @@ class AppState(IdentityMixin):
             # ``load_scan_for_run`` rebuilds the right config. The password is
             # encrypted at rest exactly like a form password and never returned.
             self.repo.save_scan_login(record.id, {"mode": "digest", **asdict(digest)})
-        if record.auth_headers or oauth is not None:
+        if record.auth_headers or oauth is not None or secondary_login is not None:
             payload: dict[str, Any] = {}
             if record.auth_headers:
                 payload["auth_headers"] = dict(record.auth_headers)
             if oauth is not None:
                 payload["oauth"] = asdict(oauth)
-            kind = "oauth" if oauth is not None else "auth_headers"
+            if secondary_login is not None:
+                # The IDOR check's second identity; without it a worker-run scan
+                # silently skips the authorization-matrix checks.
+                payload["secondary_login"] = asdict(secondary_login)
+            kind = (
+                "oauth" if oauth is not None
+                else "auth_headers" if record.auth_headers
+                else "identities"
+            )
             self.repo.save_scan_credentials(record.id, kind, payload)
         return record
+
+    @staticmethod
+    def parse_api_definition(
+        definition: dict, seed_url: str
+    ) -> tuple[list[InjectableInput], list[str], dict]:
+        """Parse an API definition against the scan's seed URL.
+
+        Returns (inputs, endpoints, summary). Raises :class:`DefinitionError` with a
+        message fit for the operator when the document is unusable."""
+        content = definition.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise DefinitionError("the API definition is empty")
+        fmt = resolved_format(definition.get("format"), content)
+        result = parse_definition(
+            fmt, content, base_url=seed_url, environment=definition.get("environment"),
+        )
+        summary = summarize(fmt, result, definition.get("filename")).to_dict()
+        return result.inputs, result.endpoints, summary
 
     def apply_exclusions(self, url: str, patterns: list[str]) -> bool:
         """Merge regex path exclusions into the scope rule(s) covering ``url``'s host,
@@ -681,6 +744,100 @@ class AppState(IdentityMixin):
                 record.auth_headers = dict(payload["auth_headers"])
             if payload.get("oauth"):
                 record.oauth = OAuth2Config(**payload["oauth"])
+            if payload.get("secondary_login"):
+                record.secondary_login = FormLoginConfig(**payload["secondary_login"])
+        if record.api_summary:
+            definition = self.repo.get_scan_api_definition(scan_id)
+            if definition is None:
+                record.definition_error = (
+                    "the scan's API definition could not be loaded (the encryption key "
+                    "may have changed); re-upload it and start a new scan"
+                )
+            else:
+                record.api_definition = definition
+                try:
+                    inputs, endpoints, _ = self.parse_api_definition(definition, record.seed_url)
+                except DefinitionError as exc:
+                    record.definition_error = str(exc)
+                else:
+                    record.imported_inputs, record.imported_endpoints = inputs, endpoints
+        return record
+
+    # ------------------------------------------------------------ saved targets
+    @staticmethod
+    def target_credentials(
+        login: FormLoginConfig | None = None,
+        digest: DigestLoginConfig | None = None,
+        auth_headers: dict[str, str] | None = None,
+        oauth: OAuth2Config | None = None,
+        secondary_login: FormLoginConfig | None = None,
+    ) -> dict:
+        """The credential set a saved target stores (encrypted), from configs."""
+        creds: dict[str, Any] = {}
+        if login is not None:
+            creds["login"] = asdict(login)
+        elif digest is not None:
+            creds["login"] = {"mode": "digest", **asdict(digest)}
+        if auth_headers:
+            creds["auth_headers"] = dict(auth_headers)
+        if oauth is not None:
+            creds["oauth"] = asdict(oauth)
+        if secondary_login is not None:
+            creds["secondary_login"] = asdict(secondary_login)
+        return creds
+
+    def target_scan_kwargs(self, target: dict) -> dict[str, Any]:
+        """``create_scan`` keyword arguments that reproduce a saved target: its scan
+        settings, decrypted credentials and API definition."""
+        creds = self.repo.get_target_credentials(target["id"])
+        login = digest = None
+        login_dict = creds.get("login")
+        if login_dict:
+            if login_dict.get("mode") == "digest":
+                digest = DigestLoginConfig(**{k: v for k, v in login_dict.items() if k != "mode"})
+            else:
+                login = FormLoginConfig(**login_dict)
+        secondary = creds.get("secondary_login")
+        oauth = creds.get("oauth")
+        return {
+            "max_depth": target["max_depth"],
+            "max_pages": target["max_pages"],
+            "active": target["active"],
+            "dynamic": target["dynamic"],
+            "profile": target["profile"],
+            "allow_destructive": target["allow_destructive"],
+            "rate_limit_rps": target["rate_limit_rps"],
+            "exclude_paths": list(target.get("exclude_paths") or []) or None,
+            "workspace_id": target.get("workspace_id"),
+            "auth_headers": dict(creds["auth_headers"]) if creds.get("auth_headers") else None,
+            "login": login,
+            "digest": digest,
+            "oauth": OAuth2Config(**oauth) if oauth else None,
+            "secondary_login": FormLoginConfig(**secondary) if secondary else None,
+            "api_definition": self.repo.get_target_api_definition(target["id"]),
+            "saved_target_id": target["id"],
+        }
+
+    def create_scan_from_target(
+        self,
+        target: dict,
+        *,
+        owner: str | None = None,
+        overrides: dict[str, Any] | None = None,
+    ) -> ScanRecord:
+        """Start (create) a scan from a saved target. ``overrides`` replaces any of
+        the target's settings for this one scan — e.g. a CI job supplying the API
+        definition from the commit it is testing. Raises DefinitionError when the
+        definition cannot be parsed."""
+        kwargs = self.target_scan_kwargs(target)
+        for key, value in (overrides or {}).items():
+            if value is not None:
+                kwargs[key] = value
+        record = self.create_scan(target["seed_url"], owner=owner, **kwargs)
+        self.audit.record(
+            "target.scanned", target=record.target, target_id=target["id"],
+            scan_id=record.id, actor=owner,
+        )
         return record
 
     # ----------------------------------------------------- intelligence feed
@@ -927,6 +1084,7 @@ class AppState(IdentityMixin):
         sched.workspace_id = d.get("workspace_id")  # type: ignore[attr-defined]
         sched.authorized_by = d.get("authorized_by") or ""  # type: ignore[attr-defined]
         sched.created_at = d.get("created_at")  # type: ignore[attr-defined]
+        sched.target_id = d.get("target_id")  # type: ignore[attr-defined]
         return sched
 
     def add_schedule(
@@ -939,9 +1097,11 @@ class AppState(IdentityMixin):
         owner: str | None = None,
         workspace_id: str | None = None,
         authorized_by: str = "",
+        target_id: str | None = None,
     ) -> Schedule:
         """Register (persist) a recurring scan. Its first fire time is computed from
-        ``now``."""
+        ``now``. With ``target_id`` each fired scan is built from that saved target
+        (credentials and API definition included); ``scan_config`` is then ignored."""
         cfg = dict(scan_config or {})
         spec_str, kind = self._spec_to_row(spec)
         row = self.repo.create_schedule(
@@ -961,6 +1121,7 @@ class AppState(IdentityMixin):
             allow_destructive=bool(cfg.get("allow_destructive", False)),
             rate_limit_rps=cfg.get("rate_limit_rps"),
             exclude_paths=list(cfg.get("exclude_paths") or []) or None,
+            target_id=target_id,
         )
         sched = self._schedule_from_row(self.repo.get_schedule(row["id"]) or row)
         self.schedules[sched.id] = sched
@@ -1059,19 +1220,24 @@ class AppState(IdentityMixin):
             cached = self.schedules.get(d["id"])
             if cached is not None:
                 cached.last_run_at, cached.next_run_at = now, next_run
-            record = self.create_scan(
-                d["seed_url"],
-                max_depth=d["max_depth"],
-                max_pages=d["max_pages"],
-                active=d["active"],
-                dynamic=d["dynamic"],
-                profile=d.get("profile") or "deep",
-                allow_destructive=bool(d.get("allow_destructive")),
-                rate_limit_rps=d.get("rate_limit_rps"),
-                exclude_paths=d.get("exclude_paths") or None,
-                owner=d.get("owner"),
-                workspace_id=d.get("workspace_id"),
-            )
+            if d.get("target_id"):
+                record = self._fire_target_schedule(d)
+                if record is None:
+                    continue
+            else:
+                record = self.create_scan(
+                    d["seed_url"],
+                    max_depth=d["max_depth"],
+                    max_pages=d["max_pages"],
+                    active=d["active"],
+                    dynamic=d["dynamic"],
+                    profile=d.get("profile") or "deep",
+                    allow_destructive=bool(d.get("allow_destructive")),
+                    rate_limit_rps=d.get("rate_limit_rps"),
+                    exclude_paths=d.get("exclude_paths") or None,
+                    owner=d.get("owner"),
+                    workspace_id=d.get("workspace_id"),
+                )
             run(record)
             self.audit.record(
                 "schedule.fired", schedule_id=d["id"], scan_id=record.id,
@@ -1079,6 +1245,33 @@ class AppState(IdentityMixin):
             )
             fired.append(record.id)
         return fired
+
+    def _fire_target_schedule(self, d: dict) -> ScanRecord | None:
+        """Create the scan a target-backed schedule fires, or None when it cannot:
+        the target is gone (the schedule is disabled), no longer authorized, or its
+        API definition no longer parses. Each case is audit-logged."""
+        target = self.repo.get_target(d["target_id"])
+        if target is None:
+            self.repo.update_schedule(d["id"], enabled=False)
+            self.audit.record(
+                "schedule.disabled", schedule_id=d["id"], reason="saved target deleted",
+            )
+            return None
+        host = host_of(target["seed_url"]) or ""
+        if not self.scope.is_authorized(host):
+            self.audit.record(
+                "schedule.skipped", schedule_id=d["id"], target=host,
+                reason="target no longer authorized",
+            )
+            return None
+        try:
+            return self.create_scan_from_target(target, owner=d.get("owner"))
+        except DefinitionError as exc:
+            self.audit.record(
+                "schedule.skipped", schedule_id=d["id"], target=host,
+                reason=f"API definition unusable: {exc}",
+            )
+            return None
 
     def scheduler_tick(
         self,
@@ -1163,7 +1356,9 @@ class AppState(IdentityMixin):
                 f"'{self.oast_base_url}', which the target cannot reach. Set "
                 "DAST_OAST_BASE_URL to a publicly reachable URL to enable them."
             )
-        if not record.dynamic and record.spa_suspected:
+        if record.imported_inputs is not None:
+            pass  # API scan: the surface came from the definition, not a crawl
+        elif not record.dynamic and record.spa_suspected:
             warnings.append(
                 "The target looks like a single-page application (a JavaScript mount "
                 f"point and only {record.links_found} link(s) in the raw HTML) and "
@@ -2161,6 +2356,10 @@ class AppState(IdentityMixin):
         self.audit.record("scan.started", target=record.target, scan_id=record.id,
                            seed_url=record.seed_url, allow_destructive=record.allow_destructive)
         try:
+            if record.definition_error:
+                record.status = "failed"
+                record.error = f"api_definition: {record.definition_error}"
+                return
             # Classify the target's TLS cert up front (reported as a finding, never
             # fatal — the scan proceeds even against a self-signed/expired cert).
             tls_finding = await self._tls_finding(record.seed_url)
@@ -2430,6 +2629,7 @@ class AppState(IdentityMixin):
                 # The scan profile and seed-page signals travel with the result so a
                 # report can say what kind of scan this was and why a crawl was short.
                 "profile": record.profile,
+                "api_definition": record.api_summary,
                 "spa_suspected": record.spa_suspected,
                 "waf_challenge": record.waf_challenge,
                 "withheld_findings": record.withheld_findings,

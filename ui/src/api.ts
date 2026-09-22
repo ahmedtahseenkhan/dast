@@ -7,6 +7,7 @@ import type {
   ShareCreated, Trend, TicketResult, TicketSyncResult, TriageResult, TriageStatus, User, UserCreateBody, UserPatch,
   Verification, VerificationCheck, VerificationMethod, Workspace, WorkspaceMember,
   IntelStatus, IntelRefreshResult, MobileScanResult, MobileScanOptions, SurfaceDiff,
+  ApiDefinitionBody, Target, TargetBody, TargetPatch, TargetScanBody,
 } from './types'
 
 export type LicenseStatus = {
@@ -507,6 +508,21 @@ export const api = {
     req<VerificationCheck>(`/verifications/${encodeURIComponent(host)}/check`, { method: 'POST' }),
   deleteVerification: (host: string) =>
     req<null>(`/verifications/${encodeURIComponent(host)}`, { method: 'DELETE' }),
+
+  // ---- saved targets (writes: operator). `ref` is the id or the exact name.
+  listTargets: () => req<Target[]>('/targets'),
+  getTarget: (ref: string) => req<Target>(`/targets/${encodeURIComponent(ref)}`),
+  createTarget: (body: TargetBody) => req<Target>('/targets', json('POST', body)),
+  updateTarget: (ref: string, patch: TargetPatch) =>
+    req<Target>(`/targets/${encodeURIComponent(ref)}`, json('PATCH', patch)),
+  deleteTarget: (ref: string) => req<null>(`/targets/${encodeURIComponent(ref)}`, json('DELETE')),
+  putTargetApiDefinition: (ref: string, body: ApiDefinitionBody) =>
+    req<Target>(`/targets/${encodeURIComponent(ref)}/api-definition`, json('PUT', body)),
+  deleteTargetApiDefinition: (ref: string) =>
+    req<Target>(`/targets/${encodeURIComponent(ref)}/api-definition`, json('DELETE')),
+  scanTarget: (ref: string, body: TargetScanBody = {}) =>
+    req<Scan>(`/targets/${encodeURIComponent(ref)}/scan`, json('POST', body)),
+  targetScans: (ref: string) => req<Scan[]>(`/targets/${encodeURIComponent(ref)}/scans`),
 
   // ---- schedules (writes: operator)
   listSchedules: () => req<Schedule[]>('/schedules'),

@@ -1,0 +1,48 @@
+# NovaScan DAST — Bitbucket Pipelines
+#
+# The scan runs on your NovaScan server. The step downloads the dependency-free client
+# (novascan-ci.py, standard-library Python) from that server, starts a scan of a saved
+# target, waits for it and gates the pipeline. Bitbucket shows the JUnit results
+# because they are written under test-results/.
+#
+# Repository variables (Repository settings → Pipelines → Repository variables):
+#   NOVASCAN_SERVER  the server URL, e.g. https://novascan.internal.example.com
+#   NOVASCAN_TOKEN   an operator-role API token — tick "Secured"
+#   NOVASCAN_TARGET  the saved target's name in NovaScan (Targets page)
+#
+# Bitbucket Cloud runners must reach the server; for an internal server use a
+# self-hosted runner (add `runs-on: [self.hosted, linux]` to the step).
+
+image: python:3.12-slim
+
+definitions:
+  steps:
+    - step: &novascan
+        name: NovaScan DAST
+        script:
+          - apt-get update -qq && apt-get install -y -qq curl >/dev/null
+          - >
+            curl -fsS -H "Authorization: Bearer $NOVASCAN_TOKEN"
+            "${NOVASCAN_SERVER%/}/downloads/novascan-ci.py" -o novascan-ci.py
+          - mkdir -p test-results
+          # Drop --api-definition for a web application.
+          - >
+            python3 novascan-ci.py
+            --saved-target "$NOVASCAN_TARGET"
+            --api-definition openapi.yaml
+            --fail-on-new high
+            --timeout 1800
+            --junit test-results/novascan-junit.xml
+            --sarif novascan.sarif
+            --html novascan.html
+        artifacts:
+          - novascan.sarif
+          - novascan.html
+
+pipelines:
+  pull-requests:
+    '**':
+      - step: *novascan
+  branches:
+    main:
+      - step: *novascan

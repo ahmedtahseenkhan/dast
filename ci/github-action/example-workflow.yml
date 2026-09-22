@@ -1,12 +1,23 @@
-# Example: run a DAST scan against a preview/staging deployment on every PR and
-# fail the check if a High+ vulnerability is found. Findings also appear in the
-# repo's Security → Code scanning tab (via the SARIF upload in the action).
+# Example: scan a saved NovaScan target on every pull request and on main, testing the
+# OpenAPI spec from the commit under test, and fail the check on new High+ findings.
+# Findings also appear under Security → Code scanning (SARIF upload in the action).
 #
-# Copy this into .github/workflows/dast.yml and point `target` at your app.
+# One-time setup:
+#   1. In NovaScan, save the application as a target (Targets → New target) with its
+#      login and, for an API, its definition. Note its name, e.g. "orders-api".
+#   2. Create an operator-role API token (Administration → API tokens).
+#   3. Repository secrets (Settings → Secrets and variables → Actions):
+#      NOVASCAN_SERVER (e.g. https://novascan.internal.example.com) and NOVASCAN_TOKEN.
+#   4. The runner must reach the NovaScan server (a self-hosted runner on your network
+#      if the server is internal).
+#
+# Copy this into .github/workflows/dast.yml.
 
 name: DAST
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -15,13 +26,16 @@ permissions:
 
 jobs:
   dast:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-latest   # or: self-hosted
     steps:
-      # ... start your app / point at a staging URL first ...
-      - name: DAST scan
-        uses: your-org/dast-scanner/ci/github-action@main
+      - uses: actions/checkout@v4
+      # ... deploy the build to your staging environment first ...
+      - name: NovaScan DAST
+        uses: your-org/novascan/ci/github-action@main
         with:
-          target: "https://staging.example.com/"
-          authorized-by: "${{ github.actor }}"
-          fail-on: "high"
-          dynamic: "false"
+          server: ${{ secrets.NOVASCAN_SERVER }}
+          token: ${{ secrets.NOVASCAN_TOKEN }}
+          saved-target: orders-api
+          api-definition: openapi.yaml   # drop for a web application
+          fail-on-new: high
+          timeout: "1800"

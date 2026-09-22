@@ -53,10 +53,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import socket
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -68,6 +70,7 @@ from recon import DEFAULT_PORTS, ReconGuard, discover, findings_for, scan_hosts
 from reports import ScanReport, render_html, to_json, to_sarif
 from scanner.crawler.dom_probe import available as dom_available
 from scanner.http_engine import FormLoginConfig
+from scanner.importers import DefinitionError
 from scanner.scope import ScopeConfig, ScopeError, ScopeRule, egress_refusal, host_of
 from storage import DEFAULT_URL
 
@@ -704,7 +707,11 @@ def _login_summary(record: ScanRecord) -> LoginSummaryOut | None:
     and are re-entered by the operator. A plain re-run still runs authenticated
     because it reuses the stored config server-side.
     """
-    login = record.login or state.stored_login(record.id)
+    return _login_summary_from(record.login or state.stored_login(record.id))
+
+
+def _login_summary_from(login) -> LoginSummaryOut | None:  # type: ignore[no-untyped-def]
+    """The secret-free summary of a login config (a dataclass or its dict form)."""
     if login is None:
         return None
     get = login.get if isinstance(login, dict) else lambda k, d=None: getattr(login, k, d)
@@ -758,6 +765,26 @@ def _scan_out(record: ScanRecord) -> ScanOut:
         asset_id=record.asset_id,
         rate_limit_rps=record.rate_limit_rps,
         exclude_paths=list(record.exclude_paths or []),
+        saved_target_id=record.saved_target_id,
+        api_definition=record.api_summary,
+    )
+
+
+_CI_CLIENT = Path(__file__).resolve().parent.parent / "cli" / "novascan_ci.py"
+
+
+@app.get("/downloads/novascan-ci.py", include_in_schema=True)
+async def download_ci_client() -> Response:
+    """The dependency-free CI client (Python 3.8+ standard library only). Pipelines
+    fetch it from their own NovaScan server, so build agents need nothing installed
+    and nothing from the internet."""
+    try:
+        body = _CI_CLIENT.read_bytes()
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="CI client not bundled") from exc
+    return Response(
+        content=body, media_type="text/x-python; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="novascan-ci.py"'},
     )
 
 
@@ -862,7 +889,7 @@ async def start_scan(payload: ScanStartIn, request: Request) -> ScanOut:
     login = _login_from(payload.login)
     digest = _digest_from(payload.login)
     oauth = _oauth_from(payload.oauth)
-    record = state.create_scan(
+    record = _create_scan_or_422(
         payload.seed_url,
         max_depth=payload.max_depth,
         max_pages=payload.max_pages,
@@ -874,6 +901,8 @@ async def start_scan(payload: ScanStartIn, request: Request) -> ScanOut:
         login=login,
         digest=digest,
         oauth=oauth,
+        secondary_login=_secondary_login_from(payload.secondary_login),
+        api_definition=_definition_from(payload.api_definition),
         owner=caller["id"],
         workspace_id=workspace_id,
         rate_limit_rps=payload.rate_limit_rps,
@@ -881,6 +910,73 @@ async def start_scan(payload: ScanStartIn, request: Request) -> ScanOut:
     )
     await _dispatch(record, login)
     return _scan_out(record)
+
+
+def _create_scan_or_422(seed_url: str, **kwargs) -> ScanRecord:  # type: ignore[no-untyped-def]
+    """``state.create_scan``, with an unusable API definition reported as a 422."""
+    try:
+        return state.create_scan(seed_url, **kwargs)
+    except DefinitionError as exc:
+        raise HTTPException(status_code=422, detail=f"api_definition: {exc}") from exc
+
+
+def _definition_from(definition_in) -> dict | None:  # type: ignore[no-untyped-def]
+    """The API definition as the state layer stores it, or None."""
+    if definition_in is None:
+        return None
+    return {
+        "format": definition_in.format,
+        "content": definition_in.content,
+        "environment": definition_in.environment,
+        "filename": definition_in.filename,
+    }
+
+
+def _secondary_login_from(login_in):  # type: ignore[no-untyped-def]
+    """The second identity for the IDOR/BOLA checks: a form login or session cookie.
+    Digest has no session to compare, so it is refused up front."""
+    if login_in is None:
+        return None
+    if getattr(login_in, "mode", None) == "digest":
+        raise HTTPException(
+            status_code=422,
+            detail="secondary_login must be a form login or session cookie, not digest",
+        )
+    return _login_from(login_in)
+
+
+def _authorize_token_endpoint(token_url: str, authorized_by: str, method: str) -> None:
+    """Make an OAuth2 token endpoint reachable under the scan's attestation.
+
+    The identity provider is usually a separate host. When nothing in scope covers
+    it yet, add a rule restricted to the token endpoint's own path — so the scanner
+    can fetch a token there but never crawls or attacks the rest of the IdP — and
+    authorize the host. A host the operator has already scoped some other way is
+    left alone; ``_oauth_from`` then reports it clearly if it is not authorized."""
+    token_url = _apply_gateway(token_url) or token_url
+    parts = urlsplit(token_url)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise HTTPException(status_code=422, detail="oauth.token_url must be an http(s) URL")
+    host = parts.hostname
+    if state.scope.is_authorized(host) and state.scope.evaluate(token_url).allowed:
+        return
+    if any(r.host_matches(host) for r in state.scope.config.rules):
+        return
+    egress = egress_refusal(host)
+    if egress is not None:
+        raise HTTPException(
+            status_code=422, detail=f"OAuth2 token endpoint refused by egress policy ({egress})"
+        )
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    rule = ScopeRule(
+        host=host, schemes=frozenset({parts.scheme}), ports=frozenset({port}),
+        include_paths=("^" + re.escape(parts.path or "/") + "$",),
+    )
+    state.set_scope_config(ScopeConfig(rules=(*state.scope.config.rules, rule)))
+    state.authorize(
+        host, authorized_by=authorized_by, method=method,
+        note=f"OAuth2 token endpoint only ({parts.path or '/'})",
+    )
 
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
@@ -1079,7 +1175,11 @@ async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
     )
     login = _login_from(payload.login)
     digest = _digest_from(payload.login)
-    record = state.create_scan(
+    if payload.oauth is not None:
+        _authorize_token_endpoint(
+            payload.oauth.token_url, payload.authorized_by, "quickscan (oauth token endpoint)"
+        )
+    record = _create_scan_or_422(
         target_url,
         max_depth=payload.max_depth,
         max_pages=payload.max_pages,
@@ -1090,6 +1190,9 @@ async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
         auth_headers=payload.auth_headers,
         login=login,
         digest=digest,
+        oauth=_oauth_from(payload.oauth),
+        secondary_login=_secondary_login_from(payload.secondary_login),
+        api_definition=_definition_from(payload.api_definition),
         owner=caller["id"],
         workspace_id=workspace_id,
         rate_limit_rps=payload.rate_limit_rps,
@@ -1150,6 +1253,7 @@ def _schedule_out(sched) -> ScheduleOut:  # type: ignore[no-untyped-def]
         owner=getattr(sched, "owner", None),
         workspace_id=getattr(sched, "workspace_id", None),
         created_at=getattr(sched, "created_at", None),
+        target_id=getattr(sched, "target_id", None),
     )
 
 
@@ -1174,6 +1278,26 @@ async def create_schedule(payload: ScheduleIn, request: Request) -> ScheduleOut:
         spec = ScheduleSpec(cron=payload.cron, interval_seconds=payload.interval_seconds)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if payload.target_id:
+        from .routes_targets import require_target
+
+        target = require_target(request, payload.target_id)
+        host = host_of(target["seed_url"]) or ""
+        if not state.scope.is_authorized(host):
+            raise HTTPException(
+                status_code=403, detail="target no longer authorized — re-authorize it"
+            )
+        _enforce_verification(host, caller, payload.override_verification, "schedule")
+        sched = state.add_schedule(
+            target["seed_url"], spec,
+            owner=caller["id"],
+            workspace_id=workspace_id or target.get("workspace_id"),
+            authorized_by=target.get("authorized_by") or "",
+            target_id=target["id"],
+        )
+        return _schedule_out(sched)
+    if not payload.target_url:
+        raise HTTPException(status_code=422, detail="target_url or target_id is required")
     target_url = _scope_and_authorize(
         payload.target_url, payload.authorized_by, payload.confirm, "schedule",
         caller, payload.override_verification, payload.exclude_paths,
@@ -1269,8 +1393,10 @@ async def rerun_scan(scan_id: str, request: Request) -> ScanOut:
     if not state.scope.is_authorized(host):
         raise HTTPException(status_code=403, detail="target no longer authorized — re-authorize it")
     _enforce_verification(host, caller, False, "rerun")
+    if old.definition_error:
+        raise HTTPException(status_code=422, detail=f"api_definition: {old.definition_error}")
     login = old.login
-    record = state.create_scan(
+    record = _create_scan_or_422(
         old.seed_url,
         max_depth=old.max_depth,
         max_pages=old.max_pages,
@@ -1281,6 +1407,9 @@ async def rerun_scan(scan_id: str, request: Request) -> ScanOut:
         login=login,
         digest=old.digest,
         oauth=old.oauth,
+        secondary_login=old.secondary_login,
+        api_definition=old.api_definition,
+        saved_target_id=old.saved_target_id,
         owner=caller["id"],
         workspace_id=old.workspace_id,
         rate_limit_rps=old.rate_limit_rps,
@@ -2086,6 +2215,7 @@ from . import (  # noqa: E402
     routes_scim,
     routes_settings,
     routes_sharing,
+    routes_targets,
     routes_tenancy,
     routes_verification,
 )
@@ -2101,3 +2231,4 @@ app.include_router(routes_reporting.router)
 app.include_router(routes_settings.router)
 app.include_router(routes_intel.router)
 app.include_router(routes_mobile.router)
+app.include_router(routes_targets.router)

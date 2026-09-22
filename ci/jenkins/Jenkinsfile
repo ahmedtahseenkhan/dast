@@ -1,21 +1,20 @@
-// NovaScan DAST — Jenkins declarative pipeline (remote mode)
+// NovaScan DAST — Jenkins declarative pipeline
 //
-// Runs the NovaScan CLI against a running NovaScan server: this stage starts the
-// scan over the REST API, polls it, downloads the reports and gates the build. The
-// agent never runs the scanner itself, so it needs no headless browser.
+// The scan runs on your NovaScan server. This stage downloads the dependency-free
+// client (novascan-ci.py, standard-library Python 3.8+) from that server, starts a
+// scan of a saved target, waits for it, downloads the reports and gates the build.
+// The agent needs python3 and curl; it never runs the scanner or a browser itself.
 //
 // Prerequisites:
-//   * A "Secret text" credential holding an operator-role API token, with the
-//     credential ID `novascan-token` (Manage Jenkins → Credentials). It is bound to
-//     the NOVASCAN_TOKEN environment variable below and masked in the build log; the
-//     CLI reads it from the environment and it is never passed as a --token flag.
-//   * NOVASCAN_SERVER — the NovaScan server base URL. Set it as a global/folder
-//     environment variable or edit the value below.
-//   * DAST_TARGET — the seed URL to scan.
+//   * A "Secret text" credential with an operator-role API token, ID `novascan-token`
+//     (Manage Jenkins → Credentials). Bound to NOVASCAN_TOKEN below and masked in the
+//     log; the client reads it from the environment only.
+//   * NOVASCAN_SERVER — the NovaScan server URL (global/folder variable, or edit below).
+//   * NOVASCAN_TARGET — the saved target's name in NovaScan (Targets page).
 //
-// The gate: `--fail-on-new high` makes the CLI exit non-zero (failing the build) when
-// the server's diff marks a finding new or regressed at High or above. Swap for
-// `--fail-on high` to gate on the absolute severity instead.
+// The gate: `--fail-on-new high` exits 1 (failing the build) when a finding is new or
+// regressed at High or above. Swap for `--fail-on high` to gate on absolute severity.
+// Exit 2 = configuration problem (token, target name); 3 = the scan could not run.
 
 pipeline {
     agent any
@@ -23,22 +22,25 @@ pipeline {
     environment {
         NOVASCAN_SERVER = 'https://novascan.internal.example.com'
         NOVASCAN_TOKEN  = credentials('novascan-token')
-        DAST_TARGET     = 'https://staging.example.com/'
+        NOVASCAN_TARGET = 'orders-api'
     }
 
     stages {
         stage('DAST scan') {
             steps {
                 sh '''
-                    pip install "dast-scanner @ git+https://github.com/your-org/dast-scanner@main"
-                    # NOVASCAN_SERVER / NOVASCAN_TOKEN come from the environment above
-                    # (the token from Jenkins credentials); no --token flag is used.
-                    dast-scan "$DAST_TARGET" \
-                        --authorized-by "$BUILD_URL" \
+                    set -eu
+                    curl -fsS -H "Authorization: Bearer $NOVASCAN_TOKEN" \
+                        "${NOVASCAN_SERVER%/}/downloads/novascan-ci.py" -o novascan-ci.py
+                    # Drop --api-definition for a web application.
+                    python3 novascan-ci.py \
+                        --saved-target "$NOVASCAN_TARGET" \
+                        --api-definition openapi.yaml \
                         --fail-on-new high \
                         --timeout 1800 \
-                        --sarif dast-results.sarif \
-                        --json dast-results.json
+                        --junit novascan-junit.xml \
+                        --sarif novascan.sarif \
+                        --html novascan.html
                 '''
             }
         }
@@ -46,7 +48,8 @@ pipeline {
 
     post {
         always {
-            archiveArtifacts artifacts: 'dast-results.sarif,dast-results.json',
+            junit testResults: 'novascan-junit.xml', allowEmptyResults: true
+            archiveArtifacts artifacts: 'novascan.sarif,novascan.html',
                              allowEmptyArchive: true
         }
     }

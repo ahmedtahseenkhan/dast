@@ -116,6 +116,10 @@ services:
       # very large targets.
       DAST_SCAN_TIMEOUT_SECONDS: "${DAST_SCAN_TIMEOUT_SECONDS:-}"
       DAST_JOB_TIMEOUT_SECONDS: "${DAST_JOB_TIMEOUT_SECONDS:-}"
+      # How many scans this worker runs at once (default 4). Total concurrency is
+      # this times the number of worker replicas (docker compose up --scale worker=N).
+      # See docs/SIZING.md for sizing a fleet of apps + CI pipelines.
+      DAST_WORKER_CONCURRENCY: "${DAST_WORKER_CONCURRENCY:-}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

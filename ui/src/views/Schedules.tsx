@@ -1,6 +1,7 @@
 import { type FormEvent, useCallback, useEffect, useState } from 'react'
+import { useLocation } from 'react-router-dom'
 import { api, hasRole } from '../api'
-import type { Schedule, ScheduleBody, Workspace } from '../types'
+import type { Schedule, ScheduleBody, Target, Workspace } from '../types'
 import { Card, Empty, Icon, Notice, errText, fmtDateTime, relTime, relWhen } from '../ui'
 import { ReportSchedules } from './ReportSchedules'
 
@@ -40,6 +41,7 @@ function ScanSchedules() {
   const canWrite = hasRole('operator')
   const [items, setItems] = useState<Schedule[]>([])
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
+  const [targets, setTargets] = useState<Target[]>([])
   const [loaded, setLoaded] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const [actionErr, setActionErr] = useState<string | null>(null)
@@ -52,6 +54,8 @@ function ScanSchedules() {
   }, [])
   useEffect(() => { load() }, [load])
   useEffect(() => { api.listWorkspaces().then(setWorkspaces).catch(() => setWorkspaces([])) }, [])
+  useEffect(() => { api.listTargets().then(setTargets).catch(() => setTargets([])) }, [])
+  const targetName = (id?: string | null) => (id ? targets.find((t) => t.id === id)?.name ?? null : null)
 
   const wsName = (id: string | null) => (id ? workspaces.find((w) => w.id === id)?.name ?? id.slice(0, 8) : null)
 
@@ -70,7 +74,7 @@ function ScanSchedules() {
   return (
     <>
       <div className="grid">
-        {canWrite && <ScheduleForm workspaces={workspaces} onCreated={load} />}
+        {canWrite && <ScheduleForm workspaces={workspaces} targets={targets} onCreated={load} />}
         <Notice error={err} />
         <Notice error={actionErr} />
         <Card title={`Schedules (${items.length})`} pad={false}>
@@ -84,14 +88,16 @@ function ScanSchedules() {
                 {items.map((s) => (
                   <tr key={s.id}>
                     <td>
-                      <div style={{ fontWeight: 600 }}>{s.target ?? s.seed_url}</div>
+                      <div style={{ fontWeight: 600 }}>{targetName(s.target_id) ?? s.target ?? s.seed_url}</div>
                       <div className="muted mono" style={{ fontSize: 12 }}>{s.seed_url}</div>
+                      {s.target_id && <div className="hint">saved target — its login and API definition are used</div>}
                       {wsName(s.workspace_id) && <div className="muted" style={{ fontSize: 12 }}>workspace: {wsName(s.workspace_id)}</div>}
                     </td>
                     <td className="mono" style={{ fontSize: 12.5 }}>{cadence(s)}</td>
                     <td title={fmtDateTime(s.next_run_at)}>{s.enabled ? relWhen(s.next_run_at) : <span className="muted">paused</span>}</td>
                     <td className="muted" title={fmtDateTime(s.last_run_at)}>{s.last_run_at ? relTime(s.last_run_at) : 'never'}</td>
                     <td>
+                      {s.target_id ? <span className="muted">from target</span> : <>
                       <span className="chip">{s.profile}</span>
                       <div className="hint" style={{ marginTop: 2 }}>
                         depth {s.max_depth} · {s.max_pages} pages{s.active ? '' : ' · passive'}{s.dynamic ? ' · JS' : ''}
@@ -103,6 +109,7 @@ function ScanSchedules() {
                           excludes {s.exclude_paths!.length === 1 ? s.exclude_paths![0] : `${s.exclude_paths!.length} paths`}
                         </div>
                       )}
+                      </>}
                     </td>
                     <td>
                       {canWrite ? (
@@ -130,7 +137,12 @@ function ScanSchedules() {
   )
 }
 
-function ScheduleForm({ workspaces, onCreated }: { workspaces: Workspace[]; onCreated: () => Promise<void> }) {
+function ScheduleForm({ workspaces, targets, onCreated }: {
+  workspaces: Workspace[]; targets: Target[]; onCreated: () => Promise<void>
+}) {
+  const presetTarget = (useLocation().state as { targetId?: string } | null)?.targetId ?? ''
+  const [what, setWhat] = useState<'target' | 'url'>(presetTarget ? 'target' : 'url')
+  const [targetId, setTargetId] = useState(presetTarget)
   const [url, setUrl] = useState('')
   const [authBy, setAuthBy] = useState('')
   const [confirmed, setConfirmed] = useState(false)
@@ -153,9 +165,13 @@ function ScheduleForm({ workspaces, onCreated }: { workspaces: Workspace[]; onCr
   const submit = async (e: FormEvent) => {
     e.preventDefault()
     setErr(null); setOk(null)
-    if (!/^https?:\/\//i.test(url.trim())) { setErr('Enter a full URL, e.g. https://example.com'); return }
-    if (!authBy.trim()) { setErr('Enter who is authorizing these scans.'); return }
-    if (!confirmed) { setErr('You must confirm you are authorized to test this target on a recurring basis.'); return }
+    const byTarget = what === 'target'
+    if (byTarget && !targetId) { setErr('Choose a saved target.'); return }
+    if (!byTarget) {
+      if (!/^https?:\/\//i.test(url.trim())) { setErr('Enter a full URL, e.g. https://example.com'); return }
+      if (!authBy.trim()) { setErr('Enter who is authorizing these scans.'); return }
+      if (!confirmed) { setErr('You must confirm you are authorized to test this target on a recurring basis.'); return }
+    }
     let cadenceFields: Pick<ScheduleBody, 'cron' | 'interval_seconds'>
     if (mode === 'cron') {
       if (cron.trim().split(/\s+/).length !== 5) { setErr('A cron expression has five fields: minute hour day-of-month month day-of-week.'); return }
@@ -171,7 +187,9 @@ function ScheduleForm({ workspaces, onCreated }: { workspaces: Workspace[]; onCr
       if (!Number.isFinite(rps) || rps <= 0 || rps > 100) { setErr('Rate limit must be above 0 and at most 100 requests/second.'); return }
     }
     const exclude = excludeText.split('\n').map((l) => l.trim()).filter(Boolean)
-    const body: ScheduleBody = {
+    const body: ScheduleBody = byTarget ? {
+      target_id: targetId, ...cadenceFields, ...(workspaceId ? { workspace_id: workspaceId } : {}),
+    } : {
       target_url: url.trim(), authorized_by: authBy.trim(), confirm: confirmed,
       ...cadenceFields,
       max_depth: depth, max_pages: pages, active, dynamic, profile,
@@ -183,7 +201,8 @@ function ScheduleForm({ workspaces, onCreated }: { workspaces: Workspace[]; onCr
     setBusy(true)
     try {
       const s = await api.createSchedule(body)
-      setOk(`Scheduled ${s.target ?? s.seed_url}; next run ${relWhen(s.next_run_at)}.`)
+      const name = targets.find((t) => t.id === s.target_id)?.name
+      setOk(`Scheduled ${name ?? s.target ?? s.seed_url}; next run ${relWhen(s.next_run_at)}.`)
       setUrl(''); setConfirmed(false); setExcludeText(''); setDestructive(false)
       await onCreated()
     } catch (e) { setErr(errText(e)) } finally { setBusy(false) }
@@ -192,6 +211,23 @@ function ScheduleForm({ workspaces, onCreated }: { workspaces: Workspace[]; onCr
   return (
     <Card title="New schedule">
       <form onSubmit={submit}>
+        <div className="seg" role="radiogroup" aria-label="What to scan" style={{ marginBottom: 6 }}>
+          <button type="button" role="radio" aria-checked={what === 'target'} className={what === 'target' ? 'on' : ''}
+            onClick={() => setWhat('target')}>Saved target</button>
+          <button type="button" role="radio" aria-checked={what === 'url'} className={what === 'url' ? 'on' : ''}
+            onClick={() => setWhat('url')}>URL</button>
+        </div>
+        {what === 'target' ? (
+          <>
+            <label className="fld" htmlFor="sch-target">Saved target</label>
+            <select id="sch-target" value={targetId} onChange={(e) => setTargetId(e.target.value)}>
+              <option value="">Choose…</option>
+              {targets.map((t) => <option key={t.id} value={t.id}>{t.name} — {t.seed_url}</option>)}
+            </select>
+            <p className="hint">Each run uses the target&apos;s saved settings, login and API definition — edit the target to change them.
+              {targets.length === 0 && ' No targets yet: save one from New scan or the Targets page.'}</p>
+          </>
+        ) : (<>
         <label className="fld" htmlFor="sch-url" style={{ marginTop: 0 }}>Target URL</label>
         <input id="sch-url" type="text" placeholder="https://staging.example.com/" value={url} onChange={(e) => setUrl(e.target.value)} />
 
@@ -207,6 +243,7 @@ function ScheduleForm({ workspaces, onCreated }: { workspaces: Workspace[]; onCr
             </label>
           </div>
         </div>
+        </>)}
 
         <div className="row" style={{ marginTop: 4, alignItems: 'flex-start' }}>
           <div>
@@ -233,6 +270,7 @@ function ScheduleForm({ workspaces, onCreated }: { workspaces: Workspace[]; onCr
           )}
         </div>
 
+        {what === 'url' && (<>
         <div className="row" style={{ marginTop: 4 }}>
           <div>
             <label className="fld" htmlFor="sch-depth">Crawl depth</label>
@@ -282,6 +320,7 @@ function ScheduleForm({ workspaces, onCreated }: { workspaces: Workspace[]; onCr
             style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }} onChange={(e) => setExcludeText(e.target.value)} />
           <p className="hint">Excluded paths apply to this host's scope, so other scans of the host skip them too.</p>
         </details>
+        </>)}
 
         <button type="submit" disabled={busy} style={{ marginTop: 14 }}>
           {busy && <span className="spinner" />} Create schedule

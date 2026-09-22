@@ -17,6 +17,7 @@ import { ScanDetail } from './views/ScanDetail'
 import { Issues } from './views/Issues'
 import { Organization } from './views/Organization'
 import { Schedules } from './views/Schedules'
+import { Targets } from './views/Targets'
 
 const TITLES: Record<string, string> = {
   '/': 'Overview',
@@ -175,6 +176,7 @@ export default function App() {
           <NavLink to="/" end><Icon.overview /> Overview</NavLink>
           {hasRole('operator') && <NavLink to="/new"><Icon.scan /> New scan</NavLink>}
           {hasRole('operator') && <NavLink to="/mobile"><Icon.bug /> Mobile app scan</NavLink>}
+          <NavLink to="/targets"><Icon.report /> Targets</NavLink>
           <NavLink to="/scans"><Icon.list /> Scans</NavLink>
           <NavLink to="/issues"><Icon.bug /> Issues</NavLink>
           <NavLink to="/schedules"><Icon.clock /> Schedules</NavLink>
@@ -206,6 +208,7 @@ export default function App() {
             <Route path="/scans/:id" element={<ScanDetail />} />
             <Route path="/issues" element={<Issues />} />
             <Route path="/schedules" element={<Schedules />} />
+            <Route path="/targets" element={<Targets />} />
             <Route path="/org" element={hasRole('operator') ? <Organization /> : <Navigate to="/" replace />} />
             <Route path="/admin" element={hasRole('admin') ? <Admin /> : <Navigate to="/" replace />} />
             <Route path="/account" element={<Account />} />

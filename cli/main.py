@@ -51,19 +51,24 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Scripting an existing server-side scan: "
                "dast-scan remote {status,wait,report,cancel} SCAN_ID  (see: dast-scan remote -h)",
     )
-    p.add_argument("target", help="Seed URL to scan, e.g. https://staging.example.com/")
+    p.add_argument("target", nargs="?", default=None,
+                   help="Seed URL to scan, e.g. https://staging.example.com/ (omit with "
+                        "--saved-target).")
     p.add_argument(
         "--authorized-by",
-        required=True,
-        help="Who attests authorization to test this target (required — the gate).",
+        default=None,
+        help="Who attests authorization to test this target (required — the gate; a "
+             "--saved-target was attested when it was saved).",
     )
     p.add_argument("--fail-on", choices=list(_SEV_RANK), default=None,
                    help="Exit 1 if any finding is at or above this severity.")
-    p.add_argument("--max-depth", type=int, default=2)
-    p.add_argument("--max-pages", type=int, default=50)
+    # Defaults are filled in after parsing (see _fill_defaults) so a --saved-target
+    # scan only overrides the settings the caller actually passed.
+    p.add_argument("--max-depth", type=int, default=None, help="Crawl depth (default 2).")
+    p.add_argument("--max-pages", type=int, default=None, help="Page budget (default 50).")
     p.add_argument("--passive", action="store_true", help="Passive checks only (no payloads).")
     p.add_argument("--dynamic", action="store_true", help="Use the JS-rendering crawler.")
-    p.add_argument("--profile", choices=["light", "deep"], default="deep",
+    p.add_argument("--profile", choices=["light", "deep"], default=None,
                    help="Scan profile: 'light' (recon + config + passive disclosure, "
                         "fast/non-intrusive) or 'deep' (full catalog, default).")
     p.add_argument("--allow-destructive", action="store_true",
@@ -152,10 +157,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     remote = p.add_argument_group(
         "remote server mode",
-        "Drive a running NovaScan server instead of scanning in-process. Flags that "
-        "only exist locally (--openapi/--postman/--har, --idor-*, --oauth-*) are refused.",
+        "Drive a running NovaScan server instead of scanning in-process. API "
+        "definition files (--openapi/--postman/--har) are uploaded with the scan.",
     )
     add_connection_args(remote)
+    remote.add_argument("--saved-target", metavar="NAME_OR_ID",
+                        help="Scan a target saved on the server (its login, API definition "
+                             "and settings). --openapi/--postman/--har, --profile, "
+                             "--max-depth/--max-pages, --passive, --dynamic and --rate-limit "
+                             "override it for this scan (remote only).")
     remote.add_argument("--workspace", metavar="ID",
                         help="Workspace the server-side scan belongs to (remote only).")
     remote.add_argument("--rate-limit", type=float, metavar="RPS",
@@ -386,6 +396,9 @@ def _gate_tripped(findings, fail_on: str | None) -> bool:  # type: ignore[no-unt
 
 
 async def _run(opts: argparse.Namespace) -> int:
+    if not opts.target:
+        print("error: a target URL is required", file=sys.stderr)
+        return 2
     try:
         scope = _scope_from_target(opts.target)
         login = _login_from_opts(opts)
@@ -395,7 +408,7 @@ async def _run(opts: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if not opts.authorized_by.strip():
+    if not (opts.authorized_by or "").strip():
         print("error: --authorized-by is required (authorization attestation)", file=sys.stderr)
         return 2
 
@@ -539,7 +552,19 @@ _REMOTE_ONLY = {
     "override_verification": "--override-verification", "fail_on_new": "--fail-on-new",
     "include_triaged": "--include-triaged",
     "timeout": "--timeout", "no_cancel_on_timeout": "--no-cancel-on-timeout",
+    "saved_target": "--saved-target",
 }
+
+# What a scan uses when the flag is not given (a --saved-target keeps its own).
+_SCAN_DEFAULTS = {"max_depth": 2, "max_pages": 50, "profile": "deep"}
+
+
+def _fill_defaults(opts: argparse.Namespace) -> None:
+    """Record which scan settings were passed explicitly, then fill the defaults."""
+    opts.explicit = {k for k in _SCAN_DEFAULTS if getattr(opts, k) is not None}
+    for key, value in _SCAN_DEFAULTS.items():
+        if getattr(opts, key) is None:
+            setattr(opts, key, value)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -551,6 +576,7 @@ def main(argv: list[str] | None = None) -> int:
 
         return remote_main(argv[1:])
     opts = build_parser().parse_args(argv)
+    _fill_defaults(opts)
     server = opts.server if opts.server is not None else os.environ.get("NOVASCAN_SERVER", "")
     if server.strip():
         from cli.remote import run_remote_scan

@@ -1,0 +1,379 @@
+"""Saved targets: applications and APIs registered once, scanned many times.
+
+A target keeps everything a scan of it needs — seed URL, scan settings, credentials
+(encrypted) and API definition (encrypted) — so a schedule, a CI job or the
+dashboard's "Scan now" starts a fully configured, authenticated scan by id or name:
+
+  POST   /targets                        register (records the host's authorization)
+  GET    /targets                        list what the caller can see
+  GET    /targets/{ref}                  one target (``ref`` = id or exact name)
+  PATCH  /targets/{ref}                  edit settings / replace credentials
+  DELETE /targets/{ref}                  delete (its schedules go with it)
+  PUT    /targets/{ref}/api-definition   upload / replace the API definition
+  DELETE /targets/{ref}/api-definition   remove it (the target crawls again)
+  POST   /targets/{ref}/scan             start a scan, with optional per-scan overrides
+  GET    /targets/{ref}/scans            scan history, newest first
+
+Secrets never come back out: responses carry which credential kinds are stored, the
+non-secret parts of the login, header names and the definition's summary only.
+Visibility follows the scan rules (owner, workspace membership, admin).
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+
+from fastapi import APIRouter, HTTPException, Request, Response
+
+from scanner.importers import DefinitionError
+from scanner.scope import host_of
+
+from .schemas import (
+    ApiDefinitionIn,
+    ScanOut,
+    TargetIn,
+    TargetLastScanOut,
+    TargetOut,
+    TargetPatchIn,
+    TargetScanIn,
+)
+
+router = APIRouter()
+
+_CREDENTIAL_FIELDS = ("auth_headers", "login", "oauth", "secondary_login")
+
+
+def _m():  # type: ignore[no-untyped-def]
+    # api.main owns `state` (tests swap it per test), so look it up per request.
+    from . import main
+
+    return main
+
+
+def _visible(caller: dict, target: dict) -> bool:
+    return bool(_m()._visible(caller, target.get("owner"), target.get("workspace_id")))
+
+
+def require_target(request: Request, ref: str) -> dict:
+    """The target ``ref`` names — an id, or else an exact name — if the caller can
+    see it. 404 when not found (or not visible); 409 when a name is ambiguous."""
+    m = _m()
+    caller = m._caller(request)
+    target = m.state.repo.get_target(ref)
+    if target is not None and _visible(caller, target):
+        return target
+    named = [t for t in m.state.repo.list_targets() if t["name"] == ref and _visible(caller, t)]
+    if len(named) == 1:
+        return named[0]
+    if len(named) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail=f"more than one target is named {ref!r}; use the target id instead",
+        )
+    raise HTTPException(status_code=404, detail="target not found")
+
+
+def _definition_summary(state, definition: dict, seed_url: str) -> dict:  # type: ignore[no-untyped-def]
+    try:
+        _, _, summary = state.parse_api_definition(definition, seed_url)
+    except DefinitionError as exc:
+        raise HTTPException(status_code=422, detail=f"api_definition: {exc}") from exc
+    return {**summary, "updated_at": datetime.now(UTC).isoformat()}
+
+
+def _stored_definition(definition_in: ApiDefinitionIn, summary: dict) -> dict:
+    return {
+        "format": summary["format"],
+        "content": definition_in.content,
+        "environment": definition_in.environment,
+        "filename": definition_in.filename,
+    }
+
+
+def _credentials_from(payload, *, authorized_by: str) -> dict:  # type: ignore[no-untyped-def]
+    """Validated credential configs → the dict a target stores. Enforces the same
+    scope/authorization rules on login, verify and token URLs as a scan does."""
+    m = _m()
+    if getattr(payload, "oauth", None) is not None:
+        m._authorize_token_endpoint(
+            payload.oauth.token_url, authorized_by, "target (oauth token endpoint)"
+        )
+    return m.state.target_credentials(
+        login=m._login_from(payload.login),
+        digest=m._digest_from(payload.login),
+        auth_headers=payload.auth_headers,
+        oauth=m._oauth_from(payload.oauth),
+        secondary_login=m._secondary_login_from(payload.secondary_login),
+    )
+
+
+def _index() -> tuple[dict[str, dict], dict[str, list[str]]]:
+    """(latest scan row per target id, schedule ids per target id) — built once per
+    request so listing many targets does not re-read every scan per target."""
+    m = _m()
+    latest: dict[str, dict] = {}
+    for d in m.state.repo.list_scans():  # oldest first, so the last one wins
+        if d.get("saved_target_id"):
+            latest[d["saved_target_id"]] = d
+    schedules: dict[str, list[str]] = {}
+    for d in m.state.repo.list_schedules():
+        if d.get("target_id"):
+            schedules.setdefault(d["target_id"], []).append(d["id"])
+    return latest, schedules
+
+
+def _target_out(
+    target: dict, index: tuple[dict[str, dict], dict[str, list[str]]] | None = None
+) -> TargetOut:
+    m = _m()
+    latest, schedules = index or _index()
+    creds = m.state.repo.get_target_credentials(target["id"])
+    oauth = creds.get("oauth") or {}
+    last = None
+    d = latest.get(target["id"])
+    if d is not None:
+        last = TargetLastScanOut(
+            id=d["id"], status=d["status"], created_at=d["created_at"],
+            finished_at=d["finished_at"],
+            findings_by_severity=dict((d.get("result") or {}).get("findings_by_severity") or {}),
+        )
+    return TargetOut(
+        id=target["id"],
+        name=target["name"],
+        seed_url=target["seed_url"],
+        host=host_of(target["seed_url"]),
+        kind="api" if target.get("api_definition") else "web",
+        owner=target.get("owner"),
+        workspace_id=target.get("workspace_id"),
+        authorized_by=target.get("authorized_by") or "",
+        notes=target.get("notes") or "",
+        max_depth=target["max_depth"],
+        max_pages=target["max_pages"],
+        active=target["active"],
+        dynamic=target["dynamic"],
+        profile=target["profile"],
+        allow_destructive=target["allow_destructive"],
+        rate_limit_rps=target["rate_limit_rps"],
+        exclude_paths=list(target.get("exclude_paths") or []),
+        auth_kinds=list(target.get("auth_kinds") or []),
+        login=m._login_summary_from(creds.get("login")),
+        auth_header_names=sorted((creds.get("auth_headers") or {}).keys()),
+        oauth_token_url=oauth.get("token_url"),
+        api_definition=target.get("api_definition"),
+        last_scan=last,
+        schedule_ids=schedules.get(target["id"], []),
+        created_at=target.get("created_at"),
+        updated_at=target.get("updated_at"),
+    )
+
+
+@router.post("/targets", response_model=TargetOut, status_code=201)
+async def create_target(payload: TargetIn, request: Request) -> TargetOut:
+    m = _m()
+    caller = m._caller(request)
+    workspace_id = m._resolve_workspace(caller, payload.workspace_id)
+    seed_url = m._scope_and_authorize(
+        payload.seed_url, payload.authorized_by, payload.confirm, "target",
+        caller, payload.override_verification, payload.exclude_paths,
+    )
+    credentials = _credentials_from(payload, authorized_by=payload.authorized_by)
+    definition = summary = None
+    if payload.api_definition is not None:
+        definition_dict = m._definition_from(payload.api_definition)
+        summary = _definition_summary(m.state, definition_dict, seed_url)
+        definition = _stored_definition(payload.api_definition, summary)
+    try:
+        target = m.state.repo.create_target(
+            uuid.uuid4().hex,
+            name=payload.name.strip(),
+            seed_url=seed_url,
+            owner=caller["id"],
+            credentials=credentials,
+            api_definition=definition,
+            api_summary=summary,
+            workspace_id=workspace_id,
+            authorized_by=payload.authorized_by,
+            notes=payload.notes,
+            max_depth=payload.max_depth,
+            max_pages=payload.max_pages,
+            active=payload.active,
+            dynamic=payload.dynamic,
+            profile=payload.profile,
+            allow_destructive=payload.allow_destructive,
+            rate_limit_rps=payload.rate_limit_rps,
+            exclude_paths=list(payload.exclude_paths),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    m.state.audit.record(
+        "target.created", target=host_of(seed_url), target_id=target["id"],
+        name=target["name"], auth_kinds=target["auth_kinds"],
+        api_definition=(summary or {}).get("format"), actor=caller["id"],
+        allow_destructive=payload.allow_destructive,
+    )
+    return _target_out(target)
+
+
+@router.get("/targets", response_model=list[TargetOut])
+async def list_targets(request: Request, workspace_id: str | None = None) -> list[TargetOut]:
+    m = _m()
+    caller = m._caller(request)
+    index = _index()
+    return [
+        _target_out(t, index)
+        for t in m.state.repo.list_targets(workspace_id)
+        if _visible(caller, t)
+    ]
+
+
+@router.get("/targets/{ref}", response_model=TargetOut)
+async def get_target(ref: str, request: Request) -> TargetOut:
+    return _target_out(require_target(request, ref))
+
+
+@router.patch("/targets/{ref}", response_model=TargetOut)
+async def update_target(ref: str, payload: TargetPatchIn, request: Request) -> TargetOut:
+    m = _m()
+    caller = m._caller(request)
+    target = require_target(request, ref)
+    fields = payload.model_dump(exclude_unset=True)
+    for transient in ("confirm", "override_verification"):
+        fields.pop(transient, None)
+
+    if fields.get("seed_url"):
+        new_url = fields["seed_url"]
+        if (host_of(new_url) or "") != (host_of(target["seed_url"]) or ""):
+            authorized_by = payload.authorized_by or ""
+            fields["seed_url"] = m._scope_and_authorize(
+                new_url, authorized_by, payload.confirm, "target",
+                caller, payload.override_verification, None,
+            )
+        else:
+            fields["seed_url"] = m._apply_gateway(new_url) or new_url
+    elif "seed_url" in fields:
+        raise HTTPException(status_code=422, detail="seed_url cannot be empty")
+    if "exclude_paths" in fields and fields["exclude_paths"]:
+        try:
+            m.state.apply_exclusions(
+                fields.get("seed_url", target["seed_url"]), list(fields["exclude_paths"])
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if "workspace_id" in fields:
+        fields["workspace_id"] = m._resolve_workspace(caller, fields["workspace_id"])
+
+    credentials = None
+    changed_creds = [k for k in _CREDENTIAL_FIELDS if k in fields]
+    if changed_creds:
+        stored = dict(m.state.repo.get_target_credentials(target["id"]))
+        fresh = _credentials_from(
+            payload, authorized_by=payload.authorized_by or target.get("authorized_by") or ""
+        )
+        for key in changed_creds:
+            fields.pop(key)
+            if fresh.get(key):
+                stored[key] = fresh[key]
+            else:
+                stored.pop(key, None)
+        credentials = stored
+    for key in [k for k, v in fields.items() if v is None and k not in {"rate_limit_rps"}]:
+        fields.pop(key)  # a null setting means "leave it" (only the rate limit clears)
+    if "name" in fields:
+        fields["name"] = fields["name"].strip()
+    try:
+        updated = m.state.repo.update_target(target["id"], credentials=credentials, **fields)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    assert updated is not None
+    m.state.audit.record(
+        "target.updated", target_id=target["id"], fields=sorted([*fields, *changed_creds]),
+        actor=caller["id"],
+    )
+    return _target_out(updated)
+
+
+@router.delete("/targets/{ref}", status_code=204)
+async def delete_target(ref: str, request: Request) -> Response:
+    m = _m()
+    target = require_target(request, ref)
+    m.state.repo.delete_target(target["id"])
+    m.state.audit.record(
+        "target.deleted", target=host_of(target["seed_url"]), target_id=target["id"],
+        actor=m._caller(request)["id"],
+    )
+    return Response(status_code=204)
+
+
+@router.put("/targets/{ref}/api-definition", response_model=TargetOut)
+async def put_api_definition(ref: str, payload: ApiDefinitionIn, request: Request) -> TargetOut:
+    """Upload or replace the target's API definition. Parsed first: a document that
+    yields nothing to test is refused rather than stored."""
+    m = _m()
+    target = require_target(request, ref)
+    definition_dict = m._definition_from(payload)
+    summary = _definition_summary(m.state, definition_dict, target["seed_url"])
+    updated = m.state.repo.update_target(
+        target["id"], api_definition=_stored_definition(payload, summary), api_summary=summary,
+    )
+    assert updated is not None
+    m.state.audit.record(
+        "target.api_definition_set", target_id=target["id"], format=summary["format"],
+        endpoints=summary["endpoints"], inputs=summary["inputs"],
+        actor=m._caller(request)["id"],
+    )
+    return _target_out(updated)
+
+
+@router.delete("/targets/{ref}/api-definition", response_model=TargetOut)
+async def delete_api_definition(ref: str, request: Request) -> TargetOut:
+    m = _m()
+    target = require_target(request, ref)
+    updated = m.state.repo.update_target(target["id"], api_definition={})
+    assert updated is not None
+    m.state.audit.record(
+        "target.api_definition_removed", target_id=target["id"],
+        actor=m._caller(request)["id"],
+    )
+    return _target_out(updated)
+
+
+@router.post("/targets/{ref}/scan", response_model=ScanOut, status_code=201)
+async def scan_target(ref: str, request: Request, payload: TargetScanIn | None = None) -> ScanOut:
+    """Start a scan of a saved target with its stored credentials and definition.
+    Overrides apply to this scan only; the target itself is unchanged."""
+    m = _m()
+    caller = m._caller(request)
+    target = require_target(request, ref)
+    payload = payload or TargetScanIn()
+    host = host_of(target["seed_url"]) or ""
+    if not m.state.scope.evaluate(target["seed_url"]).allowed or not m.state.scope.is_authorized(
+        host
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="target out of scope or no longer authorized — re-authorize it",
+        )
+    m._enforce_verification(host, caller, payload.override_verification, "target-scan")
+    overrides = payload.model_dump(exclude_none=True, exclude={"override_verification"})
+    if payload.api_definition is not None:
+        overrides["api_definition"] = m._definition_from(payload.api_definition)
+    try:
+        record = m.state.create_scan_from_target(target, owner=caller["id"], overrides=overrides)
+    except DefinitionError as exc:
+        raise HTTPException(status_code=422, detail=f"api_definition: {exc}") from exc
+    await m._dispatch(record, record.login)
+    return m._scan_out(record)
+
+
+@router.get("/targets/{ref}/scans", response_model=list[ScanOut])
+async def target_scans(ref: str, request: Request) -> list[ScanOut]:
+    m = _m()
+    target = require_target(request, ref)
+    caller = m._caller(request)
+    records = [
+        r for r in m.state.load_scans()
+        if r.saved_target_id == target["id"] and m._visible(caller, r.owner, r.workspace_id)
+    ]
+    records.sort(key=lambda r: r.created_at or r.started_at or 0, reverse=True)  # type: ignore[arg-type,return-value]
+    return [m._scan_out(r) for r in records]

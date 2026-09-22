@@ -110,16 +110,86 @@ def test_defaults_payload_is_minimal(clock) -> None:  # type: ignore[no-untyped-
         assert key not in body
 
 
-@pytest.mark.parametrize("flags", [
-    ["--openapi", "spec.json"], ["--postman", "c.json"], ["--har", "x.har"],
-    ["--idor-username", "bob"], ["--oauth-token-url", "https://idp/token"],
+def test_definition_oauth_and_second_identity_ride_in_the_payload(clock, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    spec = tmp_path / "orders.yaml"
+    spec.write_text("openapi: 3.0.0\npaths: {}\n")
+    with respx.mock(assert_all_called=False) as mock:
+        qs, _ = _server(mock, [_scan("completed")])
+        code = main([
+            *BASE, "--openapi", str(spec),
+            "--oauth-token-url", "https://idp.example.org/token", "--oauth-client-id", "svc",
+            "--oauth-client-secret", "shh", "--oauth-scope", "read",
+            "--login-url", "https://app.example.com/login", "--username", "alice",
+            "--password", "pa", "--idor-username", "bob", "--idor-password", "pb", "--quiet",
+        ])
+    assert code == 0
+    body = json.loads(qs.calls.last.request.content)
+    assert body["api_definition"] == {
+        "format": "openapi", "content": "openapi: 3.0.0\npaths: {}\n", "filename": "orders.yaml",
+    }
+    assert body["oauth"]["token_url"] == "https://idp.example.org/token"
+    assert body["oauth"]["client_secret"] == "shh" and body["oauth"]["scope"] == "read"
+    assert body["oauth"]["grant"] == "client_credentials"
+    assert body["secondary_login"]["username"] == "bob"
+    assert body["secondary_login"]["login_url"] == "https://app.example.com/login"
+
+
+def test_postman_environment_is_uploaded_with_the_collection(clock, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    col, env = tmp_path / "c.json", tmp_path / "e.json"
+    col.write_text("{}")
+    env.write_text('{"values": []}')
+    with respx.mock(assert_all_called=False) as mock:
+        qs, _ = _server(mock, [_scan("completed")])
+        assert main([*BASE, "--postman", str(col), "--postman-env", str(env), "--quiet"]) == 0
+    body = json.loads(qs.calls.last.request.content)
+    assert body["api_definition"]["format"] == "postman"
+    assert body["api_definition"]["environment"] == '{"values": []}'
+
+
+@pytest.mark.parametrize("flags, message", [
+    (["--openapi", "missing.json"], "cannot read --openapi"),
+    (["--openapi", "a", "--har", "b"], "choose one import source"),
+    (["--idor-username", "bob"], "requires a primary login"),
+    (["--oauth-token-url", "https://idp/token"], "requires --oauth-client-id"),
 ])
-def test_local_only_flags_refused_in_remote_mode(flags, capsys) -> None:  # type: ignore[no-untyped-def]
+def test_bad_remote_flag_combinations_exit_2(flags, message, capsys) -> None:  # type: ignore[no-untyped-def]
     with respx.mock:  # any HTTP call would fail the test (unmatched route)
         code = main([*BASE, *flags])
     assert code == 2
-    err = capsys.readouterr().err
-    assert flags[0] in err and "remote mode" in err
+    assert message in capsys.readouterr().err
+
+
+def test_saved_target_scan_sends_only_explicit_overrides(clock, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    spec = tmp_path / "api.json"
+    spec.write_text('{"openapi": "3.0.0", "paths": {}}')
+    with respx.mock(assert_all_called=False) as mock:
+        _server(mock, [_scan("completed")])
+        route = mock.post(f"{SERVER}/targets/orders%20api/scan").respond(
+            201, json=_scan("queued")
+        )
+        code = main(["--server", SERVER, "--saved-target", "orders api", "--authorized-by",
+                     "ci", "--profile", "light", "--openapi", str(spec), "--quiet"])
+    assert code == 0
+    body = json.loads(route.calls.last.request.content)
+    assert body == {"profile": "light", "api_definition": {
+        "format": "openapi", "content": '{"openapi": "3.0.0", "paths": {}}',
+        "filename": "api.json",
+    }}
+
+
+def test_saved_target_refuses_flags_the_target_owns(capsys) -> None:  # type: ignore[no-untyped-def]
+    with respx.mock:
+        code = main(["--server", SERVER, "--saved-target", "t", "--bearer", "x"])
+    assert code == 2
+    assert "--bearer cannot be combined with --saved-target" in capsys.readouterr().err
+    with respx.mock:
+        code = main(["--server", SERVER, "--saved-target", "t", TARGET])
+    assert code == 2
+
+
+def test_saved_target_is_remote_only(capsys) -> None:  # type: ignore[no-untyped-def]
+    assert main(["--saved-target", "t", "--authorized-by", "x"]) == 2
+    assert "--saved-target" in capsys.readouterr().err
 
 
 def test_remote_only_flags_refused_in_local_mode(capsys) -> None:  # type: ignore[no-untyped-def]

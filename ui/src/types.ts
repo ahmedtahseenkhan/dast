@@ -51,6 +51,98 @@ export interface Scan {
   asset_id?: string | null
   rate_limit_rps?: number | null
   exclude_paths?: string[]
+  /** The saved target this scan was started from, if any. */
+  saved_target_id?: string | null
+  /** Summary of the API definition the scan imported (never the document). */
+  api_definition?: ApiDefinitionSummary | null
+}
+
+export type ApiDefinitionFormat = 'auto' | 'openapi' | 'postman' | 'har'
+
+/** An API definition to test instead of crawling. Stored encrypted server-side. */
+export interface ApiDefinitionBody {
+  format?: ApiDefinitionFormat
+  content: string
+  environment?: string | null
+  filename?: string | null
+}
+
+export interface ApiDefinitionSummary {
+  format: string
+  endpoints: number
+  inputs: number
+  filename?: string | null
+  updated_at?: string
+}
+
+/** A registered application or API: scanned from the dashboard, a schedule or CI. */
+export interface Target {
+  id: string
+  name: string
+  seed_url: string
+  host: string | null
+  kind: 'web' | 'api'
+  owner?: string | null
+  workspace_id?: string | null
+  authorized_by: string
+  notes: string
+  max_depth: number
+  max_pages: number
+  active: boolean
+  dynamic: boolean
+  profile: string
+  allow_destructive: boolean
+  rate_limit_rps?: number | null
+  exclude_paths: string[]
+  /** Which credentials are stored — never the secrets. */
+  auth_kinds: string[]
+  login?: LoginSummary | null
+  auth_header_names: string[]
+  oauth_token_url?: string | null
+  api_definition?: ApiDefinitionSummary | null
+  last_scan?: {
+    id: string
+    status: string
+    created_at: string | null
+    finished_at: string | null
+    findings_by_severity: Record<string, number>
+  } | null
+  schedule_ids: string[]
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface TargetBody {
+  name: string
+  seed_url: string
+  authorized_by: string
+  confirm: boolean
+  notes?: string
+  max_depth: number
+  max_pages: number
+  active: boolean
+  dynamic: boolean
+  profile: 'light' | 'deep'
+  rate_limit_rps?: number
+  exclude_paths?: string[]
+  auth_headers?: Record<string, string> | null
+  login?: LoginConfig | null
+  api_definition?: ApiDefinitionBody | null
+  workspace_id?: string
+  override_verification?: boolean
+}
+
+/** Partial update. A credential key that is present replaces it (null removes it). */
+export type TargetPatch = Partial<Omit<TargetBody, 'api_definition' | 'confirm' | 'rate_limit_rps'>> & {
+  confirm?: boolean
+  /** null clears the target's rate limit. */
+  rate_limit_rps?: number | null
+}
+
+export interface TargetScanBody {
+  api_definition?: ApiDefinitionBody
+  profile?: 'light' | 'deep'
+  override_verification?: boolean
 }
 
 /** Values pre-filled into the New Scan form when cloning/editing a scan. */
@@ -81,6 +173,8 @@ export interface ScanPrefill {
   /** Non-secret login settings. The password / session cookie are never sent to the
    *  browser, so they must be re-entered when editing. */
   login?: LoginSummary | null
+  /** Editing a saved target rather than starting a one-off scan. */
+  target?: Target
 }
 
 export interface Finding {
@@ -493,19 +587,23 @@ export interface Schedule {
   owner: string | null
   workspace_id: string | null
   created_at: string | null
+  /** Set when every fired scan is built from this saved target. */
+  target_id?: string | null
 }
 
 export interface ScheduleBody {
-  target_url: string
-  authorized_by: string
-  confirm: boolean
+  /** A URL schedule needs target_url + attestation; a target schedule only target_id. */
+  target_url?: string
+  target_id?: string
+  authorized_by?: string
+  confirm?: boolean
   cron?: string
   interval_seconds?: number
-  max_depth: number
-  max_pages: number
-  active: boolean
-  dynamic: boolean
-  profile: 'light' | 'deep'
+  max_depth?: number
+  max_pages?: number
+  active?: boolean
+  dynamic?: boolean
+  profile?: 'light' | 'deep'
   workspace_id?: string
   allow_destructive?: boolean
   rate_limit_rps?: number
@@ -577,6 +675,7 @@ export interface QuickScanBody {
   rate_limit_rps?: number
   override_verification?: boolean
   exclude_paths?: string[]
+  api_definition?: ApiDefinitionBody | null
 }
 
 export const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'] as const

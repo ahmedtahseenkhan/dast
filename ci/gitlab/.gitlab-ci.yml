@@ -1,47 +1,54 @@
-# NovaScan DAST — GitLab CI job (remote mode)
+# NovaScan DAST — GitLab CI job
 #
-# Runs the NovaScan CLI against a running NovaScan server: the CI runner starts the
-# scan over the REST API, polls it, downloads the reports and gates the pipeline.
-# The runner never runs the scanner itself, so it needs no headless browser.
+# The scan runs on your NovaScan server. The job downloads the dependency-free client
+# (novascan-ci.py, standard-library Python) from that server, starts a scan of a saved
+# target, waits for it, downloads the reports and gates the pipeline.
 #
-# CI/CD variables to set (Settings → CI/CD → Variables):
-#   NOVASCAN_SERVER  the NovaScan server base URL, e.g. https://novascan.internal.example.com
-#                    (a plain, non-masked variable is fine)
-#   NOVASCAN_TOKEN   an operator-role API token — mark it **Masked** and **Protected**
-#                    so it never appears in job logs. The CLI reads it from the
-#                    environment; it is never passed as a --token flag (that would land
-#                    in the job log and shell history).
-#   DAST_TARGET      the seed URL to scan, e.g. https://staging.example.com/
-#                    (set per-project, or hard-code it in the `script` below)
+# CI/CD variables (Settings → CI/CD → Variables):
+#   NOVASCAN_SERVER  the server URL, e.g. https://novascan.internal.example.com
+#   NOVASCAN_TOKEN   an operator-role API token — mark it Masked and Protected. The
+#                    client only reads it from the environment, never from a flag.
+#   NOVASCAN_TARGET  the saved target's name, e.g. orders-api (Targets page in NovaScan)
 #
-# The gate: --fail-on-new high fails the pipeline when the server's diff marks a
-# finding new or regressed at High or above (findings that already existed do not
-# break the build). Swap for --fail-on high to gate on the absolute severity instead.
+# The runner must reach the NovaScan server. For a server behind a private CA, add
+# `--cacert "$CA_FILE"` to curl and `--ca-bundle "$CA_FILE"` to the client.
+#
+# The gate: --fail-on-new high fails the pipeline when a finding is new or regressed
+# at High or above since the previous scan of the target (findings that already
+# existed do not break the build). Use --fail-on high to gate on absolute severity.
+# Test results show on the merge request through the JUnit report.
 
 dast:
   stage: test
   image: python:3.12-slim
   variables:
-    DAST_TARGET: "https://staging.example.com/"
+    NOVASCAN_TARGET: "orders-api"
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq curl >/dev/null
   script:
-    - pip install "dast-scanner @ git+https://github.com/your-org/dast-scanner@main"
-    # NOVASCAN_SERVER / NOVASCAN_TOKEN come from the masked CI/CD variables above;
-    # the CLI picks them up from the environment (no --token flag).
     - >
-      dast-scan "$DAST_TARGET"
-      --authorized-by "$GITLAB_USER_LOGIN"
+      curl -fsS -H "Authorization: Bearer $NOVASCAN_TOKEN"
+      "${NOVASCAN_SERVER%/}/downloads/novascan-ci.py" -o novascan-ci.py
+    # Drop --api-definition for a web application; keep it for an API so the scan
+    # tests the spec from this commit.
+    - >
+      python3 novascan-ci.py
+      --saved-target "$NOVASCAN_TARGET"
+      --api-definition openapi.yaml
       --fail-on-new high
       --timeout 1800
-      --sarif dast-results.sarif
-      --json dast-results.json
+      --junit novascan-junit.xml
+      --sarif novascan.sarif
+      --json novascan.json
+      --html novascan.html
   artifacts:
     when: always
     paths:
-      - dast-results.sarif
-      - dast-results.json
+      - novascan.sarif
+      - novascan.json
+      - novascan.html
     reports:
-      # GitLab Ultimate renders SARIF in the pipeline's security dashboard.
-      sast: dast-results.sarif
+      junit: novascan-junit.xml
     expire_in: 30 days
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"

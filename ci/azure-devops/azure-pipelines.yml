@@ -1,0 +1,68 @@
+# NovaScan DAST — Azure DevOps pipeline (Azure Pipelines YAML)
+#
+# The scan runs on your NovaScan server. The job downloads the dependency-free client
+# (novascan-ci.py, standard-library Python) from that server, starts a scan of a saved
+# target, waits for it, publishes the test results and gates the pipeline.
+#
+# Setup (Pipelines → Library → Variable group "novascan", linked below):
+#   NOVASCAN_SERVER  the server URL, e.g. https://novascan.internal.example.com
+#   NOVASCAN_TOKEN   an operator-role API token — click the lock icon to make it a
+#                    secret. Secret variables are not exposed to scripts automatically,
+#                    so it is mapped into the step's env explicitly below.
+#   NOVASCAN_TARGET  the saved target's name in NovaScan (Targets page)
+#
+# The agent must reach the NovaScan server (a self-hosted agent on your network when
+# the server is internal). The gate: --fail-on-new high fails the run on new or
+# regressed High+ findings; the JUnit results appear on the run's Tests tab.
+
+trigger:
+  branches:
+    include: [main]
+pr:
+  branches:
+    include: ['*']
+
+pool:
+  vmImage: ubuntu-latest   # or: name: <your self-hosted agent pool>
+
+variables:
+  - group: novascan
+
+steps:
+  - checkout: self
+
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '3.x'
+
+  - script: |
+      set -eu
+      curl -fsS -H "Authorization: Bearer $NOVASCAN_TOKEN" \
+        "${NOVASCAN_SERVER%/}/downloads/novascan-ci.py" -o novascan-ci.py
+      # Drop --api-definition for a web application.
+      python3 novascan-ci.py \
+        --saved-target "$NOVASCAN_TARGET" \
+        --api-definition openapi.yaml \
+        --fail-on-new high \
+        --timeout 1800 \
+        --junit "$(Build.ArtifactStagingDirectory)/novascan-junit.xml" \
+        --sarif "$(Build.ArtifactStagingDirectory)/novascan.sarif" \
+        --html "$(Build.ArtifactStagingDirectory)/novascan.html"
+    displayName: NovaScan DAST
+    env:
+      NOVASCAN_SERVER: $(NOVASCAN_SERVER)
+      NOVASCAN_TOKEN: $(NOVASCAN_TOKEN)   # secret: must be mapped explicitly
+      NOVASCAN_TARGET: $(NOVASCAN_TARGET)
+
+  - task: PublishTestResults@2
+    condition: always()
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: '$(Build.ArtifactStagingDirectory)/novascan-junit.xml'
+      testRunTitle: NovaScan DAST
+
+  - task: PublishBuildArtifacts@1
+    condition: always()
+    inputs:
+      PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+      ArtifactName: novascan

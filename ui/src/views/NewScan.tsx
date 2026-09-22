@@ -1,14 +1,31 @@
 import { type ChangeEvent, useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { api, hasRole } from '../api'
-import type { LoginConfig, QuickScanBody, ScanPrefill, Workspace } from '../types'
+import type {
+  ApiDefinitionBody, ApiDefinitionFormat, LoginConfig, QuickScanBody, ScanPrefill, Target, TargetBody, TargetPatch,
+  Workspace,
+} from '../types'
 import { Card, Icon, Notice } from '../ui'
+import { definitionLabel } from './Targets'
 
 const LOCAL = /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i
 
+/** A saved target as New Scan pre-fill values (secrets are never available). */
+function prefillFromTarget(t: Target): ScanPrefill {
+  return {
+    url: t.seed_url, depth: t.max_depth, pages: t.max_pages, active: t.active, dynamic: t.dynamic,
+    profile: t.profile, authorized_by: t.authorized_by, workspace_id: t.workspace_id,
+    rate_limit_rps: t.rate_limit_rps, exclude_paths: t.exclude_paths, login: t.login ?? null, target: t,
+  }
+}
+
+const hostOf = (u: string): string => { try { return new URL(u).hostname } catch { return '' } }
+
 export function NewScan() {
   const nav = useNavigate()
-  const pre = (useLocation().state as { prefill?: ScanPrefill } | null)?.prefill
+  const locState = useLocation().state as { prefill?: ScanPrefill; newTarget?: boolean } | null
+  const editTarget = locState?.prefill?.target
+  const pre = editTarget ? prefillFromTarget(editTarget) : locState?.prefill
   const [url, setUrl] = useState(pre?.url ?? '')
   const [authBy, setAuthBy] = useState(pre?.authorized_by ?? '')
   // Never pre-ticked: re-running against a target is a fresh authorization decision,
@@ -34,10 +51,12 @@ export function NewScan() {
   }, [])
 
   const preLogin = pre?.login ?? null
-  const [useLogin, setUseLogin] = useState(Boolean(preLogin))
-  const [authMode, setAuthMode] = useState<'form' | 'cookie' | 'token' | 'digest'>(preLogin?.mode ?? 'form')
+  const preToken = Boolean(editTarget?.auth_kinds.includes('auth_headers')) && !preLogin
+  const [useLogin, setUseLogin] = useState(Boolean(preLogin) || preToken)
+  const [authMode, setAuthMode] = useState<'form' | 'cookie' | 'token' | 'digest'>(
+    preToken ? 'token' : (preLogin?.mode as 'form' | 'cookie' | 'digest' | undefined) ?? 'form')
   const [sessionCookie, setSessionCookie] = useState('')
-  const [headerName, setHeaderName] = useState('Authorization')
+  const [headerName, setHeaderName] = useState(editTarget?.auth_header_names[0] ?? 'Authorization')
   const [headerValue, setHeaderValue] = useState('')
   const [login, setLogin] = useState<LoginConfig>({
     login_url: preLogin?.login_url ?? '',
@@ -57,6 +76,32 @@ export function NewScan() {
 
   const [err, setErr] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+
+  // API definition: test the endpoints it declares instead of crawling.
+  const [definition, setDefinition] = useState<{ name: string; content: string } | null>(null)
+  const [defFormat, setDefFormat] = useState<ApiDefinitionFormat>('auto')
+  const [postmanEnv, setPostmanEnv] = useState<{ name: string; content: string } | null>(null)
+  async function readFile(e: ChangeEvent<HTMLInputElement>, set: (v: { name: string; content: string } | null) => void) {
+    const file = e.target.files?.[0]
+    if (!file) { set(null); return }
+    if (file.size > 10 * 1024 * 1024) { setErr('The API definition is larger than 10 MB.'); e.target.value = ''; return }
+    set({ name: file.name, content: await file.text() })
+  }
+  function definitionBody(): ApiDefinitionBody | null {
+    if (!definition) return null
+    return {
+      format: defFormat, content: definition.content, filename: definition.name,
+      ...(postmanEnv ? { environment: postmanEnv.content } : {}),
+    }
+  }
+
+  // Saved target: register it (with its login and definition) for schedules and CI.
+  const [saveTarget, setSaveTarget] = useState(Boolean(locState?.newTarget || editTarget))
+  const [targetName, setTargetName] = useState(editTarget?.name ?? '')
+  const [notes, setNotes] = useState(editTarget?.notes ?? '')
+  // Editing: stored credentials stay unless the operator chooses to replace them.
+  const [replaceCreds, setReplaceCreds] = useState(!editTarget)
+  const hostChanged = Boolean(editTarget) && hostOf(url.trim()) !== hostOf(editTarget!.seed_url)
 
   // Advanced: tenancy, pacing, exclusions, and the admin verification override.
   const isAdmin = hasRole('admin')
@@ -93,14 +138,17 @@ export function NewScan() {
     return { [name]: value }
   }
 
-  async function start() {
+  async function start(action: 'scan' | 'save' = 'scan') {
     setErr(null)
     if (!/^https?:\/\//i.test(url.trim())) { setErr('Enter a full URL, e.g. https://example.com'); return }
-    if (!confirm) { setErr('You must confirm you are authorized to test this target.'); return }
-    if (!authBy.trim()) { setErr('Enter who is authorizing this scan.'); return }
+    const needsAttestation = !editTarget || hostChanged
+    if (needsAttestation && !confirm) { setErr('You must confirm you are authorized to test this target.'); return }
+    if (needsAttestation && !authBy.trim()) { setErr('Enter who is authorizing this scan.'); return }
+    if (saveTarget && !targetName.trim()) { setErr('Give the target a name — pipelines and schedules refer to it by name.'); return }
+    const sendCreds = replaceCreds
     const tokenMode = useLogin && authMode === 'token'
-    if (tokenMode && !headerValue.trim()) { setErr('Paste the API token to send.'); return }
-    if (useLogin && authMode === 'digest' && !login.login_url.trim()) { setErr('Enter the URL that requires HTTP Digest authentication.'); return }
+    if (sendCreds && tokenMode && !headerValue.trim()) { setErr('Paste the API token to send.'); return }
+    if (sendCreds && useLogin && authMode === 'digest' && !login.login_url.trim()) { setErr('Enter the URL that requires HTTP Digest authentication.'); return }
     let rps: number | undefined
     if (rateLimit.trim()) {
       rps = Number(rateLimit)
@@ -108,9 +156,7 @@ export function NewScan() {
     }
     setBusy(true)
     try {
-      const body: QuickScanBody = {
-        target_url: url.trim(), authorized_by: authBy.trim(), confirm,
-        max_depth: depth, max_pages: pages, active, dynamic, profile,
+      const creds: Pick<QuickScanBody, 'auth_headers' | 'login'> = {
         auth_headers: tokenMode ? authHeader() : null,
         // Token auth needs no login step — the header alone authenticates every request.
         login: !useLogin || tokenMode
@@ -141,12 +187,46 @@ export function NewScan() {
                 cookies: parseKv(cookiesStr),
                 extra_fields: parseKv(extraStr),
               },
+      }
+      const settings = {
+        max_depth: depth, max_pages: pages, active, dynamic, profile,
         ...(workspaceId ? { workspace_id: workspaceId } : {}),
         ...(rps !== undefined ? { rate_limit_rps: rps } : {}),
         ...(excludePaths.length ? { exclude_paths: excludePaths } : {}),
         ...(isAdmin && verifyDetail && overrideVerification ? { override_verification: true } : {}),
       }
-      const scan = await api.quickscan(body)
+      const apiDefinition = definitionBody()
+
+      if (!saveTarget) {
+        const body: QuickScanBody = {
+          target_url: url.trim(), authorized_by: authBy.trim(), confirm, ...settings, ...creds,
+          ...(apiDefinition ? { api_definition: apiDefinition } : {}),
+        }
+        const scan = await api.quickscan(body)
+        nav(`/scans/${scan.id}`)
+        return
+      }
+
+      let target: Target
+      if (editTarget) {
+        const patch: TargetPatch = {
+          name: targetName.trim(), seed_url: url.trim(), notes, ...settings,
+          ...(hostChanged ? { authorized_by: authBy.trim(), confirm } : {}),
+          ...(sendCreds ? creds : {}),
+          exclude_paths: excludePaths,
+          rate_limit_rps: rps ?? null,
+        }
+        target = await api.updateTarget(editTarget.id, patch)
+        if (apiDefinition) target = await api.putTargetApiDefinition(target.id, apiDefinition)
+      } else {
+        const body: TargetBody = {
+          name: targetName.trim(), seed_url: url.trim(), authorized_by: authBy.trim(), confirm, notes,
+          ...settings, ...creds, ...(apiDefinition ? { api_definition: apiDefinition } : {}),
+        }
+        target = await api.createTarget(body)
+      }
+      if (action === 'save') { nav('/targets'); return }
+      const scan = await api.scanTarget(target.id)
       nav(`/scans/${scan.id}`)
     } catch (e) {
       const msg = String(e instanceof Error ? e.message : e)
@@ -169,10 +249,12 @@ export function NewScan() {
   return (
     <>
       <div className="page-head">
-        <h2>{pre ? 'Edit & re-run' : 'New scan'}</h2>
-        <p>{pre
-          ? 'Pre-filled from a previous scan. Adjust anything (add a login, change depth), then start.'
-          : 'Paste a target URL — scope and authorization are derived automatically. Active checks send real payloads, so only scan systems you own or are permitted to test.'}</p>
+        <h2>{editTarget ? `Edit target: ${editTarget.name}` : locState?.newTarget ? 'New target' : pre ? 'Edit & re-run' : 'New scan'}</h2>
+        <p>{editTarget
+          ? 'Change the target\'s settings. Its stored login and API definition are kept unless you replace them.'
+          : pre
+            ? 'Pre-filled from a previous scan. Adjust anything (add a login, change depth), then start.'
+            : 'Paste a target URL — scope and authorization are derived automatically. Active checks send real payloads, so only scan systems you own or are permitted to test.'}</p>
       </div>
 
       <div className="grid" style={{ maxWidth: 720 }}>
@@ -229,7 +311,68 @@ export function NewScan() {
           </div>
         </Card>
 
+        <Card title="API definition (optional)">
+          <p className="muted" style={{ marginTop: 0 }}>
+            For an API, upload its OpenAPI / Swagger document, Postman collection or HAR capture. The scan then tests
+            every endpoint and parameter it declares instead of crawling — set the target URL above to the API&apos;s base URL.
+          </p>
+          {editTarget?.api_definition && !definition && (
+            <p className="hint">Stored: {definitionLabel(editTarget.api_definition)}
+              {editTarget.api_definition.filename ? ` (${editTarget.api_definition.filename})` : ''}. Choose a file to replace it.</p>
+          )}
+          <div className="row">
+            <div>
+              <label className="fld" htmlFor="def-file">Definition file</label>
+              <input id="def-file" type="file" accept=".json,.yaml,.yml,.har" onChange={(e) => readFile(e, setDefinition)} />
+            </div>
+            <div style={{ flex: '0 0 180px' }}>
+              <label className="fld" htmlFor="def-format">Format</label>
+              <select id="def-format" value={defFormat} onChange={(e) => setDefFormat(e.target.value as ApiDefinitionFormat)}>
+                <option value="auto">Detect automatically</option>
+                <option value="openapi">OpenAPI / Swagger</option>
+                <option value="postman">Postman collection</option>
+                <option value="har">HAR capture</option>
+              </select>
+            </div>
+          </div>
+          {definition && (defFormat === 'postman' || /postman/i.test(definition.name)) && (
+            <>
+              <label className="fld" htmlFor="def-env">Postman environment (optional)</label>
+              <input id="def-env" type="file" accept=".json" onChange={(e) => readFile(e, setPostmanEnv)} />
+            </>
+          )}
+          {definition && (
+            <p className="hint">{definition.name} · {(definition.content.length / 1024).toFixed(0)} KB — checked by the server when you start.</p>
+          )}
+        </Card>
+
+        <Card title={<label className="check" style={{ margin: 0, fontWeight: 600 }}>
+          <input type="checkbox" checked={saveTarget} disabled={Boolean(editTarget)} onChange={(e) => setSaveTarget(e.target.checked)} />
+          Save as a target (for schedules and CI pipelines)
+        </label>}>
+          {!saveTarget ? (
+            <p className="muted" style={{ margin: 0 }}>
+              Saving keeps the URL, settings, login and API definition (encrypted) so a schedule or a pipeline can scan
+              it by name without anyone re-entering credentials.
+            </p>
+          ) : (
+            <>
+              <label className="fld" htmlFor="target-name">Target name</label>
+              <input id="target-name" type="text" value={targetName} placeholder="orders-api"
+                onChange={(e) => setTargetName(e.target.value)} />
+              <p className="hint">Pipelines use it: <code>novascan-ci.py --saved-target {targetName.trim() || 'orders-api'}</code></p>
+              <label className="fld" htmlFor="target-notes">Notes (optional)</label>
+              <input id="target-notes" type="text" value={notes} placeholder="Owner, environment, test account…"
+                onChange={(e) => setNotes(e.target.value)} />
+            </>
+          )}
+        </Card>
+
         <Card title="Authorization">
+          {editTarget && !hostChanged && (
+            <p className="hint" style={{ marginTop: 0 }}>Authorized by {editTarget.authorized_by || '—'} when the target was saved.
+              Re-attest only if you change the host.</p>
+          )}
           <label className="fld">Authorized by</label>
           <input type="text" value={authBy} placeholder="you@example.com"
             onChange={(e) => setAuthBy(e.target.value)} />
@@ -239,6 +382,13 @@ export function NewScan() {
           </label>
         </Card>
 
+        {editTarget && (
+          <label className="check">
+            <input type="checkbox" checked={replaceCreds} onChange={(e) => setReplaceCreds(e.target.checked)} />
+            Replace the stored credentials ({editTarget.auth_kinds.length ? editTarget.auth_kinds.join(', ') : 'none stored'})
+          </label>
+        )}
+        {(!editTarget || replaceCreds) && (
         <Card title={<label className="check" style={{ margin: 0, fontWeight: 600 }}>
           <input type="checkbox" checked={useLogin} onChange={(e) => setUseLogin(e.target.checked)} />
           Authenticated scan (log in first)
@@ -380,6 +530,7 @@ export function NewScan() {
             </>
           )}
         </Card>
+        )}
 
         <Card title="Advanced">
           <details className="adv" open={advancedPrefilled || undefined}>
@@ -417,10 +568,15 @@ export function NewScan() {
           </div>
         )}
         <Notice error={err} />
-        <div>
-          <button onClick={start} disabled={busy}>
-            {busy ? <><span className="spinner" /> Starting…</> : <><Icon.scan /> Start scan</>}
+        <div style={{ display: 'flex', gap: 10 }}>
+          <button onClick={() => start('scan')} disabled={busy}>
+            {busy ? <><span className="spinner" /> Starting…</> : <><Icon.scan /> {saveTarget ? 'Save & scan' : 'Start scan'}</>}
           </button>
+          {saveTarget && (
+            <button className="ghost" onClick={() => start('save')} disabled={busy}>
+              {editTarget ? 'Save changes' : 'Save target'}
+            </button>
+          )}
         </div>
       </div>
     </>

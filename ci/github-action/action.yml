@@ -1,81 +1,114 @@
-name: "DAST Scan"
-description: "Run the DAST scanner against a running target and gate the build on findings."
-author: "DAST"
+name: "NovaScan DAST"
+description: "Run a DAST scan on your NovaScan server and gate the build on the findings."
+author: "NovaScan"
+
+# The scan runs on the NovaScan server. The runner downloads the dependency-free
+# client (novascan-ci.py, standard-library Python) from that same server, so nothing
+# is installed from the internet and no scanner or browser runs on the runner.
 
 inputs:
-  target:
-    description: "Seed URL to scan (must be reachable from the runner)."
+  server:
+    description: "NovaScan server URL (pass secrets.NOVASCAN_SERVER or a variable)."
     required: true
+  token:
+    description: "Operator-role API token. Pass a secret (secrets.NOVASCAN_TOKEN), never a literal."
+    required: true
+  saved-target:
+    description: "Name or id of a target saved on the server (its login and API definition are used)."
+    required: false
+    default: ""
+  target-url:
+    description: "Scan this URL directly instead of a saved target (needs authorized-by)."
+    required: false
+    default: ""
   authorized-by:
-    description: "Authorization attestation (who is permitted to test the target)."
-    required: true
+    description: "Authorization attestation for target-url (who may test it)."
+    required: false
+    default: ""
+  api-definition:
+    description: "Path to an OpenAPI/Swagger, Postman or HAR file in the repo to test instead of crawling."
+    required: false
+    default: ""
+  profile:
+    description: "'light' (fast, non-intrusive) or 'deep' (every check). Empty keeps the target's setting."
+    required: false
+    default: ""
   fail-on:
-    description: "Fail the job if any finding is at or above this severity (critical|high|medium|low)."
+    description: "Fail if any finding is at or above this severity (critical|high|medium|low)."
+    required: false
+    default: ""
+  fail-on-new:
+    description: "Fail only on new or regressed findings at or above this severity."
     required: false
     default: "high"
-  dynamic:
-    description: "Use the JS-rendering crawler (installs a headless browser)."
-    required: false
-    default: "false"
-  max-depth:
-    description: "Crawl depth."
-    required: false
-    default: "2"
   sarif-file:
-    description: "Path to write the SARIF report."
+    description: "Where to write the SARIF report (uploaded to code scanning)."
     required: false
-    default: "dast-results.sarif"
-  server:
-    description: "NovaScan server URL. When set, the scan runs on that server (remote mode) and the runner only polls it."
+    default: "novascan.sarif"
+  junit-file:
+    description: "Where to write the JUnit report."
     required: false
-    default: ""
-  token:
-    description: "NovaScan API token for remote mode. Pass a secret (secrets.NOVASCAN_TOKEN), never a literal."
-    required: false
-    default: ""
+    default: "novascan-junit.xml"
   timeout:
-    description: "Remote mode: seconds to wait before cancelling the server-side scan and failing."
+    description: "Seconds to wait before cancelling the server-side scan and failing."
     required: false
     default: "3600"
+  ca-bundle:
+    description: "Path to a PEM CA bundle when the server uses a private CA."
+    required: false
+    default: ""
 
 runs:
   using: "composite"
   steps:
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: "3.11"
-
-    - name: Install scanner
-      shell: bash
-      run: |
-        pip install "dast-scanner @ git+https://github.com/your-org/dast-scanner@main"
-        # In remote mode the server renders JavaScript; the runner needs no browser.
-        if [ "${{ inputs.dynamic }}" = "true" ] && [ -z "${{ inputs.server }}" ]; then
-          pip install "dast-scanner[browser] @ git+https://github.com/your-org/dast-scanner@main"
-          python -m playwright install --with-deps chromium
-        fi
-
-    - name: Run scan
+    - name: Download the NovaScan CI client
       shell: bash
       env:
-        # Env, not flags: a --token flag would be echoed into the job log.
         NOVASCAN_SERVER: ${{ inputs.server }}
         NOVASCAN_TOKEN: ${{ inputs.token }}
+        CA_BUNDLE: ${{ inputs.ca-bundle }}
       run: |
-        remote_args=()
-        if [ -n "$NOVASCAN_SERVER" ]; then
-          remote_args=(--timeout "${{ inputs.timeout }}")
+        set -euo pipefail
+        ca=()
+        if [ -n "$CA_BUNDLE" ]; then ca=(--cacert "$CA_BUNDLE"); fi
+        curl -fsS "${ca[@]}" -H "Authorization: Bearer $NOVASCAN_TOKEN" \
+          "${NOVASCAN_SERVER%/}/downloads/novascan-ci.py" -o "$RUNNER_TEMP/novascan-ci.py"
+
+    - name: Run the scan
+      shell: bash
+      env:
+        # Env, not flags: the client never accepts the token on the command line.
+        NOVASCAN_SERVER: ${{ inputs.server }}
+        NOVASCAN_TOKEN: ${{ inputs.token }}
+        IN_SAVED_TARGET: ${{ inputs.saved-target }}
+        IN_TARGET_URL: ${{ inputs.target-url }}
+        IN_AUTHORIZED_BY: ${{ inputs.authorized-by }}
+        IN_API_DEFINITION: ${{ inputs.api-definition }}
+        IN_PROFILE: ${{ inputs.profile }}
+        IN_FAIL_ON: ${{ inputs.fail-on }}
+        IN_FAIL_ON_NEW: ${{ inputs.fail-on-new }}
+        IN_SARIF: ${{ inputs.sarif-file }}
+        IN_JUNIT: ${{ inputs.junit-file }}
+        IN_TIMEOUT: ${{ inputs.timeout }}
+        IN_CA_BUNDLE: ${{ inputs.ca-bundle }}
+      run: |
+        set -euo pipefail
+        args=(--timeout "$IN_TIMEOUT" --sarif "$IN_SARIF" --junit "$IN_JUNIT")
+        if [ -n "$IN_SAVED_TARGET" ]; then
+          args+=(--saved-target "$IN_SAVED_TARGET")
+        else
+          args+=(--target-url "$IN_TARGET_URL" --authorized-by "$IN_AUTHORIZED_BY")
         fi
-        dast-scan "${{ inputs.target }}" "${remote_args[@]}" \
-          --authorized-by "${{ inputs.authorized-by }}" \
-          --fail-on "${{ inputs.fail-on }}" \
-          --max-depth "${{ inputs.max-depth }}" \
-          ${{ inputs.dynamic == 'true' && '--dynamic' || '' }} \
-          --sarif "${{ inputs.sarif-file }}"
+        [ -n "$IN_API_DEFINITION" ] && args+=(--api-definition "$IN_API_DEFINITION")
+        [ -n "$IN_PROFILE" ] && args+=(--profile "$IN_PROFILE")
+        [ -n "$IN_FAIL_ON" ] && args+=(--fail-on "$IN_FAIL_ON")
+        [ -n "$IN_FAIL_ON_NEW" ] && args+=(--fail-on-new "$IN_FAIL_ON_NEW")
+        [ -n "$IN_CA_BUNDLE" ] && args+=(--ca-bundle "$IN_CA_BUNDLE")
+        python3 "$RUNNER_TEMP/novascan-ci.py" "${args[@]}"
 
     - name: Upload SARIF to code scanning
-      if: always()
+      if: always() && hashFiles(inputs.sarif-file) != ''
       uses: github/codeql-action/upload-sarif@v3
       with:
         sarif_file: "${{ inputs.sarif-file }}"
+        category: novascan-dast

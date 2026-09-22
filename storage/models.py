@@ -77,6 +77,59 @@ class ScanRow(Base):
     # Regex path exclusions requested for this scan (merged into the host's scope
     # rule), kept so a re-run reapplies them.
     exclude_paths: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # The saved target this scan was started from (dashboard, schedule or CI), if any.
+    saved_target_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    # Summary of the API definition the scan imported (format, filename, counts) —
+    # not secret, so plain JSON; the definition itself is in ``scan_api_definitions``.
+    api_definition: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class ScanApiDefinitionRow(Base):
+    """The API definition (OpenAPI / Postman / HAR) a scan imports, encrypted at rest.
+
+    Kept per scan rather than as parsed inputs so a worker, a re-run or a retest
+    re-parses exactly what the operator supplied. Encrypted because a Postman
+    environment or a HAR capture routinely carries live tokens."""
+
+    __tablename__ = "scan_api_definitions"
+    scan_id: Mapped[str] = mapped_column(String(64), ForeignKey("scans.id"), primary_key=True)
+    format: Mapped[str] = mapped_column(String(16))
+    ciphertext: Mapped[str] = mapped_column(Text)
+
+
+class ScanTargetRow(Base):
+    """A registered application or API with everything needed to scan it again
+    unattended: seed URL, scan settings, credentials and API definition.
+
+    Schedules and CI pipelines start scans from a target, so the login and the API
+    definition are configured once rather than re-sent on every run. Credentials and
+    the definition are encrypted at rest; the plain columns hold only what the
+    dashboard lists and filters on."""
+
+    __tablename__ = "scan_targets"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), index=True)
+    seed_url: Mapped[str] = mapped_column(Text)
+    owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    workspace_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    authorized_by: Mapped[str] = mapped_column(String(255), default="")
+    notes: Mapped[str] = mapped_column(Text, default="", server_default="")
+    max_depth: Mapped[int] = mapped_column(Integer, default=2)
+    max_pages: Mapped[int] = mapped_column(Integer, default=50)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    dynamic: Mapped[bool] = mapped_column(Boolean, default=False)
+    profile: Mapped[str] = mapped_column(String(32), default="deep")
+    allow_destructive: Mapped[bool] = mapped_column(Boolean, default=False)
+    rate_limit_rps: Mapped[float | None] = mapped_column(Float, nullable=True)
+    exclude_paths: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # Which credential kinds are stored (e.g. ["login", "oauth"]) — never the secrets.
+    auth_kinds: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    credentials_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # API definition summary (format, filename, endpoint/input counts, updated_at).
+    api_definition: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    api_definition_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class ScanLoginRow(Base):
@@ -429,6 +482,9 @@ class ScheduleRow(Base):
     )
     rate_limit_rps: Mapped[float | None] = mapped_column(Float, nullable=True)
     exclude_paths: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # When set, each fired scan is built from this saved target — its credentials and
+    # API definition included — rather than from the columns above.
+    target_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
 
 
 class SchedulerLeaseRow(Base):

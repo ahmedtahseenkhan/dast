@@ -57,7 +57,8 @@ full product plan and phased roadmap.
 > **Phase 9** adds **CI/CD integration**: a self-contained `dast-scan` CLI (the
 > headless scanner agent) that runs a full scan, writes JSON/SARIF/HTML reports, and
 > **exits non-zero when findings breach a `--fail-on` severity** — the pipeline
-> gate. Ships with a GitHub Action (`ci/github-action/`) that uploads SARIF to code
+> gate. Ships CI templates (GitHub Actions, GitLab, Jenkins, Azure DevOps, Bitbucket)
+> that scan a saved target and upload SARIF to code
 > scanning. The authorization attestation is required on the CLI too.
 >
 > **Phase 10** adds a **real task queue** (Arq + Redis): the API persists a scan and
@@ -134,7 +135,7 @@ reports/               JSON + HTML + SARIF report generators            (built)
 storage/               SQLAlchemy models + repository (SQLite→Postgres) (built)
 migrations/            Alembic migrations (baseline in sync w/ models)  (built)
 cli/                   dast-scan CLI (headless / CI scanner agent)      (built)
-ci/github-action/      GitHub Action + example workflow                 (built)
+ci/                    CI templates: GitHub, GitLab, Jenkins, Azure, Bitbucket (built)
 worker/                Arq worker — runs queued scans (separate proc)   (built)
 api/                   FastAPI control plane (+ CORS, queue seam)       (built)
 ui/                    React + Vite + TS dashboard                      (built)
@@ -260,69 +261,63 @@ dast-scan https://staging.example.com/ \
 Drop [ci/github-action/](ci/github-action/) into a workflow to run it on every PR
 and upload findings to GitHub code scanning.
 
-## Running the CLI against a NovaScan server
+## Running scans in CI/CD pipelines
 
-With `--server` (or `NOVASCAN_SERVER`) the same command starts the scan on a running
-NovaScan server via `POST /quickscan`, polls it, downloads the reports you asked for and
-applies the same gate — the CI runner never runs the scanner itself. The token comes
-from `NOVASCAN_TOKEN` (a `--token` flag works but warns: it ends up in shell history
-and CI logs).
+Pipelines scan a **saved target** by name. Register the application or API once (in the
+dashboard under **Targets**, or by saving from **New scan**) with its login and, for an
+API, its OpenAPI / Postman / HAR definition — all stored encrypted. The pipeline then
+starts a scan of it on the server; the runner never runs the scanner itself and needs
+nothing installed but Python and `curl`.
+
+The runner downloads a single dependency-free client from the server (standard-library
+Python — no `pip install`):
 
 ```bash
-export NOVASCAN_SERVER=https://novascan.internal.example.com
-export NOVASCAN_TOKEN=...            # operator-role API token
-dast-scan https://staging.example.com/ --authorized-by "ci@example.com" \
-  --fail-on critical --fail-on-new high \
-  --exclude-path '^/logout' --rate-limit 10 --timeout 1800 \
-  --sarif results.sarif --json results.json
+curl -fsS -H "Authorization: Bearer $NOVASCAN_TOKEN" \
+  "$NOVASCAN_SERVER/downloads/novascan-ci.py" -o novascan-ci.py
+python3 novascan-ci.py --saved-target orders-api \
+  --api-definition openapi.yaml \      # optional: test the spec from this commit
+  --fail-on-new high \                  # fail only on new/regressed High+ findings
+  --sarif novascan.sarif --junit novascan.xml
+# exit 0 = clean, 1 = gate tripped, 2 = usage/token error, 3 = scan failed, 130 = interrupted
 ```
 
-- Exit codes are the local ones: 401/403 and 422 (including "has not been verified")
-  are `2`; connection errors, `failed`/`refused`/`cancelled` scans and `--timeout` are
-  `3`; a `stopped` scan (time/request budget) gates normally but warns that the results
-  are partial. `--fail-on-new` trips only on findings the server diff marks new or
-  regressed (with no earlier scan of the target, every finding is new). Both gates skip
-  findings the server has triaged `false_positive` or `accepted_risk` (and say how many
-  on stderr); `--include-triaged` counts them again. Ctrl-C/SIGTERM
-  and `--timeout` cancel the server-side scan (keep it running with
-  `--no-cancel-on-timeout`) and exit `130`/`3`.
-- `--openapi`, `--postman`, `--har`, `--idor-*` and `--oauth-*` are local-only and refused.
-- TLS is verified; use `--ca-bundle ca.pem` for a private CA. `--insecure` exists but
-  warns loudly.
-- Script an existing scan: `dast-scan remote status|cancel SCAN_ID`,
-  `dast-scan remote wait SCAN_ID [--fail-on high] [--timeout S]` (never cancels) and
-  `dast-scan remote report SCAN_ID --format json|sarif|html|junit|pdf -o PATH`.
+- `--fail-on-new` trips only on findings the server diff marks new or regressed since
+  the target's last scan; `--fail-on` gates on absolute severity. Both skip findings
+  triaged `false_positive`/`accepted_risk` unless `--include-triaged`.
+- Reports: `--sarif`, `--junit`, `--json`, `--html`, `--pdf`. `NOVASCAN_TOKEN` is read
+  from the environment only (never a flag, which would land in build logs).
+- `--target-url URL --authorized-by WHO` scans a URL directly instead of a saved
+  target; `--auth-header-env Authorization=APP_TOKEN` sends a header from a CI secret.
+- Ctrl-C / SIGTERM and `--timeout` cancel the server-side scan (keep it running with
+  `--no-cancel-on-timeout`). TLS is verified; `--ca-bundle ca.pem` for a private CA.
 
-GitHub Actions, with the server URL and token stored as repository secrets (or use
-[ci/github-action/example-workflow-remote.yml](ci/github-action/example-workflow-remote.yml)):
+Ready-to-copy templates live in [ci/](ci/) for **GitHub Actions**
+([action](ci/github-action/action.yml), [example](ci/github-action/example-workflow.yml)),
+**GitLab** ([.gitlab-ci.yml](ci/gitlab/.gitlab-ci.yml)),
+**Jenkins** ([Jenkinsfile](ci/jenkins/Jenkinsfile)),
+**Azure DevOps** ([azure-pipelines.yml](ci/azure-devops/azure-pipelines.yml)) and
+**Bitbucket** ([bitbucket-pipelines.yml](ci/bitbucket/bitbucket-pipelines.yml)). Each
+stores `NOVASCAN_SERVER` and a secret `NOVASCAN_TOKEN` as CI variables and gates on
+new High+ findings.
 
-```yaml
-- name: DAST scan (remote)
-  env:
-    NOVASCAN_SERVER: ${{ secrets.NOVASCAN_SERVER }}
-    NOVASCAN_TOKEN: ${{ secrets.NOVASCAN_TOKEN }}
-  run: |
-    pip install "dast-scanner @ git+https://github.com/your-org/dast-scanner@main"
-    dast-scan "https://staging.example.com/" --authorized-by "${{ github.actor }}" \
-      --fail-on high --timeout 1800 --sarif dast-results.sarif
-```
+### Scanning APIs
 
-## GitLab CI and Jenkins
+Point a scan at an API's base URL and give it the API's definition instead of relying on
+a crawl (modern JSON APIs spider to almost nothing): **OpenAPI 3 / Swagger 2**, a
+**Postman v2.1** collection (optionally with an environment export), or a **HAR** capture.
+Every endpoint and parameter it declares becomes injectable surface the full check
+catalog runs against. Attach it in **New scan → API definition**, on a saved **Target**,
+or from the CLI (`--openapi` / `--postman` / `--har`) and CI (`--api-definition`).
 
-The same remote-mode gate ships as ready-to-copy configs for other CI systems, each
-running `dast-scan` against a NovaScan server, gating on `--fail-on-new high` and
-archiving the SARIF/JSON report:
+### Scanning a URL directly from the CLI
 
-- [ci/gitlab/.gitlab-ci.yml](ci/gitlab/.gitlab-ci.yml) — set `NOVASCAN_SERVER` and a
-  **masked** `NOVASCAN_TOKEN` as CI/CD variables (and `DAST_TARGET`); the SARIF report
-  is exposed as a `sast` report artifact.
-- [ci/jenkins/Jenkinsfile](ci/jenkins/Jenkinsfile) — a declarative pipeline that takes
-  the token from a `novascan-token` Jenkins credential, sets `NOVASCAN_SERVER` /
-  `DAST_TARGET` in `environment`, and archives the report in `post`.
-
-Both keep secrets out of the file: the token is read from the environment (never a
-`--token` flag, which would land in the build log), sourced from a masked CI variable
-or a Jenkins credential.
+Without a saved target, `dast-scan --server URL` (or `NOVASCAN_SERVER`) starts a scan of
+a URL via `POST /quickscan` and gates it the same way — see
+`dast-scan --server URL https://staging.example.com/ --authorized-by ci@example.com
+--fail-on high`. `--openapi`/`--postman`/`--har`, OAuth2 and the second (IDOR) identity
+are uploaded with the scan. Script an existing scan with `dast-scan remote
+status|wait|cancel|report SCAN_ID`.
 
 ## Database migrations (production)
 

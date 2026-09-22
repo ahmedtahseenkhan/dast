@@ -7,6 +7,7 @@ import {
   Card, CopyButton, Empty, Icon, Notice, SevBar, SeverityBadge, StatusPill, SEV_RANK, friendlyError,
 } from '../ui'
 import { SharePanel } from './SharePanel'
+import { definitionLabel } from './Targets'
 import { TicketControl, useTrackers } from './Tickets'
 import type { Integration } from '../types'
 
@@ -119,6 +120,14 @@ export function ScanDetail() {
         <div style={{ flex: 1 }}>
           <h2 style={{ marginBottom: 6 }}>{scan.target ?? scan.seed_url}</h2>
           <p className="mono" style={{ fontSize: 13 }}>{scan.seed_url}</p>
+          {(scan.api_definition || scan.saved_target_id) && (
+            <p className="hint" style={{ marginTop: 2 }}>
+              {scan.api_definition && <>API definition: {definitionLabel(scan.api_definition)}
+                {scan.api_definition.filename ? ` (${scan.api_definition.filename})` : ''}</>}
+              {scan.api_definition && scan.saved_target_id && ' · '}
+              {scan.saved_target_id && <Link to="/targets">from a saved target</Link>}
+            </p>
+          )}
           {(scan.workspace_id || scan.asset_id) && (
             <p style={{ fontSize: 12.5, marginTop: 6, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               {scan.workspace_id && (

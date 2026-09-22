@@ -127,6 +127,28 @@ class OAuthIn(BaseModel):
     )
 
 
+class ApiDefinitionIn(BaseModel):
+    """An API definition to import as the scan's attack surface instead of crawling.
+
+    The seed URL is the API's base URL (it overrides the definition's own servers /
+    baseUrl). Stored encrypted — a Postman environment or HAR capture routinely
+    carries live tokens — and never returned by the API."""
+
+    format: Literal["auto", "openapi", "postman", "har"] = Field(
+        default="auto",
+        description="'auto' detects OpenAPI/Swagger, Postman v2.1 collections and HAR.",
+    )
+    content: str = Field(
+        ..., min_length=1, max_length=10 * 1024 * 1024,
+        description="The document itself (JSON or YAML text).",
+    )
+    environment: str | None = Field(
+        default=None, max_length=1024 * 1024,
+        description="Postman environment export whose values override the collection's.",
+    )
+    filename: str | None = Field(default=None, max_length=255)
+
+
 class QuickScanIn(BaseModel):
     """One-call scan: derive scope from the URL, record authorization, and start."""
 
@@ -155,6 +177,17 @@ class QuickScanIn(BaseModel):
         '{"Authorization": "Bearer …"} or {"X-API-Key": "…"}.',
     )
     login: LoginIn | None = None
+    oauth: OAuthIn | None = Field(
+        default=None,
+        description="OAuth2 machine-to-machine auth. The token endpoint is authorized "
+        "under the same attestation, restricted to that one path.",
+    )
+    secondary_login: LoginIn | None = Field(
+        default=None,
+        description="A second, lower-privilege identity (form login) — enables the "
+        "IDOR/BOLA and privilege-escalation checks.",
+    )
+    api_definition: ApiDefinitionIn | None = None
     workspace_id: str | None = Field(
         default=None, description="Workspace the scan belongs to (caller must be a member)."
     )
@@ -200,6 +233,8 @@ class ScanStartIn(BaseModel):
     )
     login: LoginIn | None = None
     oauth: OAuthIn | None = None
+    secondary_login: LoginIn | None = None
+    api_definition: ApiDefinitionIn | None = None
     workspace_id: str | None = Field(
         default=None, description="Workspace the scan belongs to (caller must be a member)."
     )
@@ -217,9 +252,19 @@ class ScanStartIn(BaseModel):
 
 
 class ScheduleIn(BaseModel):
-    target_url: str
-    authorized_by: str
-    confirm: bool = Field(..., description="Must be true — the authorization attestation.")
+    """A recurring scan of a URL, or of a saved target (``target_id``). A target-backed
+    schedule carries the target's credentials and API definition into every scan and
+    was authorized when the target was saved, so URL, attestation and scan settings
+    are not needed for it."""
+
+    target_url: str | None = None
+    target_id: str | None = Field(
+        default=None, description="Saved target (id or name) each fired scan is built from."
+    )
+    authorized_by: str = ""
+    confirm: bool = Field(
+        default=False, description="Must be true for a URL schedule — the attestation."
+    )
     cron: str | None = Field(default=None, description="5-field cron (UTC), e.g. '0 3 * * *'.")
     interval_seconds: int | None = Field(
         default=None, ge=60, description="Fixed interval instead of cron (>= 60s)."
@@ -283,6 +328,7 @@ class ScheduleOut(BaseModel):
     owner: str | None = None
     workspace_id: str | None = None
     created_at: datetime | None = None
+    target_id: str | None = None
 
 
 class LoginSummaryOut(BaseModel):
@@ -328,6 +374,117 @@ class ScanOut(BaseModel):
     asset_id: str | None = None
     rate_limit_rps: float | None = None
     exclude_paths: list[str] = Field(default_factory=list)
+    saved_target_id: str | None = None
+    # Summary of the imported API definition: format, filename, endpoints, inputs.
+    api_definition: dict | None = None
+
+
+class TargetIn(BaseModel):
+    """Register an application or API to scan repeatedly — from the dashboard, a
+    schedule or a CI pipeline — without re-entering its login or API definition.
+    Saving a target records the authorization for its host, like a quick scan."""
+
+    name: str = Field(..., min_length=1, max_length=255)
+    seed_url: str
+    authorized_by: str
+    confirm: bool = Field(..., description="Must be true — the authorization attestation.")
+    notes: str = Field(default="", max_length=4000)
+    max_depth: int = Field(default=2, ge=0, le=10)
+    max_pages: int = Field(default=50, ge=1, le=2000)
+    active: bool = True
+    dynamic: bool = False
+    profile: Literal["light", "deep"] = "deep"
+    allow_destructive: bool = False
+    rate_limit_rps: float | None = Field(default=None, gt=0, le=100)
+    exclude_paths: list[ExcludePattern] = Field(default_factory=list, max_length=50)
+    auth_headers: dict[str, str] | None = None
+    login: LoginIn | None = None
+    oauth: OAuthIn | None = None
+    secondary_login: LoginIn | None = None
+    api_definition: ApiDefinitionIn | None = None
+    workspace_id: str | None = None
+    override_verification: bool = False
+
+
+class TargetPatchIn(BaseModel):
+    """Partial update. A credential field that is present replaces that credential
+    (``null`` removes it); absent fields are left as they are. Changing ``seed_url``
+    to another host needs ``authorized_by`` + ``confirm`` again."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    seed_url: str | None = None
+    authorized_by: str | None = None
+    confirm: bool = False
+    notes: str | None = Field(default=None, max_length=4000)
+    max_depth: int | None = Field(default=None, ge=0, le=10)
+    max_pages: int | None = Field(default=None, ge=1, le=2000)
+    active: bool | None = None
+    dynamic: bool | None = None
+    profile: Literal["light", "deep"] | None = None
+    allow_destructive: bool | None = None
+    rate_limit_rps: float | None = Field(default=None, gt=0, le=100)
+    exclude_paths: list[ExcludePattern] | None = Field(default=None, max_length=50)
+    auth_headers: dict[str, str] | None = None
+    login: LoginIn | None = None
+    oauth: OAuthIn | None = None
+    secondary_login: LoginIn | None = None
+    workspace_id: str | None = None
+    override_verification: bool = False
+
+
+class TargetLastScanOut(BaseModel):
+    id: str
+    status: str
+    created_at: datetime | None = None
+    finished_at: datetime | None = None
+    findings_by_severity: dict[str, int] = Field(default_factory=dict)
+
+
+class TargetOut(BaseModel):
+    id: str
+    name: str
+    seed_url: str
+    host: str | None
+    kind: Literal["web", "api"]
+    owner: str | None = None
+    workspace_id: str | None = None
+    authorized_by: str = ""
+    notes: str = ""
+    max_depth: int = 2
+    max_pages: int = 50
+    active: bool = True
+    dynamic: bool = False
+    profile: str = "deep"
+    allow_destructive: bool = False
+    rate_limit_rps: float | None = None
+    exclude_paths: list[str] = Field(default_factory=list)
+    # Which credentials are stored (login, auth_headers, oauth, secondary_login) —
+    # never the secrets themselves.
+    auth_kinds: list[str] = Field(default_factory=list)
+    # Non-secret view of the stored login, for pre-filling the edit form.
+    login: LoginSummaryOut | None = None
+    auth_header_names: list[str] = Field(default_factory=list)
+    oauth_token_url: str | None = None
+    api_definition: dict | None = None
+    last_scan: TargetLastScanOut | None = None
+    schedule_ids: list[str] = Field(default_factory=list)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class TargetScanIn(BaseModel):
+    """Start a scan of a saved target. Every field is optional and overrides the
+    target's setting for this one scan — a CI job typically passes the API
+    definition from the commit under test and a faster profile."""
+
+    api_definition: ApiDefinitionIn | None = None
+    profile: Literal["light", "deep"] | None = None
+    max_depth: int | None = Field(default=None, ge=0, le=10)
+    max_pages: int | None = Field(default=None, ge=1, le=2000)
+    active: bool | None = None
+    dynamic: bool | None = None
+    rate_limit_rps: float | None = Field(default=None, gt=0, le=100)
+    override_verification: bool = False
 
 
 class InjectableInputOut(BaseModel):

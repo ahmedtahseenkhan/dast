@@ -1,10 +1,12 @@
 """Remote mode: drive a running NovaScan server over its REST API.
 
 For CI pipelines that should not run the scanner themselves. ``dast-scan --server URL``
-maps the ordinary scan flags onto ``POST /quickscan``, polls ``GET /scans/{id}`` until
-the scan reaches a terminal status, downloads the requested reports and applies the
-same ``--fail-on`` gate as a local scan. ``dast-scan remote status|wait|report|cancel``
-scripts a scan that already exists.
+maps the ordinary scan flags onto ``POST /quickscan`` (``--saved-target NAME`` onto
+``POST /targets/{name}/scan`` instead), uploads any ``--openapi``/``--postman``/``--har``
+file as the scan's API definition, polls ``GET /scans/{id}`` until the scan reaches a
+terminal status, downloads the requested reports and applies the same ``--fail-on``
+gate as a local scan. ``dast-scan remote status|wait|report|cancel`` scripts a scan
+that already exists.
 
 Exit codes match local mode, with these remote-specific mappings:
   2    HTTP 401/403 (token or role), 422/400/404 (the server's detail, verbatim),
@@ -212,6 +214,12 @@ class RemoteClient:
     def quickscan(self, payload: dict) -> dict:
         return self._json("POST", "/quickscan", "starting the scan", json=payload)
 
+    def scan_target(self, ref: str, payload: dict) -> dict:
+        return self._json(
+            "POST", f"/targets/{quote(ref, safe='')}/scan",
+            f"starting a scan of saved target {ref!r}", json=payload,
+        )
+
     def get_scan(self, scan_id: str) -> dict:
         return self._json("GET", self._scan(scan_id), f"fetching scan {scan_id}")
 
@@ -248,29 +256,106 @@ class RemoteClient:
 
 
 # ------------------------------------------------------------------ scan payload
-_LOCAL_ONLY = {
-    "openapi": "--openapi", "postman": "--postman", "postman_env": "--postman-env",
-    "har": "--har", "idor_username": "--idor-username", "idor_password": "--idor-password",
-    "oauth_token_url": "--oauth-token-url", "oauth_client_id": "--oauth-client-id",
-    "oauth_client_secret": "--oauth-client-secret", "oauth_scope": "--oauth-scope",
-    "oauth_username": "--oauth-username", "oauth_password": "--oauth-password",
-    "oauth_refresh_token": "--oauth-refresh-token", "oauth_basic_auth": "--oauth-basic-auth",
+_DEFINITION_FLAGS = {"openapi": "--openapi", "postman": "--postman", "har": "--har"}
+# Flags that configure what a saved target already holds; passing one with
+# --saved-target is a mistake to report, not something to ignore silently.
+# (--authorized-by is accepted and unused: the target was attested when it was saved,
+# and CI templates pass it unconditionally.)
+_TARGET_OWNED = {
+    "bearer": "--bearer", "basic": "--basic",
+    "auth_header": "--auth-header", "login_url": "--login-url",
+    "idor_username": "--idor-username", "oauth_token_url": "--oauth-token-url",
+    "workspace": "--workspace", "exclude_path": "--exclude-path",
+    "allow_destructive": "--allow-destructive",
 }
+
+
+def _read_text(path: str, flag: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except OSError as exc:
+        raise ValueError(f"cannot read {flag} file: {exc}") from exc
+
+
+def api_definition_from_opts(opts: argparse.Namespace) -> dict | None:
+    """The --openapi / --postman / --har file as an ``api_definition`` payload."""
+    chosen = [dest for dest in _DEFINITION_FLAGS if getattr(opts, dest, None)]
+    if len(chosen) > 1:
+        raise ValueError("choose one import source, got "
+                         + " ".join(_DEFINITION_FLAGS[d] for d in chosen))
+    if getattr(opts, "postman_env", None) and chosen != ["postman"]:
+        raise ValueError("--postman-env needs --postman")
+    if not chosen:
+        return None
+    source = chosen[0]
+    path = getattr(opts, source)
+    definition: dict[str, Any] = {
+        "format": source,
+        "content": _read_text(path, _DEFINITION_FLAGS[source]),
+        "filename": os.path.basename(path),
+    }
+    if source == "postman" and opts.postman_env:
+        definition["environment"] = _read_text(opts.postman_env, "--postman-env")
+    return definition
+
+
+def _oauth_payload(opts: argparse.Namespace) -> dict | None:
+    if not getattr(opts, "oauth_token_url", None):
+        return None
+    if not opts.oauth_client_id:
+        raise ValueError("--oauth-token-url requires --oauth-client-id")
+    payload: dict[str, Any] = {
+        "token_url": opts.oauth_token_url,
+        "client_id": opts.oauth_client_id,
+        "client_secret": opts.oauth_client_secret or "",
+        "grant": opts.oauth_grant,
+        "use_basic_auth": bool(opts.oauth_basic_auth),
+    }
+    for key in ("scope", "username", "password", "refresh_token"):
+        value = getattr(opts, f"oauth_{key}", None)
+        if value:
+            payload[key] = value
+    return payload
+
+
+def build_target_scan_payload(opts: argparse.Namespace) -> dict:
+    """Map override flags onto TargetScanIn for ``--saved-target``."""
+    if opts.target:
+        raise ValueError("give either a target URL or --saved-target, not both")
+    used = [flag for dest, flag in _TARGET_OWNED.items() if getattr(opts, dest, None)]
+    if used:
+        raise ValueError(
+            f"{', '.join(used)} cannot be combined with --saved-target: the saved target "
+            "holds its own authorization, credentials and scope. Edit the target instead."
+        )
+    if opts.timeout is not None and opts.timeout <= 0:
+        raise ValueError("--timeout must be positive")
+    payload: dict[str, Any] = {}
+    explicit = getattr(opts, "explicit", set())
+    for key in ("profile", "max_depth", "max_pages"):
+        if key in explicit:
+            payload[key] = getattr(opts, key)
+    if opts.passive:
+        payload["active"] = False
+    if opts.dynamic:
+        payload["dynamic"] = True
+    if opts.rate_limit is not None:
+        payload["rate_limit_rps"] = opts.rate_limit
+    if opts.override_verification:
+        payload["override_verification"] = True
+    definition = api_definition_from_opts(opts)
+    if definition is not None:
+        payload["api_definition"] = definition
+    return payload
 
 
 def build_quickscan_payload(opts: argparse.Namespace) -> dict:
     """Map scan flags onto QuickScanIn. Raises ValueError on a usage error."""
-    used = [flag for dest, flag in _LOCAL_ONLY.items() if getattr(opts, dest, None)]
-    if getattr(opts, "oauth_grant", "client_credentials") != "client_credentials":
-        used.append("--oauth-grant")
-    if used:
-        raise ValueError(
-            f"{', '.join(used)} not supported in remote mode (--server): the server's "
-            "/quickscan API has no equivalent. Run the scan locally, or configure it on "
-            "the server."
-        )
+    if not opts.target:
+        raise ValueError("a target URL is required (or --saved-target NAME)")
     _scope_from_target(opts.target)  # same http(s) validation as a local scan
-    if not opts.authorized_by.strip():
+    if not (opts.authorized_by or "").strip():
         raise ValueError("--authorized-by is required (authorization attestation)")
     if opts.timeout is not None and opts.timeout <= 0:
         raise ValueError("--timeout must be positive")
@@ -312,6 +397,20 @@ def build_quickscan_payload(opts: argparse.Namespace) -> dict:
         payload["exclude_paths"] = list(opts.exclude_path)
     if opts.override_verification:
         payload["override_verification"] = True
+    oauth = _oauth_payload(opts)
+    if oauth is not None:
+        payload["oauth"] = oauth
+    if getattr(opts, "idor_username", None):
+        if "login" not in payload:
+            raise ValueError("--idor-username requires a primary login (--login-url ...)")
+        if not opts.idor_password:
+            raise ValueError("--idor-username requires --idor-password")
+        payload["secondary_login"] = {
+            **payload["login"], "username": opts.idor_username, "password": opts.idor_password,
+        }
+    definition = api_definition_from_opts(opts)
+    if definition is not None:
+        payload["api_definition"] = definition
     return payload
 
 
@@ -476,8 +575,9 @@ def _interrupt_on_sigterm() -> None:
 
 
 def run_remote_scan(opts: argparse.Namespace, server: str) -> int:
+    saved = getattr(opts, "saved_target", None)
     try:
-        payload = build_quickscan_payload(opts)
+        payload = build_target_scan_payload(opts) if saved else build_quickscan_payload(opts)
         client = connect(opts, server)
     except ValueError as exc:
         _err(f"error: {exc}")
@@ -494,10 +594,15 @@ def run_remote_scan(opts: argparse.Namespace, server: str) -> int:
     with client:
         try:
             client.health()
-            scan = client.quickscan(payload)
+            scan = client.scan_target(saved, payload) if saved else client.quickscan(payload)
             scan_id = scan["id"]
             if not opts.quiet:
-                _err(f"remote scan {scan_id} started on {client.server} for {opts.target}")
+                what = f"saved target {saved!r}" if saved else opts.target
+                _err(f"remote scan {scan_id} started on {client.server} for {what}")
+                summary = scan.get("api_definition")
+                if summary:
+                    _err(f"api definition: {summary.get('format')} — "
+                         f"{summary.get('endpoints')} endpoints, {summary.get('inputs')} inputs")
             if scan.get("status") not in TERMINAL_STATUSES:
                 scan = poll(client, scan_id, timeout=timeout, quiet=opts.quiet)
             finished = True

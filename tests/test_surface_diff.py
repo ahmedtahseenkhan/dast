@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from cli.main import build_parser
+from cli.novascan_ci import build_parser as build_ci_parser
 from reports import (
     SurfaceDiff,
     SurfaceEntry,
@@ -162,56 +162,31 @@ def test_surface_entry_key_identity() -> None:
 # ------------------------------------------------- CI example config drift guards
 
 _ROOT = Path(__file__).resolve().parent.parent
-_GITLAB = _ROOT / "ci" / "gitlab" / ".gitlab-ci.yml"
-_JENKINS = _ROOT / "ci" / "jenkins" / "Jenkinsfile"
+_CI = _ROOT / "ci"
+_GITLAB = _CI / "gitlab" / ".gitlab-ci.yml"
+_JENKINS = _CI / "jenkins" / "Jenkinsfile"
+# The CI templates now run the dependency-free client (novascan-ci.py) that the server
+# hands out, not the dast-scan CLI. Every runnable --flag in a template must be one the
+# client actually defines, or the pipeline dies on an unknown option at scan time.
+_CI_TEMPLATES = (
+    _CI / "github-action" / "action.yml",
+    _GITLAB,
+    _JENKINS,
+    _CI / "azure-devops" / "azure-pipelines.yml",
+    _CI / "bitbucket" / "bitbucket-pipelines.yml",
+)
 
-# Env vars the CLI reads and the CI docs promise (README "Running the CLI against a
-# NovaScan server"). If a config stops mentioning one, the pipeline silently loses
-# its server URL or its token.
+# Env vars every template must reference: without them the pipeline loses its server
+# URL or its token. (The GitHub Action wires these through its own inputs, so it is
+# checked separately below.)
 _REQUIRED_ENV = ("NOVASCAN_SERVER", "NOVASCAN_TOKEN")
 
 
-def _cli_option_strings() -> set[str]:
+def _ci_client_option_strings() -> set[str]:
     opts: set[str] = set()
-    for action in build_parser()._actions:
+    for action in build_ci_parser()._actions:
         opts.update(action.option_strings)
     return opts
-
-
-def test_gitlab_config_is_valid_yaml_and_uses_real_flags() -> None:
-    yaml = pytest.importorskip("yaml")
-    text = _GITLAB.read_text()
-    doc = yaml.safe_load(text)
-    assert isinstance(doc, dict) and "dast" in doc
-
-    for env in _REQUIRED_ENV:
-        assert env in text, f"{env} missing from GitLab config"
-
-    known = _cli_option_strings()
-    used = set(re.findall(r"(?<!\w)--[a-z][a-z0-9-]+", text))
-    unknown = used - known
-    assert not unknown, f"GitLab config uses flags the CLI does not define: {unknown}"
-    # The whole point of these configs: a remote-mode scan behind a gate.
-    assert "--fail-on-new" in used and "--authorized-by" in used
-
-
-def test_jenkinsfile_parses_and_uses_real_flags() -> None:
-    text = _JENKINS.read_text()
-    # Lint-lite: a declarative pipeline with the expected structure and balanced braces.
-    assert "pipeline {" in text
-    for section in ("agent", "environment", "stages", "steps"):
-        assert section in text, f"Jenkinsfile missing '{section}'"
-    assert text.count("{") == text.count("}"), "unbalanced braces in Jenkinsfile"
-
-    assert "credentials('novascan-token')" in text  # token from Jenkins credentials
-    for env in _REQUIRED_ENV:
-        assert env in text, f"{env} missing from Jenkinsfile"
-
-    known = _cli_option_strings()
-    used = set(re.findall(r"(?<!\w)--[a-z][a-z0-9-]+", text))
-    unknown = used - known
-    assert not unknown, f"Jenkinsfile uses flags the CLI does not define: {unknown}"
-    assert "--fail-on-new" in used and "--authorized-by" in used
 
 
 def _strip_comments(text: str) -> str:
@@ -225,10 +200,40 @@ def _strip_comments(text: str) -> str:
     return "\n".join(out)
 
 
-def test_both_configs_keep_the_token_out_of_flags() -> None:
-    # The token must come from the environment / a credential, never a --token literal.
-    # (The configs *mention* --token in a comment explaining why they avoid it; that
-    # doc line is stripped before the check.)
-    for path in (_GITLAB, _JENKINS):
+@pytest.mark.parametrize("path", _CI_TEMPLATES, ids=lambda p: p.parent.name)
+def test_ci_template_uses_only_flags_the_client_defines(path) -> None:  # type: ignore[no-untyped-def]
+    text = path.read_text()
+    # curl (the download step) legitimately uses its own flags; everything else must
+    # be a flag the client defines.
+    known = _ci_client_option_strings() | {"--cacert"}
+    used = set(re.findall(r"(?<!\w)--[a-z][a-z0-9-]+", _strip_comments(text)))
+    unknown = used - known
+    assert not unknown, f"{path.parent.name} template uses flags the client lacks: {unknown}"
+    assert "novascan-ci.py" in text, f"{path.parent.name} does not run the CI client"
+    assert "--fail-on-new" in used, f"{path.parent.name} template has no severity gate"
+
+
+def test_gitlab_config_is_valid_yaml_and_names_the_env() -> None:
+    yaml = pytest.importorskip("yaml")
+    doc = yaml.safe_load(_GITLAB.read_text())
+    assert isinstance(doc, dict) and "dast" in doc
+    for env in _REQUIRED_ENV:
+        assert env in _GITLAB.read_text(), f"{env} missing from GitLab config"
+
+
+def test_jenkinsfile_parses_and_names_the_env() -> None:
+    text = _JENKINS.read_text()
+    assert "pipeline {" in text
+    for section in ("agent", "environment", "stages", "steps"):
+        assert section in text, f"Jenkinsfile missing '{section}'"
+    assert text.count("{") == text.count("}"), "unbalanced braces in Jenkinsfile"
+    assert "credentials('novascan-token')" in text  # token from Jenkins credentials
+    for env in _REQUIRED_ENV:
+        assert env in text, f"{env} missing from Jenkinsfile"
+
+
+def test_no_ci_template_passes_the_token_as_a_flag() -> None:
+    # The token must come from the environment / a secret, never a --token literal.
+    for path in _CI_TEMPLATES:
         runnable = _strip_comments(path.read_text())
-        assert "--token" not in runnable, f"{path.name} passes --token (logs the secret)"
+        assert "--token" not in runnable, f"{path.parent.name} passes --token (logs the secret)"
