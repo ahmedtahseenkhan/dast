@@ -45,7 +45,7 @@ const PHASE_BAND: Record<string, [number, number]> = {
   testing: [45, 97],
 }
 
-function phasePercent(r: { phase?: string; phase_done?: number; phase_total?: number } | null | undefined): number {
+export function phasePercent(r: { phase?: string; phase_done?: number; phase_total?: number } | null | undefined): number {
   const band = PHASE_BAND[r?.phase ?? '']
   if (!band) return 8 // queued, or a phase this build doesn't know about
   const [from, to] = band

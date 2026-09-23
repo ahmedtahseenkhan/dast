@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { api, hasRole } from '../api'
 import type { HistoryEntry, Issue, IssueFilters, RetestResult, TriageStatus, Workspace } from '../types'
 import { SEVERITIES, TRIAGE_STATUSES } from '../types'
@@ -21,12 +21,15 @@ export function Issues() {
   const canWrite = hasRole('operator')
   const trackers = useTrackers()
 
-  // ---- filters (server side)
-  const [sev, setSev] = useState<string[]>([])
+  // ---- filters (server side). The overview deep-links here
+  // (/issues?severity=critical, /issues?overdue=1), so seed from the URL.
+  const [params] = useSearchParams()
+  const [sev, setSev] = useState<string[]>(() =>
+    params.getAll('severity').filter((s): s is (typeof SEVERITIES)[number] => (SEVERITIES as readonly string[]).includes(s)))
   const [status, setStatus] = useState('')
-  const [target, setTarget] = useState('')
+  const [target, setTarget] = useState(() => params.get('target') ?? '')
   const [assignee, setAssignee] = useState('')
-  const [overdue, setOverdue] = useState(false)
+  const [overdue, setOverdue] = useState(() => params.get('overdue') === '1')
   const [q, setQ] = useState('')
   const [workspace, setWorkspace] = useState('')
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
