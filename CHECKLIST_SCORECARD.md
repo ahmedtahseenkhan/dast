@@ -31,13 +31,13 @@
 
 | # | Test | Result | Check / evidence |
 |---|------|--------|------------------|
-| 14 | Crawl website | Pass | static + Playwright dynamic crawler + HAR/Postman/OpenAPI import |
+| 14 | Crawl website | Pass | static + Playwright dynamic crawler; for an API, the definition replaces the crawl (see #20) |
 | 15 | Find administrative pages | Pass | `admin-interface-exposure` |
 | 16 | Sensitive files (archives, backups, certs, keystores) | Pass | `sensitive-file-exposure` (incl. `.pem/.jks/.p12/id_rsa/*.tar.gz`) |
 | 17 | Interesting files / functionality | Pass | `admin-interface-exposure` + `sensitive-file-exposure` |
 | 18 | Find login interfaces | Pass | login-form discovery (`_login_probe`) |
 | 19 | GraphQL endpoints | Pass | `graphql-introspection` (introspection / suggestions / batching) |
-| 20 | Fuzz OpenAPI/Swagger | Pass | `api-docs-exposure` (auto-discovery) + `--openapi` fuzzes every op |
+| 20 | Fuzz OpenAPI/Swagger | Pass | API site type: OpenAPI/Swagger, Postman or HAR (file or URL) becomes the attack surface — every declared operation, parameter and nested body field. `api-docs-exposure` also finds an exposed spec and offers to scan it |
 
 ## Information Disclosure
 
@@ -97,12 +97,27 @@
 
 | # | Test | Result | Check / evidence |
 |---|------|--------|------------------|
-| 55 | JWT weaknesses | Pass | `jwt-weakness` (alg=none, weak secret, no exp, jku/x5u/kid injection) |
-| 56 | Mass assignment | Pass | `mass-assignment` |
+| 55 | JWT weaknesses | Pass | `jwt-weakness` (alg=none, weak secret, no exp, jku/x5u/kid injection) + `jwt-signature-not-verified` (forged-token replay) |
+| 56 | Mass assignment | Pass | `mass-assignment` (privileged-field probe) + `api-read-only-field-writable` ⚙︎² (fields the definition marks `readOnly`, so nothing is guessed) |
 | 57 | BOPLA / excessive data exposure | Pass | `excessive-data-exposure` |
-| 58 | API rate-limit / throttling | Pass | `missing-rate-limiting` ⚙︎² |
+| 58 | API rate-limit / throttling | Pass | `missing-rate-limiting` ⚙︎² + `unbounded-page-size` (a page size with no server-side ceiling) |
 | 59 | WebSocket security | Pass | `websocket-cleartext` + `websocket-no-origin-validation` ⚙︎¹ |
 | 60 | General misconfig incl. cloud buckets | Pass | `server-config` + `cloud-storage-exposure` |
+
+### Beyond the checklist — what the API definition makes testable
+
+The 60 items predate definition-driven API scanning. These have no checklist row and
+are the ones an API owner asks about:
+
+| Test | Check / evidence |
+|------|------------------|
+| Endpoint documented as authenticated, served anonymously | `api-auth-not-enforced` (CWE-306) — every operation whose spec declares `security`, requested with no credentials at all, through a separate credential-free prober |
+| BOLA on object identifiers | `idor-bola` over **path parameters** (`GET /orders/{id}`), query, and nested body identifiers, using a second account ⚙︎⁴ |
+| Function-level authorization (BFLA) | `vertical-privilege-escalation`, with operations the definition tags `admin`/`internal` treated as privileged whatever their path looks like ⚙︎⁴ |
+| Older API versions still deployed | `api-version-sibling-reachable` (CWE-1059) — `/api/v1` answering beside v2, and unlisted `/internal`, `/staging` prefixes |
+| Endpoint broken on its own documented request | `api-server-error` (CWE-388) — a 5xx to the request its definition describes |
+| API contract drift | Operations added or removed since the previous scan of the target, so an older clean result is not read as covering new routes |
+| **Per-endpoint coverage** | Every declared endpoint is classified *tested / needs-credentials / not-found / rejected / server-error / unreachable* before testing starts. This is the honest denominator: "no findings" for an endpoint the scan never reached is reported as untested, not as clean |
 
 ---
 
@@ -111,12 +126,16 @@
 - **⚙︎¹ Dynamic mode** — DOM-XSS and WebSocket testing need the Playwright JS-rendering
   crawler (`--dynamic`, `pip install '.[browser]'`).
 - **⚙︎² Destructive opt-in** — login/OTP brute-force, API rate-limit, request smuggling,
-  and business-logic tampering send real attempts, so they run only with
-  `--allow-destructive` (audit-logged).
+  business-logic tampering, and the `readOnly`-field probe send real attempts or create
+  real objects, so they run only with `--allow-destructive` (audit-logged). An
+  unauthenticated *write* is also only probed with this on: confirming that a `DELETE`
+  needs no credentials means performing the delete.
 - **⚙︎³ OAST collaborator** — blind SSRF / RFI / OOB SQLi & cmdi / OOB XXE need a
   collaborator URL the target can reach (`DAST_OAST_BASE_URL`).
-- **⚙︎⁴ Second identity** — IDOR/BOLA needs a second set of credentials to run the
-  cross-account differential.
+- **⚙︎⁴ Second identity** — IDOR/BOLA and function-level authorization (BFLA) need a
+  second, lower-privilege account: whether one user can reach another's data cannot be
+  judged from a single identity, so without it those checks are skipped rather than
+  guessed at.
 
 ### The two Partials — what stays manual
 
