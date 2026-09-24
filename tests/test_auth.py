@@ -150,3 +150,94 @@ async def test_login_to_unauthorized_host_is_blocked(manager: ScopeManager) -> N
             raised = True
     assert raised
     assert posted.called is False
+
+
+# AltoroMutual (demo.testfire.net) in miniature: the boxes are labelled
+# "Username:"/"Password:" but named uid/passw, and /login.jsp posts to /doLogin.
+_ALTORO_LOGIN = (
+    '<form action="doLogin" method="post" name="login">'
+    "<td>Username:</td><td><input type='text' id='uid' name='uid' value=''></td>"
+    "<td>Password:</td><td><input type='password' id='passw' name='passw'></td>"
+    "<input type='submit' name='btnSubmit' value='Login'></form>"
+)
+
+
+@respx.mock
+async def test_login_uses_the_forms_own_field_names_and_action(manager: ScopeManager) -> None:
+    """A user who types the visible labels as field names must still get logged in:
+    the names and the POST target come off the page, not off the form in our UI."""
+    manager.authorize("app.example.com", authorized_by="tester@corp")
+    respx.get(host="app.example.com", path="/login").mock(return_value=httpx.Response(
+        200, text=_ALTORO_LOGIN, headers={"content-type": "text/html"}))
+    handler = respx.post(host="app.example.com", path="/doLogin").mock(
+        return_value=httpx.Response(200, text="<h1>Hello alice</h1>",
+                                    headers={"content-type": "text/html"}))
+
+    async with GuardedHttpEngine(manager) as engine:
+        res = await FormLoginAuthenticator(
+            _cfg(username_field="Username", password_field="password")
+        ).authenticate(engine)
+        assert res.success is True, res.detail
+
+    body = handler.calls.last.request.content.decode()
+    assert "uid=alice" in body and "passw=s3cret" in body
+    assert "btnSubmit=Login" in body          # submit button carried over
+    assert "Username=alice" not in body        # the label is not a field
+
+
+@respx.mock
+async def test_failed_login_reports_what_it_submitted(manager: ScopeManager) -> None:
+    """A bare "login failed" is the hardest thing in the product to debug — the
+    detail must name the fields and the URL that were actually used."""
+    manager.authorize("app.example.com", authorized_by="tester@corp")
+    respx.get(host="app.example.com", path="/login").mock(return_value=httpx.Response(
+        200, text=_ALTORO_LOGIN, headers={"content-type": "text/html"}))
+    respx.post(host="app.example.com", path="/doLogin").mock(
+        return_value=httpx.Response(200, text=_ALTORO_LOGIN,
+                                    headers={"content-type": "text/html"}))
+
+    async with GuardedHttpEngine(manager) as engine:
+        res = await FormLoginAuthenticator(_cfg(password="wrong")).authenticate(engine)
+
+    assert res.success is False
+    assert "uid/passw" in res.detail
+    assert "https://app.example.com/doLogin" in res.detail
+
+
+@respx.mock
+async def test_login_falls_back_to_configured_fields_without_a_form(
+    manager: ScopeManager,
+) -> None:
+    """A JS-rendered login page has no <form> to read — the configured names and the
+    login URL itself still have to be used."""
+    manager.authorize("app.example.com", authorized_by="tester@corp")
+    respx.get(host="app.example.com", path="/login").mock(return_value=httpx.Response(
+        200, text="<div id='app'></div>", headers={"content-type": "text/html"}))
+    handler = respx.post(host="app.example.com", path="/login").mock(
+        return_value=httpx.Response(200, text="ok", headers={"content-type": "text/html"}))
+
+    async with GuardedHttpEngine(manager) as engine:
+        res = await FormLoginAuthenticator(_cfg(success_contains="ok")).authenticate(engine)
+        assert res.success is True
+
+    body = handler.calls.last.request.content.decode()
+    assert "username=alice" in body and "password=s3cret" in body
+
+
+@respx.mock
+async def test_a_search_box_is_not_mistaken_for_a_login_form(manager: ScopeManager) -> None:
+    """Only a form with a password box is a login form — a page whose sole form is a
+    site search must not redirect the login POST to /search."""
+    manager.authorize("app.example.com", authorized_by="tester@corp")
+    respx.get(host="app.example.com", path="/login").mock(return_value=httpx.Response(
+        200, headers={"content-type": "text/html"},
+        text='<form action="/search"><input type="text" name="query"></form>'))
+    handler = respx.post(host="app.example.com", path="/login").mock(
+        return_value=httpx.Response(200, text="ok", headers={"content-type": "text/html"}))
+
+    async with GuardedHttpEngine(manager) as engine:
+        res = await FormLoginAuthenticator(_cfg(success_contains="ok")).authenticate(engine)
+        assert res.success is True
+
+    body = handler.calls.last.request.content.decode()
+    assert "username=alice" in body and "query=alice" not in body

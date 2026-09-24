@@ -9,12 +9,15 @@ from .auth import (
     basic_auth_header,
     bearer_auth_header,
 )
+from .dynamic_token import DynamicTokenAuthenticator, DynamicTokenConfig
 from .engine import GuardedHttpEngine, PinnedTransport, interval_for_rps, parse_retry_after
 from .oauth import OAuth2Authenticator, OAuth2Config
 from .session import FormLoginReauthenticator, Reauthenticator, SessionKeeper
 
 __all__ = [
     "AuthResult",
+    "DynamicTokenAuthenticator",
+    "DynamicTokenConfig",
     "FormLoginAuthenticator",
     "FormLoginConfig",
     "FormLoginReauthenticator",

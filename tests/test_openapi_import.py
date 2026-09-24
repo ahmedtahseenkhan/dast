@@ -79,9 +79,11 @@ def test_openapi3_query_path_and_body_inputs() -> None:
     path = _by(r.inputs, InputLocation.PATH, "id")
     assert path is not None and path.url.endswith("/users/{id}")  # placeholder kept
 
-    body = _by(r.inputs, InputLocation.JSON_POINTER, "username")
+    # Body fields are named by JSON pointer, so a nested schema can be reached and
+    # the probe can rebuild the body in the shape the API validates against.
+    body = _by(r.inputs, InputLocation.JSON_POINTER, "/username")
     assert body is not None and body.method == "POST"
-    assert "role" in body.siblings  # other body fields carried as context
+    assert "/role" in body.siblings  # other body fields carried as context
 
     # The GET /users endpoint is exposed for the passive/site passes.
     assert "https://api.example.com/v1/users" in r.endpoints
@@ -95,11 +97,14 @@ def test_path_input_mutates_into_url() -> None:
 
 
 def test_json_body_input_mutates_to_json() -> None:
+    """A pointer-named input must rebuild the real body shape: ``/username`` becomes
+    the key ``username``, not a literal ``"/username"`` key no API would accept."""
     r = parse_openapi(OPENAPI_3)
-    body = _by(r.inputs, InputLocation.JSON_POINTER, "username")
+    body = _by(r.inputs, InputLocation.JSON_POINTER, "/username")
     probe = mutate(body, '"><svg>')
     payload = json.loads(probe.content)
     assert payload["username"] == '"><svg>'
+    assert "/username" not in payload
     assert probe.headers["Content-Type"] == "application/json"
 
 
@@ -107,7 +112,7 @@ def test_swagger2_base_url_and_body() -> None:
     r = parse_openapi(SWAGGER_2)
     path = _by(r.inputs, InputLocation.PATH, "itemId")
     assert path is not None and path.url.startswith("https://legacy.example.com/api/items/")
-    body = _by(r.inputs, InputLocation.JSON_POINTER, "title")
+    body = _by(r.inputs, InputLocation.JSON_POINTER, "/title")
     assert body is not None
 
 

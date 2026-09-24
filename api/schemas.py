@@ -6,7 +6,7 @@ import re
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field, model_validator
 
 
 def _compiles(pattern: str) -> str:
@@ -74,14 +74,18 @@ class AuthorizationOut(BaseModel):
 
 class LoginIn(BaseModel):
     # All optional so "session cookie" mode can omit the form fields entirely.
-    mode: Literal["form", "cookie", "digest"] | None = Field(
+    mode: Literal["form", "cookie", "digest", "basic"] | None = Field(
         default=None,
         description="Login mechanism. Omitted/'form' is a form POST (or 'cookie' when "
         "session_cookie is set). 'digest' does an HTTP Digest handshake against "
-        "``login_url`` with {username, password}; ``success_contains`` / "
+        "``login_url`` with {username, password}. 'basic' sends HTTP Basic on every "
+        "request from {username, password} — no login step. ``success_contains`` / "
         "``failure_contains`` refine the success check.",
     )
     login_url: str = ""
+    # Overrides only. The login page is fetched and its form is submitted as a browser
+    # would — the form's own field names, hidden token and action URL — so these are
+    # used only when the form really has a field by that name (or cannot be read).
     username_field: str = "username"
     password_field: str = "password"
     username: str = ""
@@ -127,6 +131,44 @@ class OAuthIn(BaseModel):
     )
 
 
+class DynamicTokenIn(BaseModel):
+    """An API that mints its own short-lived tokens from a bespoke endpoint.
+
+    The generalised form of "log in, read the token out of the response, send it on
+    every request, and do it again before it expires". Without the last part a long
+    scan finishes logged out and reports clean, because a logged-out API answers 401
+    to everything. The token service's host must be in scope and authorized like any
+    other request."""
+
+    token_url: str = Field(..., max_length=2048)
+    method: str = Field(default="POST", max_length=10)
+    headers: dict[str, str] = Field(default_factory=dict)
+    body: str = Field(
+        default="", max_length=64 * 1024,
+        description="Request body sent verbatim; JSON or form-encoded.",
+    )
+    extract_kind: Literal["json", "xpath", "header", "body"] = Field(
+        default="json",
+        description="Where the token is in the response: a JSON dot path, an XPath, "
+        "a response header, or the whole body.",
+    )
+    extract_expr: str = Field(
+        default="", max_length=512,
+        description="For json, a dot path (data.access_token); for xpath, an XPath; "
+        "for header, the header name; for body, leave empty.",
+    )
+    apply_location: Literal["header", "query", "cookie"] = "header"
+    apply_name: str = Field(default="Authorization", max_length=256)
+    apply_prefix: str = Field(
+        default="Bearer ", max_length=64,
+        description="Prepended to the token, e.g. 'Bearer '. Empty for a raw API key.",
+    )
+    refresh_every_s: int = Field(
+        default=3300, ge=60, le=86400,
+        description="How often to mint a fresh token, in seconds.",
+    )
+
+
 class ApiDefinitionIn(BaseModel):
     """An API definition to import as the scan's attack surface instead of crawling.
 
@@ -139,14 +181,104 @@ class ApiDefinitionIn(BaseModel):
         description="'auto' detects OpenAPI/Swagger, Postman v2.1 collections and HAR.",
     )
     content: str = Field(
-        ..., min_length=1, max_length=10 * 1024 * 1024,
-        description="The document itself (JSON or YAML text).",
+        default="", max_length=10 * 1024 * 1024,
+        description="The document itself (JSON or YAML text). Give this or source_url.",
+    )
+    source_url: str = Field(
+        default="", max_length=2048,
+        description="Fetch the definition from here at the start of every scan, so a "
+        "scheduled or CI scan always tests the API as it is now rather than as it was "
+        "when someone uploaded a file. The host must be in scope and authorized.",
     )
     environment: str | None = Field(
         default=None, max_length=1024 * 1024,
         description="Postman environment export whose values override the collection's.",
     )
     filename: str | None = Field(default=None, max_length=255)
+
+    @model_validator(mode="after")
+    def _one_source(self) -> ApiDefinitionIn:
+        """Exactly one of ``content`` / ``source_url``. Accepting both would leave it
+        ambiguous which one a later scan re-reads — and that ambiguity is the kind
+        that shows up as "the scan tested the old spec" months later."""
+        if bool(self.content.strip()) == bool(self.source_url.strip()):
+            raise ValueError(
+                "give either the definition's content or a source_url to fetch it from, "
+                "not both and not neither"
+            )
+        return self
+
+
+class EndpointSelector(BaseModel):
+    """One operation of an API definition, as the endpoint list identifies it.
+
+    ``path`` is the path *as the document writes it* — templated (``/users/{id}``)
+    for OpenAPI, concrete for a Postman collection or a HAR capture — so a selection
+    survives the worker re-parsing the same document."""
+
+    method: str = Field(..., max_length=10)
+    path: str = Field(..., max_length=2048)
+
+
+SiteType = Literal["web", "api"]
+
+_SITE_TYPE_DESCRIPTION = (
+    "'web' crawls the site; 'api' tests only what the API definition declares "
+    "(no crawl) and drops the checks that only apply to HTML."
+)
+_ENDPOINT_FILTER_DESCRIPTION = (
+    "Operations to test, from the API definition. Empty means every operation. "
+    "Write methods are a real change to a real API, so a UI should leave them "
+    "unselected until the operator opts in."
+)
+
+
+class ApiDefinitionPreviewIn(BaseModel):
+    """Parse a definition and report what it declares, without storing anything.
+
+    Lets an operator see the endpoints and authentication an upload produces before
+    committing to a scan. Nothing is persisted and nothing is fetched — the document
+    is parsed in memory and discarded."""
+
+    definition: ApiDefinitionIn
+    base_url: str = Field(
+        default="", max_length=2048,
+        description="The API's base URL, used when the document declares no server.",
+    )
+
+
+class ApiEndpointOut(BaseModel):
+    key: str
+    method: str
+    path: str
+    url: str
+    content_type: str | None = None
+    auth: list[str] = Field(default_factory=list)
+    deprecated: bool = False
+    summary: str = ""
+    inputs: int = 0
+    writes: bool = False
+
+
+class ApiAuthSchemeOut(BaseModel):
+    """An authentication scheme the definition declares. Never carries a credential —
+    only what kind of credential the API expects and where it goes."""
+
+    name: str
+    type: str
+    location: str | None = None
+    parameter: str | None = None
+    token_url: str | None = None
+    scopes: list[str] = Field(default_factory=list)
+    description: str = ""
+
+
+class ApiDefinitionPreviewOut(BaseModel):
+    format: str
+    endpoints: list[ApiEndpointOut] = Field(default_factory=list)
+    auth_schemes: list[ApiAuthSchemeOut] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    inputs: int = 0
 
 
 class QuickScanIn(BaseModel):
@@ -176,11 +308,26 @@ class QuickScanIn(BaseModel):
         description="Static auth headers sent on every request, e.g. "
         '{"Authorization": "Bearer …"} or {"X-API-Key": "…"}.',
     )
+    auth_query: dict[str, str] | None = Field(
+        default=None,
+        description="Fixed credentials sent as query parameters on every request, "
+        'e.g. {"api_key": "…"}. Merged into each URL, never replacing its own query.',
+    )
+    auth_cookies: dict[str, str] | None = Field(
+        default=None,
+        description='Fixed credentials sent as cookies on every request, e.g. '
+        '{"session": "…"}. Scoped to the target host.',
+    )
     login: LoginIn | None = None
     oauth: OAuthIn | None = Field(
         default=None,
         description="OAuth2 machine-to-machine auth. The token endpoint is authorized "
         "under the same attestation, restricted to that one path.",
+    )
+    dynamic_token: DynamicTokenIn | None = Field(
+        default=None,
+        description="A token minted from a bespoke auth endpoint and refreshed on an "
+        "interval. The endpoint is authorized under the same attestation.",
     )
     secondary_login: LoginIn | None = Field(
         default=None,
@@ -188,6 +335,10 @@ class QuickScanIn(BaseModel):
         "IDOR/BOLA and privilege-escalation checks.",
     )
     api_definition: ApiDefinitionIn | None = None
+    site_type: SiteType = Field(default="web", description=_SITE_TYPE_DESCRIPTION)
+    endpoint_filter: list[EndpointSelector] = Field(
+        default_factory=list, max_length=5000, description=_ENDPOINT_FILTER_DESCRIPTION
+    )
     workspace_id: str | None = Field(
         default=None, description="Workspace the scan belongs to (caller must be a member)."
     )
@@ -231,10 +382,25 @@ class ScanStartIn(BaseModel):
         description="Static auth headers sent on every request, e.g. "
         '{"Authorization": "Bearer …"} or {"X-API-Key": "…"}.',
     )
+    auth_query: dict[str, str] | None = Field(
+        default=None,
+        description="Fixed credentials sent as query parameters on every request, "
+        'e.g. {"api_key": "…"}. Merged into each URL, never replacing its own query.',
+    )
+    auth_cookies: dict[str, str] | None = Field(
+        default=None,
+        description='Fixed credentials sent as cookies on every request, e.g. '
+        '{"session": "…"}. Scoped to the target host.',
+    )
     login: LoginIn | None = None
     oauth: OAuthIn | None = None
+    dynamic_token: DynamicTokenIn | None = None
     secondary_login: LoginIn | None = None
     api_definition: ApiDefinitionIn | None = None
+    site_type: SiteType = Field(default="web", description=_SITE_TYPE_DESCRIPTION)
+    endpoint_filter: list[EndpointSelector] = Field(
+        default_factory=list, max_length=5000, description=_ENDPOINT_FILTER_DESCRIPTION
+    )
     workspace_id: str | None = Field(
         default=None, description="Workspace the scan belongs to (caller must be a member)."
     )
@@ -398,10 +564,17 @@ class TargetIn(BaseModel):
     rate_limit_rps: float | None = Field(default=None, gt=0, le=100)
     exclude_paths: list[ExcludePattern] = Field(default_factory=list, max_length=50)
     auth_headers: dict[str, str] | None = None
+    auth_query: dict[str, str] | None = None
+    auth_cookies: dict[str, str] | None = None
     login: LoginIn | None = None
     oauth: OAuthIn | None = None
+    dynamic_token: DynamicTokenIn | None = None
     secondary_login: LoginIn | None = None
     api_definition: ApiDefinitionIn | None = None
+    site_type: SiteType = Field(default="web", description=_SITE_TYPE_DESCRIPTION)
+    endpoint_filter: list[EndpointSelector] = Field(
+        default_factory=list, max_length=5000, description=_ENDPOINT_FILTER_DESCRIPTION
+    )
     workspace_id: str | None = None
     override_verification: bool = False
 
@@ -424,9 +597,16 @@ class TargetPatchIn(BaseModel):
     allow_destructive: bool | None = None
     rate_limit_rps: float | None = Field(default=None, gt=0, le=100)
     exclude_paths: list[ExcludePattern] | None = Field(default=None, max_length=50)
+    site_type: SiteType | None = Field(default=None, description=_SITE_TYPE_DESCRIPTION)
+    endpoint_filter: list[EndpointSelector] | None = Field(
+        default=None, max_length=5000, description=_ENDPOINT_FILTER_DESCRIPTION
+    )
     auth_headers: dict[str, str] | None = None
+    auth_query: dict[str, str] | None = None
+    auth_cookies: dict[str, str] | None = None
     login: LoginIn | None = None
     oauth: OAuthIn | None = None
+    dynamic_token: DynamicTokenIn | None = None
     secondary_login: LoginIn | None = None
     workspace_id: str | None = None
     override_verification: bool = False
@@ -466,6 +646,8 @@ class TargetOut(BaseModel):
     auth_header_names: list[str] = Field(default_factory=list)
     oauth_token_url: str | None = None
     api_definition: dict | None = None
+    site_type: SiteType = "web"
+    endpoint_filter: list[EndpointSelector] = Field(default_factory=list)
     last_scan: TargetLastScanOut | None = None
     schedule_ids: list[str] = Field(default_factory=list)
     created_at: datetime | None = None
@@ -478,6 +660,9 @@ class TargetScanIn(BaseModel):
     definition from the commit under test and a faster profile."""
 
     api_definition: ApiDefinitionIn | None = None
+    endpoint_filter: list[EndpointSelector] | None = Field(
+        default=None, max_length=5000, description=_ENDPOINT_FILTER_DESCRIPTION
+    )
     profile: Literal["light", "deep"] | None = None
     max_depth: int | None = Field(default=None, ge=0, le=10)
     max_pages: int | None = Field(default=None, ge=1, le=2000)

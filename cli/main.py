@@ -22,8 +22,9 @@ import asyncio
 import json
 import os
 import sys
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from api.state import AppState
@@ -123,8 +124,13 @@ def build_parser() -> argparse.ArgumentParser:
     auth.add_argument("--login-url", help="Login form URL. Enables authenticated scanning.")
     auth.add_argument("--username", help="Login username.")
     auth.add_argument("--password", help="Login password.")
-    auth.add_argument("--username-field", default="username", help="Username field name.")
-    auth.add_argument("--password-field", default="password", help="Password field name.")
+    auth.add_argument(
+        "--username-field", default="username",
+        help="Username field name. Only an override: the login form is read and its own "
+             "field names are used unless the form really has a field by this name.")
+    auth.add_argument(
+        "--password-field", default="password",
+        help="Password field name (override; see --username-field).")
     auth.add_argument("--csrf-field", help="Hidden CSRF field on the login page (e.g. user_token).")
     auth.add_argument("--verify-url", help="Protected page fetched to confirm login succeeded.")
     auth.add_argument("--success-contains", help="Text that must appear once logged in.")
@@ -154,6 +160,15 @@ def build_parser() -> argparse.ArgumentParser:
     oauth.add_argument("--oauth-basic-auth", action="store_true",
                        help="Send client credentials as an HTTP Basic header "
                             "(client_secret_basic) instead of in the request body.")
+
+    token = p.add_argument_group("authenticated scanning (API-minted token)")
+    token.add_argument(
+        "--dynamic-token", metavar="FILE",
+        help="JSON file describing a token the API mints for itself: how to request "
+             "it, where it is in the response, where to send it, and how often to "
+             "re-fetch it. One flag rather than ten because the shape is too wide "
+             "for a flag each; see docs/HOW_TO_RUN_A_SCAN.md. Without this, a pasted "
+             "token that expires mid-scan leaves the rest of the run unauthenticated.")
 
     remote = p.add_argument_group(
         "remote server mode",
@@ -283,6 +298,35 @@ def _oauth_from_opts(opts: argparse.Namespace):  # type: ignore[no-untyped-def]
     )
 
 
+def _dynamic_token_from_opts(opts: argparse.Namespace):  # type: ignore[no-untyped-def]
+    """Read ``--dynamic-token FILE`` into a config.
+
+    A file rather than a flag per field: the shape (request, extraction, application,
+    interval) is too wide for a readable command line, and it is the kind of thing a
+    team commits next to its pipeline config once and reuses.
+    """
+    path = getattr(opts, "dynamic_token", None)
+    if not path:
+        return None
+    from scanner.http_engine import DynamicTokenConfig
+
+    try:
+        raw = json.loads(Path(path).read_text())
+    except OSError as exc:
+        raise ValueError(f"could not read --dynamic-token file {path}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"--dynamic-token file {path} is not valid JSON: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"--dynamic-token file {path} must contain a JSON object")
+    unknown = set(raw) - {f.name for f in fields(DynamicTokenConfig)}
+    if unknown:
+        raise ValueError(
+            f"--dynamic-token file has unknown field(s): {', '.join(sorted(unknown))}"
+        )
+    # DynamicTokenConfig validates the combinations and says what is wrong.
+    return DynamicTokenConfig(**raw)
+
+
 def _scope_from_target(target: str) -> ScopeConfig:
     parts = urlsplit(target)
     if parts.scheme not in {"http", "https"} or not parts.hostname:
@@ -405,6 +449,7 @@ async def _run(opts: argparse.Namespace) -> int:
         secondary_login = _secondary_login_from_opts(opts, login)
         auth_headers = _auth_headers_from_opts(opts)
         oauth = _oauth_from_opts(opts)
+        dynamic_token = _dynamic_token_from_opts(opts)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -458,6 +503,7 @@ async def _run(opts: argparse.Namespace) -> int:
         login=login,
         secondary_login=secondary_login,
         oauth=oauth,
+        dynamic_token=dynamic_token,
         imported_inputs=imported_inputs,
         imported_endpoints=imported_endpoints,
     )

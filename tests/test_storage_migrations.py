@@ -106,12 +106,12 @@ def test_reconciler_adds_tenancy_and_lifecycle_columns_to_legacy_db(tmp_path) ->
     conn.close()
 
 
-def test_head_is_the_saved_targets_migration(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+def test_head_is_the_api_scan_migration(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     from alembic.script import ScriptDirectory
 
     cfg = _alembic(monkeypatch, tmp_path / "h.db")
     heads = ScriptDirectory.from_config(cfg).get_heads()
-    assert heads == ["e9a2c4f6b1d3"]
+    assert heads == ["c7f4a2e8d915"]
 
 
 def test_scan_config_columns_fall_back_to_legacy_json_when_null() -> None:

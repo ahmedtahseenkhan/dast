@@ -2,11 +2,16 @@ import { type ChangeEvent, useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { api, hasRole } from '../api'
 import type {
-  ApiDefinitionBody, ApiDefinitionFormat, LoginConfig, QuickScanBody, ScanPrefill, Target, TargetBody, TargetPatch,
+  ApiDefinitionBody, ApiDefinitionFormat, ApiDefinitionPreview, DynamicTokenConfig,
+  LoginConfig, OAuthConfig, QuickScanBody,
+  ScanPrefill, SiteType, Target, TargetBody, TargetPatch,
   Workspace,
 } from '../types'
 import { Card, Icon, Notice } from '../ui'
-import { definitionLabel } from './Targets'
+import { ApiDefinitionCard, endpointFilterFor, type PickedFile } from './ApiDefinitionCard'
+import {
+  DynamicTokenFields, EMPTY_DYNAMIC_TOKEN, WHERE_LABEL, type TokenWhere,
+} from './DynamicTokenFields'
 
 const LOCAL = /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i
 
@@ -53,9 +58,28 @@ export function NewScan() {
   const preLogin = pre?.login ?? null
   const preToken = Boolean(editTarget?.auth_kinds.includes('auth_headers')) && !preLogin
   const [useLogin, setUseLogin] = useState(Boolean(preLogin) || preToken)
-  const [authMode, setAuthMode] = useState<'form' | 'cookie' | 'token' | 'digest'>(
-    preToken ? 'token' : (preLogin?.mode as 'form' | 'cookie' | 'digest' | undefined) ?? 'form')
+  const [authMode, setAuthMode] = useState<
+    'form' | 'cookie' | 'token' | 'digest' | 'oauth' | 'basic'
+  >(preToken ? 'token' : (preLogin?.mode as 'form' | 'cookie' | 'digest' | undefined) ?? 'form')
   const [sessionCookie, setSessionCookie] = useState('')
+  // A fixed token can ride in a header, a query parameter or a cookie; a dynamic one
+  // is fetched from the API's own auth endpoint and re-minted before it expires.
+  const [tokenKind, setTokenKind] = useState<'fixed' | 'dynamic'>('fixed')
+  const [tokenWhere, setTokenWhere] = useState<TokenWhere>('header')
+  const [dynamicToken, setDynamicToken] = useState<DynamicTokenConfig>(EMPTY_DYNAMIC_TOKEN)
+  // OAuth2 machine-to-machine: the engine has supported this since the depth
+  // roadmap, but until now only the CLI and the raw API could reach it.
+  const [oauth, setOauth] = useState<OAuthConfig>({
+    token_url: editTarget?.oauth_token_url ?? '', client_id: '', client_secret: '',
+    grant: 'client_credentials', scope: '', use_basic_auth: false,
+  })
+  // A second, lower-privilege identity. Without it the BOLA/IDOR and privilege
+  // escalation checks cannot run at all — they need two identities to compare.
+  const [useSecondary, setUseSecondary] = useState(false)
+  const [secondary, setSecondary] = useState<LoginConfig>({
+    login_url: '', username_field: 'username', password_field: 'password',
+    username: '', password: '',
+  })
   const [headerName, setHeaderName] = useState(editTarget?.auth_header_names[0] ?? 'Authorization')
   const [headerValue, setHeaderValue] = useState('')
   const [login, setLogin] = useState<LoginConfig>({
@@ -78,16 +102,22 @@ export function NewScan() {
   const [busy, setBusy] = useState(false)
 
   // API definition: test the endpoints it declares instead of crawling.
-  const [definition, setDefinition] = useState<{ name: string; content: string } | null>(null)
+  const [siteType, setSiteType] = useState<SiteType>(
+    pre?.site_type ?? editTarget?.site_type ?? (editTarget?.api_definition ? 'api' : 'web'))
+  const [definition, setDefinition] = useState<PickedFile | null>(null)
   const [defFormat, setDefFormat] = useState<ApiDefinitionFormat>('auto')
-  const [postmanEnv, setPostmanEnv] = useState<{ name: string; content: string } | null>(null)
-  async function readFile(e: ChangeEvent<HTMLInputElement>, set: (v: { name: string; content: string } | null) => void) {
-    const file = e.target.files?.[0]
-    if (!file) { set(null); return }
-    if (file.size > 10 * 1024 * 1024) { setErr('The API definition is larger than 10 MB.'); e.target.value = ''; return }
-    set({ name: file.name, content: await file.text() })
-  }
+  const [postmanEnv, setPostmanEnv] = useState<PickedFile | null>(null)
+  const [preview, setPreview] = useState<ApiDefinitionPreview | null>(null)
+  // A definition fetched at scan time instead of uploaded; mutually exclusive
+  // with a picked file, as the API requires.
+  const [defSourceUrl, setDefSourceUrl] = useState(
+    pre?.api_definition_url ?? editTarget?.api_definition?.source_url ?? '')
+  const [selected, setSelected] = useState<Set<string>>(new Set())
   function definitionBody(): ApiDefinitionBody | null {
+    // Exactly one source, which is what the API accepts: a URL is re-read every run,
+    // an uploaded file is a snapshot of the day it was exported.
+    const url = defSourceUrl.trim()
+    if (url && url !== 'https://') return { format: defFormat, source_url: url }
     if (!definition) return null
     return {
       format: defFormat, content: definition.content, filename: definition.name,
@@ -147,8 +177,22 @@ export function NewScan() {
     if (saveTarget && !targetName.trim()) { setErr('Give the target a name — pipelines and schedules refer to it by name.'); return }
     const sendCreds = replaceCreds
     const tokenMode = useLogin && authMode === 'token'
-    if (sendCreds && tokenMode && !headerValue.trim()) { setErr('Paste the API token to send.'); return }
+    if (sendCreds && tokenMode && tokenKind === 'fixed' && !headerValue.trim()) {
+      setErr('Paste the API token to send.'); return
+    }
+    if (sendCreds && tokenMode && tokenKind === 'dynamic' && !dynamicToken.token_url.trim()) {
+      setErr('Enter the URL of the service that issues the token.'); return
+    }
+    if (sendCreds && useLogin && authMode === 'basic' && !login.username.trim()) {
+      setErr('Enter the username for HTTP Basic authentication.'); return
+    }
     if (sendCreds && useLogin && authMode === 'digest' && !login.login_url.trim()) { setErr('Enter the URL that requires HTTP Digest authentication.'); return }
+    if (sendCreds && useLogin && authMode === 'oauth' && !(oauth.token_url.trim() && oauth.client_id.trim())) {
+      setErr('Enter the OAuth token endpoint and client ID.'); return
+    }
+    if (sendCreds && useSecondary && !(secondary.login_url.trim() && secondary.username.trim())) {
+      setErr('The second identity needs a login URL and a username — or turn it off.'); return
+    }
     let rps: number | undefined
     if (rateLimit.trim()) {
       rps = Number(rateLimit)
@@ -156,10 +200,40 @@ export function NewScan() {
     }
     setBusy(true)
     try {
-      const creds: Pick<QuickScanBody, 'auth_headers' | 'login'> = {
-        auth_headers: tokenMode ? authHeader() : null,
-        // Token auth needs no login step — the header alone authenticates every request.
-        login: !useLogin || tokenMode
+      const oauthMode = useLogin && authMode === 'oauth'
+      const basicMode = useLogin && authMode === 'basic'
+      // A fixed token rides wherever the operator said; only the header form gets
+      // the automatic "Bearer " prefix, since a query or cookie value is sent raw.
+      const fixedToken = tokenMode && tokenKind === 'fixed' && headerValue.trim()
+      const creds: Pick<
+        QuickScanBody,
+        'auth_headers' | 'auth_query' | 'auth_cookies' | 'login' | 'oauth'
+        | 'dynamic_token' | 'secondary_login'
+      > = {
+        auth_headers: fixedToken && tokenWhere === 'header' ? authHeader() : null,
+        auth_query: fixedToken && tokenWhere === 'query'
+          ? { [headerName.trim() || 'api_key']: headerValue.trim() } : null,
+        auth_cookies: fixedToken && tokenWhere === 'cookie'
+          ? { [headerName.trim() || 'session']: headerValue.trim() } : null,
+        dynamic_token: tokenMode && tokenKind === 'dynamic'
+          ? { ...dynamicToken, token_url: dynamicToken.token_url.trim() }
+          : null,
+        oauth: oauthMode
+          ? {
+              ...oauth,
+              token_url: oauth.token_url.trim(),
+              client_id: oauth.client_id.trim(),
+              scope: oauth.scope?.trim() || null,
+            }
+          : null,
+        secondary_login: useSecondary
+          ? { ...secondary, verify_url: secondary.verify_url || null }
+          : null,
+        // Basic is a header computed server-side from these two fields; it has no
+        // login step, but the credentials travel in the login block to get there.
+        login: basicMode
+          ? { ...login, mode: 'basic' as const, login_url: '' }
+          : !useLogin || tokenMode || oauthMode
           ? null
           : authMode === 'cookie'
             ? {
@@ -188,8 +262,11 @@ export function NewScan() {
                 extra_fields: parseKv(extraStr),
               },
       }
+      const endpointFilter = endpointFilterFor(preview, selected)
       const settings = {
         max_depth: depth, max_pages: pages, active, dynamic, profile,
+        site_type: siteType,
+        ...(endpointFilter.length ? { endpoint_filter: endpointFilter } : {}),
         ...(workspaceId ? { workspace_id: workspaceId } : {}),
         ...(rps !== undefined ? { rate_limit_rps: rps } : {}),
         ...(excludePaths.length ? { exclude_paths: excludePaths } : {}),
@@ -259,8 +336,22 @@ export function NewScan() {
 
       <div className="grid" style={{ maxWidth: 720 }}>
         <Card title="Target">
-          <label className="fld">Target URL</label>
-          <input type="text" value={url} placeholder="https://staging.example.com/"
+          <label className="fld">What are you scanning?</label>
+          <div className="seg" style={{ display: 'inline-flex' }}>
+            <button type="button" className={siteType === 'web' ? 'on' : ''}
+              onClick={() => setSiteType('web')}>Web app</button>
+            <button type="button" className={siteType === 'api' ? 'on' : ''}
+              onClick={() => setSiteType('api')}>API</button>
+          </div>
+          <div className="hint" style={{ marginBottom: 14 }}>
+            {siteType === 'api'
+              ? 'The API definition below is the attack surface — there is nothing to crawl. Checks that only apply to HTML pages are skipped.'
+              : 'The scanner crawls the site to find pages and inputs.'}
+          </div>
+
+          <label className="fld">{siteType === 'api' ? 'API base URL' : 'Target URL'}</label>
+          <input type="text" value={url}
+            placeholder={siteType === 'api' ? 'https://api.example.com/v1' : 'https://staging.example.com/'}
             onChange={(e) => { setUrl(e.target.value); setVerifyDetail(null); setOverrideVerification(false) }} />
           {LOCAL.test(url.trim()) && (
             <p className="hint">Running in Docker: <code>localhost</code> is mapped to your
@@ -280,7 +371,7 @@ export function NewScan() {
             </div>
           </div>
 
-          <div className="row" style={{ marginTop: 14 }}>
+          <div className="row" style={{ marginTop: 14, display: siteType === 'api' ? 'none' : undefined }}>
             <div>
               <label className="fld">Crawl depth</label>
               <input type="number" min={0} max={10} value={depth}
@@ -311,40 +402,57 @@ export function NewScan() {
           </div>
         </Card>
 
-        <Card title="API definition (optional)">
-          <p className="muted" style={{ marginTop: 0 }}>
-            For an API, upload its OpenAPI / Swagger document, Postman collection or HAR capture. The scan then tests
-            every endpoint and parameter it declares instead of crawling — set the target URL above to the API&apos;s base URL.
-          </p>
-          {editTarget?.api_definition && !definition && (
-            <p className="hint">Stored: {definitionLabel(editTarget.api_definition)}
-              {editTarget.api_definition.filename ? ` (${editTarget.api_definition.filename})` : ''}. Choose a file to replace it.</p>
-          )}
-          <div className="row">
-            <div>
-              <label className="fld" htmlFor="def-file">Definition file</label>
-              <input id="def-file" type="file" accept=".json,.yaml,.yml,.har" onChange={(e) => readFile(e, setDefinition)} />
-            </div>
-            <div style={{ flex: '0 0 180px' }}>
-              <label className="fld" htmlFor="def-format">Format</label>
-              <select id="def-format" value={defFormat} onChange={(e) => setDefFormat(e.target.value as ApiDefinitionFormat)}>
-                <option value="auto">Detect automatically</option>
-                <option value="openapi">OpenAPI / Swagger</option>
-                <option value="postman">Postman collection</option>
-                <option value="har">HAR capture</option>
-              </select>
-            </div>
-          </div>
-          {definition && (defFormat === 'postman' || /postman/i.test(definition.name)) && (
+        <Card title={<label className="check" style={{ margin: 0, fontWeight: 600 }}>
+          <input type="checkbox" checked={useSecondary}
+            onChange={(e) => setUseSecondary(e.target.checked)} />
+          Second account (authorization testing)
+        </label>}>
+          {!useSecondary ? (
+            <p className="muted" style={{ margin: 0 }}>
+              Whether one user can reach another user&apos;s data cannot be judged from a
+              single identity. Give the scanner a second, lower-privilege account and it
+              additionally runs the BOLA/IDOR and privilege-escalation checks — the two
+              findings buyers ask about most. Without it they are skipped.
+            </p>
+          ) : (
             <>
-              <label className="fld" htmlFor="def-env">Postman environment (optional)</label>
-              <input id="def-env" type="file" accept=".json" onChange={(e) => readFile(e, setPostmanEnv)} />
+              <p className="muted" style={{ marginTop: 0 }}>
+                Use a <strong>different</strong> account from the one above, with fewer
+                privileges. The scanner asks whether this account can reach the first
+                account&apos;s objects, and whether it can reach privileged endpoints.
+              </p>
+              <label className="fld">Login URL</label>
+              <input type="text" value={secondary.login_url} placeholder="https://…/login"
+                onChange={(e) => setSecondary({ ...secondary, login_url: e.target.value })} />
+              <div className="row" style={{ marginTop: 12 }}>
+                <div><label className="fld">Username</label>
+                  <input type="text" value={secondary.username}
+                    onChange={(e) => setSecondary({ ...secondary, username: e.target.value })} /></div>
+                <div><label className="fld">Password</label>
+                  <input type="password" value={secondary.password}
+                    onChange={(e) => setSecondary({ ...secondary, password: e.target.value })} /></div>
+              </div>
+              <p className="hint">
+                Field names are detected from the login page, as above. This account is
+                stored encrypted and is never returned to the browser.
+              </p>
             </>
           )}
-          {definition && (
-            <p className="hint">{definition.name} · {(definition.content.length / 1024).toFixed(0)} KB — checked by the server when you start.</p>
-          )}
         </Card>
+
+        {(siteType === 'api' || definition || editTarget?.api_definition) && (
+          <ApiDefinitionCard
+            baseUrl={url}
+            definition={definition} setDefinition={setDefinition}
+            format={defFormat} setFormat={setDefFormat}
+            postmanEnv={postmanEnv} setPostmanEnv={setPostmanEnv}
+            selected={selected} setSelected={setSelected}
+            preview={preview} setPreview={setPreview}
+            storedSummary={editTarget?.api_definition}
+            onFileError={setErr}
+            sourceUrl={defSourceUrl} setSourceUrl={setDefSourceUrl}
+          />
+        )}
 
         <Card title={<label className="check" style={{ margin: 0, fontWeight: 600 }}>
           <input type="checkbox" checked={saveTarget} disabled={Boolean(editTarget)} onChange={(e) => setSaveTarget(e.target.checked)} />
@@ -415,9 +523,25 @@ export function NewScan() {
                   onClick={() => setAuthMode('token')}>API token (Bearer / JWT)</button>
                 <button type="button" className={authMode === 'digest' ? 'on' : ''}
                   onClick={() => setAuthMode('digest')}>HTTP Digest</button>
+                <button type="button" className={authMode === 'oauth' ? 'on' : ''}
+                  onClick={() => setAuthMode('oauth')}>OAuth 2.0</button>
+                <button type="button" className={authMode === 'basic' ? 'on' : ''}
+                  onClick={() => setAuthMode('basic')}>HTTP Basic</button>
               </div>
 
               {authMode === 'token' ? (
+                <>
+                  <div className="seg" style={{ marginBottom: 14 }}>
+                    <button type="button" className={tokenKind === 'fixed' ? 'on' : ''}
+                      onClick={() => setTokenKind('fixed')}>Fixed token</button>
+                    <button type="button" className={tokenKind === 'dynamic' ? 'on' : ''}
+                      onClick={() => setTokenKind('dynamic')}>
+                      Dynamic (fetched &amp; refreshed)
+                    </button>
+                  </div>
+                  {tokenKind === 'dynamic' ? (
+                    <DynamicTokenFields value={dynamicToken} onChange={setDynamicToken} />
+                  ) : (
                 <>
                   <p className="muted" style={{ marginTop: 0 }}>
                     For apps that keep a token instead of a session cookie — React / Angular /
@@ -426,9 +550,19 @@ export function NewScan() {
                     on every request, so it reaches everything behind the login.
                   </p>
                   <div className="row">
-                    <div style={{ flex: '0 0 200px' }}>
-                      <label className="fld">Header name</label>
-                      <input type="text" value={headerName} placeholder="Authorization"
+                    <div style={{ flex: '0 0 150px' }}>
+                      <label className="fld" htmlFor="tok-where">Send it in</label>
+                      <select id="tok-where" value={tokenWhere}
+                        onChange={(e) => setTokenWhere(e.target.value as TokenWhere)}>
+                        <option value="header">A header</option>
+                        <option value="query">A query parameter</option>
+                        <option value="cookie">A cookie</option>
+                      </select>
+                    </div>
+                    <div style={{ flex: '0 0 190px' }}>
+                      <label className="fld">{WHERE_LABEL[tokenWhere]}</label>
+                      <input type="text" value={headerName}
+                        placeholder={tokenWhere === 'header' ? 'Authorization' : 'api_key'}
                         onChange={(e) => setHeaderName(e.target.value)} />
                     </div>
                     <div>
@@ -443,8 +577,25 @@ export function NewScan() {
                     (e.g. <code>X-API-Key</code>) and the value is sent verbatim.
                   </p>
                   <div className="notice" style={{ marginTop: 12 }}>
-                    Tokens expire. If yours has, the scan still runs but every page comes back
-                    401 and the findings will be thin — grab a fresh token and re-run.
+                    Tokens expire. If yours does mid-scan, every later request comes back 401
+                    and the findings go thin for reasons that look like the app&apos;s — switch
+                    to <strong>Dynamic</strong> above and the scanner mints fresh ones as it goes.
+                  </div>
+                </>
+                  )}
+                </>
+              ) : authMode === 'basic' ? (
+                <>
+                  <p className="muted" style={{ marginTop: 0 }}>
+                    HTTP Basic — the credential rides on every request. Use this when the API
+                    expects <code>Authorization: Basic …</code>. The scanner encodes it for you,
+                    so there is no base64 to paste and no typo to debug.
+                  </p>
+                  <div className="row">
+                    <div><label className="fld">Username</label>
+                      <input type="text" value={login.username} onChange={set('username')} /></div>
+                    <div><label className="fld">Password</label>
+                      <input type="password" value={login.password} onChange={set('password')} /></div>
                   </div>
                 </>
               ) : authMode === 'cookie' ? (
@@ -467,6 +618,65 @@ export function NewScan() {
                       <input type="text" value={login.success_contains || ''} placeholder="Logout / your name"
                         onChange={set('success_contains')} /></div>
                   </div>
+                </>
+              ) : authMode === 'oauth' ? (
+                <>
+                  <p className="muted" style={{ marginTop: 0 }}>
+                    For APIs that mint their own short-lived tokens. The scanner exchanges
+                    these credentials at the token endpoint and refreshes the token when it
+                    expires mid-scan — so a long scan does not silently finish logged out.
+                  </p>
+                  <label className="fld">Token endpoint URL</label>
+                  <input type="text" value={oauth.token_url} placeholder="https://id.example.com/oauth2/token"
+                    onChange={(e) => setOauth({ ...oauth, token_url: e.target.value })} />
+                  <div className="row" style={{ marginTop: 12 }}>
+                    <div><label className="fld">Client ID</label>
+                      <input type="text" value={oauth.client_id}
+                        onChange={(e) => setOauth({ ...oauth, client_id: e.target.value })} /></div>
+                    <div><label className="fld">Client secret</label>
+                      <input type="password" value={oauth.client_secret ?? ''}
+                        onChange={(e) => setOauth({ ...oauth, client_secret: e.target.value })} /></div>
+                  </div>
+                  <div className="row" style={{ marginTop: 12 }}>
+                    <div style={{ flex: '0 0 220px' }}>
+                      <label className="fld" htmlFor="oauth-grant">Grant</label>
+                      <select id="oauth-grant" value={oauth.grant ?? 'client_credentials'}
+                        onChange={(e) => setOauth({ ...oauth, grant: e.target.value as OAuthConfig['grant'] })}>
+                        <option value="client_credentials">Client credentials</option>
+                        <option value="password">Password</option>
+                        <option value="refresh_token">Refresh token</option>
+                      </select>
+                    </div>
+                    <div><label className="fld">Scope (optional)</label>
+                      <input type="text" value={oauth.scope ?? ''} placeholder="read write"
+                        onChange={(e) => setOauth({ ...oauth, scope: e.target.value })} /></div>
+                  </div>
+                  {oauth.grant === 'password' && (
+                    <div className="row" style={{ marginTop: 12 }}>
+                      <div><label className="fld">Username</label>
+                        <input type="text" value={oauth.username ?? ''}
+                          onChange={(e) => setOauth({ ...oauth, username: e.target.value })} /></div>
+                      <div><label className="fld">Password</label>
+                        <input type="password" value={oauth.password ?? ''}
+                          onChange={(e) => setOauth({ ...oauth, password: e.target.value })} /></div>
+                    </div>
+                  )}
+                  {oauth.grant === 'refresh_token' && (
+                    <>
+                      <label className="fld" style={{ marginTop: 12 }}>Refresh token</label>
+                      <input type="password" value={oauth.refresh_token ?? ''}
+                        onChange={(e) => setOauth({ ...oauth, refresh_token: e.target.value })} />
+                    </>
+                  )}
+                  <label className="check" style={{ marginTop: 12 }}>
+                    <input type="checkbox" checked={Boolean(oauth.use_basic_auth)}
+                      onChange={(e) => setOauth({ ...oauth, use_basic_auth: e.target.checked })} />
+                    Send the client credentials as an HTTP Basic header instead of in the body
+                  </label>
+                  <p className="hint">
+                    The token endpoint is usually a different host from the API. It is
+                    authorized under this scan&apos;s attestation, restricted to that one path.
+                  </p>
                 </>
               ) : authMode === 'digest' ? (
                 <>
@@ -504,12 +714,22 @@ export function NewScan() {
                 <div><label className="fld">Password</label>
                   <input type="password" value={login.password} onChange={set('password')} /></div>
               </div>
-              <div className="row" style={{ marginTop: 12 }}>
-                <div><label className="fld">Username field name</label>
-                  <input type="text" value={login.username_field} onChange={set('username_field')} /></div>
-                <div><label className="fld">Password field name</label>
-                  <input type="text" value={login.password_field} onChange={set('password_field')} /></div>
-              </div>
+              <details className="adv" style={{ marginTop: 12 }}>
+                <summary>Field names (detected automatically &mdash; override only if login fails)</summary>
+                <div className="row" style={{ marginTop: 10 }}>
+                  <div><label className="fld">Username field name</label>
+                    <input type="text" value={login.username_field} placeholder="auto" onChange={set('username_field')} /></div>
+                  <div><label className="fld">Password field name</label>
+                    <input type="text" value={login.password_field} placeholder="auto" onChange={set('password_field')} /></div>
+                </div>
+                <p className="hint">
+                  The scanner reads the login page and submits the form&apos;s own field names
+                  and hidden tokens, to the URL the form posts to. These are the input
+                  <em>names</em> in the HTML, not the labels on screen &mdash; a page showing
+                  &ldquo;Username:&rdquo; often names the box <code>uid</code>. Anything you put
+                  here is used only if the form really has a field by that name.
+                </p>
+              </details>
               <details className="adv" style={{ marginTop: 12 }}>
                 <summary>Advanced (CSRF token, cookies, verification)</summary>
                 <div className="row" style={{ marginTop: 10 }}>

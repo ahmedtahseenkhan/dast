@@ -1,7 +1,10 @@
 import { Fragment, type KeyboardEvent, useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, hasRole } from '../api'
-import type { ComplianceReport, ComplianceStandard, DiffRow, Finding, Scan, ScanDiff, SurfaceDiff, SurfaceDiffRow } from '../types'
+import type {
+  ApiCoverage, ApiCoverageStatus, ApiDrift, ComplianceReport, ComplianceStandard, DiffRow, Finding,
+  Scan, ScanDiff, SurfaceDiff, SurfaceDiffRow,
+} from '../types'
 import { TRIAGE_STATUSES } from '../types'
 import {
   Card, CopyButton, Empty, Icon, Notice, SevBar, SeverityBadge, StatusPill, SEV_RANK, friendlyError,
@@ -335,6 +338,8 @@ function CoveragePanel({ scan }: { scan: Scan }) {
             ))}
           </ul>
         )}
+        <ApiDriftNote drift={r?.api_drift} />
+        <ApiCoverageTable coverage={r?.api_coverage} />
         <ScanHealth scan={scan} />
         {manual.length > 0 && (
           <details style={{ marginTop: 12 }}>
@@ -349,6 +354,124 @@ function CoveragePanel({ scan }: { scan: Scan }) {
       </Card>
       <div style={{ height: 16 }} />
     </>
+  )
+}
+
+/** What the API's contract gained or lost since the last scan of this target.
+ *
+ *  The point is not novelty for its own sake: a previous scan that came back clean
+ *  said nothing about routes that did not exist yet, and a new endpoint is exactly
+ *  the one nobody has reviewed. */
+function ApiDriftNote({ drift }: { drift?: ApiDrift | null }) {
+  if (!drift || (!drift.added.length && !drift.removed.length)) return null
+  return (
+    <div className="notice" style={{ marginTop: 14 }}>
+      <strong>The API definition changed since the last scan.</strong>
+      {drift.added.length > 0 && (
+        <div style={{ marginTop: 6 }}>
+          <span className="chip warn">{drift.added.length} new</span>{' '}
+          {drift.added.slice(0, 8).map((op) => <code key={op} style={{ marginRight: 8 }}>{op}</code>)}
+          {drift.added.length > 8 && <span className="muted">…</span>}
+          <div className="muted" style={{ fontSize: 12.5, marginTop: 4 }}>
+            Earlier scans say nothing about these routes.
+          </div>
+        </div>
+      )}
+      {drift.removed.length > 0 && (
+        <div style={{ marginTop: 6 }}>
+          <span className="chip">{drift.removed.length} gone</span>{' '}
+          {drift.removed.slice(0, 8).map((op) => <code key={op} style={{ marginRight: 8 }}>{op}</code>)}
+          {drift.removed.length > 8 && <span className="muted">…</span>}
+          <div className="muted" style={{ fontSize: 12.5, marginTop: 4 }}>
+            No longer declared. Findings about them from earlier scans may be stale —
+            or the endpoint is still deployed and merely undocumented.
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+const COVERAGE_MEANING: Record<ApiCoverageStatus, string> = {
+  tested: 'Reached and testable — findings here are meaningful.',
+  needs_credentials: 'Refused the scanner (401/403). Nothing here was tested — check the credentials.',
+  not_found: 'Not found (404). Not deployed at this base URL, or the base URL is wrong.',
+  rejected: 'Rejected the request its own definition describes. Payloads sent here were graded by the validator, not the application.',
+  server_error: 'Failed with a server error on its own documented request. Later probes hit the same broken handler.',
+  unreachable: 'Could not be reached at all.',
+  not_baselined: 'A write operation — not sent, because confirming it would change real data. Its inputs were still fuzzed.',
+}
+
+const COVERAGE_TONE: Record<ApiCoverageStatus, string> = {
+  tested: 'ok', needs_credentials: 'warn', not_found: 'warn', rejected: 'warn',
+  server_error: 'warn', unreachable: 'warn', not_baselined: '',
+}
+
+/** Which declared endpoints the scan actually reached.
+ *
+ *  Without this, an API scan's "no findings" is unreadable: an endpoint that
+ *  rejected our sample request with 422 produces exactly the same empty result as
+ *  one that was tested thoroughly and is sound. The table is the difference between
+ *  a clean bill of health and a list of things nobody looked at. */
+function ApiCoverageTable({ coverage }: { coverage?: ApiCoverage | null }) {
+  const [open, setOpen] = useState(false)
+  if (!coverage || coverage.total === 0) return null
+  const untested = coverage.endpoints.filter(
+    (e) => e.status !== 'tested' && e.status !== 'not_baselined')
+  const pct = Math.round((coverage.tested / coverage.total) * 100)
+
+  return (
+    <div style={{ marginTop: 14 }}>
+      <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+        <strong style={{ fontSize: 13 }}>API endpoints reached</strong>
+        <span className={`chip ${untested.length ? 'warn' : 'ok'}`}>
+          {coverage.tested} / {coverage.total} ({pct}%)
+        </span>
+        <button className="ghost sm" onClick={() => setOpen((v) => !v)}>
+          {open ? 'Hide' : 'Show'} per-endpoint detail
+        </button>
+      </div>
+      {untested.length > 0 && (
+        <p className="hint" style={{ marginTop: 6 }}>
+          {untested.length} endpoint{untested.length === 1 ? '' : 's'} could not be
+          tested. For those, the absence of findings means nothing was checked.
+        </p>
+      )}
+      {open && (
+        <table className="tbl" style={{ marginTop: 10 }}>
+          <thead>
+            <tr>
+              <th style={{ width: 80 }}>Method</th>
+              <th>Path</th>
+              <th style={{ width: 70 }}>Code</th>
+              <th>Result</th>
+            </tr>
+          </thead>
+          <tbody>
+            {coverage.endpoints.map((e) => (
+              <tr key={e.operation}>
+                <td><span className="badge sev-info">{e.method}</span></td>
+                <td><code>{e.path}</code></td>
+                <td className="muted">{e.status_code ?? '—'}</td>
+                <td style={{ fontSize: 12.5 }}>
+                  <span className={`chip ${COVERAGE_TONE[e.status] ?? ''}`}>
+                    {e.status.replace(/_/g, ' ')}
+                  </span>
+                  <div className="muted" style={{ marginTop: 4 }}>
+                    {COVERAGE_MEANING[e.status]}
+                  </div>
+                  {e.detail && (
+                    <div style={{ marginTop: 4, fontFamily: 'ui-monospace, monospace', fontSize: 11.5 }}>
+                      {e.detail}
+                    </div>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
   )
 }
 
@@ -878,6 +1001,7 @@ function FindingRow({ f, onChange, canTriage, trackers }: {
           <FindingTabs f={f} idBase={bodyId} />
 
           {f.remediation && <div className="rem"><b>Remediation.</b> {f.remediation}</div>}
+          <ScanThisSpec f={f} />
           <FindingLinks f={f} />
 
           <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginTop: 14, flexWrap: 'wrap' }}>
@@ -927,6 +1051,35 @@ function FindingRow({ f, onChange, canTriage, trackers }: {
           <Notice error={err} />
         </div>
       )}
+    </div>
+  )
+}
+
+/** An exposed API document is a finding *and* a lead: it names every route the app
+ *  has. Offering the scan here is the difference between "we told you it leaks your
+ *  spec" and "we used it" — and it deliberately stays a click, so an enormous
+ *  definition never silently multiplies the next scan's surface. */
+function ScanThisSpec({ f }: { f: Finding }) {
+  const nav = useNavigate()
+  if (f.check_id !== 'api-docs-exposure') return null
+  const specUrl = String(f.evidence?.url ?? f.target_url ?? '')
+  if (!specUrl || /swagger-ui|redoc|\/docs\/?$/i.test(specUrl)) return null  // a UI page, not a document
+  const base = (() => {
+    try { const u = new URL(specUrl); return `${u.protocol}//${u.host}` } catch { return '' }
+  })()
+  return (
+    <div style={{ marginTop: 12 }}>
+      <button className="ghost sm" onClick={(e) => {
+        e.stopPropagation()
+        nav('/new', { state: { prefill: {
+          url: base, site_type: 'api', api_definition_url: specUrl,
+        } } })
+      }}>
+        <Icon.scan /> Scan the API this document describes
+      </button>
+      <span className="hint" style={{ marginLeft: 10 }}>
+        Tests every endpoint it declares, instead of only noting that it is exposed.
+      </span>
     </div>
   )
 }

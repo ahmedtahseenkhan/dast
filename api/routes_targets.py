@@ -41,7 +41,9 @@ from .schemas import (
 
 router = APIRouter()
 
-_CREDENTIAL_FIELDS = ("auth_headers", "login", "oauth", "secondary_login")
+_CREDENTIAL_FIELDS = (
+    "auth_headers", "login", "oauth", "dynamic_token", "secondary_login",
+)
 
 
 def _m():  # type: ignore[no-untyped-def]
@@ -74,9 +76,16 @@ def require_target(request: Request, ref: str) -> dict:
     raise HTTPException(status_code=404, detail="target not found")
 
 
-def _definition_summary(state, definition: dict, seed_url: str) -> dict:  # type: ignore[no-untyped-def]
+def _definition_summary(  # type: ignore[no-untyped-def]
+    state, definition: dict, seed_url: str, endpoint_filter: list[dict] | None = None
+) -> dict:
+    """The stored, non-secret description of a target's definition.
+
+    The endpoint selection is passed in so ``selected`` reflects what this target
+    will actually test — otherwise the dashboard reads "18 of 18" for a target
+    configured to scan two endpoints."""
     try:
-        _, _, summary = state.parse_api_definition(definition, seed_url)
+        _, summary = state.parse_api_definition(definition, seed_url, endpoint_filter)
     except DefinitionError as exc:
         raise HTTPException(status_code=422, detail=f"api_definition: {exc}") from exc
     return {**summary, "updated_at": datetime.now(UTC).isoformat()}
@@ -99,11 +108,19 @@ def _credentials_from(payload, *, authorized_by: str) -> dict:  # type: ignore[n
         m._authorize_token_endpoint(
             payload.oauth.token_url, authorized_by, "target (oauth token endpoint)"
         )
+    if getattr(payload, "dynamic_token", None) is not None:
+        # Same rule as OAuth: the auth service is a real outbound request, usually on
+        # a different host, so it is authorized to its own path under this
+        # attestation — configuring one cannot widen what the scanner may touch.
+        m._authorize_token_endpoint(
+            payload.dynamic_token.token_url, authorized_by, "target (token service)"
+        )
     return m.state.target_credentials(
         login=m._login_from(payload.login),
         digest=m._digest_from(payload.login),
         auth_headers=payload.auth_headers,
         oauth=m._oauth_from(payload.oauth),
+        dynamic_token=m._dynamic_token_from(getattr(payload, "dynamic_token", None)),
         secondary_login=m._secondary_login_from(payload.secondary_login),
     )
 
@@ -161,6 +178,8 @@ def _target_out(
         auth_header_names=sorted((creds.get("auth_headers") or {}).keys()),
         oauth_token_url=oauth.get("token_url"),
         api_definition=target.get("api_definition"),
+        site_type=target.get("site_type") or "web",
+        endpoint_filter=list(target.get("endpoint_filter") or []),
         last_scan=last,
         schedule_ids=schedules.get(target["id"], []),
         created_at=target.get("created_at"),
@@ -181,7 +200,9 @@ async def create_target(payload: TargetIn, request: Request) -> TargetOut:
     definition = summary = None
     if payload.api_definition is not None:
         definition_dict = m._definition_from(payload.api_definition)
-        summary = _definition_summary(m.state, definition_dict, seed_url)
+        summary = _definition_summary(
+            m.state, definition_dict, seed_url, m._endpoint_filter(payload.endpoint_filter)
+        )
         definition = _stored_definition(payload.api_definition, summary)
     try:
         target = m.state.repo.create_target(
@@ -203,6 +224,8 @@ async def create_target(payload: TargetIn, request: Request) -> TargetOut:
             allow_destructive=payload.allow_destructive,
             rate_limit_rps=payload.rate_limit_rps,
             exclude_paths=list(payload.exclude_paths),
+            site_type=payload.site_type,
+            endpoint_filter=m._endpoint_filter(payload.endpoint_filter) or [],
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -312,7 +335,10 @@ async def put_api_definition(ref: str, payload: ApiDefinitionIn, request: Reques
     m = _m()
     target = require_target(request, ref)
     definition_dict = m._definition_from(payload)
-    summary = _definition_summary(m.state, definition_dict, target["seed_url"])
+    summary = _definition_summary(
+        m.state, definition_dict, target["seed_url"],
+        list(target.get("endpoint_filter") or []) or None,
+    )
     updated = m.state.repo.update_target(
         target["id"], api_definition=_stored_definition(payload, summary), api_summary=summary,
     )
@@ -358,6 +384,10 @@ async def scan_target(ref: str, request: Request, payload: TargetScanIn | None =
     overrides = payload.model_dump(exclude_none=True, exclude={"override_verification"})
     if payload.api_definition is not None:
         overrides["api_definition"] = m._definition_from(payload.api_definition)
+    if payload.endpoint_filter is not None:
+        # An empty list here is meaningful: "this run, test every operation",
+        # overriding a narrower selection stored on the target.
+        overrides["endpoint_filter"] = m._endpoint_filter(payload.endpoint_filter) or []
     try:
         record = m.state.create_scan_from_target(target, owner=caller["id"], overrides=overrides)
     except DefinitionError as exc:

@@ -82,6 +82,13 @@ class ScanRow(Base):
     # Summary of the API definition the scan imported (format, filename, counts) —
     # not secret, so plain JSON; the definition itself is in ``scan_api_definitions``.
     api_definition: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # "web" (crawl the site) or "api" (test only what the definition declares).
+    # Nullable: rows written before this existed are web scans.
+    site_type: Mapped[str | None] = mapped_column(String(16), nullable=True, default="web")
+    # The operations the operator selected, as [{"method", "path"}]. Null or empty
+    # means every operation the definition declares — which is what a scan created
+    # before endpoint selection existed did.
+    endpoint_filter: Mapped[list | None] = mapped_column(JSON, nullable=True)
 
 
 class ScanApiDefinitionRow(Base):
@@ -128,6 +135,8 @@ class ScanTargetRow(Base):
     # API definition summary (format, filename, endpoint/input counts, updated_at).
     api_definition: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     api_definition_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
+    site_type: Mapped[str] = mapped_column(String(16), default="web", server_default="web")
+    endpoint_filter: Mapped[list | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 

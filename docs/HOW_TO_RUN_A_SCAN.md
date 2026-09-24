@@ -104,13 +104,121 @@ You must tick this to start. See **the one rule** above.
 
 ---
 
+## Scanning an API instead of a website
+
+At the top of the form, choose **API** rather than **Web app** when the target is a
+JSON/REST API. An API has almost nothing to crawl — there are no links between
+endpoints — so instead of crawling, the scanner reads the API's own definition and
+tests every endpoint and parameter it declares.
+
+1. Set the **API base URL** (e.g. `https://api.example.com/v1`).
+2. Upload the definition: an **OpenAPI / Swagger** document (JSON or YAML), a
+   **Postman collection** (optionally with its environment file), or a **HAR**
+   capture exported from your browser. The format is detected for you.
+3. The **Endpoints** tab then lists everything the document declares. Tick the ones
+   to test.
+4. The **Authentication** tab shows what the document says its endpoints expect —
+   an API key header, a bearer token, HTTP Basic, OAuth 2.0. Supply the matching
+   credential in **Authenticated scan** below.
+
+### Write methods are not selected for you
+
+`POST`, `PUT`, `PATCH` and `DELETE` endpoints start **unticked**. Testing them means
+really sending them: rows get created, records get changed, records get deleted.
+Tick them only against an environment you can afford to modify — a staging or test
+deployment, not production. The endpoint list tells you how many writes are selected
+before you start.
+
+### What an API scan does differently
+
+Choosing **API** also changes which checks run. Checks that look for things only an
+HTML page can have — a rendered DOM, a `<form>` and its CSRF token, `<script>` tags,
+HTML comments — are skipped, because spending requests looking for a form that cannot
+exist finds nothing. Everything that can reach a JSON endpoint still runs: SQL and
+command injection, path traversal, access-control tests, JWT handling, mass
+assignment, data exposure.
+
+It also uses the definition to ask questions a crawl cannot. These checks run **only**
+on an API scan, because each one needs the document to mean anything:
+
+- **An endpoint documented as authenticated, served anonymously.** For each operation
+  the document marks as requiring authentication, the scanner sends that operation's
+  own request carrying no credentials at all — no token, no cookie, no API key. If it
+  comes back with real data, twice, that is a high-severity finding. This is the most
+  common serious API bug: one route registered outside the authenticated group. Write
+  operations are only probed this way with destructive checks enabled, because
+  confirming an unauthenticated `DELETE` means performing the delete.
+- **An endpoint that returns a server error to a well-formed request.** A `500` when
+  it was asked for exactly what its definition says it accepts. Worth fixing on its
+  own, and worth knowing about: every later test of that endpoint hits the same broken
+  handler, so a clean result for it means untested, not secure.
+- **A read-only field that the server accepts.** If your document marks `id`,
+  `created_at`, `owner_id` or `balance` as `readOnly`, those are properties your API
+  says the server owns. The scanner sends them in a write and reports if they stick —
+  a client setting its own account balance is the classic version. Needs destructive
+  checks enabled, because confirming it means really creating the object.
+- **Another version of the API still answering.** A scan of `/api/v2` also asks about
+  `/api/v1`, `/api/v3` and prefixes like `/internal` and `/staging`. The old version
+  is usually the one that missed the last authorization fix, and nothing links to it,
+  so no crawl will ever find it.
+- **A page size with no ceiling.** If `?limit=` is a number your server will honour
+  however large it gets, one request returns the whole table — a database scan, and a
+  quick way to pull an entire collection through an endpoint that looks paginated. The
+  scanner asks for 5 000 rows and then 10 000: only if the response is still growing
+  between the two is there no ceiling. An endpoint that clamps the page, and one whose
+  table is simply small, both stop growing and are not reported.
+- **Objects one user can read that belong to another** (BOLA). Path parameters —
+  `/orders/{id}` — are the main place this happens. This needs the **Second account**
+  card filled in: whether one user can reach another's data cannot be judged from a
+  single identity, so without a second account the check is skipped entirely.
+- **Administrative routes a lower-privilege account can reach.** Operations your
+  document tags `admin`, `internal` or `back-office` are treated as privileged even
+  when their path looks ordinary. Also needs the second account.
+
+### Check the coverage table before trusting a clean result
+
+After an API scan, the **Coverage** panel shows **API endpoints reached** — how many
+of the declared endpoints the scan could actually test, and what each one answered.
+Read it before you read the findings.
+
+The reason is that an untested endpoint and a secure one produce the same empty
+result. The scanner builds each request from the definition; if the API rejects that
+request — because a field needs a format the document did not describe precisely, or
+the base URL is one segment off — then every payload sent there afterwards is judged
+by the API's *validator*, not its code. Nothing is found. The report looks clean.
+
+Each endpoint is marked with what happened:
+
+| | |
+|---|---|
+| **tested** | Reached. Findings — and the absence of findings — mean something. |
+| **needs credentials** | Answered 401/403. Not tested; check the credentials. |
+| **not found** | 404. Not deployed at this base URL, or the base URL is wrong. |
+| **rejected** | Refused the request its own definition describes. The rejection message is shown, so you can see which field it disliked. |
+| **server error** | Broke on its own documented request. Worth fixing, and results for it are unreliable. |
+| **not baselined** | A write endpoint. Not sent, because confirming it would change real data — its inputs were still fuzzed if you selected it. |
+
+If a lot of endpoints are **rejected**, the usual causes are a missing credential, a
+base URL that needs a path prefix, or a field with a `pattern` the scanner cannot
+generate. Add an `example` for that field to your OpenAPI document and re-run — the
+scanner always prefers the document's own example over anything it would invent.
+
+### If a scan finds nothing
+
+Check the Authentication tab. An API that needs a credential you did not supply
+answers `401` to everything, and a scan that was turned away at the door looks
+identical to a clean one. The endpoint list shows which endpoints declare
+authentication.
+
+---
+
 ## Authenticated scan (log in first)
 
 Leave this **off** to scan only the public, logged-out part of a site.
 
 Turn it **on** to scan pages that require a login (dashboards, admin panels, account
-areas). When you turn it on, you pick **how** the scanner logs in — there are three
-tabs. Pick the one that matches your app:
+areas). When you turn it on, you pick **how** the scanner logs in. Pick the tab that
+matches your app:
 
 ### Tab 1 — "Username & password"
 For **traditional websites** with a normal login form (many PHP, WordPress, Laravel,
@@ -118,10 +226,20 @@ or .NET sites). You give it:
 
 - **Login URL** — the page with the login form, e.g. `https://site.com/login`
 - **Username** and **Password** — a real account's credentials
-- **Username field name** / **Password field name** — the internal names of the two
-  boxes. Usually `email` (or `username`) and `password`. If unsure, try those.
 
-The scanner fills in the form and logs in like a person would.
+That is normally all you need. The scanner opens the login page, reads the form, and
+submits it exactly as a browser would: the form's own field names, its hidden CSRF
+token and submit button, sent to the URL the form actually posts to (often a different
+URL from the page itself — `login.jsp` may post to `doLogin`).
+
+**Username field name / Password field name** are under *Field names* and are only an
+override for the rare page the scanner can't read, such as a login form drawn entirely
+by JavaScript. They are the `name=` attributes in the page's HTML, **not** the labels
+on screen — a page showing "Username:" often names the box `uid`. A name that isn't
+really on the form is ignored in favour of the one that is.
+
+If a login does fail, the error names the fields it submitted and the URL it posted
+to, so you can see what it tried.
 
 ### Tab 2 — "Session cookie (OTP / 2FA / SSO)"
 For sites you **can't log into automatically** — because they use a one-time code,
@@ -136,20 +254,77 @@ keep you logged in with a cookie.
 The scanner reuses your already-logged-in session.
 
 ### Tab 3 — "API token (Bearer / JWT)"
-For **modern apps** (React / Angular / Vue on a JSON API) that log in with a *token*
-instead of a cookie.
 
-1. Log into the app in your browser.
-2. Press **F12** → **Application** → **Local Storage**.
-3. Find the login token (often named `token` or `accessToken`) and copy its value.
-4. Paste it into the **Token** box. Leave **Header name** as `Authorization`.
+There are two kinds here, and the difference matters for anything but a short scan.
 
-The word `Bearer` is added for you automatically.
+**Fixed token.** You paste a token you already have. Choose where it rides — a
+header (the usual), a query parameter (`?api_key=…`) or a cookie. It is sent on
+every request exactly as given.
+
+**Dynamic (fetched & refreshed).** You describe your API's *own* login endpoint and
+the scanner mints tokens as it goes:
+
+| Field | What it is |
+|---|---|
+| Auth service URL / Method / Request body | The call that issues a token, e.g. `POST /auth/login` with `{"username":"scanner","password":"…"}` |
+| Token is in | Where to read it from the response: a JSON field (`data.access_token` — dots go deeper, `items.0.token` indexes a list), an XPath, a response header, or the whole body |
+| Send it in | Where the token goes on every scan request: a header, a query parameter or a cookie, with an optional prefix like `Bearer ` |
+| Re-fetch every | How often to mint a fresh one. Set it below your token's lifetime |
+
+Use Dynamic whenever your tokens are short-lived. With a fixed token that expires
+part-way through, every later request comes back `401`, the scan tests a logged-out
+API for the rest of the run, and the result is indistinguishable from a clean one.
+The scanner also re-fetches immediately if a request comes back `401`, so the
+interval is belt-and-braces rather than the only protection.
+
+On the command line this is one flag pointing at a JSON file, because the shape is
+too wide for a readable command line:
+
+```bash
+dast-scan https://api.example.com --authorized-by you@corp \
+  --dynamic-token ./novascan-token.json
+```
+
+```json
+{
+  "token_url": "https://api.example.com/auth/login",
+  "method": "POST",
+  "body": "{\"username\":\"scanner\",\"password\":\"s3cret\"}",
+  "extract_kind": "json",
+  "extract_expr": "data.access_token",
+  "apply_location": "header",
+  "apply_name": "Authorization",
+  "apply_prefix": "Bearer ",
+  "refresh_every_s": 1800
+}
+```
+
+To find a fixed token by hand: log into the app in your browser, press **F12** →
+**Application** → **Local Storage**, find the login token (often named `token` or
+`accessToken`) and copy its value into the **Token** box, leaving the name as
+`Authorization`. The word `Bearer` is added for you.
+
+### Tab 4 — "HTTP Digest"
+For sites that pop the browser's own username/password dialog
+(`WWW-Authenticate: Digest`). Give the protected URL and the credentials.
+
+### Tab 5 — "OAuth 2.0"
+For APIs behind an identity provider. Give the token endpoint, client ID and secret,
+and the grant (client credentials, password, or refresh token). The scanner fetches a
+token and renews it when it expires. The identity provider is usually a different
+host from the target; it is authorized automatically, restricted to the token
+endpoint's own path.
+
+### Tab 6 — "HTTP Basic"
+Username and password sent on every request. The scanner does the encoding, so there
+is no base64 to paste.
 
 > **Which tab do I pick?**
 > - Old-style website → **Username & password**
 > - Login uses a text-message code / 2FA / company SSO → **Session cookie**
-> - Modern app / dashboard that uses a token → **API token**
+> - Modern app / dashboard that uses a token → **API token** (Dynamic if it expires)
+> - An identity provider issues the tokens → **OAuth 2.0**
+> - The browser pops a login box → **HTTP Digest** or **HTTP Basic**
 > - Not sure? Try **Username & password** first; if it only finds 1 page, try the
 >   others.
 

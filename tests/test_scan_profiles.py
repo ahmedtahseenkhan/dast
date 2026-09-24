@@ -38,9 +38,17 @@ def test_light_is_a_strict_subset_of_deep() -> None:
 
 def test_light_allowlist_references_only_real_checks() -> None:
     """Every id in the allowlist must be a check the engine can actually build —
-    a typo would silently drop a check from the light profile."""
+    a typo would silently drop a check from the light profile.
+
+    The catalog spans both site types: a handful of checks exist only for API scans
+    (``_API_ONLY_CHECK_IDS``), and a cheap one of those still belongs in the light
+    allowlist. So the reference set is the union, not the web catalog alone —
+    otherwise this rejects a real check for being on the other axis.
+    """
     deep = _ids(build_default_engine(oast=_StubOast(), allow_destructive=True, profile="deep"))
-    unknown = _LIGHT_CHECK_IDS - deep
+    deep_api = _ids(build_default_engine(
+        oast=_StubOast(), allow_destructive=True, profile="deep", site_type="api"))
+    unknown = _LIGHT_CHECK_IDS - (deep | deep_api)
     assert not unknown, f"light allowlist references non-existent checks: {unknown}"
 
 

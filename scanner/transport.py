@@ -91,6 +91,76 @@ def merge_query(url: str, params: dict[str, str]) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q), parts.fragment))
 
 
+def json_body(fields: dict[str, str]) -> object:
+    """Assemble a JSON request body from field names that may be JSON pointers.
+
+    A name starting with ``/`` is a pointer into the body's structure —
+    ``/user/address/city`` nests three levels, ``/items/0/sku`` puts an object in an
+    array — because a spec-derived body is only accepted if it has the shape the
+    schema describes. A name *without* a leading slash is a plain top-level key: the
+    crawler and the Postman/HAR importers observe already-flat bodies and name their
+    fields directly, and those must keep working unchanged.
+
+    Sending ``{"/user/address/city": "x"}`` — which is what a flat assembly produces
+    from a pointer — is rejected by any validating API, so every payload aimed at a
+    nested field would have been graded against a 422 instead of the handler.
+    """
+    root: object = [] if any(_first_segment_is_index(k) for k in fields) else {}
+    for name, value in fields.items():
+        if not name.startswith("/"):
+            if isinstance(root, dict):
+                root[name] = value
+            continue
+        _set_pointer(root, name[1:].split("/"), value)
+    return root
+
+
+def _first_segment_is_index(name: str) -> bool:
+    return name.startswith("/") and name[1:].split("/")[0].isdigit()
+
+
+def _container_for(next_segment: str) -> object:
+    return [] if next_segment.isdigit() else {}
+
+
+def _set_pointer(root: object, segments: list[str], value: str) -> None:
+    """Write ``value`` at ``segments`` in ``root``, creating containers on the way.
+
+    Whether a level is an object or an array is decided by the *next* segment: a
+    numeric one means the parent has to be a list. Unescapes RFC 6901's ``~1``/``~0``
+    so a field whose real name contains a slash still lands in the right place.
+    """
+    cur = root
+    for depth, segment in enumerate(segments[:-1]):
+        nxt = segments[depth + 1]
+        if isinstance(cur, list) and segment.isdigit():
+            index = int(segment)
+            while len(cur) <= index:
+                cur.append(None)
+            if not isinstance(cur[index], (dict, list)):
+                cur[index] = _container_for(nxt)
+            cur = cur[index]
+        elif isinstance(cur, dict):
+            key = _unescape(segment)
+            if not isinstance(cur.get(key), (dict, list)):
+                cur[key] = _container_for(nxt)
+            cur = cur[key]
+        else:
+            return  # the body's shape contradicts this pointer; skip the field
+    last = segments[-1]
+    if isinstance(cur, list) and last.isdigit():
+        index = int(last)
+        while len(cur) <= index:
+            cur.append(None)
+        cur[index] = value
+    elif isinstance(cur, dict):
+        cur[_unescape(last)] = value
+
+
+def _unescape(segment: str) -> str:
+    return segment.replace("~1", "/").replace("~0", "~")
+
+
 def mutate(inp: InjectableInput, value: str, marker: str = "") -> ProbeRequest:
     """Build a probe that sets one injectable input to ``value``, leaving the rest.
 
@@ -114,7 +184,7 @@ def mutate(inp: InjectableInput, value: str, marker: str = "") -> ProbeRequest:
         return ProbeRequest(method=method, url=url, marker=marker)
     if inp.location == InputLocation.JSON_POINTER:
         method = method if method != "GET" else "POST"
-        body = {**inp.siblings, inp.name: value}
+        body = json_body({**inp.siblings, inp.name: value})
         return ProbeRequest(
             method=method, url=inp.url, content=json.dumps(body),
             headers={"Content-Type": "application/json"}, marker=marker,

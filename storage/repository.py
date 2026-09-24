@@ -64,7 +64,7 @@ ASSET_ENVIRONMENTS = ("prod", "staging", "dev", "other")
 ASSET_CRITICALITIES = ("low", "medium", "high", "critical")
 RETEST_OUTCOMES = ("still_present", "absent", "error")
 # "identities": only a second identity (the IDOR check's) is stored for the scan.
-SCAN_CREDENTIAL_KINDS = ("auth_headers", "oauth", "identities")
+SCAN_CREDENTIAL_KINDS = ("auth_headers", "oauth", "dynamic_token", "identities")
 INTEGRATION_KINDS = (
     "slack", "webhook", "teams", "email",  # notification channels
     "jira", "github", "gitlab", "linear",  # issue trackers
@@ -1204,6 +1204,8 @@ class Repository:
             "exclude_paths": list(r.exclude_paths) if r.exclude_paths is not None else None,
             "saved_target_id": r.saved_target_id,
             "api_definition": dict(r.api_definition) if r.api_definition else None,
+            "site_type": r.site_type,
+            "endpoint_filter": list(r.endpoint_filter) if r.endpoint_filter else None,
         }
 
     # ---------------------------------------------------------- workspaces
@@ -1542,7 +1544,7 @@ class Repository:
     _TARGET_SETTINGS = (
         "name", "seed_url", "workspace_id", "authorized_by", "notes", "max_depth",
         "max_pages", "active", "dynamic", "profile", "allow_destructive",
-        "rate_limit_rps", "exclude_paths",
+        "rate_limit_rps", "exclude_paths", "site_type", "endpoint_filter",
     )
 
     def create_target(
@@ -1584,6 +1586,8 @@ class Repository:
                 allow_destructive=bool(settings.get("allow_destructive", False)),
                 rate_limit_rps=settings.get("rate_limit_rps"),
                 exclude_paths=list(settings.get("exclude_paths") or []) or None,
+                site_type=str(settings.get("site_type") or "web"),
+                endpoint_filter=list(settings.get("endpoint_filter") or []) or None,
                 created_at=now,
                 updated_at=now,
             )
@@ -1643,6 +1647,8 @@ class Repository:
             "exclude_paths": list(r.exclude_paths or []),
             "auth_kinds": list(r.auth_kinds or []),
             "api_definition": dict(r.api_definition) if r.api_definition else None,
+            "site_type": r.site_type or "web",
+            "endpoint_filter": list(r.endpoint_filter or []),
             "created_at": _aware(r.created_at),
             "updated_at": _aware(r.updated_at),
         }

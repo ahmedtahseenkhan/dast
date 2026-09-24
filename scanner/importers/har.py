@@ -33,7 +33,7 @@ from urllib.parse import urlsplit
 
 from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
 
-from .openapi import ImportResult
+from .model import ImportResult, Operation
 
 _MAX_INPUTS = 2000
 
@@ -198,6 +198,7 @@ def parse_har(
     # Distinct request *shapes*: the same endpoint hit 200 times with different ids
     # is one thing to test, not 200.
     seen_shapes: set[tuple[str, str, tuple[str, ...]]] = set()
+    seen_operations: set[str] = set()
 
     for entry in entries:
         if not isinstance(entry, dict):
@@ -228,6 +229,18 @@ def parse_har(
             seen_endpoints.add(endpoint)
             result.endpoints.append(endpoint)
 
+        # A capture has no templated paths; the recorded path is the operation's
+        # identity. Distinct shapes of the same path (different parameter sets) are
+        # already collapsed above, so one operation per method+path is right.
+        operation = Operation(
+            method=method, path=urlsplit(url).path or "/", url=endpoint,
+            content_type=("application/json" if body_is_json else None) if body else None,
+            summary=str((entry.get("response") or {}).get("status") or "") or "",
+        )
+        if operation.key not in seen_operations:
+            seen_operations.add(operation.key)
+            result.operations.append(operation)
+
         staged: list[InjectableInput] = []
         for name, value in query.items():
             staged.append(
@@ -238,6 +251,7 @@ def parse_har(
                     name=name,
                     example_value=value,
                     siblings={k: v for k, v in query.items() if k != name},
+                    operation=operation.key,
                 )
             )
         for name, value in body.items():
@@ -251,6 +265,7 @@ def parse_har(
                     name=name,
                     example_value=value,
                     siblings={k: v for k, v in body.items() if k != name},
+                    operation=operation.key,
                 )
             )
 
@@ -261,5 +276,10 @@ def parse_har(
             result.inputs.append(inp)
 
         if len(result.inputs) >= _MAX_INPUTS:
+            result.warnings.append(
+                f"stopped after {_MAX_INPUTS} inputs — later entries in the capture "
+                "were not expanded"
+            )
             break
+    result.count_inputs_per_operation()
     return result

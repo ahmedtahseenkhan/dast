@@ -18,12 +18,14 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import AsyncExitStack
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
 from detection import Finding, cvss, reverify
+from detection.api_coverage import API_COVERAGE_LABELS, ApiCoverage
+from detection.api_coverage import measure as measure_api_coverage
 from detection.engine import Severity
 from detection.intel import load_feed_from_repository, set_feed_provider
 from detection.intel.feed import default_feed
@@ -41,6 +43,8 @@ from scanner.crawler.dynamic import playwright_cookies, storage_seed_from_header
 from scanner.executor import Executor
 from scanner.governor import GovernedProber
 from scanner.http_engine import (
+    DynamicTokenAuthenticator,
+    DynamicTokenConfig,
     FormLoginAuthenticator,
     FormLoginConfig,
     FormLoginReauthenticator,
@@ -50,7 +54,16 @@ from scanner.http_engine import (
     SessionKeeper,
 )
 from scanner.http_engine.auth import DigestAuthenticator, DigestLoginConfig
-from scanner.importers import DefinitionError, parse_definition, resolved_format, summarize
+from scanner.importers import (
+    DefinitionError,
+    ImportResult,
+    Operation,
+    fetch_definition,
+    parse_definition,
+    resolved_format,
+    select_operations,
+    summarize,
+)
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.scope import (
     AuditLog,
@@ -64,7 +77,7 @@ from scanner.scope import (
 from scanner.smuggling import probe_smuggling
 from scanner.tls_probe import probe_tls
 from scanner.tls_probe import weaknesses as tls_weaknesses
-from scanner.transport import Prober, ProbeRequest
+from scanner.transport import Prober, ProbeRequest, ScanStopped
 from scanner.websocket import probe_origin_validation, unencrypted_ws
 from scheduling import Schedule, ScheduleSpec
 from storage import Database, Repository
@@ -280,12 +293,43 @@ class ScanRecord:
     # checklist's Light/Deep columns.
     profile: str = "deep"
     auth_headers: dict[str, str] | None = None  # static auth (bearer / API key / Basic)
+    # The same fixed credential carried elsewhere: an API key in the URL
+    # (``?api_key=…``) or in a cookie, which is how a fair number of APIs do it.
+    auth_query: dict[str, str] | None = None
+    auth_cookies: dict[str, str] | None = None
     login: FormLoginConfig | None = None
     secondary_login: FormLoginConfig | None = None
     oauth: OAuth2Config | None = None  # OAuth2 machine-to-machine auth (fetched token)
+    # A token minted from a bespoke endpoint and refreshed on an interval — the
+    # non-OAuth case, which is most real APIs.
+    dynamic_token: DynamicTokenConfig | None = None
     digest: DigestLoginConfig | None = None  # HTTP Digest auth (challenge-response)
     imported_inputs: list[InjectableInput] | None = None
     imported_endpoints: list[str] | None = None
+    # Operations the API definition declares, for checks that reason about the
+    # contract rather than the traffic (which endpoints claim to require auth).
+    # Runtime only: re-derived from the stored definition on every load.
+    imported_operations: list[Operation] | None = None
+    # Which of those endpoints the scan could actually reach and test. Runtime
+    # during the scan; persisted into the result so the report can say what was
+    # covered rather than leaving "no findings" to be read as "no problems".
+    api_coverage: ApiCoverage | None = None
+    #: SHA-256 of the definition document this run actually parsed. Compared with the
+    #: previous run's to report that the API's contract changed — the drift that
+    #: makes an old scan's "clean" untrue (OWASP API9, inventory management).
+    definition_digest: str | None = None
+    #: Operations gained/lost since the previous scan of this target, or None.
+    api_drift: dict | None = None
+
+    @property
+    def definition_source_url(self) -> str:
+        """The URL this scan's definition is fetched from, or "" when it was uploaded."""
+        return str((self.api_definition or {}).get("source_url") or "").strip()
+    # "web" (crawl) or "api" (the definition is the attack surface). Drives the
+    # check profile and whether the crawler runs at all.
+    site_type: str = "web"
+    # Operations the operator ticked, as [{"method", "path"}]; empty = all of them.
+    endpoint_filter: list[dict] | None = None
     status: str = "queued"
     created_at: datetime | None = None
     started_at: datetime | None = None
@@ -447,6 +491,8 @@ class AppState(IdentityMixin):
             rate_limit_rps=d.get("rate_limit_rps"),
             saved_target_id=d.get("saved_target_id"),
             api_summary=d.get("api_definition"),
+            site_type=str(d.get("site_type") or "web"),
+            endpoint_filter=d.get("endpoint_filter"),
             status=d["status"],
             created_at=d["created_at"],
             started_at=d["started_at"],
@@ -554,9 +600,12 @@ class AppState(IdentityMixin):
         allow_destructive: bool = False,
         profile: str = "deep",
         auth_headers: dict[str, str] | None = None,
+        auth_query: dict[str, str] | None = None,
+        auth_cookies: dict[str, str] | None = None,
         login: FormLoginConfig | None = None,
         secondary_login: FormLoginConfig | None = None,
         oauth: OAuth2Config | None = None,
+        dynamic_token: DynamicTokenConfig | None = None,
         digest: DigestLoginConfig | None = None,
         imported_inputs: list[InjectableInput] | None = None,
         imported_endpoints: list[str] | None = None,
@@ -566,19 +615,40 @@ class AppState(IdentityMixin):
         exclude_paths: list[str] | None = None,
         api_definition: dict | None = None,
         saved_target_id: str | None = None,
+        site_type: str = "web",
+        endpoint_filter: list[dict] | None = None,
     ) -> ScanRecord:
         """Create (and persist) a queued scan.
 
-        ``api_definition`` ({"format", "content", "environment"?, "filename"?}) makes
-        it an API scan: the definition is parsed here — raising
+        ``api_definition`` ({"format", "content"|"source_url", "environment"?,
+        "filename"?}) makes it an API scan: the definition is parsed here — raising
         :class:`DefinitionError` before anything is written when it is unusable —
         and stored encrypted so a worker, a re-run or a schedule re-parses it.
+
+        A definition given as ``source_url`` is *not* fetched here. It is fetched when
+        the scan runs, which is the whole point: a scheduled scan must test the API as
+        it is at that moment, not as it was when the schedule was created. Creation
+        therefore cannot validate it, and an unreachable or unusable document fails
+        the run with ``definition_error`` instead.
         """
         api_summary = None
-        if api_definition is not None and imported_inputs is None:
-            imported_inputs, imported_endpoints, api_summary = self.parse_api_definition(
-                api_definition, seed_url
+        endpoint_filter = endpoint_filter or None
+        imported_operations = None
+        if api_definition is not None and (api_definition.get("source_url") or "").strip():
+            api_summary = {
+                "format": api_definition.get("format") or "auto",
+                "source_url": api_definition["source_url"],
+                "endpoints": 0, "inputs": 0, "operations": 0, "selected": 0,
+                "auth_schemes": [], "warnings": [],
+                "filename": api_definition.get("filename"),
+            }
+        elif api_definition is not None and imported_inputs is None:
+            parsed, api_summary = self.parse_api_definition(
+                api_definition, seed_url, endpoint_filter
             )
+            imported_inputs = parsed.inputs
+            imported_endpoints = parsed.endpoints
+            imported_operations = parsed.operations
         target = host_of(seed_url)
         exclude_paths = list(dict.fromkeys(exclude_paths or [])) or None
         if exclude_paths:
@@ -597,12 +667,16 @@ class AppState(IdentityMixin):
             allow_destructive=allow_destructive,
             profile=profile,
             auth_headers=auth_headers or None,
+            auth_query=auth_query or None,
+            auth_cookies=auth_cookies or None,
             login=login,
             secondary_login=secondary_login,
             oauth=oauth,
+            dynamic_token=dynamic_token,
             digest=digest,
             imported_inputs=imported_inputs,
             imported_endpoints=imported_endpoints,
+            imported_operations=imported_operations,
             created_at=_utcnow(),
             owner=owner,
             workspace_id=workspace_id,
@@ -612,6 +686,8 @@ class AppState(IdentityMixin):
             saved_target_id=saved_target_id,
             api_definition=api_definition,
             api_summary=api_summary,
+            site_type=site_type,
+            endpoint_filter=endpoint_filter,
         )
         self.scans[record.id] = record
         self.repo.create_scan(
@@ -635,6 +711,8 @@ class AppState(IdentityMixin):
                 "exclude_paths": exclude_paths,
                 "saved_target_id": saved_target_id,
                 "api_definition": api_summary,
+                "site_type": site_type,
+                "endpoint_filter": endpoint_filter,
             }
         )
         if api_definition is not None and api_summary is not None:
@@ -653,19 +731,36 @@ class AppState(IdentityMixin):
             # ``load_scan_for_run`` rebuilds the right config. The password is
             # encrypted at rest exactly like a form password and never returned.
             self.repo.save_scan_login(record.id, {"mode": "digest", **asdict(digest)})
-        if record.auth_headers or oauth is not None or secondary_login is not None:
+        if (
+            record.auth_headers
+            or record.auth_query
+            or record.auth_cookies
+            or oauth is not None
+            or dynamic_token is not None
+            or secondary_login is not None
+        ):
             payload: dict[str, Any] = {}
             if record.auth_headers:
                 payload["auth_headers"] = dict(record.auth_headers)
+            if record.auth_query:
+                payload["auth_query"] = dict(record.auth_query)
+            if record.auth_cookies:
+                payload["auth_cookies"] = dict(record.auth_cookies)
             if oauth is not None:
                 payload["oauth"] = asdict(oauth)
+            if dynamic_token is not None:
+                # Encrypted at rest like every other credential: the body routinely
+                # carries the username and password the token is minted from.
+                payload["dynamic_token"] = asdict(dynamic_token)
             if secondary_login is not None:
                 # The IDOR check's second identity; without it a worker-run scan
                 # silently skips the authorization-matrix checks.
                 payload["secondary_login"] = asdict(secondary_login)
             kind = (
                 "oauth" if oauth is not None
-                else "auth_headers" if record.auth_headers
+                else "dynamic_token" if dynamic_token is not None
+                else "auth_headers"
+                if (record.auth_headers or record.auth_query or record.auth_cookies)
                 else "identities"
             )
             self.repo.save_scan_credentials(record.id, kind, payload)
@@ -673,12 +768,21 @@ class AppState(IdentityMixin):
 
     @staticmethod
     def parse_api_definition(
-        definition: dict, seed_url: str
-    ) -> tuple[list[InjectableInput], list[str], dict]:
+        definition: dict, seed_url: str, endpoint_filter: list[dict] | None = None
+    ) -> tuple[ImportResult, dict]:
         """Parse an API definition against the scan's seed URL.
 
-        Returns (inputs, endpoints, summary). Raises :class:`DefinitionError` with a
-        message fit for the operator when the document is unusable."""
+        ``endpoint_filter`` narrows the result to the operations the operator ticked;
+        the summary still reports the document's full size so the difference between
+        "the API has 18 endpoints" and "we are testing 15" stays visible.
+
+        Returns the selected :class:`ImportResult` (inputs, seed endpoints and the
+        operations they came from) and the non-secret summary. The operations travel
+        with the scan because checks reason about them — which endpoints the document
+        says require authentication is knowledge no crawl can recover.
+
+        Raises :class:`DefinitionError` with a message fit for the operator when the
+        document is unusable."""
         content = definition.get("content")
         if not isinstance(content, str) or not content.strip():
             raise DefinitionError("the API definition is empty")
@@ -686,8 +790,16 @@ class AppState(IdentityMixin):
         result = parse_definition(
             fmt, content, base_url=seed_url, environment=definition.get("environment"),
         )
-        summary = summarize(fmt, result, definition.get("filename")).to_dict()
-        return result.inputs, result.endpoints, summary
+        selected = select_operations(result, endpoint_filter)
+        if endpoint_filter and not selected.inputs and not selected.endpoints:
+            raise DefinitionError(
+                "none of the selected endpoints are in this API definition — "
+                "review the endpoint selection"
+            )
+        summary = summarize(
+            fmt, result, definition.get("filename"), selected=len(selected.operations),
+        ).to_dict()
+        return selected, summary
 
     def apply_exclusions(self, url: str, patterns: list[str]) -> bool:
         """Merge regex path exclusions into the scope rule(s) covering ``url``'s host,
@@ -742,8 +854,14 @@ class AppState(IdentityMixin):
             payload = creds.get("payload") or {}
             if payload.get("auth_headers"):
                 record.auth_headers = dict(payload["auth_headers"])
+            if payload.get("auth_query"):
+                record.auth_query = dict(payload["auth_query"])
+            if payload.get("auth_cookies"):
+                record.auth_cookies = dict(payload["auth_cookies"])
             if payload.get("oauth"):
                 record.oauth = OAuth2Config(**payload["oauth"])
+            if payload.get("dynamic_token"):
+                record.dynamic_token = DynamicTokenConfig(**payload["dynamic_token"])
             if payload.get("secondary_login"):
                 record.secondary_login = FormLoginConfig(**payload["secondary_login"])
         if record.api_summary:
@@ -753,14 +871,22 @@ class AppState(IdentityMixin):
                     "the scan's API definition could not be loaded (the encryption key "
                     "may have changed); re-upload it and start a new scan"
                 )
+            elif (definition.get("source_url") or "").strip():
+                # Fetched when the scan runs, not now: ``run_scan`` does it through
+                # the scoped engine. Leaving the inputs unset is what tells it to.
+                record.api_definition = definition
             else:
                 record.api_definition = definition
                 try:
-                    inputs, endpoints, _ = self.parse_api_definition(definition, record.seed_url)
+                    parsed, _ = self.parse_api_definition(
+                        definition, record.seed_url, record.endpoint_filter
+                    )
                 except DefinitionError as exc:
                     record.definition_error = str(exc)
                 else:
-                    record.imported_inputs, record.imported_endpoints = inputs, endpoints
+                    record.imported_inputs = parsed.inputs
+                    record.imported_endpoints = parsed.endpoints
+                    record.imported_operations = parsed.operations
         return record
 
     # ------------------------------------------------------------ saved targets
@@ -770,6 +896,7 @@ class AppState(IdentityMixin):
         digest: DigestLoginConfig | None = None,
         auth_headers: dict[str, str] | None = None,
         oauth: OAuth2Config | None = None,
+        dynamic_token: DynamicTokenConfig | None = None,
         secondary_login: FormLoginConfig | None = None,
     ) -> dict:
         """The credential set a saved target stores (encrypted), from configs."""
@@ -782,6 +909,8 @@ class AppState(IdentityMixin):
             creds["auth_headers"] = dict(auth_headers)
         if oauth is not None:
             creds["oauth"] = asdict(oauth)
+        if dynamic_token is not None:
+            creds["dynamic_token"] = asdict(dynamic_token)
         if secondary_login is not None:
             creds["secondary_login"] = asdict(secondary_login)
         return creds
@@ -799,6 +928,7 @@ class AppState(IdentityMixin):
                 login = FormLoginConfig(**login_dict)
         secondary = creds.get("secondary_login")
         oauth = creds.get("oauth")
+        dynamic = creds.get("dynamic_token")
         return {
             "max_depth": target["max_depth"],
             "max_pages": target["max_pages"],
@@ -813,8 +943,11 @@ class AppState(IdentityMixin):
             "login": login,
             "digest": digest,
             "oauth": OAuth2Config(**oauth) if oauth else None,
+            "dynamic_token": DynamicTokenConfig(**dynamic) if dynamic else None,
             "secondary_login": FormLoginConfig(**secondary) if secondary else None,
             "api_definition": self.repo.get_target_api_definition(target["id"]),
+            "site_type": target.get("site_type") or "web",
+            "endpoint_filter": list(target.get("endpoint_filter") or []) or None,
             "saved_target_id": target["id"],
         }
 
@@ -1325,6 +1458,36 @@ class AppState(IdentityMixin):
             )
             return warnings
 
+        # The API-scan equivalent of a lost session: the definition named endpoints
+        # the scan could not actually reach, so "no findings" for those is an absence
+        # of testing, not an absence of problems.
+        drift = record.api_drift
+        if drift and drift.get("added"):
+            added = drift["added"]
+            shown = ", ".join(added[:5]) + (f" and {len(added) - 5} more" if len(added) > 5 else "")
+            warnings.append(
+                f"The API's definition has changed since the last scan of this target: "
+                f"{len(added)} endpoint(s) are new ({shown}). Earlier scans say nothing "
+                "about those routes — a clean result from before they existed is not "
+                "evidence that they are sound."
+            )
+
+        coverage = record.api_coverage
+        if coverage is not None and coverage.untested:
+            by_status: dict[str, int] = {}
+            for endpoint in coverage.untested:
+                by_status[endpoint.status] = by_status.get(endpoint.status, 0) + 1
+            summary = ", ".join(
+                f"{count} {API_COVERAGE_LABELS.get(status, status)}"
+                for status, count in sorted(by_status.items())
+            )
+            warnings.append(
+                f"{len(coverage.untested)} of {coverage.total} API endpoints could not "
+                f"be tested ({summary}). Findings — and the absence of findings — for "
+                "those endpoints mean nothing; see the API coverage table for each one "
+                "and what the endpoint answered."
+            )
+
         if record.session_lost:
             warnings.append(
                 "The authenticated session was lost during the scan and could not be "
@@ -1373,11 +1536,14 @@ class AppState(IdentityMixin):
                 "rendering for single-page applications. WebSocket endpoints are only "
                 "observed in this mode, so WebSocket security was not tested."
             )
-        if (
-            record.login is None
-            and record.auth_headers is None
-            and record.oauth is None
-            and record.digest is None
+        if not (
+            record.login
+            or record.auth_headers
+            or record.auth_query
+            or record.auth_cookies
+            or record.oauth
+            or record.dynamic_token
+            or record.digest
         ):
             warnings.append(
                 "No credentials were provided — the authenticated-vs-unauthenticated "
@@ -1514,6 +1680,47 @@ class AppState(IdentityMixin):
             previously_fixed=previously_fixed,
             known_fingerprints=known,
         )
+
+    def api_contract_drift(self, record: ScanRecord) -> dict | None:
+        """Which operations the API gained or lost since the last scan of this target.
+
+        OWASP API9 is about inventory: the endpoints nobody remembers deploying are
+        the ones nobody reviews. A scan that knows the contract changed can say which
+        routes are new — and a "clean" result from before those routes existed is not
+        evidence about them.
+
+        Read from the previous scan's coverage table rather than a stored operation
+        list, because the coverage table already records exactly one row per declared
+        operation. Returns None when there is nothing to compare against.
+        """
+        if not record.imported_operations:
+            return None
+        current = self.repo.get_scan(record.id)
+        baseline_id = self._auto_baseline(current) if current is not None else None
+        if baseline_id is None:
+            return None
+        previous = self.repo.get_scan(baseline_id) or {}
+        previous_coverage = ((previous.get("result") or {}).get("api_coverage")) or {}
+        previous_ops = {
+            str(e.get("operation"))
+            for e in previous_coverage.get("endpoints") or []
+            if e.get("operation")
+        }
+        if not previous_ops:
+            return None  # the baseline was not an API scan; nothing to compare
+        current_ops = {op.key for op in record.imported_operations}
+        added = sorted(current_ops - previous_ops)
+        removed = sorted(previous_ops - current_ops)
+        if not added and not removed:
+            return None
+        previous_summary = (previous.get("result") or {}).get("api_definition") or {}
+        return {
+            "baseline_scan_id": baseline_id,
+            "previous_digest": previous_summary.get("digest"),
+            "current_digest": record.definition_digest,
+            "added": added,
+            "removed": removed,
+        }
 
     def _auto_baseline(self, current: dict) -> str | None:
         """The most recent completed scan of the same target that finished before this
@@ -1734,6 +1941,57 @@ class AppState(IdentityMixin):
         if not auth.success:
             return None
         return SessionKeeper(Executor(engine), engine, record.secondary_login)
+
+    async def _fetch_definition_for(
+        self, record: ScanRecord, engine: GuardedHttpEngine
+    ) -> None:
+        """Retrieve this scan's API definition from its URL and import it.
+
+        Runs inside the scan so the fetch goes through the same scope gate as every
+        other request, and so a schedule re-reads the document every time rather than
+        testing whatever was current when it was configured.
+        """
+        fetched = await fetch_definition(record.definition_source_url, engine)
+        definition = {**(record.api_definition or {}), "content": fetched.content}
+        parsed, summary = self.parse_api_definition(
+            definition, record.seed_url, record.endpoint_filter
+        )
+        record.imported_inputs = parsed.inputs
+        record.imported_endpoints = parsed.endpoints
+        record.imported_operations = parsed.operations
+        record.definition_digest = fetched.digest
+        record.api_summary = {
+            **summary,
+            "source_url": fetched.url,
+            "fetched_at": _utcnow().isoformat(),
+            "digest": fetched.digest,
+        }
+        self.audit.record(
+            "scan.definition_fetched", target=record.target, scan_id=record.id,
+            source_url=fetched.url, digest=fetched.digest,
+            endpoints=summary.get("operations", 0),
+        )
+
+    async def _anonymous_prober(
+        self, record: ScanRecord, stack: AsyncExitStack
+    ) -> Prober | None:
+        """A prober carrying **no** credentials, for checking whether endpoints the
+        API definition says are protected actually are.
+
+        It gets its own engine — fresh cookie jar, no default headers, no token — for
+        the same reason the second identity does: stripping auth headers off the
+        shared client would leave its session cookies behind, and the "anonymous"
+        request would quietly go out authenticated. Same ScopeManager, so it is
+        gated exactly like every other request.
+
+        Only built when there is something for it to test: an active API scan whose
+        definition declares authentication on at least one operation.
+        """
+        if not record.active or not record.imported_operations:
+            return None
+        if not any(op.auth for op in record.imported_operations):
+            return None
+        return Executor(await stack.enter_async_context(self._engine_for(record)))
 
     async def _dom_renderer(
         self, record: ScanRecord, stack: AsyncExitStack
@@ -2216,7 +2474,13 @@ class AppState(IdentityMixin):
         many were reachable only because credentials were supplied — the surface an
         unauthenticated scan would have missed. Informational; never fatal."""
         authenticated = bool(
-            record.login or record.auth_headers or record.oauth or record.digest
+            record.login
+            or record.auth_headers
+            or record.auth_query
+            or record.auth_cookies
+            or record.oauth
+            or record.dynamic_token
+            or record.digest
         )
         if not authenticated or not endpoints:
             return []
@@ -2309,6 +2573,8 @@ class AppState(IdentityMixin):
                 urls += [login.login_url, login.verify_url]
         if record.oauth is not None:
             urls.append(record.oauth.token_url)
+        if record.dynamic_token is not None:
+            urls.append(record.dynamic_token.token_url)
         if record.digest is not None:
             urls.append(record.digest.login_url)
         target = (host_of(record.seed_url) or "").lower()
@@ -2367,8 +2633,17 @@ class AppState(IdentityMixin):
             # reason below so a truncated crawl reports as partial, not clean.
             crawl_stop: dict[str, str | None] = {"reason": None}
             async with self._engine_for(record, headers=record.auth_headers or None) as engine:
+                # A fixed credential carried somewhere other than a header. Installed
+                # on the engine once, so every probe carries it — and, for the query
+                # case, merged per request rather than set as a client param, which
+                # would overwrite each probe's own query string.
+                for name, value in (record.auth_query or {}).items():
+                    engine.set_default_query_param(name, value)
+                for name, value in (record.auth_cookies or {}).items():
+                    engine.set_default_cookie(name, value, domain=record.target or "")
                 authenticated = None
                 oauth_auth: OAuth2Authenticator | None = None
+                dynamic_auth: DynamicTokenAuthenticator | None = None
                 digest_auth: DigestAuthenticator | None = None
                 if record.oauth is not None:
                     # OAuth2 machine-to-machine: exchange credentials for a bearer
@@ -2383,6 +2658,25 @@ class AppState(IdentityMixin):
                         record.status = "failed"
                         record.error = f"authentication_failed: {auth.detail}"
                         return
+                elif record.dynamic_token is not None:
+                    # A token minted from the API's own auth endpoint. Kept so the
+                    # session keeper can re-mint it on the configured interval —
+                    # which is the whole point: a static paste of the same token
+                    # expires mid-scan and the rest of the run tests a logged-out API.
+                    self._set_phase(record, "authenticating")
+                    dynamic_auth = DynamicTokenAuthenticator(
+                        replace(
+                            record.dynamic_token,
+                            cookie_domain=record.dynamic_token.cookie_domain
+                            or (record.target or ""),
+                        )
+                    )
+                    auth = await dynamic_auth.authenticate(engine)
+                    authenticated = auth.success
+                    if not auth.success:
+                        record.status = "failed"
+                        record.error = f"authentication_failed: {auth.detail}"
+                        return
                 elif record.login is not None:
                     self._set_phase(record, "authenticating")
                     auth = await FormLoginAuthenticator(record.login).authenticate(engine)
@@ -2391,11 +2685,13 @@ class AppState(IdentityMixin):
                         record.status = "failed"
                         record.error = f"authentication_failed: {auth.detail}"
                         return
-                elif record.auth_headers:
+                elif record.auth_headers or record.auth_query or record.auth_cookies:
                     # Static-token auth has no login step to fail, so without this a
                     # junk or expired token scans happily, gets 401/403 everywhere and
                     # still reports COMPLETED — a clean-looking result that only means
-                    # "we were turned away at the door". Fail loudly instead.
+                    # "we were turned away at the door". Fail loudly instead. The
+                    # credential is already installed on the engine above, wherever it
+                    # rides, so this one probe verifies all three carriers.
                     self._set_phase(record, "authenticating")
                     detail = await self._verify_auth_headers(engine, record.seed_url)
                     authenticated = detail is None
@@ -2421,6 +2717,19 @@ class AppState(IdentityMixin):
                     header = digest_auth.authorization_for("GET", record.seed_url)
                     if header:
                         engine.set_default_header("Authorization", header)
+
+                # A definition given as a URL is fetched now, not when the scan was
+                # created: a scheduled or CI run must test the API as it is described
+                # at this moment. Failure is fatal — scanning on with no surface would
+                # report "nothing found" about an API we never read.
+                if record.definition_source_url and record.imported_inputs is None:
+                    self._set_phase(record, "importing")
+                    try:
+                        await self._fetch_definition_for(record, engine)
+                    except DefinitionError as exc:
+                        record.status = "failed"
+                        record.error = f"api_definition: {exc}"
+                        return
 
                 if record.imported_inputs is not None:
                     # API scan: inputs come from the spec, not the spider.
@@ -2511,6 +2820,8 @@ class AppState(IdentityMixin):
                 session_keeper: SessionKeeper | None = None
                 if record.oauth is not None and oauth_auth is not None:
                     session_keeper = SessionKeeper(prober, engine, oauth_auth)
+                elif dynamic_auth is not None:
+                    session_keeper = SessionKeeper(prober, engine, dynamic_auth)
                 elif record.login is not None:
                     session_keeper = SessionKeeper(
                         prober, engine, FormLoginReauthenticator(record.login)
@@ -2536,9 +2847,30 @@ class AppState(IdentityMixin):
                     is_cancelled=self._make_cancel_check(record.id),
                 )
 
+                # Baseline the API surface before testing it: one well-formed request
+                # per readable operation, recording which endpoints the scan can
+                # actually reach. Without this, an endpoint whose sample request the
+                # API rejects produces no findings and reads as clean when it was
+                # never tested. Runs inside the governed prober, so it respects the
+                # scan's budget and cancel like everything else.
+                if record.imported_operations:
+                    self._set_phase(record, "baselining")
+                    try:
+                        record.api_coverage = await measure_api_coverage(
+                            record.imported_operations, governed
+                        )
+                    except ScanStopped:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 — coverage must never fail a scan
+                        self.audit.record(
+                            "scan.baseline_failed", target=record.target,
+                            scan_id=record.id, error=f"{type(exc).__name__}: {exc}",
+                        )
+
                 async with AsyncExitStack() as extra:
                     idor_secondary = await self._secondary_identity(record, extra)
                     dom_renderer = await self._dom_renderer(record, extra)
+                    anonymous_prober = await self._anonymous_prober(record, extra)
                     engine_det = (
                         build_default_engine(
                             oast=self.oast,
@@ -2546,6 +2878,9 @@ class AppState(IdentityMixin):
                             dom_renderer=dom_renderer,
                             allow_destructive=record.allow_destructive,
                             profile=record.profile,
+                            site_type=record.site_type,
+                            api_operations=record.imported_operations,
+                            anonymous_prober=anonymous_prober,
                         )
                         if record.active
                         else LocalDetectionEngine(
@@ -2618,6 +2953,9 @@ class AppState(IdentityMixin):
             unreachable = (
                 pages_seen == 0 and record.imported_inputs is None and stop_reason is None
             )
+            # Before the result is assembled: the coverage warnings read it off the
+            # record, and the result dict does not exist yet at that point.
+            record.api_drift = self.api_contract_drift(record)
             record.result = {
                 "authenticated": authenticated,
                 "pages_crawled": pages_seen,
@@ -2630,6 +2968,10 @@ class AppState(IdentityMixin):
                 # report can say what kind of scan this was and why a crawl was short.
                 "profile": record.profile,
                 "api_definition": record.api_summary,
+                "api_coverage": (
+                    record.api_coverage.to_dict() if record.api_coverage else None
+                ),
+                "api_drift": record.api_drift,
                 "spa_suspected": record.spa_suspected,
                 "waf_challenge": record.waf_challenge,
                 "withheld_findings": record.withheld_findings,

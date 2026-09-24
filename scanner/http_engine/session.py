@@ -95,8 +95,10 @@ class SessionKeeper:
         self._reauths = 0
         self._logout_events = 0
         self._session_lost = False
+        self._scheduled_refresh_failed = False
 
     async def send(self, probe: ProbeRequest) -> ProbeResult:
+        await self._refresh_if_due()
         result = await self._inner.send(probe)
         if not self._looks_logged_out(probe, result):
             return result
@@ -121,6 +123,30 @@ class SessionKeeper:
         # Re-auth failed outright — the credentials no longer work.
         self._session_lost = True
         return result
+
+    async def _refresh_if_due(self) -> None:
+        """Renew a credential that is about to expire, *before* it does.
+
+        An authenticator that knows its token's lifetime (OAuth2 from ``expires_in``,
+        a dynamic token from its configured interval) exposes ``needs_refresh``.
+        Acting on it turns an expiry from a recovered error into a non-event: without
+        this, the credential dies mid-scan, one probe comes back 401, and that probe's
+        check sees a logged-out response before the retry — so a configured refresh
+        interval would be a setting that changed nothing.
+
+        Scheduled refreshes are not charged against ``max_reauths``: that budget
+        exists to stop a *failing* session from looping, and a long scan legitimately
+        renews many times. A scheduled refresh that fails is terminal — the credential
+        can no longer be minted, so the session is lost and we stop trying.
+        """
+        if self._reauth is None or self._scheduled_refresh_failed:
+            return
+        due = getattr(self._reauth, "needs_refresh", None)
+        if due is None or not due():
+            return
+        if not await self._reauth.reauthenticate(self._engine):
+            self._scheduled_refresh_failed = True
+            self._session_lost = True
 
     def _looks_logged_out(self, probe: ProbeRequest, result: ProbeResult) -> bool:
         tx = result.transaction

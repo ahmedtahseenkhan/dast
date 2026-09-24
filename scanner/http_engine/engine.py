@@ -44,7 +44,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from types import TracebackType
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -195,6 +195,9 @@ class GuardedHttpEngine:
         self.backoff_events: dict[str, int] = {}
         self.rate_limited_hosts: set[str] = set()
         self._sleep = asyncio.sleep  # patched by tests to avoid real waits
+        # Credentials carried in the query string (an API key in the URL). Merged per
+        # request rather than set on the client — see ``set_default_query_param``.
+        self._default_query: dict[str, str] = {}
         self._verify_hosts = frozenset(_normalise_host(h) for h in (verify_hosts or ()) if h)
         # TLS verification is OFF by default: scan targets (test/staging/appliances)
         # routinely present self-signed, expired, or hostname-mismatched certificates,
@@ -289,6 +292,31 @@ class GuardedHttpEngine:
         if self._verified_client is not None:
             self._verified_client.headers[name] = value
 
+    def set_default_query_param(self, name: str, value: str) -> None:
+        """Add a query parameter to every subsequent request — an API key carried in
+        the URL rather than a header.
+
+        Deliberately *not* httpx's ``client.params``: assigning that replaces the
+        outgoing URL's query string outright, so a probe sent to
+        ``/search?q=<payload>`` would go out as ``/search?api_key=…`` with the
+        payload discarded. Every query-injection probe would then be testing nothing
+        while appearing to run. This merges instead, and a parameter already present
+        on the URL wins — so a probe deliberately injecting into the credential
+        parameter still tests it.
+        """
+        self._default_query[name] = value
+
+    def set_default_cookie(self, name: str, value: str, domain: str = "") -> None:
+        """Set a cookie sent on every subsequent request.
+
+        ``domain`` should be the target host: a credential cookie left domainless is
+        attached to *every* host the engine talks to, which would hand the scan's
+        token to any other in-scope host it happens to touch.
+        """
+        self._client.cookies.set(name, value, domain=domain, path="/")
+        if self._verified_client is not None:
+            self._verified_client.cookies.set(name, value, domain=domain, path="/")
+
     def requires_verified_tls(self, url: str) -> bool:
         """Whether ``url`` is on a host whose certificate must verify."""
         if not self._verify_hosts:
@@ -360,6 +388,12 @@ class GuardedHttpEngine:
 
     # ---------------------------------------------------------------- requests
     async def request(self, method: str, url: str, **kwargs: object) -> httpx.Response:
+        # A credential carried in the query string is merged here rather than set as
+        # a client-level param, which would overwrite the probe's own query — see
+        # ``set_default_query_param``. Merged before the scope gate so the URL that
+        # is judged is the URL that is sent.
+        if self._default_query:
+            url = _merge_default_query(url, self._default_query)
         # Pre-flight gate: refuse before acquiring a slot or building a request.
         await self._scope.guard_resolved(url)
         host = (urlsplit(url).hostname or "").lower()
@@ -401,6 +435,22 @@ class GuardedHttpEngine:
         tb: TracebackType | None,
     ) -> None:
         await self.aclose()
+
+
+def _merge_default_query(url: str, defaults: dict[str, str]) -> str:
+    """Add ``defaults`` to ``url``'s query, without disturbing what is already there.
+
+    A name already present on the URL is left alone: when a probe is injecting into
+    the very parameter that carries the credential, the probe's value is the point of
+    the request, and overwriting it would silently make that parameter untestable.
+    """
+    parts = urlsplit(url)
+    existing = parse_qsl(parts.query, keep_blank_values=True)
+    present = {name for name, _ in existing}
+    merged = existing + [(k, v) for k, v in defaults.items() if k not in present]
+    return urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, urlencode(merged), parts.fragment)
+    )
 
 
 def _normalise_host(value: str) -> str:

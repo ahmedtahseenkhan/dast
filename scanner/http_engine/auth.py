@@ -161,6 +161,10 @@ class FormLoginConfig:
     session_cookie: str | None = None
 
 
+def _same_host(a: str, b: str) -> bool:
+    return urlsplit(a).hostname == urlsplit(b).hostname
+
+
 def _parse_cookie_header(raw: str) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     for part in raw.split(";"):
@@ -178,27 +182,77 @@ def _extract_hidden(html: str, field_name: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _form_fields(html: str) -> dict[str, str]:
-    """Every named field of the login form, with its default value — so we submit the
-    form exactly as a browser would (hidden CSRF tokens, the submit button, etc.) and
-    just override the username/password. This is what makes login work without the
-    user hand-listing CSRF/extra fields (e.g. DVWA's user_token + Login button)."""
+# Input types that can hold a username. A bare <input> with no type= is a text box.
+_TEXTY_INPUTS = {"", "text", "email", "tel", "search", "url"}
+
+
+@dataclass(frozen=True)
+class LoginForm:
+    """The login page as a browser sees it: what the form submits, and where to."""
+
+    fields: dict[str, str] = field(default_factory=dict)
+    username_field: str | None = None
+    password_field: str | None = None
+    action: str | None = None  # absolute URL the form posts to
+
+    @property
+    def found(self) -> bool:
+        return self.password_field is not None
+
+
+def parse_login_form(html: str, base_url: str) -> LoginForm:
+    """Snapshot the login form: every named field with its default value, the names of
+    the username/password inputs, and the URL the form actually posts to.
+
+    Resubmitting the form's own fields is what makes login work without the user
+    hand-listing CSRF tokens or submit buttons (e.g. DVWA's user_token + Login button).
+    Reading the *names* off the page is what makes it work without the user opening
+    view-source: the visible labels are routinely not the field names, and the page you
+    log in at is routinely not the URL the form posts to. AltoroMutual labels its boxes
+    "Username:"/"Password:" but names them ``uid``/``passw``, and /login.jsp posts to
+    /doLogin — submit the labels to the page and the app just re-renders the form,
+    which is indistinguishable from a wrong password.
+    """
     soup = BeautifulSoup(html, "html.parser")
     forms = soup.find_all("form")
     form = next((f for f in forms if f.find("input", attrs={"type": "password"})), None)
     form = form or (forms[0] if forms else None)
     if form is None:
-        return {}
+        return LoginForm()
+
     fields: dict[str, str] = {}
+    username_field: str | None = None
+    password_field: str | None = None
     for el in form.find_all(["input", "select", "textarea"]):
         name = el.get("name")
         if not name:
             continue
-        kind = (el.get("type") or "").lower()
+        is_input = el.name == "input"
+        kind = (el.get("type") or "").lower() if is_input else el.name
         if kind in {"checkbox", "radio"} and not el.has_attr("checked"):
             continue
         fields[name] = el.get("value") or ""
-    return fields
+        if not is_input:
+            continue
+        if kind == "password":
+            if password_field is None:
+                password_field = name
+        elif kind in _TEXTY_INPUTS:
+            # The username box is the text input nearest above the password box; if the
+            # form puts it after (rare), the first one after will do.
+            if password_field is None or username_field is None:
+                username_field = name
+
+    action = form.get("action")
+    action_url = (
+        urljoin(base_url, action) if isinstance(action, str) and action.strip() else base_url
+    )
+    return LoginForm(
+        fields=fields,
+        username_field=username_field,
+        password_field=password_field,
+        action=action_url,
+    )
 
 
 @dataclass(frozen=True)
@@ -227,25 +281,54 @@ class FormLoginAuthenticator:
             for name, value in cfg.cookies.items():
                 engine.cookies.set(name, value, domain=host, path="/")
 
-        form_defaults: dict[str, str] = {}
+        detected = LoginForm()
+        post_url = cfg.login_url
+        page_html = ""
         if cfg.prefetch:
-            # Best-effort: seed cookies and snapshot the login form's own fields
-            # (hidden CSRF token, submit button, …) so we resubmit it complete.
+            # Best-effort: seed cookies and read the login form — its own fields
+            # (hidden CSRF token, submit button, …) so we resubmit it complete, plus
+            # the real field names and the URL it posts to.
             try:
                 page = await engine.get(cfg.login_url)
-                form_defaults = _form_fields(page.text)
+                page_html = page.text
+                detected = parse_login_form(page_html, cfg.login_url)
+                if detected.found and detected.action and _same_host(
+                    detected.action, cfg.login_url
+                ):
+                    # Post where the form posts. Cross-host actions (SSO) are left
+                    # alone: the scope gate would refuse them anyway.
+                    post_url = detected.action
             except Exception:  # noqa: BLE001 — prefetch is optional
                 pass
+
+        username_field, password_field, notes = self._resolve_fields(detected)
+        if not username_field or not password_field:
+            return self._record(
+                engine,
+                False,
+                None,
+                "could not find a login form at the login URL, and no username/password "
+                "field names were given — point the login URL at the page holding the "
+                "form, or name the fields explicitly",
+            )
+
+        form_defaults = dict(detected.fields)
+        if cfg.csrf_field:
+            # An explicit CSRF field overrides the scrape: it is read from the whole
+            # page, so it also works when the token lives outside the <form>.
+            token = _extract_hidden(page_html, cfg.csrf_field)
+            if token is not None:
+                form_defaults[cfg.csrf_field] = token
 
         before = {c.name for c in engine.cookies.jar}
         # Submit the form as the browser would: its own fields, then our overrides.
         form = {
             **form_defaults,
-            cfg.username_field: cfg.username,
-            cfg.password_field: cfg.password,
+            username_field: cfg.username,
+            password_field: cfg.password,
             **cfg.extra_fields,
         }
-        resp = await engine.post(cfg.login_url, data=form)
+        resp = await engine.post(post_url, data=form)
 
         after = [c.name for c in engine.cookies.jar]
         new_cookies = [c for c in after if c not in before]
@@ -259,12 +342,19 @@ class FormLoginAuthenticator:
                 pass
         # Follow one redirect so we judge the real landing page, not an empty 302 —
         # a failed login usually 302s back to the login form.
-        judged = await self._follow_once(engine, judged, cfg.verify_url or cfg.login_url)
+        judged = await self._follow_once(engine, judged, cfg.verify_url or post_url)
         success, detail = self._judge(judged.status_code, judged.text, new_cookies)
+        if not success:
+            # Say what we actually submitted and where. "Login failed" with no idea
+            # which fields went over the wire is the single hardest thing to debug.
+            detail = "; ".join(
+                [detail, f"submitted {username_field}/{password_field} to {post_url}", *notes]
+            )
         engine.scope.audit.record(
             "session.authenticated",
             target=None,
             login_url=cfg.login_url,
+            submitted_to=post_url,
             success=success,
             status_code=resp.status_code,
             detail=detail,
@@ -274,6 +364,46 @@ class FormLoginAuthenticator:
             status_code=resp.status_code,
             cookies_captured=new_cookies,
             detail=detail,
+        )
+
+    def _resolve_fields(self, detected: LoginForm) -> tuple[str, str, list[str]]:
+        """The field names to submit under: what the caller asked for when the form
+        really has such a field, otherwise what the form actually uses. Users type the
+        visible labels ("Username") far more often than the field names ("uid"), and a
+        name that is not on the form can only ever produce a failed login."""
+        cfg = self._config
+        notes: list[str] = []
+
+        def pick(configured: str, found: str | None, what: str) -> str:
+            name = (configured or "").strip()
+            if name and name in detected.fields:
+                return name
+            # Only a form with a password box is a login form. Without one we may be
+            # looking at a search box or a JS-rendered page — trust the caller instead.
+            if detected.found and found and found != name:
+                if name and detected.found:
+                    notes.append(
+                        f"the login form has no {what} field named '{name}' — "
+                        f"used its own '{found}'"
+                    )
+                return found
+            return name
+
+        return (
+            pick(cfg.username_field, detected.username_field, "username"),
+            pick(cfg.password_field, detected.password_field, "password"),
+            notes,
+        )
+
+    def _record(
+        self, engine: GuardedHttpEngine, success: bool, status: int | None, detail: str
+    ) -> AuthResult:
+        engine.scope.audit.record(
+            "session.authenticated", target=None, login_url=self._config.login_url,
+            success=success, status_code=status, detail=detail,
+        )
+        return AuthResult(
+            success=success, status_code=status, cookies_captured=[], detail=detail
         )
 
     async def _authenticate_with_cookie(self, engine: GuardedHttpEngine) -> AuthResult:
@@ -336,8 +466,14 @@ class FormLoginAuthenticator:
         # cookie on the pre-login GET, so a successful login issues no *new* cookie.
         # For precision, set success_contains/verify_url on the login config.
         on_login_page = _LOGIN_FORM.search(body) is not None
-        ok = status < 400 and not on_login_page
-        return ok, f"status={status}, still_on_login_page={on_login_page}"
+        if status < 400 and not on_login_page:
+            return True, f"logged in (status {status})"
+        if on_login_page:
+            return False, (
+                f"the login page came back again (status {status}) — the credentials "
+                "were rejected, or the form needs a field that was not sent"
+            )
+        return False, f"the login request returned {status}"
 
 
 def _request_uri(url: str) -> str:

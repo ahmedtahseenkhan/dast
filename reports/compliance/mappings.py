@@ -158,7 +158,7 @@ _UPLOAD = ("CWE-434",)  # unrestricted file upload
 _DESERIALIZE = ("CWE-502",)  # insecure deserialization / serialized object exposure
 # JWT bypass, weak token expiry, user enumeration, default creds, missing lockout,
 # session fixation.
-_AUTH = ("CWE-347", "CWE-613", "CWE-204", "CWE-1392", "CWE-307", "CWE-384")
+_AUTH = ("CWE-347", "CWE-613", "CWE-204", "CWE-1392", "CWE-307", "CWE-384", "CWE-306")
 
 # CWEs that are only ever found by sending payloads (active checks).
 _ACTIVE_CWES = frozenset(

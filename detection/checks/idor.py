@@ -52,16 +52,75 @@ def _ratio(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b).ratio()
 
 
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+#: A valid v4 UUID that will not exist, for the control request. Fixed rather than
+#: random so a finding's evidence is reproducible.
+_ABSENT_UUID = "df1a0c3e-9b6d-4f21-8a77-0c5e2b4d9a11"
+
+
+def _is_id_name(name: str) -> bool:
+    """Whether a field name denotes an object reference.
+
+    The fixed list below covers the bare names; this also accepts the ``*_id`` /
+    ``*-id`` / ``*Id`` suffix, which is how almost every real identifier is spelled
+    (``customer_id``, ``workspaceId``) and which a fixed list can never keep up with.
+    Matched on the suffix boundary, so ``uuid``, ``valid`` and ``android`` — words
+    that merely end in the letters — are not mistaken for references.
+    """
+    lowered = name.lower()
+    if lowered in _ID_NAMES:
+        return True
+    if lowered.endswith(("_id", "-id")):
+        return True
+    # camelCase: a capital I directly before a final "d", with something before it.
+    return len(name) > 2 and name.endswith("Id") and name[-3].islower()
+
+
+def _leaf_name(name: str) -> str:
+    """The field's own name, for a JSON pointer as well as a plain parameter:
+    ``/order/customer_id`` is a reference to a customer, and reading only the whole
+    pointer would miss every nested identifier in a body."""
+    return name.rsplit("/", 1)[-1].lower()
+
+
 def _looks_like_object_ref(inp: InjectableInput) -> bool:
-    if inp.location not in {InputLocation.QUERY, InputLocation.BODY}:
+    """Whether this input names an object we can ask a second identity for.
+
+    **Path parameters are the canonical case** — ``GET /orders/{id}`` is the shape
+    every OWASP API1 example takes — and they were previously excluded outright, so
+    spec-derived APIs had their most likely BOLA surface untested. Only a path input
+    that came from a definition is accepted: the importer templated it, so the
+    segment is known to be a parameter rather than a guess about which part of a
+    crawled URL happened to look like an identifier.
+    """
+    if inp.location == InputLocation.PATH:
+        return bool(inp.operation)
+    if inp.location not in {
+        InputLocation.QUERY, InputLocation.BODY, InputLocation.JSON_POINTER
+    }:
         return False
     value = inp.example_value or ""
-    return value.isdigit() or inp.name.lower() in _ID_NAMES
+    return value.isdigit() or _is_id_name(_leaf_name(inp.name))
 
 
 def _alt_value(value: str) -> str:
+    """An identifier of the *same shape* that should belong to nobody.
+
+    Shape matters: the control request exists to prove the endpoint does not simply
+    return the same thing for any id. Handing a validating API ``<uuid>-nonexistent``
+    gets a 422 about the format, the control "differs" for a reason that has nothing
+    to do with authorization, and the check reports a finding it has not established.
+    """
     if value.isdigit():
         return str(int(value) + 90000001)
+    if _UUID_RE.match(value):
+        # In the vanishingly unlikely case the real id *is* our absent one, use a
+        # different constant so the control is still a different object.
+        if value.lower() == _ABSENT_UUID:
+            return _ABSENT_UUID.replace("df1a", "ae2b")
+        return _ABSENT_UUID
     return (value or "x") + "-dast404nonexistent"
 
 

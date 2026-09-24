@@ -36,8 +36,15 @@ export function StatusPill({ status }: { status: string }) {
 export function friendlyError(raw?: string | null): string | null {
   if (!raw) return null
   const s = raw.toLowerCase()
-  if (s.includes('authentication_failed') || s.includes('login'))
-    return 'Login failed — check the username, password, and the CSRF field name (e.g. user_token).'
+  const authAt = s.indexOf('authentication_failed')
+  if (authAt >= 0) {
+    // The scanner says which fields it submitted and where — far more useful than a
+    // canned hint, so pass it through rather than replacing it.
+    const detail = raw.slice(authAt + 'authentication_failed'.length).replace(/^[:\s]+/, '').trim()
+    return detail
+      ? `Login failed — ${detail}`
+      : 'Login failed — check the username and password, and that the login URL is the page that holds the login form.'
+  }
   if (s.includes('connecterror') || s.includes('all connection attempts') || s.includes('unreachable'))
     return "Couldn't reach the target — check the URL is reachable from the scanner."
   if (s.includes('out of scope') || s.includes('scopeerror'))

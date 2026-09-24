@@ -20,6 +20,11 @@ export interface ScanResult {
   spa_suspected?: boolean
   waf_challenge?: string | null
   coverage_warnings?: string[]
+  /** Per-endpoint result of the API baseline pass: which endpoints the scan could
+   *  actually reach, so "no findings" can be read as tested rather than skipped. */
+  api_coverage?: ApiCoverage | null
+  /** Contract drift vs the previous scan of this target. */
+  api_drift?: ApiDrift | null
   /** Out-of-band collaborator status for blind checks. */
   oast?: { configured: boolean; reachable_by_target: boolean; base_url_host?: string | null }
   /** host -> number of times the engine backed off after 429/503 responses. */
@@ -62,7 +67,11 @@ export type ApiDefinitionFormat = 'auto' | 'openapi' | 'postman' | 'har'
 /** An API definition to test instead of crawling. Stored encrypted server-side. */
 export interface ApiDefinitionBody {
   format?: ApiDefinitionFormat
-  content: string
+  /** The document itself. Give this or source_url, never both. */
+  content?: string
+  /** Fetch the definition from here at the start of every scan, so a scheduled or
+   *  CI run tests the API as it is now rather than as it was when uploaded. */
+  source_url?: string
   environment?: string | null
   filename?: string | null
 }
@@ -73,6 +82,125 @@ export interface ApiDefinitionSummary {
   inputs: number
   filename?: string | null
   updated_at?: string
+  /** Operations the document declares, and how many of them the scan tests. The
+   *  two differ whenever the operator narrowed the endpoint selection. */
+  operations?: number
+  selected?: number
+  auth_schemes?: string[]
+  warnings?: string[]
+  /** Set when the definition was fetched from a URL rather than uploaded. */
+  source_url?: string
+  fetched_at?: string
+  digest?: string
+}
+
+/** Operations the API gained or lost since the last scan of this target. */
+export interface ApiDrift {
+  baseline_scan_id: string
+  previous_digest?: string | null
+  current_digest?: string | null
+  added: string[]
+  removed: string[]
+}
+
+/** OAuth2 machine-to-machine auth. The scanner fetches a token from the identity
+ *  provider and refreshes it when it expires mid-scan. The token endpoint is
+ *  authorized to its own path under the scan's attestation. */
+export interface OAuthConfig {
+  token_url: string
+  client_id: string
+  client_secret?: string
+  grant?: 'client_credentials' | 'password' | 'refresh_token'
+  scope?: string | null
+  username?: string | null
+  password?: string | null
+  refresh_token?: string | null
+  /** Send the client credentials as an HTTP Basic header instead of in the body. */
+  use_basic_auth?: boolean
+}
+
+/** A token minted from the API's own auth endpoint and refreshed on an interval.
+ *  Without the refresh, a long scan finishes logged out and reports clean — a
+ *  logged-out API answers 401 to everything. */
+export interface DynamicTokenConfig {
+  token_url: string
+  method?: string
+  headers?: Record<string, string>
+  body?: string
+  extract_kind?: 'json' | 'xpath' | 'header' | 'body'
+  extract_expr?: string
+  apply_location?: 'header' | 'query' | 'cookie'
+  apply_name?: string
+  apply_prefix?: string
+  refresh_every_s?: number
+}
+
+/** Whether a scan crawls a site or tests what an API definition declares. */
+export type SiteType = 'web' | 'api'
+
+/** One operation of an API definition, as the endpoint list identifies it. */
+export interface EndpointSelector {
+  method: string
+  /** The path as the document writes it — templated for OpenAPI. */
+  path: string
+}
+
+/** An endpoint the definition declares, as the preview reports it. */
+export interface ApiEndpoint extends EndpointSelector {
+  key: string
+  url: string
+  content_type?: string | null
+  auth: string[]
+  deprecated: boolean
+  summary: string
+  inputs: number
+  /** POST/PUT/PATCH/DELETE — a real change to a real API, so opt-in. */
+  writes: boolean
+}
+
+/** Authentication a definition declares. Names and types only, never credentials. */
+export interface ApiAuthScheme {
+  name: string
+  type: 'basic' | 'bearer' | 'apikey' | 'oauth2' | 'digest' | 'openidconnect' | 'unknown'
+  location?: string | null
+  parameter?: string | null
+  token_url?: string | null
+  scopes: string[]
+  description: string
+}
+
+export type ApiCoverageStatus =
+  | 'tested' | 'needs_credentials' | 'not_found' | 'rejected'
+  | 'server_error' | 'unreachable' | 'not_baselined'
+
+export interface ApiEndpointCoverage {
+  operation: string
+  method: string
+  path: string
+  url: string
+  status: ApiCoverageStatus
+  status_code?: number | null
+  content_type?: string | null
+  bytes?: number | null
+  elapsed_ms?: number | null
+  /** The validator's own words when it rejected the request — what tells you how to
+   *  fix the sample, rather than just that it failed. */
+  detail: string
+}
+
+export interface ApiCoverage {
+  tested: number
+  total: number
+  counts: Record<string, number>
+  endpoints: ApiEndpointCoverage[]
+}
+
+export interface ApiDefinitionPreview {
+  format: string
+  endpoints: ApiEndpoint[]
+  auth_schemes: ApiAuthScheme[]
+  warnings: string[]
+  inputs: number
 }
 
 /** A registered application or API: scanned from the dashboard, a schedule or CI. */
@@ -100,6 +228,8 @@ export interface Target {
   auth_header_names: string[]
   oauth_token_url?: string | null
   api_definition?: ApiDefinitionSummary | null
+  site_type: SiteType
+  endpoint_filter: EndpointSelector[]
   last_scan?: {
     id: string
     status: string
@@ -126,8 +256,18 @@ export interface TargetBody {
   rate_limit_rps?: number
   exclude_paths?: string[]
   auth_headers?: Record<string, string> | null
+  /** A fixed credential carried in the URL or a cookie instead of a header. */
+  auth_query?: Record<string, string> | null
+  auth_cookies?: Record<string, string> | null
   login?: LoginConfig | null
+  oauth?: OAuthConfig | null
+  dynamic_token?: DynamicTokenConfig | null
+  /** A second, lower-privilege identity: enables the BOLA/IDOR and privilege
+   *  escalation checks, which cannot be judged from one identity. */
+  secondary_login?: LoginConfig | null
   api_definition?: ApiDefinitionBody | null
+  site_type?: SiteType
+  endpoint_filter?: EndpointSelector[]
   workspace_id?: string
   override_verification?: boolean
 }
@@ -141,6 +281,8 @@ export type TargetPatch = Partial<Omit<TargetBody, 'api_definition' | 'confirm' 
 
 export interface TargetScanBody {
   api_definition?: ApiDefinitionBody
+  /** Narrow (or, as [], widen back to all) the operations for this one scan. */
+  endpoint_filter?: EndpointSelector[]
   profile?: 'light' | 'deep'
   override_verification?: boolean
 }
@@ -175,6 +317,10 @@ export interface ScanPrefill {
   login?: LoginSummary | null
   /** Editing a saved target rather than starting a one-off scan. */
   target?: Target
+  /** Start an API scan of a definition we already found — e.g. from an exposed
+   *  OpenAPI document reported by the api-docs-exposure check. */
+  site_type?: SiteType
+  api_definition_url?: string
 }
 
 export interface Finding {
@@ -618,8 +764,9 @@ export type SchedulePatch = Partial<Pick<Schedule,
 
 export interface LoginConfig {
   /** Login mechanism. Omitted/'form' is a form POST (or 'cookie' when session_cookie
-   *  is set); 'digest' does an HTTP Digest handshake against login_url. */
-  mode?: 'form' | 'cookie' | 'digest'
+   *  is set); 'digest' does an HTTP Digest handshake against login_url; 'basic'
+   *  sends HTTP Basic on every request and has no login step. */
+  mode?: 'form' | 'cookie' | 'digest' | 'basic'
   login_url: string
   username_field: string
   password_field: string
@@ -669,13 +816,21 @@ export interface QuickScanBody {
    *  Used by token-authenticated APIs (JWT in localStorage), which never issue a
    *  session cookie for the form-login flow to capture. */
   auth_headers?: Record<string, string> | null
+  /** A fixed credential carried in the URL or a cookie instead of a header. */
+  auth_query?: Record<string, string> | null
+  auth_cookies?: Record<string, string> | null
   login?: LoginConfig | null
   profile?: 'light' | 'deep'
   workspace_id?: string
   rate_limit_rps?: number
   override_verification?: boolean
   exclude_paths?: string[]
+  oauth?: OAuthConfig | null
+  dynamic_token?: DynamicTokenConfig | null
+  secondary_login?: LoginConfig | null
   api_definition?: ApiDefinitionBody | null
+  site_type?: SiteType
+  endpoint_filter?: EndpointSelector[]
 }
 
 export const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'] as const

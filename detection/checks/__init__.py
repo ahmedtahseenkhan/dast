@@ -51,7 +51,12 @@ auth). See PLAN.md §4.
 
 from __future__ import annotations
 
+from .api_auth import ApiAuthNotEnforcedCheck
 from .api_docs import ApiDocsExposureCheck
+from .api_pagination import ApiPaginationLimitCheck
+from .api_read_only import ApiReadOnlyWriteCheck
+from .api_server_error import ApiServerErrorCheck
+from .api_versions import ApiVersionSiblingCheck
 from .aspx_cookieless_xss import AspxCookielessXssCheck
 from .authorization import AuthorizationBypassCheck, VerticalPrivEscCheck
 from .base import ActiveCheck, FlowCheck, PassiveCheck, SiteCheck
@@ -128,7 +133,12 @@ __all__ = [
     "VerticalPrivEscCheck",
     "AuthorizationBypassCheck",
     "ActiveDeserializationCheck",
+    "ApiAuthNotEnforcedCheck",
     "ApiDocsExposureCheck",
+    "ApiPaginationLimitCheck",
+    "ApiReadOnlyWriteCheck",
+    "ApiVersionSiblingCheck",
+    "ApiServerErrorCheck",
     "ApiRateLimitCheck",
     "AspxCookielessXssCheck",
     "BusinessLogicNumericCheck",

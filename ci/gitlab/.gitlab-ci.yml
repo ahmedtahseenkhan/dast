@@ -16,6 +16,12 @@
 # The gate: --fail-on-new high fails the pipeline when a finding is new or regressed
 # at High or above since the previous scan of the target (findings that already
 # existed do not break the build). Use --fail-on high to gate on absolute severity.
+#
+# A policy file refines this per check: --policy novascan-policy.json marks each
+# check fail / warn / ignore, drops findings under paths you do not care about, and
+# can fail the run when too few of an API's endpoints were reachable to test.
+# Generate a starting point with: python3 novascan-ci.py --policy-example
+
 # Test results show on the merge request through the JUnit report.
 
 dast:

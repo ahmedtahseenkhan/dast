@@ -35,6 +35,14 @@ _MIN_BODY = 64
 _MAX_ENDPOINTS = 40
 _SAME = 0.9
 
+#: Tags a team uses for routes only staff should reach. Matched case-insensitively
+#: on a word boundary, so "administration" counts and "badminton" does not.
+_PRIVILEGED_TAG = re.compile(
+    r"\b(admin|administration|administrative|internal|staff|management|manage|"
+    r"moderation|moderator|superuser|ops|operations|back.?office)\b",
+    re.IGNORECASE,
+)
+
 # Paths that suggest a privileged/administrative function.
 _PRIVILEGED_PATH = re.compile(
     r"/(admin|administrator|manage|management|console|config|settings|dashboard|"
@@ -159,10 +167,22 @@ class VerticalPrivEscCheck(FlowCheck):
     severity = Severity.HIGH
     cvss = BROKEN_ACCESS_CONTROL
 
-    def __init__(self, secondary: Prober | None = None) -> None:
+    def __init__(
+        self, secondary: Prober | None = None, operations: list | None = None
+    ) -> None:
         # The secondary is configured as the LOW-privilege identity; the primary scan
         # session is assumed higher-privilege.
         self._secondary = secondary
+        # An API definition's own tags say what a route is *for*, which its path
+        # frequently does not: /v2/tenants/{id}/billing tagged "admin" looks
+        # unremarkable to a path regex and is exactly what this check exists to test.
+        self._privileged_urls = {
+            op.url
+            for op in (operations or [])
+            if op.url
+            and op.method.upper() == "GET"
+            and any(_PRIVILEGED_TAG.search(tag) for tag in getattr(op, "tags", ()))
+        }
 
     async def run(
         self, inputs: list, endpoints: list[str], prober: Prober
@@ -172,9 +192,15 @@ class VerticalPrivEscCheck(FlowCheck):
             return []
         findings: list[Finding] = []
         seen: set[str] = set()
-        for url in endpoints:
+        # Spec-tagged privileged operations first: the document naming a route
+        # administrative is stronger evidence than its path shape.
+        for url in [*self._privileged_urls, *endpoints]:
             canon = canonical_endpoint(url)
-            if canon in seen or not _PRIVILEGED_PATH.search(urlsplit(url).path):
+            if canon in seen:
+                continue
+            if url not in self._privileged_urls and not _PRIVILEGED_PATH.search(
+                urlsplit(url).path
+            ):
                 continue
             seen.add(canon)
             if len(seen) > _MAX_ENDPOINTS:

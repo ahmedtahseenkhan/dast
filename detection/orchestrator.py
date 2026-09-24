@@ -23,14 +23,20 @@ from collections.abc import Callable
 from dataclasses import replace
 from urllib.parse import urlsplit
 
+from scanner.importers import Operation
 from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
 from scanner.transport import Prober, ProbeRequest, ScanStopped
 
 from .checks import (
     ActiveCheck,
     ActiveDeserializationCheck,
+    ApiAuthNotEnforcedCheck,
     ApiDocsExposureCheck,
+    ApiPaginationLimitCheck,
     ApiRateLimitCheck,
+    ApiReadOnlyWriteCheck,
+    ApiServerErrorCheck,
+    ApiVersionSiblingCheck,
     AspxCookielessXssCheck,
     AuthorizationBypassCheck,
     BusinessLogicNumericCheck,
@@ -173,6 +179,7 @@ _LIGHT_CHECK_IDS: frozenset[str] = frozenset({
     "error-message-disclosure", "path-disclosure", "internal-ip-disclosure",
     "server-version-disclosure", "phpinfo-disclosure", "html-comment-disclosure",
     "sensitive-data-exposure", "excessive-data-exposure", "insecure-transport",
+    "api-server-error",
     "secret-in-url", "session-hygiene", "missing-csrf-token", "jwt-weakness",
     "insecure-deserialization-exposure", "known-vulnerable-component",
     "flash-content-present",
@@ -186,14 +193,72 @@ _LIGHT_CHECK_IDS: frozenset[str] = frozenset({
 })
 
 
-def _for_profile(engine: LocalDetectionEngine, profile: str) -> LocalDetectionEngine:
-    """Return ``engine`` unchanged for the deep profile, or filtered to the light
-    allowlist for the light profile."""
-    if profile != "light":
-        return engine
+#: Checks that are keyed on HTML constructs and can only ever cost requests on a
+#: JSON/REST API: a rendered DOM, a <form>, a <script> tag, an HTML comment. This is
+#: an *exclude* list, not an allowlist, so a check added later runs against APIs by
+#: default — the failure mode of forgetting to add one is a slower scan, whereas
+#: forgetting to add it to an allowlist is a vulnerability nobody looks for.
+#:
+#: Deliberately NOT excluded:
+#:   * ``reflected-xss`` — it only reports when the marker lands in an *HTML* context,
+#:     so it self-suppresses on JSON, and an API that renders an HTML error page can
+#:     genuinely reflect.
+#:   * ``security-headers`` — it also emits ``insecure-cookie``, which matters for a
+#:     cookie-authenticated API.
+#:   * the host-level recon checks (``sensitive-file-exposure``, ``server-config``,
+#:     ``content-discovery``, ``admin-interface-exposure``) — an exposed ``.env`` or a
+#:     directory listing beside an API base URL is as real as it is beside a website.
+_API_EXCLUDED_CHECK_IDS: frozenset[str] = frozenset({
+    # Need a browser / rendered DOM.
+    "dom-xss", "sensitive-data-in-client-storage", "postmessage-no-origin-validation",
+    # Need HTML pages for the payload to resurface on.
+    "stored-xss",
+    # <form> concepts: an API has no form to carry a token.
+    "missing-csrf-token", "static-csrf-token",
+    # HTML document constructs.
+    "missing-sri", "csp-weak-directive", "html-comment-disclosure",
+    "flash-content-present", "aspx-cookieless-xss",
+    # Multipart form-upload flows; API bodies are not imported as file parts (yet).
+    "file-upload",
+})
+
+
+#: Checks that only make sense when a definition describes the target, and that would
+#: change what every existing web scan reports if they ran everywhere. ``api-server-error``
+#: reads "the endpoint failed on its own documented request" — a statement that needs a
+#: document. On a crawl it would just re-report every broken page as a new finding.
+_API_ONLY_CHECK_IDS: frozenset[str] = frozenset({
+    "api-server-error", "api-version-sibling-reachable",
+})
+
+
+def _for_profile(
+    engine: LocalDetectionEngine, profile: str, site_type: str = "web"
+) -> LocalDetectionEngine:
+    """Narrow the catalog to what this scan should run.
+
+    Two independent axes, applied in order:
+
+    * ``profile`` — "light" keeps only the cheap, non-intrusive allowlist; "deep"
+      keeps everything.
+    * ``site_type`` — "api" additionally drops the checks that only make sense
+      against HTML, and is the only thing that enables the API-only checks. This is
+      what ZAP means by a scan "tuned for APIs": the point is not that XSS is
+      impossible on an API, it is that spending the request budget looking for a
+      ``<form>`` that cannot exist buys nothing.
+
+    They compose: a light API scan is the light allowlist minus the HTML-only checks.
+    """
+    light = profile == "light"
+    api = site_type == "api"
 
     def keep(checks):  # type: ignore[no-untyped-def]
-        return [c for c in checks if c.check_id in _LIGHT_CHECK_IDS]
+        return [
+            c for c in checks
+            if (not light or c.check_id in _LIGHT_CHECK_IDS)
+            and (not api or c.check_id not in _API_EXCLUDED_CHECK_IDS)
+            and (api or c.check_id not in _API_ONLY_CHECK_IDS)
+        ]
 
     return LocalDetectionEngine(
         active_checks=keep(engine.active_checks),
@@ -402,6 +467,9 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     dom_renderer: DomRenderer | None = None,
     allow_destructive: bool = False,
     profile: str = "deep",
+    site_type: str = "web",
+    api_operations: list[Operation] | None = None,
+    anonymous_prober: Prober | None = None,
 ) -> LocalDetectionEngine:
     """The default check catalog.
 
@@ -413,7 +481,13 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     ``allow_destructive`` — when True, adds the DESTRUCTIVE checks (default-credential
     login attempts, login-lockout bursting). They are excluded by default because they
     send real logins that can lock accounts or authenticate; a scan must opt in and the
-    opt-in is audit-logged upstream."""
+    opt-in is audit-logged upstream.
+
+    ``site_type="api"`` drops the checks that only apply to HTML (see
+    ``_API_EXCLUDED_CHECK_IDS``). ``api_operations`` + ``anonymous_prober`` — the
+    parsed API definition and a credential-free prober — enable
+    :class:`ApiAuthNotEnforcedCheck`; without both it is not added, which is the case
+    for every scan that has no definition."""
     active: list[ActiveCheck] = [
         SqlInjectionCheck(),
         NoSqlInjectionCheck(),
@@ -454,6 +528,7 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         GraphqlInjectionCheck(),
         ServerConfigCheck(),
         ApiDocsExposureCheck(),
+        ApiVersionSiblingCheck(),
         ContentDiscoveryCheck(),
         CsrfTokenStrengthCheck(),
         AspxCookielessXssCheck(),
@@ -468,10 +543,34 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         site_checks.append(RegistrationWeaknessCheck())
         site_checks.append(PasswordPolicyCheck())
         site_checks.append(PasswordResetAbuseCheck())
+    flow_checks: list[FlowCheck] = [
+        StoredXssCheck(),
+        XxeCheck(oast),
+        IdorCheck(idor_secondary),
+        AuthorizationBypassCheck(),
+        VerticalPrivEscCheck(idor_secondary, api_operations),
+        DomXssCheck(dom_renderer),
+        ClientStorageCheck(dom_renderer),
+        PostMessageCheck(dom_renderer),
+        MassAssignmentCheck(),
+        ApiPaginationLimitCheck(),
+    ]
+    if api_operations and anonymous_prober is not None:
+        # Needs the API definition (which operations claim to require auth) and a
+        # credential-free prober. Absent either, there is nothing it could decide.
+        flow_checks.append(
+            ApiAuthNotEnforcedCheck(api_operations, anonymous_prober, allow_destructive)
+        )
+    if api_operations:
+        # Reads the read-only properties straight off the definition, so it needs no
+        # collaborator. Gated on destructive inside the check: confirming that a POST
+        # binds a read-only field means really creating the object.
+        flow_checks.append(ApiReadOnlyWriteCheck(api_operations, allow_destructive))
     engine = LocalDetectionEngine(
         active_checks=active,
         passive_checks=[
             SecurityHeadersCheck(),
+            ApiServerErrorCheck(),
             CspAnalysisCheck(),
             SriCheck(),
             ErrorMessageDisclosureCheck(),
@@ -493,16 +592,6 @@ def build_default_engine(  # type: ignore[no-untyped-def]
             FlashContentCheck(),
         ],
         site_checks=site_checks,
-        flow_checks=[
-            StoredXssCheck(),
-            XxeCheck(oast),
-            IdorCheck(idor_secondary),
-            AuthorizationBypassCheck(),
-            VerticalPrivEscCheck(idor_secondary),
-            DomXssCheck(dom_renderer),
-            ClientStorageCheck(dom_renderer),
-            PostMessageCheck(dom_renderer),
-            MassAssignmentCheck(),
-        ],
+        flow_checks=flow_checks,
     )
-    return _for_profile(engine, profile)
+    return _for_profile(engine, profile, site_type)

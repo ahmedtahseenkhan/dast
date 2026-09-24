@@ -29,6 +29,18 @@ inputs:
     description: "Path to an OpenAPI/Swagger, Postman or HAR file in the repo to test instead of crawling."
     required: false
     default: ""
+  api-definition-url:
+    description: "Fetch the definition from this URL at the start of every run, instead of a file in the repo."
+    required: false
+    default: ""
+  site-type:
+    description: "'api' tests only what the definition declares and skips the checks that need HTML."
+    required: false
+    default: ""
+  policy:
+    description: "Path to a JSON policy file (fail/warn/ignore per check, ignored paths, minimum API coverage)."
+    required: false
+    default: ""
   profile:
     description: "'light' (fast, non-intrusive) or 'deep' (every check). Empty keeps the target's setting."
     required: false
@@ -84,6 +96,9 @@ runs:
         IN_TARGET_URL: ${{ inputs.target-url }}
         IN_AUTHORIZED_BY: ${{ inputs.authorized-by }}
         IN_API_DEFINITION: ${{ inputs.api-definition }}
+        IN_API_DEFINITION_URL: ${{ inputs.api-definition-url }}
+        IN_SITE_TYPE: ${{ inputs.site-type }}
+        IN_POLICY: ${{ inputs.policy }}
         IN_PROFILE: ${{ inputs.profile }}
         IN_FAIL_ON: ${{ inputs.fail-on }}
         IN_FAIL_ON_NEW: ${{ inputs.fail-on-new }}
@@ -100,6 +115,9 @@ runs:
           args+=(--target-url "$IN_TARGET_URL" --authorized-by "$IN_AUTHORIZED_BY")
         fi
         [ -n "$IN_API_DEFINITION" ] && args+=(--api-definition "$IN_API_DEFINITION")
+        [ -n "$IN_API_DEFINITION_URL" ] && args+=(--api-definition-url "$IN_API_DEFINITION_URL")
+        [ -n "$IN_SITE_TYPE" ] && args+=(--site-type "$IN_SITE_TYPE")
+        [ -n "$IN_POLICY" ] && args+=(--policy "$IN_POLICY")
         [ -n "$IN_PROFILE" ] && args+=(--profile "$IN_PROFILE")
         [ -n "$IN_FAIL_ON" ] && args+=(--fail-on "$IN_FAIL_ON")
         [ -n "$IN_FAIL_ON_NEW" ] && args+=(--fail-on-new "$IN_FAIL_ON_NEW")

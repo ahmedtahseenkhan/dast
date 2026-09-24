@@ -22,12 +22,13 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from typing import Any
 from urllib.parse import urlsplit
 
 from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
 
-from .openapi import ImportResult
+from .model import AuthScheme, ImportResult, Operation
 
 _MAX_INPUTS = 2000
 _TEMPLATE = re.compile(r"\{\{([^{}]+)\}\}")
@@ -284,6 +285,11 @@ def parse_postman(
     seen_endpoints: set[str] = set()
     seen_inputs: set[tuple[str, str, str, str]] = set()
 
+    collection_auth = _auth_scheme(doc.get("auth"), "collection")
+    if collection_auth is not None:
+        result.auth_schemes.append(collection_auth)
+    seen_operations: set[str] = set()
+
     for item in requests:
         request = item.get("request")
         if isinstance(request, str):  # shorthand: the whole request is just a URL
@@ -301,6 +307,27 @@ def parse_postman(
             seen_endpoints.add(endpoint)
             result.endpoints.append(filled)
 
+        # A collection has no templated paths, so the operation's identity is the
+        # concrete path — with the ids it was captured with. That is stable across
+        # re-parses of the same collection, which is all the key has to be.
+        op_path = urlsplit(filled).path or "/"
+        request_auth = _auth_scheme(request.get("auth"), str(item.get("name") or op_path))
+        if request_auth is not None and not any(
+            s.name == request_auth.name for s in result.auth_schemes
+        ):
+            result.auth_schemes.append(request_auth)
+        operation = Operation(
+            method=method, path=op_path, url=filled,
+            content_type=_declared_content_type(request),
+            auth=(request_auth.name,) if request_auth else (
+                (collection_auth.name,) if collection_auth else ()
+            ),
+            summary=str(item.get("name") or ""),
+        )
+        if operation.key not in seen_operations:
+            seen_operations.add(operation.key)
+            result.operations.append(operation)
+
         # Real collections repeat the same endpoint many times with different example
         # values, and InjectableInput identity deliberately excludes the value — so
         # dedup on the way in rather than accumulating thousands of duplicates.
@@ -314,6 +341,7 @@ def parse_postman(
                     name=name,
                     example_value=value,
                     siblings={k: v for k, v in query.items() if k != name},
+                    operation=operation.key,
                 )
             )
         for name, value in path_vars.items():
@@ -324,11 +352,14 @@ def parse_postman(
                     location=InputLocation.PATH,
                     name=name,
                     example_value=value,
+                    operation=operation.key,
                 )
             )
         body_bucket = ImportResult()
         _body_inputs(body_bucket, request, filled, method, variables)
-        staged.extend(body_bucket.inputs)
+        staged.extend(
+            replace(inp, operation=operation.key) for inp in body_bucket.inputs
+        )
 
         for inp in staged:
             if inp.key in seen_inputs:
@@ -337,5 +368,59 @@ def parse_postman(
             result.inputs.append(inp)
 
         if len(result.inputs) >= _MAX_INPUTS:
+            result.warnings.append(
+                f"stopped after {_MAX_INPUTS} inputs — later requests in the "
+                "collection were not expanded"
+            )
             break
+    result.count_inputs_per_operation()
     return result
+
+
+# Postman auth blocks name a type and carry the credential inline. We read the type
+# (so the operator is asked for the right thing) and deliberately leave the value:
+# lifting a live token out of a collection would copy it into the scan record, the
+# database and every report generated from it.
+_POSTMAN_AUTH_TYPES = {
+    "basic": "basic", "bearer": "bearer", "apikey": "apikey", "digest": "digest",
+    "oauth2": "oauth2",
+}
+
+
+def _auth_scheme(raw: object, label: str) -> AuthScheme | None:
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get("type") or "").lower()
+    mapped = _POSTMAN_AUTH_TYPES.get(kind)
+    if mapped is None:
+        return None
+    parameter = location = None
+    if mapped == "apikey":
+        entries = raw.get("apikey")
+        fields = (
+            {str(e.get("key")): e.get("value") for e in entries if isinstance(e, dict)}
+            if isinstance(entries, list)
+            else {}
+        )
+        parameter = str(fields.get("key") or "") or None
+        location = str(fields.get("in") or "header").lower()
+    return AuthScheme(
+        name=f"{kind} ({label})", type=mapped, location=location, parameter=parameter,
+        description="declared by the Postman collection",
+    )
+
+
+def _declared_content_type(request: dict) -> str | None:
+    headers = request.get("header")
+    if isinstance(headers, list):
+        for h in headers:
+            if isinstance(h, dict) and str(h.get("key") or "").lower() == "content-type":
+                return str(h.get("value") or "") or None
+    body = request.get("body")
+    if isinstance(body, dict):
+        mode = str(body.get("mode") or "")
+        return {
+            "raw": "application/json", "urlencoded": "application/x-www-form-urlencoded",
+            "formdata": "multipart/form-data", "graphql": "application/json",
+        }.get(mode)
+    return None

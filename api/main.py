@@ -70,7 +70,7 @@ from recon import DEFAULT_PORTS, ReconGuard, discover, findings_for, scan_hosts
 from reports import ScanReport, render_html, to_json, to_sarif
 from scanner.crawler.dom_probe import available as dom_available
 from scanner.http_engine import FormLoginConfig
-from scanner.importers import DefinitionError
+from scanner.importers import DefinitionError, parse_definition, resolved_format
 from scanner.scope import ScopeConfig, ScopeError, ScopeRule, egress_refusal, host_of
 from storage import DEFAULT_URL
 
@@ -78,6 +78,10 @@ from . import auth_identity
 from .auth_identity import AuthError
 from .auth_passwords import PasswordPolicyError
 from .schemas import (
+    ApiAuthSchemeOut,
+    ApiDefinitionPreviewIn,
+    ApiDefinitionPreviewOut,
+    ApiEndpointOut,
     AuditEventOut,
     AuthorizationOut,
     AuthorizeIn,
@@ -897,12 +901,20 @@ async def start_scan(payload: ScanStartIn, request: Request) -> ScanOut:
         dynamic=payload.dynamic,
         allow_destructive=payload.allow_destructive,
         profile=payload.profile,
-        auth_headers=payload.auth_headers,
+        auth_headers={
+            **(payload.auth_headers or {}),
+            **(_basic_auth_headers(payload.login) or {}),
+        } or None,
+        auth_query=payload.auth_query,
+        auth_cookies=payload.auth_cookies,
         login=login,
         digest=digest,
         oauth=oauth,
+        dynamic_token=_dynamic_token_from(payload.dynamic_token),
         secondary_login=_secondary_login_from(payload.secondary_login),
         api_definition=_definition_from(payload.api_definition),
+        site_type=payload.site_type,
+        endpoint_filter=_endpoint_filter(payload.endpoint_filter),
         owner=caller["id"],
         workspace_id=workspace_id,
         rate_limit_rps=payload.rate_limit_rps,
@@ -910,6 +922,61 @@ async def start_scan(payload: ScanStartIn, request: Request) -> ScanOut:
     )
     await _dispatch(record, login)
     return _scan_out(record)
+
+
+@app.post("/api-definitions/preview", response_model=ApiDefinitionPreviewOut)
+async def preview_api_definition(payload: ApiDefinitionPreviewIn) -> ApiDefinitionPreviewOut:
+    """Show what an API definition declares — endpoints and authentication — without
+    storing it or scanning anything.
+
+    This is how an operator sees the attack surface *before* committing to it: which
+    operations exist, which of them write, and which credentials the API says it
+    wants. Nothing is persisted (the document is parsed in memory and dropped) and
+    nothing is fetched, so this needs no authorization for a target host — it touches
+    no network at all.
+
+    What comes back is derived, never the document: endpoint metadata, and auth
+    scheme *names and types*. Definitions routinely carry live tokens; none of them
+    are read, and none come back.
+    """
+    definition = _definition_from(payload.definition)
+    if definition is None:
+        raise HTTPException(status_code=422, detail="api_definition: the definition is empty")
+    content = definition.get("content") or ""
+    if not content and definition.get("source_url"):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "api_definition: a definition given as a URL is fetched when the scan "
+                "runs, through the scan's own scope gate, so there is nothing to "
+                "preview yet. Paste the document to preview it, or start the scan and "
+                "read the endpoint coverage it reports."
+            ),
+        )
+    fmt = resolved_format(payload.definition.format, content)
+    try:
+        result = parse_definition(
+            fmt, content,
+            base_url=payload.base_url or None,
+            environment=definition.get("environment"),
+        )
+    except DefinitionError as exc:
+        raise HTTPException(status_code=422, detail=f"api_definition: {exc}") from exc
+    return ApiDefinitionPreviewOut(
+        format=fmt,
+        endpoints=[ApiEndpointOut(**op.to_dict()) for op in result.operations],
+        auth_schemes=[ApiAuthSchemeOut(**s.to_dict()) for s in result.auth_schemes],
+        warnings=list(result.warnings),
+        inputs=len(result.inputs),
+    )
+
+
+def _endpoint_filter(selectors) -> list[dict] | None:  # type: ignore[no-untyped-def]
+    """The operator's endpoint selection as the state layer stores it, or None for
+    "every operation" — which is what an empty selection and an absent one both mean."""
+    if not selectors:
+        return None
+    return [{"method": s.method.upper(), "path": s.path} for s in selectors]
 
 
 def _create_scan_or_422(seed_url: str, **kwargs) -> ScanRecord:  # type: ignore[no-untyped-def]
@@ -921,12 +988,32 @@ def _create_scan_or_422(seed_url: str, **kwargs) -> ScanRecord:  # type: ignore[
 
 
 def _definition_from(definition_in) -> dict | None:  # type: ignore[no-untyped-def]
-    """The API definition as the state layer stores it, or None."""
+    """The API definition as the state layer stores it, or None.
+
+    A ``source_url`` is checked against scope here — the same rule as an OAuth token
+    endpoint — so naming a URL cannot make the scanner fetch somewhere it is not
+    permitted to go. The fetch itself happens when the scan runs.
+    """
     if definition_in is None:
         return None
+    source_url = (getattr(definition_in, "source_url", "") or "").strip()
+    if source_url:
+        source_url = _apply_gateway(source_url) or source_url
+        if not state.scope.evaluate(source_url).allowed or not state.scope.is_authorized(
+            host_of(source_url) or ""
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "the API definition URL is out of scope or not authorized. Fetching "
+                    "it is a real request and is gated like any other — authorize its "
+                    "host first."
+                ),
+            )
     return {
         "format": definition_in.format,
         "content": definition_in.content,
+        "source_url": source_url,
         "environment": definition_in.environment,
         "filename": definition_in.filename,
     }
@@ -1031,8 +1118,22 @@ def _digest_from(login_in):  # type: ignore[no-untyped-def]
     )
 
 
+def _basic_auth_headers(login_in) -> dict[str, str] | None:  # type: ignore[no-untyped-def]
+    """HTTP Basic as a first-class mode: the credential becomes an Authorization
+    header here, so nobody has to base64 a username and password by hand and paste
+    the result into a "custom header" box (where a typo is silently a failed scan)."""
+    if login_in is None or getattr(login_in, "mode", None) != "basic":
+        return None
+    if not login_in.username:
+        raise HTTPException(status_code=422, detail="basic auth requires a username")
+    from scanner.http_engine import basic_auth_header
+
+    return {"Authorization": basic_auth_header(login_in.username, login_in.password)}
+
+
 def _login_from(login_in):  # type: ignore[no-untyped-def]
-    if login_in is None or getattr(login_in, "mode", None) == "digest":
+    # Digest does a handshake; basic is a static header — neither is a form login.
+    if login_in is None or getattr(login_in, "mode", None) in {"digest", "basic"}:
         return None
     login = FormLoginConfig(
         login_url=_apply_gateway(login_in.login_url),
@@ -1060,6 +1161,45 @@ def _login_from(login_in):  # type: ignore[no-untyped-def]
             status_code=403, detail="login/verify URL out of scope or not authorized"
         )
     return login
+
+
+def _dynamic_token_from(token_in):  # type: ignore[no-untyped-def]
+    """Validated request model → engine config, with the same scope rule as OAuth.
+
+    The auth service is a real outbound request and usually a different host from the
+    target, so it must be in scope and authorized. Catching that here gives a clear
+    403 up front rather than a scan that fails at its first request.
+    """
+    if token_in is None:
+        return None
+    from scanner.http_engine import DynamicTokenConfig
+
+    token_url = _apply_gateway(token_in.token_url) or token_in.token_url
+    if not state.scope.evaluate(token_url).allowed or not state.scope.is_authorized(
+        host_of(token_url) or ""
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "the token service is out of scope or not authorized — it is often a "
+                "different host from the target and must be authorized separately."
+            ),
+        )
+    try:
+        return DynamicTokenConfig(
+            token_url=token_url,
+            method=token_in.method,
+            headers=dict(token_in.headers),
+            body=token_in.body,
+            extract_kind=token_in.extract_kind,
+            extract_expr=token_in.extract_expr,
+            apply_location=token_in.apply_location,
+            apply_name=token_in.apply_name,
+            apply_prefix=token_in.apply_prefix,
+            refresh_every_s=token_in.refresh_every_s,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"dynamic_token: {exc}") from exc
 
 
 def _oauth_from(oauth_in):  # type: ignore[no-untyped-def]
@@ -1179,6 +1319,11 @@ async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
         _authorize_token_endpoint(
             payload.oauth.token_url, payload.authorized_by, "quickscan (oauth token endpoint)"
         )
+    if payload.dynamic_token is not None:
+        _authorize_token_endpoint(
+            payload.dynamic_token.token_url, payload.authorized_by,
+            "quickscan (token service)",
+        )
     record = _create_scan_or_422(
         target_url,
         max_depth=payload.max_depth,
@@ -1187,12 +1332,20 @@ async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
         dynamic=payload.dynamic,
         allow_destructive=payload.allow_destructive,
         profile=payload.profile,
-        auth_headers=payload.auth_headers,
+        auth_headers={
+            **(payload.auth_headers or {}),
+            **(_basic_auth_headers(payload.login) or {}),
+        } or None,
+        auth_query=payload.auth_query,
+        auth_cookies=payload.auth_cookies,
         login=login,
         digest=digest,
         oauth=_oauth_from(payload.oauth),
+        dynamic_token=_dynamic_token_from(payload.dynamic_token),
         secondary_login=_secondary_login_from(payload.secondary_login),
         api_definition=_definition_from(payload.api_definition),
+        site_type=payload.site_type,
+        endpoint_filter=_endpoint_filter(payload.endpoint_filter),
         owner=caller["id"],
         workspace_id=workspace_id,
         rate_limit_rps=payload.rate_limit_rps,

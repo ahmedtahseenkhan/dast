@@ -7,7 +7,7 @@ import type {
   ShareCreated, Trend, TicketResult, TicketSyncResult, TriageResult, TriageStatus, User, UserCreateBody, UserPatch,
   Verification, VerificationCheck, VerificationMethod, Workspace, WorkspaceMember,
   IntelStatus, IntelRefreshResult, MobileScanResult, MobileScanOptions, SurfaceDiff,
-  ApiDefinitionBody, Target, TargetBody, TargetPatch, TargetScanBody,
+  ApiDefinitionBody, ApiDefinitionPreview, Target, TargetBody, TargetPatch, TargetScanBody,
 } from './types'
 
 export type LicenseStatus = {
@@ -508,6 +508,12 @@ export const api = {
     req<VerificationCheck>(`/verifications/${encodeURIComponent(host)}/check`, { method: 'POST' }),
   deleteVerification: (host: string) =>
     req<null>(`/verifications/${encodeURIComponent(host)}`, { method: 'DELETE' }),
+
+  /** Parse an API definition and report what it declares — endpoints and the
+   *  authentication it expects — without storing it or scanning anything. */
+  previewApiDefinition: (body: ApiDefinitionBody, baseUrl: string) =>
+    req<ApiDefinitionPreview>('/api-definitions/preview',
+      json('POST', { definition: body, base_url: baseUrl })),
 
   // ---- saved targets (writes: operator). `ref` is the id or the exact name.
   listTargets: () => req<Target[]>('/targets'),

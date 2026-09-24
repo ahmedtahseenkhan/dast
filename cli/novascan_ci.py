@@ -13,10 +13,16 @@ The scan runs on the NovaScan server; this script starts it, waits for it, downl
 the reports and exits with a code the pipeline can branch on:
 
   0    scan finished; no finding at/above the gate (or no gate set)
-  1    scan finished; the gate tripped
+  1    scan finished; the gate tripped — a finding at/above --fail-on, a check the
+       policy marks "fail", or API coverage below the policy's minimum
   2    usage error, bad token/role (401/403), or the server refused the request
   3    connection/TLS error, server error, scan failed/refused/cancelled, or timeout
   130  interrupted (the scan this run started is cancelled first)
+
+A ``--policy`` file (JSON) refines the gate per check: "fail" breaks the build,
+"warn" prints without breaking it, "ignore" drops it. Run ``--policy-example`` to
+print a commented starting point. Exit codes are unchanged by it: a policy decides
+*what* fails, not what the codes mean, because pipelines already branch on them.
 
 Configuration comes from flags or the environment: NOVASCAN_SERVER (server URL) and
 NOVASCAN_TOKEN (an operator-role API token — keep it in the CI system's secret
@@ -26,6 +32,7 @@ store; it is never accepted from the command line, where it would land in job lo
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import signal
@@ -36,8 +43,13 @@ import urllib.error
 import urllib.request
 from urllib.parse import quote, urlencode, urlsplit
 
-VERSION = "1.0"
+VERSION = "1.1"
 SEVERITIES = ("critical", "high", "medium", "low", "info")
+
+#: What a policy may say about a check. "warn" prints prominently and does not fail
+#: the build — a team adopting a scanner needs somewhere to put the findings it has
+#: not triaged yet, or the only usable setting is "off".
+ACTIONS = ("fail", "warn", "ignore")
 _RANK = {s: i for i, s in enumerate(SEVERITIES)}
 TERMINAL = {"completed", "failed", "refused", "stopped", "cancelled"}
 TRIAGED_OUT = {"false_positive", "accepted_risk"}
@@ -164,6 +176,17 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--api-definition", metavar="PATH",
                       help="OpenAPI/Swagger, Postman collection or HAR to test instead of "
                            "crawling — typically the spec from the commit under test.")
+    scan.add_argument("--api-definition-url", metavar="URL",
+                      help="Fetch the API definition from this URL at the start of every "
+                           "run, instead of uploading a file. The pipeline then always "
+                           "tests the API as it is described now.")
+    scan.add_argument("--site-type", choices=["web", "api"],
+                      help="'api' tests only what the definition declares and skips the "
+                           "checks that need HTML.")
+    scan.add_argument("--endpoint-filter", action="append", default=[],
+                      metavar="'METHOD /path'",
+                      help="Test only these operations, e.g. --endpoint-filter "
+                           "'GET /users/{id}'. Repeatable. Omit to test all of them.")
     scan.add_argument("--api-format", choices=["auto", "openapi", "postman", "har"],
                       default="auto")
     scan.add_argument("--postman-env", metavar="PATH", help="Postman environment export.")
@@ -183,6 +206,12 @@ def build_parser() -> argparse.ArgumentParser:
     gate.add_argument("--fail-on-new", choices=SEVERITIES,
                       help="Fail only on findings that are new or regressed since the "
                            "previous scan of the same target.")
+    gate.add_argument("--policy", metavar="PATH",
+                      help="A JSON policy file setting fail/warn/ignore per check, path "
+                           "globs to ignore, and a minimum API coverage. Applied on top "
+                           "of --fail-on. See --policy-example.")
+    gate.add_argument("--policy-example", action="store_true",
+                      help="Print a commented example policy file and exit.")
     gate.add_argument("--include-triaged", action="store_true",
                       help="Count findings triaged false_positive/accepted_risk too.")
 
@@ -201,6 +230,147 @@ def build_parser() -> argparse.ArgumentParser:
     conn.add_argument("--quiet", action="store_true")
     conn.add_argument("--version", action="version", version=f"novascan-ci {VERSION}")
     return p
+
+
+POLICY_EXAMPLE = """{
+  "_comment": "novascan policy. Applied on top of --fail-on.",
+
+  "_default": "What to do with a check this file does not name.",
+  "default": "warn",
+
+  "_checks": "Per check: fail (break the build), warn (print, do not break), ignore.",
+  "checks": {
+    "sql-injection": "fail",
+    "api-auth-not-enforced": "fail",
+    "idor-bola": "fail",
+    "missing-sri": "ignore",
+    "server-version-disclosure": "ignore"
+  },
+
+  "_ignore_paths": "Glob patterns; a finding whose URL path matches is dropped.",
+  "ignore_paths": ["/health", "/metrics", "/docs/*"],
+
+  "_min_api_coverage": "Fail if fewer than this percent of the API's declared \
+endpoints could actually be tested. A clean result over poor coverage means the \
+endpoints were never reached, not that they are sound.",
+  "min_api_coverage": 80
+}
+"""
+
+
+def _endpoint_filter(entries: list) -> list:
+    """``["GET /users/{id}", ...]`` → the selection the API expects."""
+    out = []
+    for entry in entries:
+        method, sep, path = str(entry).strip().partition(" ")
+        if not sep or not path.strip():
+            raise CiError(
+                2,
+                f"error: --endpoint-filter must be 'METHOD /path' (got {entry!r})",
+            )
+        out.append({"method": method.upper(), "path": path.strip()})
+    return out
+
+
+def _load_policy(path: str) -> dict:
+    """Read and validate a policy file.
+
+    JSON, not YAML, and deliberately: this client is standard-library-only so a build
+    agent needs nothing installed, and there is no YAML parser in the standard
+    library. A policy is written once and committed, so the cost lands in the right
+    place.
+    """
+    raw = _read(path, "--policy")
+    try:
+        policy = json.loads(raw)
+    except ValueError as exc:
+        raise CiError(2, f"error: --policy {path} is not valid JSON: {exc}") from exc
+    if not isinstance(policy, dict):
+        raise CiError(2, f"error: --policy {path} must contain a JSON object")
+
+    default = str(policy.get("default", "warn")).lower()
+    if default not in ACTIONS:
+        raise CiError(2, f"error: --policy default must be one of {', '.join(ACTIONS)}")
+    checks = policy.get("checks") or {}
+    if not isinstance(checks, dict):
+        raise CiError(2, "error: --policy 'checks' must be an object of check_id -> action")
+    for check_id, action in checks.items():
+        if str(action).lower() not in ACTIONS:
+            raise CiError(
+                2,
+                f"error: --policy action {action!r} for {check_id!r} must be one of "
+                f"{', '.join(ACTIONS)}",
+            )
+    ignore_paths = policy.get("ignore_paths") or []
+    if not isinstance(ignore_paths, list):
+        raise CiError(2, "error: --policy 'ignore_paths' must be a list of glob patterns")
+    minimum = policy.get("min_api_coverage")
+    if minimum is not None and not isinstance(minimum, (int, float)):
+        raise CiError(2, "error: --policy 'min_api_coverage' must be a number (percent)")
+    return {
+        "default": default,
+        "checks": {str(k): str(v).lower() for k, v in checks.items()},
+        "ignore_paths": [str(p) for p in ignore_paths],
+        "min_api_coverage": minimum,
+    }
+
+
+def _path_of(url: str) -> str:
+    try:
+        return urlsplit(url).path or "/"
+    except ValueError:
+        return url
+
+
+def apply_policy(findings: list, policy: dict) -> tuple[list, list, list]:
+    """Split findings into (failing, warning, ignored) according to ``policy``.
+
+    A path glob wins over the check's own action: "we do not care about anything
+    under /docs" is a statement about the endpoint, not about the vulnerability
+    class, and a team that has excluded a path should not have to also list every
+    check that might fire there.
+    """
+    failing: list = []
+    warning: list = []
+    ignored: list = []
+    for finding in findings:
+        path = _path_of(str(finding.get("target_url") or ""))
+        if any(fnmatch.fnmatch(path, pattern) for pattern in policy["ignore_paths"]):
+            ignored.append(finding)
+            continue
+        action = policy["checks"].get(str(finding.get("check_id")), policy["default"])
+        if action == "fail":
+            failing.append(finding)
+        elif action == "warn":
+            warning.append(finding)
+        else:
+            ignored.append(finding)
+    return failing, warning, ignored
+
+
+def coverage_shortfall(scan: dict, minimum: float | None) -> str | None:
+    """A message when too few of the API's endpoints could actually be tested.
+
+    The reason a pipeline wants this gate: a scan that reached two endpoints out of
+    forty reports no findings for the other thirty-eight, and "no findings" is what a
+    green build looks like. Coverage is the denominator that makes the result mean
+    something.
+    """
+    if minimum is None:
+        return None
+    coverage = ((scan.get("result") or {}).get("api_coverage")) or {}
+    total = coverage.get("total") or 0
+    if not total:
+        return None  # not an API scan, or nothing was declared — nothing to judge
+    tested = coverage.get("tested") or 0
+    percent = (tested / total) * 100
+    if percent >= float(minimum):
+        return None
+    return (
+        f"API coverage {percent:.0f}% ({tested}/{total} endpoints reachable) is below "
+        f"the policy minimum of {minimum:.0f}%. The untested endpoints produced no "
+        "findings because they were never reached."
+    )
 
 
 def _read(path: str, flag: str) -> str:
@@ -223,6 +393,16 @@ def build_request(opts: argparse.Namespace) -> tuple[str, dict]:
         body["active"] = False
     if opts.dynamic:
         body["dynamic"] = True
+    if opts.site_type:
+        body["site_type"] = opts.site_type
+    if opts.endpoint_filter:
+        body["endpoint_filter"] = _endpoint_filter(opts.endpoint_filter)
+    if opts.api_definition and opts.api_definition_url:
+        raise CiError(2, "error: give either --api-definition or --api-definition-url")
+    if opts.api_definition_url:
+        body["api_definition"] = {
+            "format": opts.api_format, "source_url": opts.api_definition_url,
+        }
     if opts.postman_env and not opts.api_definition:
         raise CiError(2, "error: --postman-env needs --api-definition")
     if opts.api_definition:
@@ -337,7 +517,9 @@ def _tripped(rows: list, threshold: str | None) -> bool:
     return any(_RANK.get(str(r.get("severity")), 99) <= limit for r in rows)
 
 
-def conclude(client: Client, scan: dict, opts: argparse.Namespace) -> int:
+def conclude(
+    client: Client, scan: dict, opts: argparse.Namespace, policy: dict | None = None
+) -> int:
     scan_id, status = scan["id"], scan.get("status")
     if status not in ("completed", "stopped"):
         _log(f"scan {status}: {scan.get('error')}")
@@ -374,7 +556,27 @@ def conclude(client: Client, scan: dict, opts: argparse.Namespace) -> int:
             return rows
         return [r for r in rows if r.get("fingerprint") not in triaged]
 
-    tripped = _tripped(gated(findings), opts.fail_on)
+    considered = gated(findings)
+    tripped = _tripped(considered, opts.fail_on)
+
+    # A policy narrows or widens the gate per check, and can fail on poor coverage.
+    # Applied *after* --fail-on so the two compose: the severity gate is the floor a
+    # policy can add to, never something a policy silently removes.
+    if policy is not None:
+        failing, warning, ignored = apply_policy(considered, policy)
+        if not opts.quiet:
+            if ignored:
+                _log(f"policy: {len(ignored)} finding(s) ignored")
+            for f in warning:
+                _log(f"  WARN      {f.get('check_id', '')}: {f.get('title', '')}")
+        for f in failing:
+            _log(f"  POLICY    {f.get('check_id', '')}: {f.get('title', '')}")
+        tripped = tripped or bool(failing)
+        shortfall = coverage_shortfall(scan, policy["min_api_coverage"])
+        if shortfall:
+            _log(f"policy: {shortfall}")
+            tripped = True
+
     if opts.fail_on_new:
         diff = client.json("GET", _scan_path(scan_id, "/report/diff"), "fetching the diff")
         assert isinstance(diff, dict)
@@ -399,10 +601,14 @@ def _cancel(client: Client, scan_id: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     opts = build_parser().parse_args(argv)
+    if opts.policy_example:
+        print(POLICY_EXAMPLE, end="")
+        return 0
     if opts.timeout <= 0:
         _log("error: --timeout must be positive")
         return 2
     try:
+        policy = _load_policy(opts.policy) if opts.policy else None
         path, body = build_request(opts)
         client = connect(opts)
     except CiError as exc:
@@ -428,7 +634,7 @@ def main(argv: list[str] | None = None) -> int:
         if scan.get("status") not in TERMINAL:
             scan = poll(client, scan_id, opts.timeout, opts.quiet)
         finished = True
-        return conclude(client, scan, opts)
+        return conclude(client, scan, opts, policy)
     except _Timeout:
         _log(f"error: scan {scan_id} did not finish within {opts.timeout:g}s")
         if not opts.no_cancel_on_timeout and scan_id:

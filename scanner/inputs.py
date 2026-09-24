@@ -53,6 +53,11 @@ class InjectableInput:
     # run a handler when its submit button / hidden fields are present.
     # Excluded from equality/hash (it's context, not identity).
     siblings: dict[str, str] = field(default_factory=dict, compare=False)
+    # For inputs imported from an API definition: the ``Operation.key`` they came
+    # from ("GET /users/{id}"). Lets a selection made against the *document* be
+    # applied to the inputs, and lets coverage be reported per declared endpoint.
+    # Empty for crawled inputs, and excluded from identity like ``siblings``.
+    operation: str = field(default="", compare=False)
 
     @property
     def key(self) -> tuple[str, str, str, str]:

@@ -13,21 +13,30 @@ from .definition import (
     detect_format,
     parse_definition,
     resolved_format,
+    select_operations,
     summarize,
 )
+from .fetch import FetchedDefinition, fetch_definition
 from .har import load_har, parse_har
-from .openapi import ImportResult, load_spec, parse_openapi
+from .model import WRITE_METHODS, AuthScheme, ImportResult, Operation
+from .openapi import load_spec, parse_openapi
 from .postman import load_collection, parse_postman
 
 __all__ = [
     "DEFINITION_FORMATS",
     "DefinitionError",
     "DefinitionSummary",
+    "FetchedDefinition",
+    "fetch_definition",
     "detect_format",
     "parse_definition",
     "resolved_format",
+    "select_operations",
     "summarize",
+    "WRITE_METHODS",
+    "AuthScheme",
     "ImportResult",
+    "Operation",
     "load_collection",
     "load_har",
     "load_spec",

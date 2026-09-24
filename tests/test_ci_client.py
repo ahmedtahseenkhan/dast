@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import io
 import json
+import sys
 import urllib.error
 
 import pytest
@@ -91,13 +92,25 @@ def _save_target(http) -> dict:  # type: ignore[no-untyped-def]
 
 
 def test_client_is_standard_library_only() -> None:
+    """The client is downloaded onto a build agent and run — so it must need nothing
+    installed.
+
+    Checked against the standard library itself rather than a hand-listed allowlist:
+    the rule is "no third-party dependency", and a list of module names drifts into
+    being a puzzle to edit rather than a rule to satisfy. A stdlib import that is
+    genuinely needed should pass without anyone touching this test; a `requests` or a
+    `yaml` must never pass, whatever the reason.
+    """
     tree = ast.parse(open(ci.__file__, encoding="utf-8").read())
     roots = {
         (n.module or "").split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
     } | {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import)
          for a in n.names}
-    assert roots <= {"__future__", "argparse", "json", "os", "signal", "ssl", "sys", "time",
-                     "urllib"}
+    third_party = roots - sys.stdlib_module_names - {"__future__"}
+    assert not third_party, (
+        f"novascan-ci imports non-stdlib module(s): {sorted(third_party)}. It runs on a "
+        "bare build agent with nothing installed."
+    )
 
 
 def test_server_hands_out_the_client(server) -> None:  # type: ignore[no-untyped-def]
@@ -210,3 +223,56 @@ def test_timeout_cancels_the_scan(server, monkeypatch) -> None:  # type: ignore[
     monkeypatch.setattr(ci, "_sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
     assert ci.main(["--saved-target", "orders-api", "--timeout", "30", "--quiet"]) == 3
     assert server["seen"][-1]["path"].endswith("/cancel")
+
+
+def test_a_policy_gates_the_build_end_to_end(server, tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+    """The whole point of the policy: a check the team has chosen to fail on breaks
+    the build, one they are still triaging prints without breaking it, and one they
+    have decided against is silent."""
+    target = _save_target(server["http"])
+    server["findings"].extend([
+        Finding(check_id="sql-injection", title="SQLi in id", severity=Severity.HIGH,
+                confidence=0.9, cwe="CWE-89", target_url="https://api.example.com/v1/x"),
+        Finding(check_id="security-headers", title="No HSTS", severity=Severity.LOW,
+                confidence=0.9, cwe="CWE-693", target_url="https://api.example.com/v1/x"),
+        Finding(check_id="missing-sri", title="No SRI", severity=Severity.LOW,
+                confidence=0.9, cwe="CWE-353", target_url="https://api.example.com/v1/x"),
+    ])
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({
+        "default": "warn",
+        "checks": {"sql-injection": "fail", "missing-sri": "ignore"},
+    }))
+
+    code = ci.main(["--saved-target", target["name"], "--policy", str(policy)])
+    out = capsys.readouterr()
+    combined = out.out + out.err
+
+    assert code == 1, "a check marked 'fail' must break the build"
+    assert "POLICY" in combined and "sql-injection" in combined
+    assert "WARN" in combined and "security-headers" in combined
+    assert "1 finding(s) ignored" in combined
+
+
+def test_a_policy_of_warnings_alone_does_not_break_the_build(server, tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+    """Exit codes are unchanged by the policy: 1 still means "the gate tripped", and
+    a team adopting the scanner needs somewhere to put findings it has not triaged
+    without the build going red."""
+    target = _save_target(server["http"])
+    server["findings"].append(
+        Finding(check_id="security-headers", title="No HSTS", severity=Severity.LOW,
+                confidence=0.9, cwe="CWE-693", target_url="https://api.example.com/v1/x")
+    )
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"default": "warn"}))
+    assert ci.main(["--saved-target", target["name"], "--policy", str(policy)]) == 0
+
+
+def test_a_bad_policy_is_a_usage_error_not_a_scan(server, tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+    """It must fail before the scan starts — spending ten minutes scanning and then
+    refusing to read the gate is the wrong order."""
+    target = _save_target(server["http"])
+    policy = tmp_path / "policy.json"
+    policy.write_text('{"default": "explode"}')
+    assert ci.main(["--saved-target", target["name"], "--policy", str(policy)]) == 2
+    assert not any(s["method"] == "POST" for s in server["seen"]), "a scan was started"

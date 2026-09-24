@@ -12,6 +12,12 @@
 #   NOVASCAN_TARGET  the saved target's name in NovaScan (Targets page)
 #
 # The agent must reach the NovaScan server (a self-hosted agent on your network when
+#
+# A policy file refines this per check: --policy novascan-policy.json marks each
+# check fail / warn / ignore, drops findings under paths you do not care about, and
+# can fail the run when too few of an API's endpoints were reachable to test.
+# Generate a starting point with: python3 novascan-ci.py --policy-example
+#
 # the server is internal). The gate: --fail-on-new high fails the run on new or
 # regressed High+ findings; the JUnit results appear on the run's Tests tab.
 
