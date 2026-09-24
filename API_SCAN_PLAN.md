@@ -36,6 +36,11 @@ file picker — and concludes we don't do API scanning. We do; it's just invisib
 
 **Not shipped** (the actual gap list, ordered by how fast a prospect notices):
 
+> **Historical, as of 2026-09-23.** Kept because it records what the gaps were and
+> which phase closed each. Every item below shipped across P1–P9 except **gRPC**
+> (item 11, in part), which stays out of scope: it needs HTTP/2 framing the engine
+> does not speak. Read the per-phase "Delivered" sections for the current state.
+
 1. No "API" site type — the definition is a footnote on the web-app form.
 2. No endpoint list after upload, no per-endpoint include/exclude, no write-op guard.
 3. Auth schemes are not read from the spec; the operator configures auth blind.
@@ -649,7 +654,7 @@ clean baseline app.
 
 ---
 
-## P7 — GraphQL as a definition  ·  ~1.5 wk  ·  ⬜
+## P7 — GraphQL as a definition  ·  ✅ SHIPPED (2026-09-24)
 
 Today `graphql.py` probes posture (introspection, suggestions, batching) and
 injects into a fixed list of common fields. A schema turns that into real
@@ -674,6 +679,45 @@ coverage.
 schema import yields its queries/mutations; depth, alias and introspection
 findings fire; SQLi on its `pastes` filter is found through the schema-derived
 input rather than the guessed field list.
+
+**Delivered** (commit `d0274db`, which shipped the code without updating this file).
+
+- `scanner/importers/graphql.py` accepts an introspection result or SDL, parsed
+  without a new dependency. One operation per query and mutation.
+- `Operation.mutates` was added for this format: a query and a mutation are both
+  POSTs, so the HTTP method cannot say which one writes. Everything that keyed
+  "writes" off the verb — the default selection, the coverage pass — needed a
+  source of truth the transport does not carry.
+- **The hard part was types, and it is the same lesson as P3's baseline pass.**
+  GraphQL validates a document before executing it, so a mistyped variable is
+  refused by the validator and the endpoint answers 200 while nothing ran. Three
+  bugs in sequence proved it: `$id: String` where the schema said `ID!`,
+  `"limit": "1"` for an `Int`, `"tags": "test"` for a `[String!]`. Variables are
+  now declared with the schema's own type, and non-text arguments are inlined as
+  correctly-typed literals with their text leaves lifted out as variables
+  (`input: {email: $input_email, age: 1}`). Verified against a strict fake server:
+  471 requests, 0 type rejections.
+- `detection/checks/graphql_depth.py` (CWE-770) nests a cycle *the schema itself
+  declares* at two depths, rather than guessing at field names.
+- Coverage had to learn two things or a fully-tested API reported 0/3 reachable:
+  a GraphQL query is a POST *and* a read (`Operation.sample_body` +
+  `_is_readable` honouring `mutates`), and a GraphQL error comes back **200**.
+
+**Differs from the plan:**
+
+- **Alias amplification not built.** Batching is already reported by the existing
+  posture check, and 20 aliases of one field is the same finding by a longer route.
+- **Field-level auth via the second identity not built.** `idor` now reaches
+  JSON-pointer body ids (P6), which covers object-id arguments under
+  `/variables/`; per-*field* authorization is a different shape and is still open.
+- **Live introspection from a bare endpoint URL not built.** P5's `source_url`
+  fetches a document; introspecting a running endpoint at scan start is a
+  different code path.
+- **DVGA was not wired up as a benchmark fixture**, so the acceptance criterion
+  above is unverified against it. The type-correctness work was verified against a
+  purpose-built strict server instead, which is a narrower claim: it proves the
+  documents we emit are accepted, not that the findings fire on a known-vulnerable
+  target. This is the largest remaining gap in the API work.
 
 ---
 
