@@ -8,6 +8,12 @@
 
 Legend: ✅ shipped · ◐ partial · ⬜ not started.
 
+**All nine phases shipped, 2026-09-23 → 2026-09-24.** Sections 0 and 1 are the
+baseline and market survey as they were written on 2026-09-23 and are kept
+unedited as the record of why these phases exist — do not read their status
+columns as current. **[§5](#5-where-this-ended-up) is the current state**,
+including what is verified, what is not, and what remains.
+
 ---
 
 ## 0. Where we actually stand
@@ -17,6 +23,11 @@ anyone see. A buyer looking at New scan today sees "API definition (optional)" �
 file picker — and concludes we don't do API scanning. We do; it's just invisible.
 
 **Shipped (engine + API + CLI):**
+
+> The `State` column is the **2026-09-23 baseline**, before P1. Two rows below
+> read `⬜ UI` and are no longer true: the OAuth2 UI shipped in P4 and the
+> second-identity UI in P1. Left as written so the gap list that follows makes
+> sense.
 
 | Capability | Where | State |
 |---|---|---|
@@ -93,18 +104,18 @@ argument injection, schema leakage via errors.
 
 **OWASP API Security Top 10 (2023)** and what a black-box scanner can evidence:
 
-| Risk | Black-box evidence | NovaScan today |
-|---|---|---|
-| API1 BOLA | identity B reads A's object by id; control id differs | ✅ `idor-bola` (needs second identity) |
-| API2 Broken auth | forged/none-alg JWT accepted; no lockout; unauth'd access to `security`-declared op | ✅ jwt-*, weak-lockout · ⬜ spec-declared-auth probe |
-| API3 BOPLA | sensitive props in response; mass assignment; `readOnly` props writable | ✅ bopla, mass-assignment · ⬜ readOnly probe |
-| API4 Resource consumption | no 429 on burst; pagination `limit` unbounded; huge bodies accepted | ✅ rate-limit (destructive) · ⬜ pagination |
-| API5 BFLA | low-priv identity reaches admin op; method/path variant bypasses 403 | ✅ authorization (heuristic paths) · ⬜ spec tags/scopes |
-| API6 Business flows | automation of sensitive flow unimpeded | ◐ rate-limit / otp-bruteforce; largely manual |
-| API7 SSRF | url-ish params fetch internal/OAST host | ✅ ssrf (+OAST) · ⬜ spec `format: uri` targeting |
-| API8 Misconfig | verbose errors, methods, CORS, headers, debug | ✅ |
-| API9 Inventory | spec vs observed drift; `/v1` siblings alive; exposed spec | ✅ api-docs-exposure · ⬜ drift, version probing |
-| API10 Unsafe consumption | not black-box testable in general | — |
+| Risk | Black-box evidence | At survey (2026-09-23) | After P1–P9 |
+|---|---|---|---|
+| API1 BOLA | identity B reads A's object by id; control id differs | ✅ `idor-bola` (needs second identity) | ✅ + **path and JSON-pointer ids** (P6 — the canonical `GET /orders/{id}` shape was never probed before) |
+| API2 Broken auth | forged/none-alg JWT accepted; no lockout; unauth'd access to `security`-declared op | ✅ jwt-*, weak-lockout · ⬜ spec-declared-auth probe | ✅ `api-auth-not-enforced` (P2, anonymous prober) |
+| API3 BOPLA | sensitive props in response; mass assignment; `readOnly` props writable | ✅ bopla, mass-assignment · ⬜ readOnly probe | ✅ `api-read-only` (P6, destructive-gated) |
+| API4 Resource consumption | no 429 on burst; pagination `limit` unbounded; huge bodies accepted | ✅ rate-limit (destructive) · ⬜ pagination | ✅ `api-pagination` (P6) · ⬜ huge bodies |
+| API5 BFLA | low-priv identity reaches admin op; method/path variant bypasses 403 | ✅ authorization (heuristic paths) · ⬜ spec tags/scopes | ✅ spec `tags` feed the privilege check (P6) · ⬜ OAuth scopes |
+| API6 Business flows | automation of sensitive flow unimpeded | ◐ rate-limit / otp-bruteforce; largely manual | ◐ unchanged — still largely manual, and honestly so |
+| API7 SSRF | url-ish params fetch internal/OAST host | ✅ ssrf (+OAST) · ⬜ spec `format: uri` targeting | ✅ reaches every spec-derived query/body/path/pointer input, so `format: uri` params are covered — but not *prioritised*, which is a cost question, not a coverage one |
+| API8 Misconfig | verbose errors, methods, CORS, headers, debug | ✅ | ✅ + `api-server-error` (P2) |
+| API9 Inventory | spec vs observed drift; `/v1` siblings alive; exposed spec | ✅ api-docs-exposure · ⬜ drift, version probing | ✅ `api_contract_drift` (P5) + `api-versions` (P6) |
+| API10 Unsafe consumption | not black-box testable in general | — | — unchanged: still not black-box testable |
 
 Sources: PortSwigger DAST docs (scanning APIs, configuring API authentication, API
 scanning requirements); zaproxy.org API-scan docs; Invicti "Scan REST APIs" and
@@ -206,7 +217,9 @@ compares against. All of it is derivable from parsing we already do.
 `scan_targets.endpoint_filter JSON`, `scans.site_type` / `scan_targets.site_type`
 (`web|api`, default `web`).
 
-**Acceptance:** uploading the Gin & Juice-style spec used in Burp's demo shows the
+**Acceptance** ⬜ *not executed — the fixture it names is not in this repo; see [§5](#verified-and-not-verified)*
+
+Criterion: uploading the Gin & Juice-style spec used in Burp's demo shows the
 same endpoint table with the same method counts; a spec declaring `apiKeyAuth`,
 `bearerAuth`, `basicAuth` shows three Detected cards; unticking every write op
 means no POST/PUT/PATCH/DELETE request leaves the scanner (assert via respx);
@@ -278,7 +291,9 @@ anything else on this list except P3.
    finding with both transactions as evidence. Deterministic; no second identity
    needed; runs in the default profile because it is read-only.
 
-**Acceptance:** vulnapp gains a `/api` blueprint with one 5xx-on-quote route, one
+**Acceptance** ⬜ *not executed — the fixture it names is not in this repo; see [§5](#verified-and-not-verified)*
+
+Criterion: vulnapp gains a `/api` blueprint with one 5xx-on-quote route, one
 route declaring `bearerAuth` but not checking it, and one HTML error page; the
 three checks fire exactly once each; the api profile issues zero DOM-renderer
 requests.
@@ -367,7 +382,9 @@ mandatory/optional/enum/min-max generation exists for this reason.
    `warnings += ["input cap 2000 reached: N operations not expanded"]` and the
    summary/coverage shows it.
 
-**Acceptance:** VAmPI (`erev0s/VAmPI`) and OWASP crAPI as external fixtures in
+**Acceptance** ⬜ *not executed — the fixture it names is not in this repo; see [§5](#verified-and-not-verified)*
+
+Criterion: VAmPI (`erev0s/VAmPI`) and OWASP crAPI as external fixtures in
 `benchmark/` (both are public, deliberately vulnerable APIs with OpenAPI docs):
 100 % of VAmPI's GET endpoints reach a 2xx baseline with credentials configured;
 crAPI's coverage table shows the `needs credentials` bucket correctly; the
@@ -456,10 +473,14 @@ logged-out; the session keeper will *say* so, but the scan is still wasted.
    (one flag; the shape is too wide for individual flags); CI client passes it
    through a saved target, as it does for everything else.
 
-**Acceptance:** a respx auth service returning `{"data":{"token":"T1"}}` then
+**Acceptance** ◐ *met by unit tests except where noted below; see [§5](#verified-and-not-verified)*
+
+Criterion: a respx auth service returning `{"data":{"token":"T1"}}` then
 `T2` after the interval; scan requests carry `Authorization: Bearer T1` then `T2`;
 a 401 mid-scan triggers one re-fetch and a retry; XPath and header extraction
 tested; the token string is absent from every audit event and log line.
+
+`tests/test_dynamic_token.py` covers all of this **except the last clause**: credential redaction is tested in `tests/test_api_credentials.py`, but nothing asserts that a *dynamic* token never reaches an audit event or log line.
 
 **Delivered.**
 
@@ -523,8 +544,12 @@ tested; the token string is absent from every audit event and log line.
    the spec → informational "undocumented endpoint" finding; spec endpoints whose
    baseline is 404 → "documented but not deployed".
 
-**Acceptance:** a scheduled target with `source_url` picks up a changed spec on
+**Acceptance** ◐ *met by unit tests except where noted below; see [§5](#verified-and-not-verified)*
+
+Criterion: a scheduled target with `source_url` picks up a changed spec on
 the next run and shows `+2 / −1` operations; the finding button round-trips.
+
+The drift computation is tested (`test_drift_names_the_routes_an_old_clean_result_cannot_cover`). **Not tested**: the scheduled end-to-end pickup across two runs, and the UI round-trip.
 
 **Delivered.**
 
@@ -596,7 +621,9 @@ check that exists and gives it the spec's knowledge.
    `/v1`, `/v3`, `/beta`, `/internal`, `/staging` with the baseline request of two
    GET operations; live siblings → "older/other API version reachable".
 
-**Acceptance:** crAPI's known BOLA (`/identity/api/v2/vehicle/{id}/location`),
+**Acceptance** ⬜ *not executed — the fixture it names is not in this repo; see [§5](#verified-and-not-verified)*
+
+Criterion: crAPI's known BOLA (`/identity/api/v2/vehicle/{id}/location`),
 BFLA (`/workshop/api/shop/orders/{id}` admin), and mass-assignment
 (`/workshop/api/shop/products` credit) are found with the two demo accounts
 configured; VAmPI's BOLA/BOPLA/rate-limit cases likewise; no new finding on the
@@ -675,7 +702,9 @@ coverage.
 3. Introspection disabled → the UI says so and asks for an SDL upload (the Bright
    checklist's "works with introspection off" box).
 
-**Acceptance:** DVGA (Damn Vulnerable GraphQL Application) as a benchmark fixture:
+**Acceptance** ⬜ *not executed — the fixture it names is not in this repo; see [§5](#verified-and-not-verified)*
+
+Criterion: DVGA (Damn Vulnerable GraphQL Application) as a benchmark fixture:
 schema import yields its queries/mutations; depth, alias and introspection
 findings fire; SQLi on its `pastes` filter is found through the schema-derived
 input rather than the guessed field list.
@@ -834,12 +863,122 @@ above still stands as the reason it was scheduled last.
   destructive flag; every fetch (spec URL, token URL) scope-authorized; secrets
   never in audit detail; the `api` profile is the only thing that *removes*
   checks, never a hidden default.
-- **Guardrail tests** to add alongside the existing ones: a check that every
-  `security`-declared operation in the vulnapp spec gets exactly one
-  `api-auth-not-enforced` probe; that `endpoint_filter` with no writes produces
-  zero non-GET requests; that the CI client stays standard-library-only.
-- **Docs**: `HOW_TO_RUN_A_SCAN.md` gains an "Scanning an API" section mirroring the
-  three tabs; `SIZING.md` notes that spec-driven scans are bounded by
-  `endpoints × variants × payloads`, not crawl pages.
-- **Memory of decisions**: what was built and the deliberately-not-built list
-  (gRPC, Postman scripts, API10) go into the project memory when each phase ships.
+- **Guardrail tests** — done, with one substitution:
+  - one `api-auth-not-enforced` probe per `security`-declared operation →
+    `tests/test_api_auth_not_enforced.py`. Written against a purpose-built spec
+    rather than "the vulnapp spec", because vulnapp has no API surface to declare
+    one (see §5).
+  - `endpoint_filter` with no writes sends zero non-GET requests →
+    `tests/test_api_scan_endpoints.py::test_selecting_reads_sends_no_write_request`.
+    It asserts the inputs are **gone**, not hidden: the guarantee is enforced in the
+    engine, so a UI bug cannot turn it off.
+  - the CI client stays standard-library-only → `tests/test_ci_client.py`, now
+    checking `sys.stdlib_module_names` rather than a hand-maintained allowlist,
+    which was the third thing to break it.
+- **Docs** — `HOW_TO_RUN_A_SCAN.md` has "Scanning an API instead of a website",
+  "Scanning a GraphQL API" and "What an API scan does differently". `docs/SIZING.md`
+  covers API-definition scans in its worked example and its "Keeping scans fast"
+  list, but **does not state the `endpoints × variants × payloads` bound**. That one
+  line is still outstanding; it is the only unfinished item in this section.
+- **Memory of decisions** — done per phase; see the `api-scan-plan-and-p1` project
+  memory, which carries the deliberately-not-built list and the traps (httpx
+  `client.params`, dead `needs_refresh`, JSON-pointer bodies, the empty-endpoint
+  guard) that cost the most time to find.
+
+---
+
+## 5. Where this ended up
+
+**All nine phases shipped, 2026-09-23 → 2026-09-24**, on branch
+`design-review-remediation`. Suite: **2120 collected, 2119 passing, 1 skipped**
+(`test_postgres.py`, which needs `DAST_TEST_POSTGRES_URL`). The last full run
+measured 2118 passing across 2119 collected; one regression test was added after it
+and verified separately, so re-run before quoting these numbers anywhere external.
+
+Formats in: OpenAPI 3.x / Swagger 2, Postman v2.1, HAR, GraphQL (SDL or
+introspection JSON), SOAP WSDL 1.1, RAML 1.0, WADL. Out: gRPC.
+
+### The one theme worth carrying to the next thing
+
+**A request the target rejects on validation makes every later payload
+meaningless, and the scan still reports clean.** It appeared in three unrelated
+places and cost the most time each time:
+
+- REST: a sample body the API 400s means every injection afterwards is graded by
+  the validator, not the handler. P3's baseline pass exists for this, and the
+  coverage table reports the validator's own message instead of guessing.
+- GraphQL: the document is validated before it executes, so a mistyped variable is
+  refused and the endpoint answers **200** while nothing ran. Three sequential
+  typing bugs proved it.
+- SOAP: without `SOAPAction`, SOAP 1.1 routes the probe to no operation at all.
+
+The defence is the same in all three: **per-endpoint coverage is the honest
+denominator for "no findings"**, so a clean scan of an endpoint we never validly
+reached cannot pass as a clean endpoint.
+
+### Verified, and not verified
+
+This distinction is the most important line in this document.
+
+**Verified**: that the requests we generate are accepted and the checks fire on
+purpose-built fixtures — 2118 tests, including a strict GraphQL server (471
+requests, 0 type rejections) and an XXE attempt against our own WSDL parser.
+
+**Not verified**: that these checks find real vulnerabilities on known-vulnerable
+targets. Of the seven phases that state an `Acceptance:` criterion:
+
+- **Five were never executed** — P1, P2, P3, P6 and P7 — because each names a
+  fixture that does not exist in this repo: Gin & Juice (P1), a vulnapp `/api`
+  blueprint (P2 — vulnapp has exactly one `/api/` route, a JWT one, and no API
+  surface to declare `security` on), VAmPI and crAPI (P3, P6), DVGA (P7).
+- **Two are substantially met by unit tests** — P4 and P5 — each with one named
+  clause outstanding: no test asserts a dynamic token stays out of audit events and
+  logs, and nothing exercises the scheduled spec pickup end to end or the UI
+  round-trip.
+- P8 and P9 state no separate acceptance criterion; their tests are the criterion.
+
+`benchmark/` has no API or spec-driven coverage at all; it is web-only.
+
+So the accurate claim today is *"the scanner sends correct requests to an API and
+its checks are unit-proven"*, not *"the scanner finds API vulnerabilities"*. The
+second is what a buyer is asking. **Closing that is the highest-value remaining
+work, ahead of any new format or check** — a new check with no benchmark adds
+surface without adding evidence.
+
+### Remaining, ranked
+
+1. **Benchmark fixtures for API scanning** — VAmPI or crAPI wired into
+   `benchmark/`, then DVGA for GraphQL. Turns the nine `Acceptance:` blocks from
+   intent into results, and would catch a whole class of regression that unit tests
+   structurally cannot.
+2. **Two request variants** (required-only, then required+optional) — plan item P3.5,
+   never built. Burp generates both because an endpoint often validates differently.
+3. **Field-level GraphQL authorization** with the second identity. `idor` now covers
+   object-id arguments under `/variables/`; per-*field* auth is a different shape.
+4. **`api-unexpected-content-type`** (ZAP has it) — blocked on the importer reading
+   *declared response* types, which it still does not.
+5. **Live introspection from a bare endpoint URL** — P5 fetches a document; probing a
+   running endpoint at scan start is a different path.
+6. **Huge-body resource consumption** (API4) and **OAuth scope-driven BFLA** (API5).
+7. The `docs/SIZING.md` line from §4.
+
+### Deliberately not built, with the reason
+
+Each of these is a decision, not a backlog item. Re-open one only with a reason
+that beats the one given.
+
+| Not built | Why |
+|---|---|
+| gRPC | Needs HTTP/2 framing the engine does not speak. Not a parser problem. |
+| Postman scripts | Executing a collection's JS is arbitrary code execution inside the scanner. |
+| Postman/definition credential extraction | Burp does it. Copying a live token into the scan record, DB and every report is a worse default than asking once. |
+| API10 unsafe consumption | Not black-box testable in general. |
+| `pattern`-satisfying string generation | A wrong guess is indistinguishable from a right one until the target rejects it; the coverage table reports the validator's message instead. |
+| Baselining write operations | Confirming a `DELETE` means performing it. |
+| Alias amplification (GraphQL) | Batching is already reported; 20 aliases of one field is the same finding by a longer route. |
+| Fetching `<xsd:import>` / RAML `!include` | Importers do not make network requests. Reported instead, so a service whose types live elsewhere does not read as an API with nothing to test. |
+| Every SOAP op as a write | Not a gap — a decision. SOAP carries no verb, and guessing from the name would either send real writes by default or hide readable operations. |
+| HEAD/OPTIONS import | Widened in P1, then reverted. Adds fuzzed surface, not visibility. |
+
+See also `CHECKLIST_SCORECARD.md` for how this maps onto the evaluation checklist,
+and `DEPTH_ROADMAP.md` / `PARITY_ROADMAP.md` for the non-API work.
