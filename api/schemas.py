@@ -176,9 +176,10 @@ class ApiDefinitionIn(BaseModel):
     baseUrl). Stored encrypted — a Postman environment or HAR capture routinely
     carries live tokens — and never returned by the API."""
 
-    format: Literal["auto", "openapi", "postman", "har"] = Field(
+    format: Literal["auto", "openapi", "postman", "har", "graphql"] = Field(
         default="auto",
-        description="'auto' detects OpenAPI/Swagger, Postman v2.1 collections and HAR.",
+        description="'auto' detects OpenAPI/Swagger, Postman v2.1 collections, HAR, and "
+        "GraphQL (an introspection result or SDL).",
     )
     content: str = Field(
         default="", max_length=10 * 1024 * 1024,

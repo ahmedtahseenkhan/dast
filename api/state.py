@@ -310,6 +310,8 @@ class ScanRecord:
     # contract rather than the traffic (which endpoints claim to require auth).
     # Runtime only: re-derived from the stored definition on every load.
     imported_operations: list[Operation] | None = None
+    #: For a GraphQL definition: the flattened schema the depth check needs.
+    graphql_schema: dict | None = None
     # Which of those endpoints the scan could actually reach and test. Runtime
     # during the scan; persisted into the result so the report can say what was
     # covered rather than leaving "no findings" to be read as "no problems".
@@ -634,6 +636,7 @@ class AppState(IdentityMixin):
         api_summary = None
         endpoint_filter = endpoint_filter or None
         imported_operations = None
+        graphql_schema = None
         if api_definition is not None and (api_definition.get("source_url") or "").strip():
             api_summary = {
                 "format": api_definition.get("format") or "auto",
@@ -649,6 +652,7 @@ class AppState(IdentityMixin):
             imported_inputs = parsed.inputs
             imported_endpoints = parsed.endpoints
             imported_operations = parsed.operations
+            graphql_schema = parsed.graphql_schema
         target = host_of(seed_url)
         exclude_paths = list(dict.fromkeys(exclude_paths or [])) or None
         if exclude_paths:
@@ -677,6 +681,7 @@ class AppState(IdentityMixin):
             imported_inputs=imported_inputs,
             imported_endpoints=imported_endpoints,
             imported_operations=imported_operations,
+            graphql_schema=graphql_schema,
             created_at=_utcnow(),
             owner=owner,
             workspace_id=workspace_id,
@@ -887,6 +892,7 @@ class AppState(IdentityMixin):
                     record.imported_inputs = parsed.inputs
                     record.imported_endpoints = parsed.endpoints
                     record.imported_operations = parsed.operations
+                    record.graphql_schema = parsed.graphql_schema
         return record
 
     # ------------------------------------------------------------ saved targets
@@ -1959,6 +1965,7 @@ class AppState(IdentityMixin):
         record.imported_inputs = parsed.inputs
         record.imported_endpoints = parsed.endpoints
         record.imported_operations = parsed.operations
+        record.graphql_schema = parsed.graphql_schema
         record.definition_digest = fetched.digest
         record.api_summary = {
             **summary,
@@ -2881,6 +2888,7 @@ class AppState(IdentityMixin):
                             site_type=record.site_type,
                             api_operations=record.imported_operations,
                             anonymous_prober=anonymous_prober,
+                            graphql_schema=record.graphql_schema,
                         )
                         if record.active
                         else LocalDetectionEngine(

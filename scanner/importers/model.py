@@ -86,6 +86,14 @@ class Operation:
     #: "admin" or "internal" has said what it is for in a way its *path* often does
     #: not — ``/v2/tenants/{id}/billing`` looks ordinary and is not.
     tags: tuple[str, ...] = ()
+    #: Set only where the HTTP method cannot say whether this operation writes —
+    #: GraphQL, where a query and a mutation are both POSTs to the same URL.
+    mutates: bool | None = None
+    #: A request body that exercises this operation, for transports where the
+    #: method alone cannot produce one. GraphQL: the query document. Without it
+    #: the coverage pass can only send a GET, and a POST-only API would report
+    #: nothing as reachable while its operations were in fact tested.
+    sample_body: str | None = None
 
     @property
     def key(self) -> str:
@@ -93,6 +101,17 @@ class Operation:
 
     @property
     def writes(self) -> bool:
+        """Whether running this operation changes server state.
+
+        The HTTP method answers this for REST. It cannot for GraphQL, where every
+        operation is a ``POST`` to one URL and the difference between reading and
+        writing is whether it is a query or a mutation — so a transport that knows
+        better sets ``mutates`` and this defers to it. Getting this wrong in the
+        permissive direction would tick every GraphQL query as a write in the UI;
+        getting it wrong the other way would send mutations unasked.
+        """
+        if self.mutates is not None:
+            return self.mutates
         return self.method.upper() in WRITE_METHODS
 
     def to_dict(self) -> dict:
@@ -129,6 +148,11 @@ class ImportResult:
     #: cap we hit. Surfaced next to the endpoint list — never raised, because a
     #: partially-understood definition is still worth scanning.
     warnings: list[str] = field(default_factory=list)
+    #: For GraphQL only: ``{"query_type": str, "types": {name: [(field, type)]}}``.
+    #: The depth check needs a cycle the schema actually declares, and re-parsing the
+    #: document inside the check would mean carrying the raw schema there instead —
+    #: the same information, further from where it was understood.
+    graphql_schema: dict | None = None
 
     def count_inputs_per_operation(self) -> None:
         """Fill each operation's ``input_count`` from the inputs attributed to it.
@@ -147,6 +171,7 @@ class ImportResult:
                 method=op.method, path=op.path, url=op.url, content_type=op.content_type,
                 auth=op.auth, deprecated=op.deprecated, summary=op.summary,
                 input_count=counts.get(op.key, 0), read_only=op.read_only, tags=op.tags,
+                mutates=op.mutates, sample_body=op.sample_body,
             )
             for op in self.operations
         ]

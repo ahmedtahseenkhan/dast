@@ -59,6 +59,7 @@ from .checks import (
     FileUploadCheck,
     FlashContentCheck,
     FlowCheck,
+    GraphqlDepthLimitCheck,
     GraphqlInjectionCheck,
     GraphqlIntrospectionCheck,
     HostHeaderCheck,
@@ -470,6 +471,7 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     site_type: str = "web",
     api_operations: list[Operation] | None = None,
     anonymous_prober: Prober | None = None,
+    graphql_schema: dict | None = None,
 ) -> LocalDetectionEngine:
     """The default check catalog.
 
@@ -566,6 +568,9 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         # collaborator. Gated on destructive inside the check: confirming that a POST
         # binds a read-only field means really creating the object.
         flow_checks.append(ApiReadOnlyWriteCheck(api_operations, allow_destructive))
+    if api_operations and graphql_schema:
+        # Needs a cycle the schema itself declares; inert for REST definitions.
+        flow_checks.append(GraphqlDepthLimitCheck(api_operations, graphql_schema))
     engine = LocalDetectionEngine(
         active_checks=active,
         passive_checks=[

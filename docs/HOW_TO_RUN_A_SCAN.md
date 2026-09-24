@@ -113,13 +113,35 @@ tests every endpoint and parameter it declares.
 
 1. Set the **API base URL** (e.g. `https://api.example.com/v1`).
 2. Upload the definition: an **OpenAPI / Swagger** document (JSON or YAML), a
-   **Postman collection** (optionally with its environment file), or a **HAR**
-   capture exported from your browser. The format is detected for you.
+   **Postman collection** (optionally with its environment file), a **HAR** capture
+   exported from your browser, or a **GraphQL schema**. The format is detected for
+   you.
 3. The **Endpoints** tab then lists everything the document declares. Tick the ones
    to test.
 4. The **Authentication** tab shows what the document says its endpoints expect —
    an API key header, a bearer token, HTTP Basic, OAuth 2.0. Supply the matching
    credential in **Authenticated scan** below.
+
+### Scanning a GraphQL API
+
+GraphQL is one URL, so there is nothing to crawl: without the schema a scan tests a
+single parameter on `POST /graphql` whatever is behind it. Give it either:
+
+- an **introspection result** — the JSON your server returns to an introspection
+  query, which is what you have when introspection is on; or
+- your **SDL** — the `type Query { … }` schema from your repository, which is what you
+  have when introspection is correctly turned off in production.
+
+Every query and mutation becomes an endpoint you can tick, with its arguments as the
+injectable inputs. **Mutations are treated as writes** and start unticked, exactly
+like a `POST` on a REST API — the HTTP method cannot tell them apart, since a query
+and a mutation are both a POST to the same URL.
+
+One GraphQL-specific check runs: **unlimited query depth**. Where your schema has a
+cycle — an author with books with an author — a short document can ask for an
+enormous amount of work in one request, and a per-route rate limit never sees it
+because every query goes to the same URL. The scanner asks for that cycle at two
+depths and reports only if both are executed.
 
 ### Write methods are not selected for you
 

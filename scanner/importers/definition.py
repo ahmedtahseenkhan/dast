@@ -13,13 +13,14 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from .graphql import looks_like_graphql, parse_graphql
 from .har import parse_har
 from .model import ImportResult
 from .openapi import load_spec, parse_openapi
 from .postman import parse_postman
 
 #: Formats accepted as an API definition, in the order the UI lists them.
-DEFINITION_FORMATS = ("openapi", "postman", "har")
+DEFINITION_FORMATS = ("openapi", "postman", "har", "graphql")
 
 # A definition is text held in memory, encrypted into the database and re-parsed by
 # the worker. 10 MB covers the largest real specs (Stripe's is ~6 MB) with headroom.
@@ -68,6 +69,10 @@ def detect_format(content: str) -> str | None:
         return None
     if text.startswith("<"):
         return None
+    # SDL is neither JSON nor YAML, so it has to be recognised before those are
+    # tried — a schema beginning with a comment otherwise parses as stray YAML.
+    if not text.startswith(("{", "[")) and looks_like_graphql(text):
+        return "graphql"
     doc: object
     try:
         doc = json.loads(text)
@@ -86,6 +91,8 @@ def detect_format(content: str) -> str | None:
         return "postman"
     if "paths" in doc:  # an OpenAPI document missing its version key
         return "openapi"
+    if looks_like_graphql(text):  # an introspection result
+        return "graphql"
     return None
 
 
@@ -197,4 +204,6 @@ def _parse(fmt: str, content: str, base_url: str | None, environment: str | None
         return parse_postman(content, base_url=base_url, environment=environment)
     if fmt == "har":
         return parse_har(content, base_url=base_url)
+    if fmt == "graphql":
+        return parse_graphql(content, base_url=base_url)
     raise DefinitionError(f"unsupported API definition format {fmt!r}")

@@ -22,13 +22,14 @@ sent to find out whether it would work.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 
 from scanner.importers import Operation
 from scanner.transport import Prober, ProbeRequest
 
-#: Methods safe to send once, unauthenticated of nothing, purely to observe. A write
-#: is not baselined: finding out whether ``DELETE /orders/1`` works means deleting it.
+#: Methods safe to send once, purely to observe. A write is not baselined: finding
+#: out whether ``DELETE /orders/1`` works means deleting it.
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 #: What an operation's baseline tells us. Ordered worst-to-best for reporting.
@@ -138,6 +139,17 @@ class ApiCoverage:
         }
 
 
+def _is_readable(op: Operation) -> bool:
+    """Whether sending this operation once only observes.
+
+    ``mutates`` is authoritative when the transport set it — a GraphQL query is a
+    POST that reads — and the HTTP method decides otherwise.
+    """
+    if op.mutates is not None:
+        return not op.mutates
+    return op.method.upper() in _SAFE_METHODS
+
+
 def _classify(status_code: int) -> str:
     if status_code in {401, 403}:
         return NEEDS_CREDENTIALS
@@ -148,6 +160,14 @@ def _classify(status_code: int) -> str:
     if 500 <= status_code < 600:
         return SERVER_ERROR
     return TESTED
+
+
+def _graphql_errored(body: str) -> bool:
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and bool(parsed.get("errors"))
 
 
 def _detail(body: str, limit: int = 300) -> str:
@@ -163,15 +183,23 @@ async def measure(operations: list[Operation], prober: Prober) -> ApiCoverage:
     for op in operations:
         if not op.url:
             continue
-        if op.method.upper() not in _SAFE_METHODS:
+        if not _is_readable(op):
             results.append(EndpointCoverage(
                 operation=op.key, method=op.method, path=op.path, url=op.url,
                 status=NOT_BASELINED,
             ))
             continue
-        result = await prober.send(
-            ProbeRequest(method=op.method, url=op.url, marker="api-baseline")
+        # A GraphQL query is a POST and is still a read; it carries the document that
+        # exercises it. Judging it by the HTTP method would report a whole API as
+        # unreachable while every one of its operations was in fact tested.
+        probe = (
+            ProbeRequest(method=op.method, url=op.url, content=op.sample_body,
+                         headers={"Content-Type": "application/json"},
+                         marker="api-baseline")
+            if op.sample_body
+            else ProbeRequest(method=op.method, url=op.url, marker="api-baseline")
         )
+        result = await prober.send(probe)
         if not result.ok or result.transaction is None:
             results.append(EndpointCoverage(
                 operation=op.key, method=op.method, path=op.path, url=op.url,
@@ -180,6 +208,10 @@ async def measure(operations: list[Operation], prober: Prober) -> ApiCoverage:
             continue
         tx = result.transaction
         status = _classify(tx.status_code)
+        if status == TESTED and op.sample_body and _graphql_errored(tx.text):
+            # GraphQL reports refusal in the body with a 200. Reading the status
+            # alone would mark a rejected operation as reachable.
+            status = REJECTED
         results.append(EndpointCoverage(
             operation=op.key, method=op.method, path=op.path, url=op.url,
             status=status, status_code=tx.status_code,

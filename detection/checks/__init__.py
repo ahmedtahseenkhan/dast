@@ -79,6 +79,7 @@ from .dom_xss import DomRenderer, DomXssCheck
 from .file_upload import FileUploadCheck
 from .flash_content import FlashContentCheck
 from .graphql import GraphqlInjectionCheck, GraphqlIntrospectionCheck
+from .graphql_depth import GraphqlDepthLimitCheck
 from .host_validation import HostHeaderCheck
 from .hpp import HttpParameterPollutionCheck
 from .http_methods import HttpMethodsCheck
@@ -161,6 +162,7 @@ __all__ = [
     "FileUploadCheck",
     "FlashContentCheck",
     "FlowCheck",
+    "GraphqlDepthLimitCheck",
     "GraphqlInjectionCheck",
     "GraphqlIntrospectionCheck",
     "HostHeaderCheck",
