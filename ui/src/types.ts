@@ -62,7 +62,8 @@ export interface Scan {
   api_definition?: ApiDefinitionSummary | null
 }
 
-export type ApiDefinitionFormat = 'auto' | 'openapi' | 'postman' | 'har' | 'graphql'
+export type ApiDefinitionFormat =
+  | 'auto' | 'openapi' | 'postman' | 'har' | 'graphql' | 'wsdl' | 'raml' | 'wadl'
 
 /** An API definition to test instead of crawling. Stored encrypted server-side. */
 export interface ApiDefinitionBody {

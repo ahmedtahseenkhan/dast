@@ -144,11 +144,11 @@ intruder-io/autoswagger.
 | P6 ✅ | Spec-driven BOLA / BOPLA / BFLA / API4 / API9 depth | ~1 wk | ★★★★☆ | P3 |
 | P7 | GraphQL as a definition | ~1.5 wk | ★★★☆☆ | P3 |
 | P8 ✅ | CI policy: thresholds, ignore file, endpoint filter | ~3 days | ★★★☆☆ | P1 |
-| P9 | SOAP/WSDL, RAML, WADL (on demand) | ~1 wk | ★★☆☆☆ | P3 |
+| P9 ✅ | SOAP/WSDL, RAML, WADL | ~1 wk | ★★☆☆☆ | P3 |
 
 Critical path to "we scan APIs like Burp, plus two things Burp doesn't do":
 **P1 → P2 → P3 → P4 → P6 ≈ 5 weeks** for one engineer. P5/P7/P8 slot in
-around it; P9 only when a prospect names SOAP.
+around it; P9 only when a prospect names SOAP. *(P9 was built anyway, on request.)*
 
 ---
 
@@ -726,7 +726,7 @@ input rather than the guessed field list.
 
 ---
 
-## P9 — SOAP/WSDL, RAML, WADL  ·  ~1 wk  ·  ⬜  ·  on demand
+## P9 — SOAP/WSDL, RAML, WADL  ·  ✅ SHIPPED (2026-09-24)
 
 WSDL 1.1 → operations → envelope templates with XML-body inputs (P3.3 makes the
 checks apply); enum first value, numeric random, arrays at minimum (Burp's SOAP
@@ -734,6 +734,53 @@ rules). RAML 1.0 and WADL are thin mappings onto the OpenAPI importer's
 intermediate shape. **gRPC** (Invicti does it from `.proto`) is out of scope: it
 needs HTTP/2 framing the engine does not speak. Do this phase when a prospect
 says "SOAP", not before.
+
+**Delivered.** Built on request rather than on demand from a prospect — the note
+above still stands as the reason it was scheduled last.
+
+- **XML request bodies, which P3 had declined** ("JSON and form bodies are; XML and
+  streaming bodies are not"). `InputLocation.XML_ELEMENT` plus
+  `InjectableInput.body_template`: the importer that understood the schema builds the
+  document once and a probe substitutes into it. A body cannot be reassembled from a
+  field name and a sibling map the way a JSON one can — namespaces, envelope and
+  element order all matter. Values are XML-escaped, because an unescaped `<` makes
+  the document malformed and the probe would be testing the parser.
+- `scanner/importers/wsdl.py` — WSDL 1.1, SOAP 1.1 and 1.2, document/literal and
+  rpc/literal. Every operation gets a complete envelope; every leaf of the request
+  message becomes an input. `SOAPAction` is sent, because SOAP 1.1 routes on it
+  rather than on the URL and without it every probe lands on no operation.
+- `scanner/importers/wadl.py` and `scanner/importers/raml.py`. Both nest resources,
+  so a path is assembled from the document's shape and a parent's template parameters
+  are inherited — reading only the leaf leaves `{id}` unfilled and every request
+  unsendable. RAML's `{version}` is substituted from the document.
+- All three: **the operator's URL wins over the document's own.** Each format carries
+  the address of wherever it was generated, routinely an internal hostname that is
+  not the host the scan was authorized for. A test asserts no operation URL escapes
+  the target.
+- All XML parsing is hardened (`resolve_entities=False, no_network=True`): these
+  documents come from a customer or over the network, and resolving entities while
+  reading one is how a scanner gets XXE'd by its own input. There is a test.
+- `tests/test_legacy_api_formats.py` (16), one of which pins a bug the *existing*
+  detection tests caught: a document with no service address appended an empty
+  endpoint, and since the dispatcher rejects a definition on
+  `not result.inputs and not result.endpoints`, a list holding one empty string is
+  truthy — a document with nothing in it imported as a valid scan target.
+
+**Differs from the plan:**
+
+- **Every SOAP operation is treated as a write.** SOAP carries no verb, so whether an
+  operation changes state is not knowable from the transport. Guessing from the name
+  (`Get*` reads, `Create*` writes) would be wrong often enough to either tick real
+  writes by default or hide readable operations. Marked `mutates=True`, so nothing is
+  sent until the operator selects it — the same rule as a REST `POST`.
+- **`<xsd:import>` from another URL is reported, not fetched.** Following it would
+  mean the importer making network requests, which is the one thing importers do not
+  do; a service whose types live elsewhere imports with fewer fields and says so.
+- **RAML traits, resource types and `!include` are not expanded.** They compose
+  descriptions rather than adding parameters a client can send, and `!include` points
+  at a file the parser has no business reading. Reported when present.
+- **gRPC remains out of scope** for the reason already given: the engine does not
+  speak HTTP/2 framing.
 
 ---
 

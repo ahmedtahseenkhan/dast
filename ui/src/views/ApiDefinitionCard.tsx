@@ -188,7 +188,7 @@ export function ApiDefinitionCard({
           <div className="row">
             <div>
               <label className="fld" htmlFor={fileId}>Definition file</label>
-              <input id={fileId} type="file" accept=".json,.yaml,.yml,.har,.graphql,.gql,.txt"
+              <input id={fileId} type="file" accept=".json,.yaml,.yml,.har,.graphql,.gql,.txt,.wsdl,.xml,.raml,.wadl"
                 onChange={(e) => readFile(e, setDefinition)} />
             </div>
             <div style={{ flex: '0 0 180px' }}>
@@ -200,6 +200,9 @@ export function ApiDefinitionCard({
                 <option value="postman">Postman collection</option>
                 <option value="har">HAR capture</option>
                 <option value="graphql">GraphQL schema (SDL or introspection)</option>
+                <option value="wsdl">SOAP WSDL</option>
+                <option value="raml">RAML</option>
+                <option value="wadl">WADL</option>
               </select>
             </div>
           </div>

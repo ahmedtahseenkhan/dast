@@ -91,6 +91,23 @@ def merge_query(url: str, params: dict[str, str]) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q), parts.fragment))
 
 
+#: Marks where an XML_ELEMENT input's value goes in its body template.
+VALUE_PLACEHOLDER = "__DAST_VALUE__"
+
+
+def xml_escape(value: str) -> str:
+    """Escape a value for XML element text.
+
+    Deliberately escaped, not raw: an unescaped ``<`` makes the document malformed,
+    the server rejects it as a parse error, and the probe has tested the XML parser
+    instead of the handler behind it — the same trap a mistyped GraphQL variable
+    falls into. Checks that need raw XML (XXE) build their own documents.
+    """
+    return (
+        value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    )
+
+
 def json_body(fields: dict[str, str]) -> object:
     """Assemble a JSON request body from field names that may be JSON pointers.
 
@@ -188,6 +205,20 @@ def mutate(inp: InjectableInput, value: str, marker: str = "") -> ProbeRequest:
         return ProbeRequest(
             method=method, url=inp.url, content=json.dumps(body),
             headers={"Content-Type": "application/json"}, marker=marker,
+        )
+    if inp.location == InputLocation.XML_ELEMENT:
+        method = method if method != "GET" else "POST"
+        document = (inp.body_template or "").replace(
+            VALUE_PLACEHOLDER, xml_escape(value)
+        )
+        headers = {"Content-Type": inp.siblings.get("__content_type__", "application/xml")}
+        action = inp.siblings.get("__soap_action__")
+        if action is not None:
+            # SOAP 1.1 routes on this header, not on the URL; without it the server
+            # cannot tell which operation the envelope is for.
+            headers["SOAPAction"] = action
+        return ProbeRequest(
+            method=method, url=inp.url, content=document, headers=headers, marker=marker
         )
     if inp.location == InputLocation.COOKIE:
         # Inject into a single cookie. The value rides in ``cookies`` (NOT a raw

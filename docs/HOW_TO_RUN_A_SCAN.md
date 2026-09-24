@@ -112,10 +112,10 @@ endpoints — so instead of crawling, the scanner reads the API's own definition
 tests every endpoint and parameter it declares.
 
 1. Set the **API base URL** (e.g. `https://api.example.com/v1`).
-2. Upload the definition: an **OpenAPI / Swagger** document (JSON or YAML), a
+2. Upload the definition. Supported: **OpenAPI / Swagger** (JSON or YAML), a
    **Postman collection** (optionally with its environment file), a **HAR** capture
-   exported from your browser, or a **GraphQL schema**. The format is detected for
-   you.
+   exported from your browser, a **GraphQL schema**, a **SOAP WSDL**, **RAML** or
+   **WADL**. The format is detected for you.
 3. The **Endpoints** tab then lists everything the document declares. Tick the ones
    to test.
 4. The **Authentication** tab shows what the document says its endpoints expect —
@@ -142,6 +142,29 @@ cycle — an author with books with an author — a short document can ask for a
 enormous amount of work in one request, and a per-route rate limit never sees it
 because every query goes to the same URL. The scanner asks for that cycle at two
 depths and reports only if both are executed.
+
+### Scanning a SOAP service
+
+Give it the **WSDL**. SOAP is invisible to an ordinary scan — one URL, one method,
+one content type, and the operation is buried inside an XML envelope — so without the
+WSDL a scanner sees a single endpoint whatever the service does.
+
+Each operation becomes an endpoint you can tick, and each field of its request message
+becomes something the scanner can inject into. It builds a complete, valid SOAP
+envelope for every probe and sends the `SOAPAction` header, which is how SOAP 1.1
+services decide which operation you are calling.
+
+**Every SOAP operation counts as a write** and starts unticked. SOAP has no verbs, so
+nothing in the protocol says whether `ProcessRefund` reads or writes, and guessing
+from the name would be wrong often enough to matter. Tick the ones you know are safe,
+or run against an environment you can afford to change.
+
+**RAML** and **WADL** work the same way as an OpenAPI document — resources, methods
+and parameters — and are read from the document's nesting.
+
+If your WSDL pulls its types from another URL (`<xsd:import schemaLocation="http…">`),
+the scanner will say so: it does not fetch them, so those operations import with fewer
+fields than they really have.
 
 ### Write methods are not selected for you
 

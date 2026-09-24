@@ -63,8 +63,14 @@ def test_parse_definition_rejects_unknown_empty_and_oversized() -> None:
         parse_definition("auto", "just some text")
     with pytest.raises(DefinitionError, match="no endpoints"):
         parse_definition("openapi", json.dumps({"openapi": "3.0.0", "paths": {}}), API)
+    # A format name we do not implement. gRPC is the honest example: it is
+    # explicitly out of scope because the engine does not speak HTTP/2 framing.
     with pytest.raises(DefinitionError, match="unsupported"):
-        parse_definition("wsdl", "<x/>")
+        parse_definition("grpc", "<x/>")
+    # And a supported format given a document with nothing in it is a different,
+    # more specific error — not "unsupported".
+    with pytest.raises(DefinitionError, match="no endpoints"):
+        parse_definition("wsdl", "<definitions/>")
     with pytest.raises(DefinitionError, match="larger than"):
         parse_definition("openapi", "x" * (10 * 1024 * 1024 + 1))
 

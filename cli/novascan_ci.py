@@ -188,7 +188,8 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Test only these operations, e.g. --endpoint-filter "
                            "'GET /users/{id}'. Repeatable. Omit to test all of them.")
     scan.add_argument("--api-format",
-                      choices=["auto", "openapi", "postman", "har", "graphql"],
+                      choices=["auto", "openapi", "postman", "har", "graphql",
+                               "wsdl", "raml", "wadl"],
                       default="auto")
     scan.add_argument("--postman-env", metavar="PATH", help="Postman environment export.")
     scan.add_argument("--profile", choices=["light", "deep"],

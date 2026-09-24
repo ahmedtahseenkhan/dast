@@ -18,9 +18,12 @@ from .har import parse_har
 from .model import ImportResult
 from .openapi import load_spec, parse_openapi
 from .postman import parse_postman
+from .raml import looks_like_raml, parse_raml
+from .wadl import looks_like_wadl, parse_wadl
+from .wsdl import looks_like_wsdl, parse_wsdl
 
 #: Formats accepted as an API definition, in the order the UI lists them.
-DEFINITION_FORMATS = ("openapi", "postman", "har", "graphql")
+DEFINITION_FORMATS = ("openapi", "postman", "har", "graphql", "wsdl", "raml", "wadl")
 
 # A definition is text held in memory, encrypted into the database and re-parsed by
 # the worker. 10 MB covers the largest real specs (Stripe's is ~6 MB) with headroom.
@@ -68,7 +71,15 @@ def detect_format(content: str) -> str | None:
     if not text:
         return None
     if text.startswith("<"):
+        # XML formats: decided on the root element, so a document that merely
+        # mentions SOAP is not mistaken for a service description.
+        if looks_like_wsdl(text):
+            return "wsdl"
+        if looks_like_wadl(text):
+            return "wadl"
         return None
+    if looks_like_raml(text):
+        return "raml"  # every RAML document opens with "#%RAML"
     # SDL is neither JSON nor YAML, so it has to be recognised before those are
     # tried — a schema beginning with a comment otherwise parses as stray YAML.
     if not text.startswith(("{", "[")) and looks_like_graphql(text):
@@ -206,4 +217,10 @@ def _parse(fmt: str, content: str, base_url: str | None, environment: str | None
         return parse_har(content, base_url=base_url)
     if fmt == "graphql":
         return parse_graphql(content, base_url=base_url)
+    if fmt == "wsdl":
+        return parse_wsdl(content, base_url=base_url)
+    if fmt == "raml":
+        return parse_raml(content, base_url=base_url)
+    if fmt == "wadl":
+        return parse_wadl(content, base_url=base_url)
     raise DefinitionError(f"unsupported API definition format {fmt!r}")

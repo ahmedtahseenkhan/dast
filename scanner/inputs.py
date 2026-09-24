@@ -23,6 +23,11 @@ class InputLocation(StrEnum):
     PATH = "path"
     JSON_POINTER = "json_pointer"
     FILE = "file"  # multipart file-upload field; probed by the file-upload check only
+    # One element of an XML request body — a SOAP envelope, or a REST endpoint
+    # that takes application/xml. The document is carried on the input as a
+    # template rather than rebuilt from the field name, because XML namespaces
+    # and envelope structure cannot be reconstructed from a path alone.
+    XML_ELEMENT = "xml_element"
 
 
 def canonical_endpoint(url: str) -> str:
@@ -58,6 +63,12 @@ class InjectableInput:
     # applied to the inputs, and lets coverage be reported per declared endpoint.
     # Empty for crawled inputs, and excluded from identity like ``siblings``.
     operation: str = field(default="", compare=False)
+    # For XML_ELEMENT inputs: the whole request document with this field's value
+    # replaced by ``VALUE_PLACEHOLDER``. A raw body cannot be assembled from a name
+    # and a sibling map the way a JSON one can — the namespaces, the envelope and the
+    # element order all matter — so the importer that understood the schema builds
+    # the document once and the probe substitutes into it.
+    body_template: str = field(default="", compare=False)
 
     @property
     def key(self) -> tuple[str, str, str, str]:
