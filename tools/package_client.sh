@@ -81,28 +81,42 @@ rm -rf "$DEST"
 mkdir -p "$DEST"
 
 # --- 2. Copy the runnable source -----------------------------------------
+# ALLOWLIST, deliberately. This used to be an rsync denylist, and it leaked twice:
+# CHECKLIST_*/DEPTH_ROADMAP into the OneTech bundle (2026-08-28), then
+# API_SCAN_PLAN.md, which names what the scanner cannot yet prove. A denylist fails
+# toward disclosure — every new top-level doc ships until someone remembers to add an
+# --exclude. An allowlist fails toward a broken build instead: forget to add a new
+# runtime package here and the bundle raises ImportError on first start, which is
+# loud, local and cheap. That is the right direction to fail in.
+#
+# Adding a new top-level runtime package? Add it here.
+RUNTIME_PATHS=(
+  Dockerfile alembic.ini pyproject.toml
+  api benchmark ci cli detection docs integrations licensing migrations
+  mobile oast recon reports scanner scheduling storage ui worker
+)
+
+missing=()
+for path in "${RUNTIME_PATHS[@]}"; do
+  [ -e "$path" ] || missing+=("$path")
+done
+if [ ${#missing[@]} -gt 0 ]; then
+  echo "error: allowlisted paths are missing from the repo: ${missing[*]}" >&2
+  echo "       packaging aborted rather than shipping an incomplete bundle." >&2
+  exit 1
+fi
+
+# Hygiene within the allowlisted trees: caches, local secrets and build output.
 rsync -a \
-  --exclude '.git' \
-  --exclude '.github' \
-  --exclude '.venv' --exclude 'venv' \
   --exclude '__pycache__' --exclude '*.py[cod]' \
   --exclude '.pytest_cache' --exclude '.ruff_cache' --exclude '.mypy_cache' \
-  --exclude '*.egg-info' --exclude 'build' --exclude 'dist' \
+  --exclude '*.egg-info' \
   --exclude 'node_modules' --exclude 'ui/dist' \
-  --exclude '/data' --exclude '*.jsonl' \
+  --exclude '*.jsonl' \
   --exclude '.DS_Store' \
   --exclude '.env' --exclude '.env.example' --exclude '.secret_key' \
-  --exclude '.gitignore' \
-  --exclude 'tests' \
-  --exclude 'tools' \
-  --exclude 'PLAN.md' --exclude 'PARITY_ROADMAP.md' --exclude 'LICENSING.md' \
-  --exclude 'README.md' \
-  --exclude 'CHECKLIST_*.md' --exclude 'DEPTH_ROADMAP.md' \
-  --exclude 'dvwa-report.*' --exclude '*-presentation.html' \
-  --exclude 'vendor-license-key.pem' --exclude '*.license-key.pem' \
-  --exclude 'license.key' \
-  --exclude 'docker-compose.yml' \
-  ./ "$DEST/"
+  --exclude '*.license-key.pem' --exclude 'license.key' \
+  "${RUNTIME_PATHS[@]}" "$DEST/"
 
 # Vendor-only tooling: without the issuer the client cannot mint a licence even
 # with the source in hand.
