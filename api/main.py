@@ -120,7 +120,7 @@ from .schemas import (
     UserIn,
     UserOut,
 )
-from .state import SCAN_CONFIG_KEY, AppState, ScanRecord
+from .state import SCAN_CONFIG_KEY, AppState, ScanRecord, _env_int
 
 # Identifies this process as a scheduler-lease holder. Unique per process so two
 # replicas (or two workers of one replica) never believe they share the lease.
@@ -198,7 +198,7 @@ async def _scheduler_loop() -> None:
     cron job, but is repeated here so a deployment running scans in-process (no
     Redis, no worker) still self-heals rather than needing an API restart.
     """
-    interval = int(os.environ.get("DAST_SCHEDULER_INTERVAL_SECONDS", "60"))
+    interval = max(1, _env_int("DAST_SCHEDULER_INTERVAL_SECONDS", 60))
     while True:
         await asyncio.sleep(interval)
         try:

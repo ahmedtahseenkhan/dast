@@ -18,7 +18,7 @@ import os
 from arq import cron
 from arq.connections import RedisSettings
 
-from api.state import AppState, job_timeout_seconds
+from api.state import AppState, _env_int, job_timeout_seconds
 
 
 async def run_scan_job(ctx: dict, scan_id: str) -> str:
@@ -61,12 +61,21 @@ def redis_settings() -> RedisSettings:
     return RedisSettings.from_dsn(os.environ.get("DAST_REDIS_URL", "redis://localhost:6379"))
 
 
+def worker_concurrency() -> int:
+    """How many scans one worker runs at once (``DAST_WORKER_CONCURRENCY``).
+
+    Compose passes the variable through blank when .env leaves it unset, and a bare
+    ``int()`` on that crash-looped the worker before it ever reached Redis.
+    """
+    return max(1, _env_int("DAST_WORKER_CONCURRENCY", 4))
+
+
 class WorkerSettings:
     functions = [run_scan_job]
     cron_jobs = [cron(reap_stale_scans_job, minute=set(range(0, 60, 5)), run_at_startup=False)]
     on_startup = _startup
     redis_settings = redis_settings()
-    max_jobs = int(os.environ.get("DAST_WORKER_CONCURRENCY", "4"))
+    max_jobs = worker_concurrency()
     # Arq's default job_timeout is 300s, far below a real scan: the active pass walks
     # the whole check catalog over every discovered input, serially, at up to 15s per
     # request. Left at the default, arq cancels the job around the five-minute mark

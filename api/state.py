@@ -2846,7 +2846,7 @@ class AppState(IdentityMixin):
                 # limit, request budget, or a user cancel stops it cleanly (partial
                 # findings preserved).
                 timeout_s = scan_timeout_seconds()
-                budget = int(os.environ.get("DAST_SCAN_REQUEST_BUDGET", "25000"))
+                budget = max(1, _env_int("DAST_SCAN_REQUEST_BUDGET", 25000))
                 governed = GovernedProber(
                     prober,
                     deadline=asyncio.get_event_loop().time() + timeout_s,

@@ -26,7 +26,7 @@ from scanner.crawler import CrawlConfig, Crawler
 from scanner.http_engine import GuardedHttpEngine
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.scope import ScopeManager
-from worker.main import WorkerSettings
+from worker.main import WorkerSettings, worker_concurrency
 
 # --------------------------------------------------------------- queue bounds
 
@@ -43,6 +43,21 @@ def test_scans_are_not_retried() -> None:
     """Arq defaults to 5 tries; a scan re-probes the client's target from scratch on
     each one, so one failure would mean five full scans."""
     assert WorkerSettings.max_tries == 1
+
+
+@pytest.mark.parametrize("raw", ["", "four", "0"])
+def test_a_blank_or_bad_concurrency_falls_back_instead_of_crashing(
+    raw: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """docker-compose passes DAST_WORKER_CONCURRENCY through as "" when .env leaves
+    it unset; a bare int() on that crash-looped the worker at import."""
+    monkeypatch.setenv("DAST_WORKER_CONCURRENCY", raw)
+    assert worker_concurrency() == (1 if raw == "0" else 4)
+
+
+def test_concurrency_override_is_honoured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAST_WORKER_CONCURRENCY", "6")
+    assert worker_concurrency() == 6
 
 
 # -------------------------------------------------------------- orphan reaping
