@@ -63,7 +63,7 @@ dispute a finding — is covered in the companion document
                         │  recon/     DNS, ports, TLS, email, buckets  │
                         │  scanner/   scope gate → HTTP engine →       │
                         │             crawler → executor               │
-                        │  detection/ 89 checks → verify → CVSS        │
+                        │  detection/ 91 checks → verify → CVSS        │
                         │  reports/   JSON · HTML · PDF · SARIF ·      │
                         │             JUnit · compliance · diff        │
                         └──────┬───────────────────────────────────────┘
@@ -204,7 +204,7 @@ attestation — the bridge can never scan a host the operator has not attested t
 
 ## 6. Detection engine
 
-### 6.1 Catalogue — 89 checks
+### 6.1 Catalogue — 91 checks
 
 | Category | Checks |
 |---|---|
@@ -218,8 +218,35 @@ attestation — the bridge can never scan a host the operator has not attested t
 | **Information disclosure** | Error messages, path disclosure, internal IP disclosure, `phpinfo`, HTML comments, secrets in URLs, sensitive data exposure (API keys, PEM blocks, JWTs, bulk email, Luhn-valid card numbers) |
 | **Components & client-side** | Known vulnerable components (NVD/OSV intelligence), Subresource Integrity, outdated JavaScript libraries, Flash content |
 | **API & modern** | GraphQL (introspection, suggestions, batching), rate limiting / throttling, WebSocket cleartext and origin validation |
-| **Business logic** | Numeric tampering (negative/zero price and quantity acceptance) |
+| **Business logic** | Numeric tampering (negative/zero price and quantity acceptance); single-use code reuse — a coupon, voucher or reward code from a recorded request redeemed a second time, one request after the other (destructive opt-in) |
 | **Deserialization** | Serialized-object exposure and active error-based sink confirmation |
+| **AI features (OWASP Top 10 for LLM applications)** | Task hijack / prompt injection on task endpoints such as translate or summarise (LLM01), model output written into pages without encoding (LLM05), system-prompt disclosure (LLM07, reported unverified). Runs only on prompt-shaped inputs of AI-feature endpoints, at most five model calls per endpoint, deep profile only |
+
+### 6.1.1 Payload variants — coverage behind input filters
+
+A check sends one canonical payload per technique. When the target's input layer
+pattern-matches that exact string and blocks or strips it — an application WAF rule, a
+keyword denylist — the check would otherwise see no signal and report the input clean,
+a false negative with a real vulnerability behind a lenient filter. `detection/payloads/variants.py`
+supplies equivalent spellings of the *same* payload (mixed case, SQL comment-spacing,
+HTML numeric entities, an extra URL-encoding layer for double-decoding bugs) that are
+tried **only when the canonical payload drew a visible block** the baseline did not
+(`looks_filtered`: a status jump into a block range, or a known appliance block-page
+phrase). Three properties keep this a coverage mechanism and not an evasion one:
+
+* **The oracle is unchanged.** A variant becomes a finding only on the check's existing
+  proof — the surfaced UNION token, the vendor SQL error, the confirmed break-out. A
+  variant whose transform did not survive the application's decoding simply fails that
+  proof and is discarded, so a variant can never manufacture a false positive.
+* **Filter-triggered and bounded.** On an unfiltered target the check sends exactly what
+  it did before; a filtered input costs at most `MAX_VARIANTS` (6) extra requests.
+* **Scoped and paced.** Every variant goes through the same scope-guarded, rate-paced
+  prober, so it reaches only the authorized target and never bursts.
+
+Wired into the SQL-injection UNION path today (its token-surfacing oracle is independent
+of how the payload is spelled); the module is reusable by the other injection checks. A
+finding reached through a variant records the transform in `evidence.filter_bypassed` as
+a coverage note — it is not a second vulnerability.
 
 ### 6.2 The verification requirement
 
@@ -240,6 +267,7 @@ Verification techniques by class:
 | Out-of-band callback receipt | SSRF, blind command injection, blind SQLi, RFI, OOB XXE — **near-certain proof**, since the callback can only originate from the target executing our payload |
 | Live-sink error confirmation | Active deserialization |
 | Second-request confirmation | Stored XSS, session fixation, cache poisoning |
+| Computed canary | AI task hijack — the model must output a hyphen-joined word pair that appears nowhere in the request, twice with different pairs |
 
 Every finding also carries a `verified` flag with a strict meaning: **true only when a
 reproducible positive signal backs it** — a proving response showing the marker,
@@ -257,7 +285,7 @@ and marked `evidence.reverified`. `DAST_REVERIFY=0` turns this off.
 | Profile | Contents | Typical use |
 |---|---|---|
 | **Light** | Recon, server configuration, passive disclosure, and a small set of cheap active checks (~35 check IDs). No injection sweeps, no browser tier, no out-of-band, nothing destructive | Frequent/continuous scanning, production, first-pass triage |
-| **Deep** | The full 89-check catalogue subject to per-scan flags | Scheduled assessments, pre-release gates, staging |
+| **Deep** | The full 91-check catalogue subject to per-scan flags | Scheduled assessments, pre-release gates, staging |
 
 ### 6.4 Risk classes — what a check is permitted to do
 
@@ -644,7 +672,7 @@ than being quietly implied as covered:
 | Area | Automated | Requires a human |
 |---|---|---|
 | **MFA bypass** | Brute-forceable OTP is tested | A bypass that skips the second factor entirely, or abuses backup/recovery codes, requires a tester who understands the specific flow |
-| **Business logic** | Negative/zero price and quantity tampering is tested | Multi-step workflow bypass, coupon stacking, and price-derivation abuse require a tester who understands the application's intended rules |
+| **Business logic** | Negative/zero price and quantity tampering is tested; so is sequential reuse of a single-use code, when a recorded request carries a real one | Multi-step workflow bypass, coupon stacking, concurrent (race-condition) redemption, and price-derivation abuse require a tester who understands the application's intended rules |
 
 Additionally, the following are proven as **exposures**, not as full exploitation:
 
@@ -694,4 +722,5 @@ evidence it afterwards. The authorization procedure is defined in
 
 ---
 
-*Document ends. Companion document: [Operational Policies](OPERATIONAL_POLICIES.md).*
+*Document ends. Companion documents: [Operational Policies](OPERATIONAL_POLICIES.md) ·
+[AI Governance & Assurance](AI_GOVERNANCE_AND_ASSURANCE.md).*

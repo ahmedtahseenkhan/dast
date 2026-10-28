@@ -88,7 +88,7 @@
 | 48 | IDOR | Pass | `idor-bola` (multi-identity differential) ⚙︎⁴ |
 | 49 | CSRF token validation | Pass | `missing-csrf-token` + `static-csrf-token` |
 | 50 | Clickjacking | Pass | `security-headers` (XFO) + `csp-frame-ancestors` |
-| 51 | Business-logic flaws | **Partial** | `business-logic-numeric-tampering` ⚙︎² (negative/zero price/qty); workflow bypass is manual |
+| 51 | Business-logic flaws | **Partial** | `business-logic-numeric-tampering` ⚙︎² (negative/zero price/qty) + `business-logic-single-use-reuse` ⚙︎² (recorded coupon/voucher code redeemed twice, sequentially); workflow bypass and race-condition redemption are manual |
 | 52 | File upload | Pass | `file-upload` |
 | 53 | Cache poisoning | Pass | `web-cache-poisoning` |
 | 54 | Insecure deserialization | Pass | `insecure-deserialization-exposure` + `insecure-deserialization-active` |

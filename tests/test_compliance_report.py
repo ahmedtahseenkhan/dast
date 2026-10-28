@@ -205,7 +205,7 @@ def test_every_control_cwe_is_a_real_emitted_cwe() -> None:
         "CWE-643", "CWE-693",
         "CWE-770", "CWE-78", "CWE-79", "CWE-444",
         "CWE-89", "CWE-90", "CWE-918", "CWE-942", "CWE-943",
-        "CWE-94", "CWE-98", "CWE-235", "CWE-915", "CWE-213", "CWE-346", "CWE-840",
+        "CWE-94", "CWE-98", "CWE-235", "CWE-915", "CWE-213", "CWE-346", "CWE-840", "CWE-837",
         "CWE-306", "CWE-388",
     }
     for standard in STANDARDS.values():

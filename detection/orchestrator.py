@@ -40,6 +40,7 @@ from .checks import (
     AspxCookielessXssCheck,
     AuthorizationBypassCheck,
     BusinessLogicNumericCheck,
+    BusinessLogicReuseCheck,
     CachePoisoningCheck,
     ClientStorageCheck,
     CommandInjectionCheck,
@@ -75,6 +76,7 @@ from .checks import (
     KnownComponentsCheck,
     LdapInjectionCheck,
     LegacyHeadersCheck,
+    LlmAppCheck,
     MailHeaderInjectionCheck,
     MalformedInputCheck,
     MassAssignmentCheck,
@@ -510,6 +512,8 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         MailHeaderInjectionCheck(),
         MalformedInputCheck(),
         JwtActiveVerificationCheck(),
+        # Only fires on prompt-shaped inputs of AI-feature endpoints; deep profile only.
+        LlmAppCheck(),
     ]
     if oast is not None:
         active.append(SsrfCheck(oast))
@@ -519,6 +523,8 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     if allow_destructive:
         # Sends tampered money/quantity values that can create real transactions.
         active.append(BusinessLogicNumericCheck())
+        # Redeems a recorded coupon/voucher code twice — uses the code up.
+        active.append(BusinessLogicReuseCheck())
     site_checks: list[SiteCheck] = [
         SensitiveFilesCheck(),
         CorsCheck(),

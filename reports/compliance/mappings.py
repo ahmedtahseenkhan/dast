@@ -131,8 +131,8 @@ _INJECTION = (
     "CWE-235",  # improper handling of duplicate parameters (HPP)
 )
 # IDOR/BOLA, CSRF, path traversal, mass assignment, excessive data exposure (BOPLA),
-# business-logic errors.
-_ACCESS_CONTROL = ("CWE-639", "CWE-352", "CWE-22", "CWE-915", "CWE-213", "CWE-840")
+# business-logic errors, single-use action not enforced (coupon reuse).
+_ACCESS_CONTROL = ("CWE-639", "CWE-352", "CWE-22", "CWE-915", "CWE-213", "CWE-840", "CWE-837")
 # cleartext transport, insecure cookie, weak TLS protocol/cipher.
 _CRYPTO_TRANSIT = ("CWE-319", "CWE-614", "CWE-327")
 _MISCONFIG = (

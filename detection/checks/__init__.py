@@ -42,6 +42,9 @@ Active (site-level, once per host):
 Active (site-level, DESTRUCTIVE — off unless a scan opts into destructive checks):
   * default_credentials.DefaultCredentialsCheck — CWE-1392 (default/weak creds accepted)
   * weak_lockout.WeakLockoutCheck               — CWE-307  (no lockout / anti-automation)
+Active (per input, DESTRUCTIVE):
+  * business_logic.BusinessLogicNumericCheck    — CWE-840  (negative/zero price or qty)
+  * business_logic.BusinessLogicReuseCheck      — CWE-837  (single-use code redeemed twice)
 Active (per file input):
   * file_upload.FileUploadCheck              — CWE-434 (unrestricted upload)
 
@@ -61,7 +64,7 @@ from .aspx_cookieless_xss import AspxCookielessXssCheck
 from .authorization import AuthorizationBypassCheck, VerticalPrivEscCheck
 from .base import ActiveCheck, FlowCheck, PassiveCheck, SiteCheck
 from .bopla import ExcessiveDataExposureCheck
-from .business_logic import BusinessLogicNumericCheck
+from .business_logic import BusinessLogicNumericCheck, BusinessLogicReuseCheck
 from .cache_poisoning import CachePoisoningCheck
 from .client_side import ClientStorageCheck, PostMessageCheck
 from .code_injection import JsCodeInjectionCheck, PhpCodeInjectionCheck
@@ -99,6 +102,7 @@ from .jwt_flaws import JwtFlawsCheck
 from .known_components import KnownComponentsCheck
 from .ldap_injection import LdapInjectionCheck
 from .legacy_headers import LegacyHeadersCheck
+from .llm_app import LlmAppCheck
 from .mail_injection import MailHeaderInjectionCheck
 from .malformed_input import MalformedInputCheck
 from .mass_assignment import MassAssignmentCheck
@@ -143,6 +147,7 @@ __all__ = [
     "ApiRateLimitCheck",
     "AspxCookielessXssCheck",
     "BusinessLogicNumericCheck",
+    "BusinessLogicReuseCheck",
     "CachePoisoningCheck",
     "ClientStorageCheck",
     "PostMessageCheck",
@@ -181,6 +186,7 @@ __all__ = [
     "KnownComponentsCheck",
     "LdapInjectionCheck",
     "LegacyHeadersCheck",
+    "LlmAppCheck",
     "MassAssignmentCheck",
     "NoSqlInjectionCheck",
     "OobCommandInjectionCheck",

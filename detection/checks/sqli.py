@@ -34,6 +34,7 @@ from ..payloads.sqli import (
     union_payloads,
     zero_delay,
 )
+from ..payloads.variants import looks_filtered, variants_for
 from .base import ActiveCheck, finding_for_input
 
 _MAX = 20000  # cap body length fed to the similarity comparison
@@ -93,7 +94,7 @@ class SqlInjectionCheck(ActiveCheck):
         if error_finding is not None:
             return [error_finding]
 
-        union_finding = await self._union_based(inp, prober, base_text)
+        union_finding = await self._union_based(inp, prober, base.transaction)
         if union_finding is not None:
             return [union_finding]
 
@@ -143,45 +144,71 @@ class SqlInjectionCheck(ActiveCheck):
             transaction=requote.transaction,
         )
 
-    async def _union_based(self, inp, prober, base_text):  # type: ignore[no-untyped-def]
+    async def _union_based(self, inp, prober, base_tx):  # type: ignore[no-untyped-def]
         """Inject UNION SELECT with a unique token; if the token surfaces in the
         response (and our raw SQL did not merely reflect), attacker-chosen data
-        reached the output. Verified with a second, independent token."""
-        hit = await self._union_probe(inp, prober)
+        reached the output. Verified with a second, independent token.
+
+        If every canonical payload is blocked by an input filter, a bounded pass of
+        equivalent spellings (mixed case, comment-spaced keywords) is tried — the
+        token-surfacing oracle is unchanged, so this only ever reaches a real
+        injection behind a lenient filter, never invents one. ``base_tx`` is the
+        unmodified-value response, the baseline the block is judged against."""
+        hit = await self._union_probe(inp, prober, base_tx)
         if hit is None:
             return None
-        payload1, token1, _ = hit
-        verify = await self._union_probe(inp, prober)
+        payload1, token1, _, technique1 = hit
+        verify = await self._union_probe(inp, prober, base_tx)
         if verify is None:
             return None
+        evidence = {
+            "technique": "union-based",
+            "payload": payload1,
+            "surfaced_token": token1,
+            "verification_payload": verify[0],
+            "note": "UNION-selected token surfaced in the response, twice, unreflected.",
+        }
+        if technique1 is not None:
+            # The canonical UNION was filtered; an equivalent spelling reached the DB.
+            evidence["filter_bypassed"] = technique1
+            evidence["note"] += (
+                f" The canonical keyword form was blocked by an input filter; an "
+                f"equivalent spelling ({technique1}) reached the database. This is a "
+                "coverage note, not a second vulnerability — fix the SQL injection."
+            )
         return finding_for_input(
             self,
             inp,
             title="SQL injection (UNION-based)",
             confidence=0.95,
-            evidence={
-                "technique": "union-based",
-                "payload": payload1,
-                "surfaced_token": token1,
-                "verification_payload": verify[0],
-                "note": "UNION-selected token surfaced in the response, twice, unreflected.",
-            },
+            evidence=evidence,
             remediation=_REMEDIATION,
             # The verification probe's response contains the surfaced token — the
             # visible proof that attacker-chosen data reached the output.
             transaction=verify[2],
         )
 
-    async def _union_probe(self, inp, prober):  # type: ignore[no-untyped-def]
+    async def _union_probe(self, inp, prober, base_tx):  # type: ignore[no-untyped-def]
         marker_a = "dqa" + uuid.uuid4().hex[:6]
         marker_b = "dqb" + uuid.uuid4().hex[:6]
         needle = marker_a + marker_b  # only forms if the DB concatenated the markers
-        for payload in union_payloads(marker_a, marker_b):
+        payloads = union_payloads(marker_a, marker_b)
+        filtered = False
+        for payload in payloads:
             r = await prober.send(mutate(inp, payload, marker=needle))
             if not r.ok or r.transaction is None:
                 continue
             if needle in r.transaction.text:
-                return payload, needle, r.transaction
+                return payload, needle, r.transaction, None
+            if not filtered and looks_filtered(base_tx, r.transaction):
+                filtered = True
+        if not filtered:
+            return None  # not blocked — the input is simply not UNION-injectable
+        # Filter-triggered coverage: equivalent spellings of one representative payload.
+        for variant in variants_for(payloads[0], "sql"):
+            vr = await prober.send(mutate(inp, variant.payload, marker=needle))
+            if vr.ok and vr.transaction is not None and needle in vr.transaction.text:
+                return variant.payload, needle, vr.transaction, variant.technique
         return None
 
     async def _time_based(self, inp, prober, base_value, base_ms):  # type: ignore[no-untyped-def]

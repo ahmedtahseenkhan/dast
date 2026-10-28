@@ -267,6 +267,19 @@ BROKEN_ACCESS_CONTROL = CvssMetrics(
 #: banners, verbose errors, directory listings.
 INFO_DISCLOSURE = CvssMetrics(confidentiality=Impact.LOW)
 
+#: An application's AI feature steered by its own input: text sent as *data* is obeyed
+#: as an *instruction*, so the attacker controls what the feature outputs. Integrity
+#: Low — the feature's output is compromised, not the server; anything worse depends on
+#: what consumes that output, and is scored where it is proven (see REFLECTED_XSS).
+PROMPT_INJECTION = CvssMetrics(integrity=Impact.LOW)
+
+#: A rule the server should enforce once and does not — a single-use coupon, voucher or
+#: reward redeemed again. Needs an account (PR:L); integrity Low, because the loss is
+#: bounded by the value of the benefit, not a takeover of data or the server.
+SINGLE_USE_BYPASS = CvssMetrics(
+    privileges_required=PrivilegesRequired.LOW, integrity=Impact.LOW
+)
+
 #: Read of a server config/metadata file that reveals structure — rewrite rules,
 #: internal paths, directory layout — but no credentials. Distinct from
 #: ``REMOTE_FILE_READ``: reading ``.htaccess`` is a partial confidentiality loss, not
