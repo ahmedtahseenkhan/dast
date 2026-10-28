@@ -374,6 +374,35 @@ class FindingTriageHistoryRow(Base):
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class SuppressionRuleRow(Base):
+    """A triage verdict generalised from one finding to every finding of the same
+    shape — same check, host, templated path and (optionally) parameter. Applied to
+    *new* findings when a scan finishes; see :mod:`reports.suppression`. Scoped to
+    the workspace of the finding it was made from (NULL = workspace-less scans)."""
+
+    __tablename__ = "suppression_rules"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    check_id: Mapped[str] = mapped_column(String(128), index=True)
+    host: Mapped[str] = mapped_column(String(255))
+    path_pattern: Mapped[str] = mapped_column(Text)
+    param: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    location: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(24))  # false_positive | accepted_risk
+    note: Mapped[str] = mapped_column(Text, default="")
+    #: The fingerprint whose verdict this rule generalises — the audit trail back to
+    #: the finding a person actually looked at.
+    source_fingerprint: Mapped[str] = mapped_column(String(32))
+    owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    workspace_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    #: Findings this rule has triaged, and when it last did — so a rule that matches
+    #: far more than expected is visible, and a dead one can be retired.
+    hits: Mapped[int] = mapped_column(Integer, default=0)
+    last_matched_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
 class RetestOutcomeRow(Base):
     """The result of re-probing one finding: still there, gone, or the probe itself
     failed. Keyed by fingerprint (not finding id) so the trail survives the scan

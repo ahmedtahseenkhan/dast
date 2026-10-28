@@ -52,6 +52,7 @@ from .models import (
     SsoConfigRow,
     SsoExchangeCodeRow,
     SsoRequestRow,
+    SuppressionRuleRow,
     TargetVerificationRow,
     UserRow,
     WorkspaceMemberRow,
@@ -1085,6 +1086,67 @@ class Repository:
                 }
                 for r in rows
             }
+
+    # ------------------------------------------------------- suppression rules
+    @staticmethod
+    def _rule_dict(r: SuppressionRuleRow) -> dict:
+        return {
+            "id": r.id,
+            "check_id": r.check_id,
+            "host": r.host,
+            "path_pattern": r.path_pattern,
+            "param": r.param,
+            "location": r.location,
+            "status": r.status,
+            "note": r.note,
+            "source_fingerprint": r.source_fingerprint,
+            "owner": r.owner,
+            "workspace_id": r.workspace_id,
+            "created_at": _aware(r.created_at),
+            "hits": r.hits or 0,
+            "last_matched_at": _aware(r.last_matched_at),
+        }
+
+    def create_suppression_rule(self, rule: dict) -> dict:
+        """Store a rule. ``rule`` carries every column but ``hits``/``last_matched_at``."""
+        with self._db.Session() as s, s.begin():
+            row = SuppressionRuleRow(**rule, hits=0)
+            s.add(row)
+            s.flush()
+            return self._rule_dict(row)
+
+    def list_suppression_rules(self) -> list[dict]:
+        """Every rule, oldest first. Visibility is the caller's job."""
+        with self._db.Session() as s:
+            rows = s.scalars(
+                select(SuppressionRuleRow).order_by(SuppressionRuleRow.created_at)
+            ).all()
+            return [self._rule_dict(r) for r in rows]
+
+    def get_suppression_rule(self, rule_id: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.get(SuppressionRuleRow, rule_id)
+            return self._rule_dict(row) if row is not None else None
+
+    def delete_suppression_rule(self, rule_id: str) -> bool:
+        with self._db.Session() as s, s.begin():
+            row = s.get(SuppressionRuleRow, rule_id)
+            if row is None:
+                return False
+            s.delete(row)
+            return True
+
+    def record_suppression_hits(self, hits: dict[str, int], at: datetime) -> None:
+        """Add ``hits[rule_id]`` to each rule's counter and stamp ``last_matched_at``."""
+        if not hits:
+            return
+        with self._db.Session() as s, s.begin():
+            for rule_id, n in hits.items():
+                row = s.get(SuppressionRuleRow, rule_id)
+                if row is None:
+                    continue  # deleted while the scan ran
+                row.hits = (row.hits or 0) + n
+                row.last_matched_at = at
 
     def set_triage_ticket(
         self,

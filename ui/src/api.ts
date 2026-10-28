@@ -7,7 +7,8 @@ import type {
   ShareCreated, Trend, TicketResult, TicketSyncResult, TriageResult, TriageStatus, User, UserCreateBody, UserPatch,
   Verification, VerificationCheck, VerificationMethod, Workspace, WorkspaceMember,
   IntelStatus, IntelRefreshResult, MobileScanResult, MobileScanOptions, SurfaceDiff,
-  ApiDefinitionBody, ApiDefinitionPreview, Target, TargetBody, TargetPatch, TargetScanBody,
+  ApiDefinitionBody, ApiDefinitionPreview, ApiInferResult, Target, TargetBody, TargetPatch, TargetScanBody,
+  SuppressionRule, SuppressionRuleBody, SuppressionRuleCreated, Forecast,
 } from './types'
 
 export type LicenseStatus = {
@@ -372,6 +373,13 @@ export const api = {
     req<{ updated: string[]; status: TriageStatus | null }>('/findings/triage/bulk', {
       method: 'POST', body: JSON.stringify(body),
     }),
+  // ---- suppression rules: one verdict generalised to findings of the same shape
+  listSuppressionRules: () => req<SuppressionRule[]>('/suppression-rules'),
+  /** `dry_run` reports what would match and stores nothing. */
+  createSuppressionRule: (body: SuppressionRuleBody) =>
+    req<SuppressionRuleCreated>('/suppression-rules', { method: 'POST', body: JSON.stringify(body) }),
+  deleteSuppressionRule: (id: string) =>
+    req<null>(`/suppression-rules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   findingHistory: (fingerprint: string) =>
     req<HistoryEntry[]>(`/findings/${encodeURIComponent(fingerprint)}/history`),
   retest: (fingerprint: string) =>
@@ -415,6 +423,12 @@ export const api = {
     req<ReportSchedule>(`/report-schedules/${encodeURIComponent(id)}/send-now`, json('POST')),
 
   // ---- metrics / exports
+  /** When open issues will likely be fixed and which will miss their SLA. */
+  forecast: (workspaceId?: string) => {
+    const qs = new URLSearchParams({ limit: '8' })
+    if (workspaceId) qs.set('workspace_id', workspaceId)
+    return req<Forecast>(`/metrics/forecast?${qs}`)
+  },
   trend: (days: number, workspaceId?: string) => {
     const qs = new URLSearchParams({ days: String(days) })
     if (workspaceId) qs.set('workspace_id', workspaceId)
@@ -514,6 +528,9 @@ export const api = {
   previewApiDefinition: (body: ApiDefinitionBody, baseUrl: string) =>
     req<ApiDefinitionPreview>('/api-definitions/preview',
       json('POST', { definition: body, base_url: baseUrl })),
+  /** Describe the API in a HAR capture as OpenAPI 3. Nothing is stored. */
+  inferApiDefinition: (content: string, baseUrl: string) =>
+    req<ApiInferResult>('/api-definitions/infer', json('POST', { content, base_url: baseUrl })),
 
   // ---- saved targets (writes: operator). `ref` is the id or the exact name.
   listTargets: () => req<Target[]>('/targets'),
@@ -552,6 +569,9 @@ export const api = {
     a.remove()
     setTimeout(() => URL.revokeObjectURL(url), 10_000)
   },
+  /** The one-page management summary, opened in a new tab (print it to save a PDF). */
+  openExecutiveSummary: (id: string): Promise<void> =>
+    openHtml(`/scans/${id}/report/executive.html`, `executive-summary-${id}`),
   // Generate a PDF: render the self-contained HTML report and hand it to the
   // browser's own print engine (choose "Save as PDF"). No server-side browser needed.
   printPdf: async (id: string): Promise<void> => {

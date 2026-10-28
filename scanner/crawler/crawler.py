@@ -39,6 +39,7 @@ from urllib.parse import parse_qsl, urldefrag, urljoin, urlsplit
 import httpx
 from bs4 import BeautifulSoup
 
+from scanner import formfill
 from scanner.http_engine import GuardedHttpEngine
 from scanner.inputs import (
     InjectableInput,
@@ -47,6 +48,7 @@ from scanner.inputs import (
     path_inputs,
     template_url,
 )
+from scanner.stack import StackObserver
 
 from . import discovery
 from .page_signals import detect_challenge, looks_like_spa
@@ -79,6 +81,9 @@ class CrawlConfig:
     walk_json: bool = True
     collapse_templates: bool = True
     emit_header_and_cookie_inputs: bool = True
+    # Submit GET forms (search, filters) with realistic values to reach the pages
+    # they lead to. POST forms are never submitted — see scanner.formfill.
+    submit_get_forms: bool = True
 
 
 @dataclass
@@ -106,6 +111,9 @@ class CrawlResult:
     # Distinct URL templates (``/users/{id}``) that had at least one concrete instance
     # skipped because enough samples of the route had already been fetched.
     templates_collapsed: int = 0
+    # The technology stack the crawled responses revealed (``DetectedTech.to_dict``
+    # rows), so findings can carry fixes written for it. See ``scanner.stack``.
+    stack: list[dict] = field(default_factory=list)
 
     def input_count(self) -> int:
         return len(self.inputs)
@@ -129,6 +137,7 @@ class _CrawlState:
     endpoints_from_js: set[str] = field(default_factory=set)
     cookies_set: dict[str, str] = field(default_factory=dict)
     fetched_endpoints: list[str] = field(default_factory=list)
+    stack: StackObserver = field(default_factory=StackObserver)
 
     def add_input(self, inp: InjectableInput) -> None:
         if inp.key not in self.seen_inputs:
@@ -199,6 +208,7 @@ class Crawler:
             self._emit_header_and_cookie_inputs(state)
         result.endpoints_from_js = sorted(state.endpoints_from_js)
         result.templates_collapsed = len(state.collapsed_templates)
+        result.stack = [d.to_dict() for d in state.stack.detected()]
         return result
 
     # ------------------------------------------------------------ one page
@@ -251,6 +261,11 @@ class Crawler:
 
         content_type = resp.headers.get("content-type", "").lower()
         is_html = "html" in content_type
+        try:
+            cookie_names = discovery.set_cookie_pairs(resp.headers.get_list("set-cookie"))
+        except Exception:  # noqa: BLE001 — a malformed header must not cost the page
+            cookie_names = {}
+        state.stack.observe(resp.headers, resp.text if is_html else "", cookie_names)
         if result.pages_crawled == 1:
             # The seed decides whether the rest of the crawl can exist at all.
             result.seed_status = resp.status_code
@@ -264,7 +279,7 @@ class Crawler:
             return
 
         soup = self._parse(resp.text)
-        self._extract_forms(url, soup, state.add_input)
+        self._extract_forms(url, soup, state.add_input, depth=depth, state=state)
         self._process_links(url, soup, depth, state)
         if self._config.mine_javascript:
             await self._mine_scripts(url, soup, depth, state)
@@ -420,7 +435,13 @@ class Crawler:
                 state.add_input(inp)
 
     def _extract_forms(
-        self, base_url: str, soup: BeautifulSoup, add_input: Callable[[InjectableInput], None]
+        self,
+        base_url: str,
+        soup: BeautifulSoup,
+        add_input: Callable[[InjectableInput], None],
+        *,
+        depth: int | None = None,
+        state: _CrawlState | None = None,
     ) -> None:
         for form in soup.find_all("form"):
             method = (form.get("method") or "GET").upper()
@@ -429,23 +450,35 @@ class Crawler:
                 continue
             location = InputLocation.BODY if method == "POST" else InputLocation.QUERY
 
-            # All named non-file fields (incl. submit buttons, hidden fields) with
-            # their defaults — the "form context" sent alongside whichever field we
-            # inject. Many apps only run a handler when its submit button / hidden
-            # fields are present. File fields are tracked separately (multipart).
+            # All named non-file fields (incl. submit buttons, hidden fields) with a
+            # value each would accept — the "form context" sent alongside whichever
+            # field we inject. Many apps only run a handler when its submit button /
+            # hidden fields are present, and reject an empty required field before
+            # the handler runs; see scanner.formfill. File fields are tracked
+            # separately (multipart).
+            infos = [
+                _field_info(el, soup)
+                for el in form.find_all(["input", "textarea", "select"])
+                if el.get("name")
+            ]
             all_fields: dict[str, str] = {}
             injectable: list[str] = []
             file_fields: list[str] = []
-            for field_el in form.find_all(["input", "textarea", "select"]):
-                name = field_el.get("name")
-                if not name:
-                    continue
-                field_type = (field_el.get("type") or "").lower()
+            for info in infos:
+                name, field_type = info["name"], info["type"]
                 if field_type == "file":
                     file_fields.append(name)
                     continue
-                all_fields[name] = field_el.get("value") or ""
-                if field_type not in _NON_INJECTABLE_INPUT_TYPES:
+                if field_type == "radio":
+                    if name not in all_fields:
+                        group = [i for i in infos if i["name"] == name]
+                        chosen = next((i for i in group if i["checked"]), group[0])
+                        all_fields[name] = formfill.value_for(chosen)
+                elif field_type == "checkbox":
+                    all_fields[name] = info["value"]  # as before: never tick a box
+                else:
+                    all_fields[name] = formfill.value_for(info)
+                if field_type not in _NON_INJECTABLE_INPUT_TYPES and name not in injectable:
                     injectable.append(name)
 
             for name in injectable:
@@ -472,6 +505,48 @@ class Crawler:
                         siblings=dict(all_fields),
                     )
                 )
+
+            # Search and filter forms lead to result pages no link points at.
+            if (
+                state is not None and depth is not None and self._config.submit_get_forms
+            ):
+                target = formfill.get_submission_url(action, method, infos)
+                if target is not None and not self._excluded(target):
+                    self._consider(target, depth, state)
+
+
+def _field_info(el, soup: BeautifulSoup) -> dict:  # type: ignore[no-untyped-def]
+    """What the HTML says about one form field, for :func:`scanner.formfill.value_for`."""
+    tag = el.name
+    if tag == "textarea":
+        kind, value = "textarea", el.get_text() or ""
+    elif tag == "select":
+        kind, value = "select", ""
+    else:
+        kind, value = (el.get("type") or "text").lower(), el.get("value") or ""
+    info = {
+        "name": el.get("name"), "type": kind, "value": value,
+        "checked": el.has_attr("checked"),
+        **{k: el.get(k) for k in ("id", "placeholder", "autocomplete", "pattern", "min",
+                                  "max", "step", "minlength", "maxlength")},
+    }
+    if tag == "select":
+        options = el.find_all("option")
+        info["options"] = [(o.get("value") if o.has_attr("value") else o.get_text()).strip()
+                           for o in options]
+        chosen = next((o for o in options if o.has_attr("selected")), None)
+        if chosen is not None:
+            info["selected"] = (
+                chosen.get("value") if chosen.has_attr("value") else chosen.get_text()
+            ).strip()
+    label = None
+    if el.get("id"):
+        label = soup.find("label", attrs={"for": el.get("id")})
+    if label is None:
+        label = el.find_parent("label")
+    if label is not None:
+        info["label"] = " ".join(label.get_text(" ").split())[:80]
+    return info
 
 
 def _origin(url: str) -> str:

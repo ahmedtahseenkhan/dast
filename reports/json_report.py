@@ -9,6 +9,8 @@ from detection import Finding
 from detection.evidence import to_dict as tx_to_dict
 
 from .diff import to_diff_json
+from .executive import build_brief
+from .fixes import fixes_for
 from .model import ScanReport
 from .references import cve_ids, finding_references
 from .reproduction import curl_command, reproduction_notes
@@ -37,6 +39,7 @@ def _triage_entry(report: ScanReport, f: Finding) -> dict[str, Any] | None:
 
 
 def to_json(report: ScanReport) -> dict[str, Any]:
+    stack = report.detected_stack()
     doc: dict[str, Any] = {
         "tool": {"name": report.tool_name, "version": report.tool_version},
         "branding": report.branding(),
@@ -54,6 +57,10 @@ def to_json(report: ScanReport) -> dict[str, Any]:
             "authorizations": report.authorizations,
         },
         "stats": report.stats,
+        # Technologies the scan detected, each with the evidence it rests on.
+        "stack": stack,
+        # The management summary (reports/executive.py), as data.
+        "executive": build_brief(report).to_dict(),
         "summary": report.summary(),
         "findings": [
             {
@@ -78,6 +85,8 @@ def to_json(report: ScanReport) -> dict[str, Any]:
                 "method": f.method,
                 "evidence": f.evidence,
                 "remediation": f.remediation,
+                # Snippets written for the detected stack; [] when none applies.
+                "fixes": [x.to_dict() for x in fixes_for(f, stack)],
                 "verified": f.verified,
                 # Null when the report carries no triage entry for this finding.
                 "triage": _triage_entry(report, f),

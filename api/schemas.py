@@ -284,6 +284,37 @@ class ApiDefinitionPreviewOut(BaseModel):
     inputs: int = 0
 
 
+class ApiInferIn(BaseModel):
+    """A HAR capture to describe as an OpenAPI 3 document. Parsed in memory and
+    discarded — nothing is stored and nothing is fetched."""
+
+    content: str = Field(
+        ..., min_length=1, max_length=10 * 1024 * 1024,
+        description="The HAR capture (JSON text), e.g. exported from browser devtools.",
+    )
+    base_url: str = Field(
+        default="", max_length=2048,
+        description="The API's base URL. Its host narrows the capture and becomes the "
+        "document's server; omitted, the host most requests went to is used.",
+    )
+    hosts: list[str] = Field(
+        default_factory=list, max_length=20,
+        description="Describe requests to these hosts only (overrides base_url's host).",
+    )
+    title: str = Field(default="", max_length=200)
+
+
+class ApiInferOut(BaseModel):
+    #: The inferred OpenAPI 3.0 document.
+    openapi: dict[str, Any]
+    operations: int
+    #: Requests that contributed to the document.
+    samples: int
+    #: Entries left out, by reason: static, analytics, other_host, page, preflight, …
+    skipped: dict[str, int] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+
+
 class QuickScanIn(BaseModel):
     """One-call scan: derive scope from the URL, record authorization, and start."""
 
@@ -686,6 +717,20 @@ class InjectableInputOut(BaseModel):
 TriageStatus = Literal["new", "confirmed", "false_positive", "accepted_risk", "fixed"]
 
 
+class FixOut(BaseModel):
+    """A fix snippet written for one technology the scan detected on the target."""
+
+    tech: str
+    label: str
+    #: Where the snippet goes ("nginx.conf — server block").
+    where: str
+    language: str
+    code: str
+    note: str = ""
+    #: The evidence the technology was detected from ("Server: nginx/1.24").
+    because: str = ""
+
+
 class FindingOut(BaseModel):
     check_id: str
     title: str
@@ -716,6 +761,18 @@ class FindingOut(BaseModel):
     note: str = ""
     assignee: str | None = None
     due_at: datetime | None = None
+    # Fix snippets for the stack the scan detected (empty when none was detected or
+    # nothing detected has one); see reports/fixes.py.
+    fixes: list[FixOut] = Field(default_factory=list)
+
+
+class PriorityOut(BaseModel):
+    """Deterministic triage priority — a 0–100 score, a P1–P4 band, and the
+    human-readable factors that produced it. Computed offline, no model involved."""
+
+    score: float
+    band: str
+    factors: list[str] = Field(default_factory=list)
 
 
 class IssueOut(BaseModel):
@@ -723,6 +780,12 @@ class IssueOut(BaseModel):
     check_id: str
     title: str
     severity: str
+    cvss_score: float = 0.0
+    verified: bool = False
+    #: False when at least one scan reached this finding with no authenticated
+    #: session (i.e. it is reachable without logging in).
+    requires_auth: bool = True
+    priority: PriorityOut | None = None
     cwe: str
     target_url: str
     param: str | None
@@ -752,6 +815,51 @@ class TriageIn(BaseModel):
         default=None,
         description="Remediation deadline — for accepted_risk, when the acceptance expires.",
     )
+
+
+class SuppressionRuleIn(BaseModel):
+    """Generalise a verdict on one finding to every finding of the same shape."""
+
+    fingerprint: str
+    scope: Literal["similar", "check_on_host"] = Field(
+        default="similar",
+        description="similar: same check, host, templated path and parameter. "
+        "check_on_host: same check anywhere on the host.",
+    )
+    status: Literal["false_positive", "accepted_risk"]
+    note: str = Field(..., min_length=1, description="Why — shown on every finding it triages.")
+    apply_existing: bool = Field(
+        default=True, description="Also triage matching open findings from earlier scans."
+    )
+    dry_run: bool = Field(
+        default=False, description="Report what would match; store and change nothing."
+    )
+
+
+class SuppressionRuleOut(BaseModel):
+    id: str
+    check_id: str
+    host: str
+    path_pattern: str
+    param: str | None = None
+    location: str | None = None
+    status: str
+    note: str
+    source_fingerprint: str
+    owner: str | None = None
+    workspace_id: str | None = None
+    created_at: datetime | None = None
+    hits: int = 0
+    last_matched_at: datetime | None = None
+    #: One readable line: what the rule covers.
+    description: str = ""
+
+
+class SuppressionRuleCreatedOut(BaseModel):
+    rule: SuppressionRuleOut
+    #: Fingerprints triaged now (or that would be, for a dry run).
+    applied: list[str] = Field(default_factory=list)
+    dry_run: bool = False
 
 
 class TriageBulkIn(BaseModel):
@@ -1424,6 +1532,24 @@ class TrendOut(BaseModel):
     )
     mttr_days: dict[str, float | None]
     totals: TrendTotalsOut
+
+
+class ForecastOut(BaseModel):
+    """Kaplan–Meier remediation forecast (reports/forecast.py)."""
+
+    generated_at: str
+    #: Per severity: basis (severity | pooled | null), events, censored, median_days,
+    #: p80_days, longest_days.
+    models: list[dict[str, Any]] = Field(default_factory=list)
+    #: The most urgent open issues: band, p_breach, due, predicted_fix, age_days …
+    issues: list[dict[str, Any]] = Field(default_factory=list)
+    #: Every open issue the forecast covered (``issues`` may be truncated).
+    issues_total: int = 0
+    #: Open issues per band (overdue, likely, at_risk, on_track, unknown, no_deadline),
+    #: plus likely_within_horizon and horizon_days.
+    summary: dict[str, int] = Field(default_factory=dict)
+    flow: dict[str, Any] = Field(default_factory=dict)
+    notes: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------- branding

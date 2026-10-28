@@ -12,6 +12,7 @@ Endpoints:
   GET  /scans/{scan_id}/inputs  discovered injectable inputs
   GET  /scans/{scan_id}/findings          verified findings (+ triage status)
   GET  /scans/{scan_id}/report.json|html|sarif   downloadable reports
+  GET  /scans/{scan_id}/report/executive.html|pdf  one-page management summary
   GET  /findings                issues (findings deduped across scans) + status
   POST /findings/{fp}/triage    set triage status (new|confirmed|false_positive|…)
   POST /findings/{fp}/retest    re-run the check; auto-sets fixed/confirmed
@@ -22,6 +23,9 @@ Endpoints:
   *    /workspaces, /assets, /verifications   tenancy, inventory, ownership proof
   GET  /findings/{fp}/history   triage + retest timeline
   POST /findings/triage/bulk    triage many issues at once
+  GET|POST /suppression-rules, DELETE /suppression-rules/{id}
+                                generalise a false-positive verdict to similar findings
+  POST /api-definitions/infer   OpenAPI 3 document inferred from a HAR capture
   PATCH /schedules/{id}         edit a persisted schedule
   GET  /scans/{id}/report/compliance.csv|pdf, /report/diff.html
   *    /integrations              notification channels + issue trackers (admin)
@@ -70,7 +74,13 @@ from recon import DEFAULT_PORTS, ReconGuard, discover, findings_for, scan_hosts
 from reports import ScanReport, render_html, to_json, to_sarif
 from scanner.crawler.dom_probe import available as dom_available
 from scanner.http_engine import FormLoginConfig
-from scanner.importers import DefinitionError, parse_definition, resolved_format
+from scanner.importers import (
+    DefinitionError,
+    detect_format,
+    infer_openapi,
+    parse_definition,
+    resolved_format,
+)
 from scanner.scope import ScopeConfig, ScopeError, ScopeRule, egress_refusal, host_of
 from storage import DEFAULT_URL
 
@@ -82,6 +92,8 @@ from .schemas import (
     ApiDefinitionPreviewIn,
     ApiDefinitionPreviewOut,
     ApiEndpointOut,
+    ApiInferIn,
+    ApiInferOut,
     AuditEventOut,
     AuthorizationOut,
     AuthorizeIn,
@@ -91,6 +103,7 @@ from .schemas import (
     DiscoverIn,
     DiscoverOut,
     FindingOut,
+    FixOut,
     HistoryEntryOut,
     HostScanOut,
     InjectableInputOut,
@@ -110,6 +123,9 @@ from .schemas import (
     ScopeConfigIn,
     ScopeConfigOut,
     ScopeRuleOut,
+    SuppressionRuleCreatedOut,
+    SuppressionRuleIn,
+    SuppressionRuleOut,
     TokenCreatedOut,
     TokenCreateIn,
     TokenOut,
@@ -971,6 +987,40 @@ async def preview_api_definition(payload: ApiDefinitionPreviewIn) -> ApiDefiniti
     )
 
 
+@app.post("/api-definitions/infer", response_model=ApiInferOut)
+async def infer_api_definition(payload: ApiInferIn) -> ApiInferOut:
+    """Describe the API a HAR capture exercises as an OpenAPI 3 document.
+
+    Routes are templated (``/users/41`` → ``/users/{userId}``), parameter and body
+    types and required fields are inferred from the observed values, and each
+    observed response status gets a schema read off the JSON bodies. Deterministic
+    statistics over the capture — no model, no network, nothing stored.
+
+    A capture of a logged-in session holds live credentials: no header or cookie
+    value is copied, examples are withheld for anything secret- or person-shaped,
+    and response bodies contribute types only. The document is a starting point to
+    review; it is usable directly as a scan's ``api_definition`` (format openapi).
+    """
+    if detect_format(payload.content) != "har":
+        raise HTTPException(
+            status_code=422,
+            detail="not a HAR capture — export one from the browser's devtools "
+            "(Network tab → Save all as HAR)",
+        )
+    result = infer_openapi(
+        payload.content,
+        base_url=payload.base_url or None,
+        include_hosts={h.strip().lower() for h in payload.hosts if h.strip()} or None,
+        title=payload.title or None,
+    )
+    if not result.operations:
+        raise HTTPException(
+            status_code=422,
+            detail="api_definition: " + ("; ".join(result.warnings) or "no API requests found"),
+        )
+    return ApiInferOut(**result.to_dict())
+
+
 def _endpoint_filter(selectors) -> list[dict] | None:  # type: ignore[no-untyped-def]
     """The operator's endpoint selection as the state layer stores it, or None for
     "every operation" — which is what an empty selection and an absent one both mean."""
@@ -1621,6 +1671,38 @@ async def get_report_html(scan_id: str, request: Request) -> HTMLResponse:
     return HTMLResponse(render_html(_build_report(_require_scan(scan_id, request))))
 
 
+@app.get("/scans/{scan_id}/report/executive.html", response_class=HTMLResponse)
+async def get_executive_html(scan_id: str, request: Request) -> HTMLResponse:
+    """A one-to-two-page management summary: posture, business impact, what changed,
+    what to fix first and by when, and what the scan did not cover. Written from
+    fixed templates over the scan's data (reports/executive.py)."""
+    from reports.executive import render_executive_html
+
+    return HTMLResponse(render_executive_html(_build_report(_require_scan(scan_id, request))))
+
+
+@app.get("/scans/{scan_id}/report/executive.pdf")
+async def get_executive_pdf(scan_id: str, request: Request) -> Response:
+    from reports import pdf_report
+    from reports.executive import render_executive_html
+
+    report = _build_report(_require_scan(scan_id, request))  # 404s first if unknown
+    if not pdf_report.available():
+        return JSONResponse(
+            status_code=501,
+            content={"detail": "PDF export requires Chromium in the server image "
+                     "(install the 'browser' extra + `playwright install chromium`). "
+                     "The HTML version is available at report/executive.html."},
+        )
+    pdf = await pdf_report.html_to_pdf(
+        render_executive_html(report), footer_brand=report.brand_name
+    )
+    return Response(
+        content=pdf, media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="executive-{scan_id}.pdf"'},
+    )
+
+
 @app.get("/scans/{scan_id}/report.junit")
 async def get_report_junit(scan_id: str, request: Request) -> Response:
     from reports import to_junit
@@ -1817,7 +1899,19 @@ async def get_report_pdf(scan_id: str, request: Request) -> Response:
 async def get_scan_findings(scan_id: str, request: Request) -> list[FindingOut]:
     record = _require_scan(scan_id, request)
     triage = state.triage_for([f.fingerprint for f in record.findings])
-    return [_finding_out(f, triage=triage.get(f.fingerprint)) for f in record.findings]
+    stack = _scan_stack(record)
+    return [
+        _finding_out(f, triage=triage.get(f.fingerprint), stack=stack) for f in record.findings
+    ]
+
+
+def _scan_stack(record: ScanRecord) -> list[dict]:
+    """The stack a scan detected — recorded in its result, or (for a scan from before
+    detection existed) read off the stored proving responses."""
+    from reports.fixes import stack_from_findings
+
+    stored = (record.result or {}).get("stack")
+    return stored if isinstance(stored, list) else stack_from_findings(record.findings)
 
 
 def _truthy(value: str | None) -> bool:
@@ -1920,6 +2014,61 @@ async def set_triage(fingerprint: str, payload: TriageIn, request: Request) -> T
         fingerprint=fingerprint, status=payload.status, note=payload.note,
         assignee=t.get("assignee"), due_at=t.get("due_at"),
     )
+
+
+def _rule_out(rule: dict) -> SuppressionRuleOut:
+    from reports.suppression import describe
+
+    return SuppressionRuleOut(**rule, description=describe(rule))
+
+
+@app.get("/suppression-rules", response_model=list[SuppressionRuleOut])
+async def list_suppression_rules(request: Request) -> list[SuppressionRuleOut]:
+    """Suppression rules the caller can see, oldest first, with how many findings
+    each has triaged."""
+    caller = _caller(request)
+    return [
+        _rule_out(r)
+        for r in state.repo.list_suppression_rules()
+        if _visible(caller, r.get("owner"), r.get("workspace_id"))
+    ]
+
+
+@app.post("/suppression-rules", response_model=SuppressionRuleCreatedOut)
+async def create_suppression_rule(
+    payload: SuppressionRuleIn, request: Request
+) -> SuppressionRuleCreatedOut:
+    """Turn a false-positive / accepted-risk verdict on one finding into a rule that
+    triages every finding of the same shape — now (``apply_existing``) and as later
+    scans find them. ``dry_run`` reports the matches without storing anything."""
+    caller = _require_fingerprint(request, payload.fingerprint)
+    out = state.create_suppression_rule(
+        payload.fingerprint,
+        scans=_visible_scan_rows(caller),
+        scope=payload.scope,
+        status=payload.status,
+        note=payload.note.strip(),
+        actor=caller["id"],
+        apply_existing=payload.apply_existing,
+        dry_run=payload.dry_run,
+    )
+    if out is None:
+        raise HTTPException(status_code=404, detail="no finding with that fingerprint")
+    rule, applied = out
+    return SuppressionRuleCreatedOut(
+        rule=_rule_out(rule), applied=applied, dry_run=payload.dry_run
+    )
+
+
+@app.delete("/suppression-rules/{rule_id}", status_code=204)
+async def delete_suppression_rule(rule_id: str, request: Request) -> None:
+    """Stop a rule matching future findings. Findings it already triaged keep their
+    verdict; reopen them explicitly if that is wanted."""
+    caller = _caller(request)
+    rule = state.repo.get_suppression_rule(rule_id)
+    if rule is None or not _visible(caller, rule.get("owner"), rule.get("workspace_id")):
+        raise HTTPException(status_code=404, detail="suppression rule not found")
+    state.delete_suppression_rule(rule_id, actor=caller["id"])
 
 
 @app.get("/findings/{fingerprint}/history", response_model=list[HistoryEntryOut])
@@ -2034,10 +2183,13 @@ def _curl_out(f) -> str | None:  # type: ignore[no-untyped-def]
 
 
 def _finding_out(  # type: ignore[no-untyped-def]
-    f, status: str | None = None, triage: dict | None = None
+    f, status: str | None = None, triage: dict | None = None, stack: list[dict] | None = None
 ) -> FindingOut:
     """``triage`` is the fingerprint's triage-map entry, when the caller has one:
-    its status / note / assignee / due date ride along with the finding."""
+    its status / note / assignee / due date ride along with the finding. ``stack``
+    (the scan's detected technologies) adds fix snippets written for it."""
+    from reports.fixes import fixes_for
+
     t = triage or {}
     status = status or t.get("status") or "new"
     return FindingOut(
@@ -2053,6 +2205,7 @@ def _finding_out(  # type: ignore[no-untyped-def]
         note=t.get("note") or "",
         assignee=t.get("assignee"),
         due_at=t.get("due_at"),
+        fixes=[FixOut(**x.to_dict()) for x in fixes_for(f, stack or [])],
     )
 
 

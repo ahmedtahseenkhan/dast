@@ -18,6 +18,7 @@ from .definition import (
 )
 from .fetch import FetchedDefinition, fetch_definition
 from .har import load_har, parse_har
+from .infer import InferenceResult, infer_openapi
 from .model import WRITE_METHODS, AuthScheme, ImportResult, Operation
 from .openapi import load_spec, parse_openapi
 from .postman import load_collection, parse_postman
@@ -27,7 +28,9 @@ __all__ = [
     "DefinitionError",
     "DefinitionSummary",
     "FetchedDefinition",
+    "InferenceResult",
     "fetch_definition",
+    "infer_openapi",
     "detect_format",
     "parse_definition",
     "resolved_format",

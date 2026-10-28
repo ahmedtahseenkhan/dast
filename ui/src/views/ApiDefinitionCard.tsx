@@ -4,7 +4,7 @@ import { Card, Notice } from '../ui'
 import { definitionLabel } from './Targets'
 import type {
   ApiDefinitionBody, ApiDefinitionFormat, ApiDefinitionPreview, ApiDefinitionSummary,
-  ApiEndpoint, EndpointSelector,
+  ApiEndpoint, ApiInferResult, EndpointSelector,
 } from '../types'
 
 /** A file the operator picked, held in memory until the scan starts. */
@@ -61,6 +61,37 @@ export function ApiDefinitionCard({
   const fileId = useId()
   const formatId = useId()
   const envId = useId()
+  // A HAR converted to an inferred OpenAPI document, waiting for the operator to
+  // download it or adopt it as this scan's definition.
+  const [inferred, setInferred] = useState<ApiInferResult | null>(null)
+  const [inferring, setInferring] = useState(false)
+  const [inferErr, setInferErr] = useState<string | null>(null)
+  useEffect(() => { setInferred(null); setInferErr(null) }, [definition])
+
+  async function inferOpenApi() {
+    if (!definition) return
+    setInferring(true); setInferErr(null)
+    try { setInferred(await api.inferApiDefinition(definition.content, baseUrl.trim())) }
+    catch (e) { setInferErr(String(e instanceof Error ? e.message : e)) }
+    finally { setInferring(false) }
+  }
+  const inferredName = () => `${(definition?.name ?? 'capture').replace(/\.har$/i, '')}.openapi.json`
+  function downloadInferred() {
+    if (!inferred) return
+    const blob = new Blob([JSON.stringify(inferred.openapi, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url; a.download = inferredName()
+    document.body.appendChild(a); a.click(); a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+  function adoptInferred() {
+    if (!inferred) return
+    // Swapping the definition re-runs the preview above, so the endpoint list now
+    // shows templated routes (/users/{userId}) instead of every recorded URL.
+    setFormat('openapi')
+    setDefinition({ name: inferredName(), content: JSON.stringify(inferred.openapi, null, 2) })
+  }
 
   // Parse on the server as soon as there is something to parse: the operator sees
   // the endpoints without a second click, and a document we cannot read says so
@@ -219,6 +250,42 @@ export function ApiDefinitionCard({
               {definition.name} · {(definition.content.length / 1024).toFixed(0)} KB
               {preview ? ` — ${endpoints.length} endpoints, ${preview.inputs} inputs` : ''}
             </p>
+          )}
+          {definition && preview?.format === 'har' && !loading && (
+            <div className="notice" style={{ marginTop: 10 }}>
+              {!inferred ? (
+                <>
+                  <strong>This is a recording, not a specification.</strong> Each visited URL is its own
+                  endpoint, so <code>/users/41</code> and <code>/users/42</code> are tested twice and nothing is
+                  typed. Converting infers the routes (<code>/users/{'{userId}'}</code>), parameter types and
+                  required fields from the traffic. Nothing is stored, and no token, cookie or password from the
+                  capture is copied into the result.
+                  <div style={{ marginTop: 8 }}>
+                    <button type="button" className="sm" disabled={inferring} onClick={inferOpenApi}>
+                      {inferring ? <span className="spinner" /> : null} Convert to OpenAPI
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <strong>Inferred {inferred.operations} operation{inferred.operations === 1 ? '' : 's'}</strong>{' '}
+                  from {inferred.samples} request{inferred.samples === 1 ? '' : 's'}
+                  {Object.keys(inferred.skipped).length > 0 && (
+                    <> (skipped {Object.entries(inferred.skipped).map(([why, n]) => `${n} ${why.replace('_', ' ')}`).join(', ')})</>
+                  )}. Review it before treating it as the API&apos;s contract.
+                  {inferred.warnings.length > 0 && (
+                    <ul className="hint" style={{ margin: '6px 0 0' }}>
+                      {inferred.warnings.map((w) => <li key={w}>{w}</li>)}
+                    </ul>
+                  )}
+                  <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+                    <button type="button" className="sm" onClick={adoptInferred}>Use it for this scan</button>
+                    <button type="button" className="ghost sm" onClick={downloadInferred}>Download {inferredName()}</button>
+                  </div>
+                </>
+              )}
+              {inferErr && <div role="alert" style={{ marginTop: 8 }}><Notice error={inferErr} /></div>}
+            </div>
           )}
           </>
           )}

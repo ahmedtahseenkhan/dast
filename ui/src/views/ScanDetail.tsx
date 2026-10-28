@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, hasRole } from '../api'
 import type {
   ApiCoverage, ApiCoverageStatus, ApiDrift, ComplianceReport, ComplianceStandard, DiffRow, Finding,
+  FixSnippet, StackTech,
   Scan, ScanDiff, SurfaceDiff, SurfaceDiffRow,
 } from '../types'
 import { TRIAGE_STATUSES } from '../types'
@@ -247,6 +248,13 @@ export function ScanDetail() {
               >
                 <Icon.report /> PDF
               </button>
+              <button
+                className="subtle sm"
+                title="One-page summary for management: posture, impact, what to fix first"
+                onClick={() => api.openExecutiveSummary(scan.id).catch(fail)}
+              >
+                <Icon.report /> Executive summary
+              </button>
             </span>
           }>
             <SevBar counts={sev} />
@@ -341,6 +349,7 @@ function CoveragePanel({ scan }: { scan: Scan }) {
         <ApiDriftNote drift={r?.api_drift} />
         <ApiCoverageTable coverage={r?.api_coverage} />
         <ScanHealth scan={scan} />
+        <DetectedStack stack={r?.stack} />
         {manual.length > 0 && (
           <details style={{ marginTop: 12 }}>
             <summary className="muted" style={{ cursor: 'pointer', fontSize: 12.5 }}>
@@ -413,6 +422,50 @@ const COVERAGE_TONE: Record<ApiCoverageStatus, string> = {
  *  rejected our sample request with 422 produces exactly the same empty result as
  *  one that was tested thoroughly and is sound. The table is the difference between
  *  a clean bill of health and a list of things nobody looked at. */
+/** The technologies the scan detected — what the per-finding fixes are written for.
+ *  Implied entries (PHP under WordPress) are left out; the evidence is one click away. */
+function DetectedStack({ stack }: { stack?: StackTech[] }) {
+  const seen = (stack ?? []).filter((t) => t.evidence.some((e) => !e.startsWith('implied by')))
+  if (seen.length === 0) return null
+  return (
+    <div style={{ marginTop: 12, fontSize: 13 }}>
+      <span className="muted">Technology detected: </span>
+      {seen.map((t) => <span key={t.tech} className="chip" style={{ marginRight: 6 }}>{t.label}</span>)}
+      <details style={{ marginTop: 6 }}>
+        <summary className="muted" style={{ fontSize: 12, cursor: 'pointer' }}>How was this detected?</summary>
+        <ul style={{ margin: '6px 0 0', paddingLeft: 18, fontSize: 12 }}>
+          {seen.map((t) => (
+            <li key={t.tech}><b>{t.label}</b> <span className="muted">— {t.evidence.join('; ')}</span></li>
+          ))}
+        </ul>
+      </details>
+    </div>
+  )
+}
+
+/** Fix snippets for the stack the scan detected, each saying where it goes and what
+ *  the technology was detected from. Written from rules, not generated. */
+function StackFixes({ fixes }: { fixes?: FixSnippet[] }) {
+  if (!fixes || fixes.length === 0) return null
+  return (
+    <div style={{ marginTop: 12 }}>
+      <div className="section-label">Fix for this stack</div>
+      {fixes.map((x) => (
+        <div key={`${x.tech}-${x.where}`} style={{ marginTop: 8 }}>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 12.5 }}>
+            <b>{x.label}</b>
+            <span className="muted">{x.where}</span>
+            {x.because && <span className="muted" style={{ fontSize: 11.5 }}>· detected from {x.because}</span>}
+            <span style={{ marginLeft: 'auto' }}><CopyButton text={x.code} /></span>
+          </div>
+          <pre className="code" style={{ marginTop: 4 }}>{x.code}</pre>
+          {x.note && <p className="hint" style={{ marginTop: 4 }}>{x.note}</p>}
+        </div>
+      ))}
+    </div>
+  )
+}
+
 function ApiCoverageTable({ coverage }: { coverage?: ApiCoverage | null }) {
   const [open, setOpen] = useState(false)
   if (!coverage || coverage.total === 0) return null
@@ -1001,6 +1054,7 @@ function FindingRow({ f, onChange, canTriage, trackers }: {
           <FindingTabs f={f} idBase={bodyId} />
 
           {f.remediation && <div className="rem"><b>Remediation.</b> {f.remediation}</div>}
+          <StackFixes fixes={f.fixes} />
           <ScanThisSpec f={f} />
           <FindingLinks f={f} />
 

@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 from detection import Finding, Severity, Stride
 
 from .diff import render_diff_html
+from .fixes import fixes_for
 from .model import ScanReport
 from .references import cve_ids, cve_url, cwe_url, finding_references, owasp_url
 from .reproduction import curl_command, reproduction_notes
@@ -289,6 +290,11 @@ pre .hl{color:#ffd166; font-weight:700;}
 @media print{.copybtn{display:none;}}
 .rem{background:var(--rem-bg); border:1px solid var(--rem-line); border-radius:9px;
   padding:11px 13px; font-size:13.5px; margin-top:12px; color:var(--rem-ink);}
+.fix{margin-top:10px;}
+.fix-h{font-size:12.5px; color:var(--text-2);}
+.fix-h b{color:var(--text-1);}
+.fix-why{color:var(--muted); font-size:11.5px;}
+.fix-note{font-size:12px; color:var(--text-2); margin-top:5px; line-height:1.5;}
 .brk{width:100%; border-collapse:collapse; font-size:13px;}
 .brk th{text-align:left; color:var(--muted); font-weight:500; font-size:12px; padding:5px 6px;
   border-bottom:1px solid var(--line-2);}
@@ -679,7 +685,7 @@ def _analysis(report: ScanReport, findings: list[Finding], summary: dict[str, in
         return (f"The scan of <b>{seed}</b> completed with <b>no verified vulnerabilities</b> "
                 "in the tested surface. Configuration hygiene and coverage are still worth "
                 "reviewing, but nothing exploitable was confirmed.")
-    parts = [f"The scan of <b>{seed}</b> surfaced <b>{total}</b> verified finding(s)."]
+    parts = [f"The scan of <b>{seed}</b> surfaced <b>{total}</b> finding(s)."]
     sev_bits = [f"{summary[str(s)]} {str(s)}" for s in _SEV_SEQ if summary.get(str(s), 0)]
     if sev_bits:
         parts.append("By severity: " + ", ".join(sev_bits) + ".")
@@ -777,6 +783,24 @@ def _evidence_rows(f: Finding) -> str:
 def _remediation_html(f: Finding) -> str:
     return (f'<div class="rem"><strong>Remediation.</strong> {escape(f.remediation)}</div>'
             if f.remediation else "")
+
+
+def _fixes_html(f: Finding, stack: list[dict]) -> str:
+    """Snippets written for the technologies the scan detected — each saying where
+    it goes and what it was detected from. Empty when there is nothing specific."""
+    fixes = fixes_for(f, stack)
+    if not fixes:
+        return ""
+    blocks = []
+    for fx in fixes:
+        why = (f' <span class="fix-why">· detected from {escape(fx.because)}</span>'
+               if fx.because else "")
+        note = f'<div class="fix-note">{escape(fx.note)}</div>' if fx.note else ""
+        blocks.append(
+            f'<div class="fix"><div class="fix-h"><b>{escape(fx.label)}</b> — '
+            f"{escape(fx.where)}{why}</div><pre>{escape(fx.code)}</pre>{note}</div>"
+        )
+    return f'<div class="sec-h">Fix for this stack</div>{"".join(blocks)}'
 
 
 def _description(f: Finding) -> str:
@@ -999,7 +1023,9 @@ def _affected_block(items: list[Finding]) -> str:
       </table></div>"""
 
 
-def _group_html(vid: int, rep: Finding, sev: Severity, items: list[Finding]) -> str:
+def _group_html(
+    vid: int, rep: Finding, sev: Severity, items: list[Finding], stack: list[dict] | None = None
+) -> str:
     color = _SEV_COLOR.get(sev, "#898781")
     ink = _SEV_BADGE_INK.get(sev, "#ffffff")
     count = len(items)
@@ -1019,6 +1045,7 @@ def _group_html(vid: int, rep: Finding, sev: Severity, items: list[Finding]) -> 
       {_affected_block(items)}
       {_http_evidence(rep)}
       {_remediation_html(rep)}
+      {_fixes_html(rep, stack or [])}
       {_references_block(rep)}
     </div>"""
 
@@ -1030,7 +1057,9 @@ _RISK_SECTIONS = [
 ]
 
 
-def _findings_by_section(groups: list[tuple[Finding, Severity, list[Finding]]]) -> str:
+def _findings_by_section(
+    groups: list[tuple[Finding, Severity, list[Finding]]], stack: list[dict] | None = None
+) -> str:
     out, vid = [], 0
     for sev, heading in _RISK_SECTIONS:
         sect = [g for g in groups if g[1] == sev]
@@ -1044,7 +1073,7 @@ def _findings_by_section(groups: list[tuple[Finding, Severity, list[Finding]]]) 
         )
         for rep, _s, items in sect:
             vid += 1
-            out.append(_group_html(vid, rep, sev, items))
+            out.append(_group_html(vid, rep, sev, items, stack))
     return "".join(out)
 
 
@@ -1107,6 +1136,12 @@ def _metadata_panel(report: ScanReport) -> str:
         cells.append(("Withheld findings", escape(str(stats["withheld_findings"]))))
     if stats.get("note"):
         cells.append(("Note", escape(str(stats["note"]))))
+    detected = [
+        d for d in report.detected_stack()
+        if not all(str(e).startswith("implied by") for e in d.get("evidence") or [])
+    ]
+    if detected:
+        cells.append(("Technology detected", escape(", ".join(d["label"] for d in detected))))
     body = "".join(f"<div><span>{escape(lab)}</span><b>{val}</b></div>" for lab, val in cells)
     return f"""
   <div class="panel">
@@ -1210,7 +1245,7 @@ def render_html(report: ScanReport) -> str:
     strip, legend = _severity_strip(summary)
 
     findings_html = (
-        _findings_by_section(groups) if findings
+        _findings_by_section(groups, report.detected_stack()) if findings
         else '<p class="none">No verified findings.</p>'
     )
 

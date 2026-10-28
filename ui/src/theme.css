@@ -291,6 +291,16 @@ details.adv > summary::-webkit-details-marker { display: none; }
 
 /* ------------------------------------------------ triage, org, schedules */
 .pill.overdue, .pill.regressed, .pill.unverified { background: color-mix(in srgb, var(--crit) 16%, transparent); color: var(--crit); }
+/* Triage priority bands (deterministic score → P1 urgent … P4 low). Text colours are
+   chosen for ≥4.5:1 on their own tint: the raw severity tokens are too light on the
+   light theme (P3 yellow measured 1.5:1) and the red is short of AA on dark. */
+.pill.prio-p1 { background: color-mix(in srgb, var(--crit) 18%, transparent); color: #ff6b5f; }
+.pill.prio-p2 { background: color-mix(in srgb, var(--high) 18%, transparent); color: var(--high); }
+.pill.prio-p3 { background: color-mix(in srgb, var(--med) 20%, transparent); color: var(--med); }
+.pill.prio-p4 { background: var(--line-2); color: var(--ink-2); }
+:root[data-theme='light'] .pill.prio-p1 { color: #b42318; }
+:root[data-theme='light'] .pill.prio-p2 { color: #b54708; }
+:root[data-theme='light'] .pill.prio-p3 { color: #8a5a00; }
 .pill.verified, .pill.enabled { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
 .pill.disabled { background: var(--line-2); color: var(--ink-2); }
 .chip.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }

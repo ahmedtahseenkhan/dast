@@ -209,7 +209,8 @@ TRIAGE_STATUSES = ("new", "confirmed", "false_positive", "accepted_risk", "fixed
 
 # Residual test categories that still need human judgement after the automated checks
 # have run. The automatable slices ARE covered (OTP brute-force → otp-no-rate-limit;
-# negative/zero price/qty → business-logic-numeric-tampering; live deser sink →
+# negative/zero price/qty → business-logic-numeric-tampering; a recorded single-use code
+# redeemed twice → business-logic-single-use-reuse; live deser sink →
 # insecure-deserialization-active); what remains below is genuinely manual. Declared on
 # every scan so the report never implies full coverage of these. Consistent with the
 # honest compliance vocabulary (gap / no_issues_observed, never "compliant").
@@ -217,9 +218,11 @@ _MANUAL_ONLY_COVERAGE = (
     "MFA bypass beyond brute-forceable OTP (which IS tested) — e.g. skipping the "
     "second-factor step, or backup-code/recovery-flow abuse — needs a manual tester "
     "driving the app's specific 2FA flow.",
-    "Business-logic flaws beyond numeric money/quantity tampering (which IS tested) — "
-    "e.g. multi-step workflow bypass or coupon stacking — depend on the app's intended "
-    "rules and require a human tester who understands them.",
+    "Business-logic flaws beyond numeric money/quantity tampering and sequential reuse "
+    "of a recorded single-use code (which ARE tested, with destructive checks on) — e.g. "
+    "multi-step workflow bypass, coupon stacking, or concurrent (race-condition) "
+    "redemption — depend on the app's intended rules and require a human tester who "
+    "understands them.",
     "Insecure-deserialization gadget exploitation and JWT algorithm-confusion replay "
     "go only as far as confirming the sink/exposure; turning those into code execution "
     "needs a manual tester with the app's real tokens and dependency set.",
@@ -378,6 +381,13 @@ class ScanRecord:
     # Set when a stored API definition could not be loaded for a run (a rotated
     # encryption key, a corrupt row): the scan fails rather than silently crawling.
     definition_error: str | None = None
+    # Fingerprints a suppression rule triaged when this scan finished, mapped to the
+    # rule's id (runtime only). New-finding alerts skip them: a known non-issue
+    # recurring on a new page is exactly what the rule exists to keep quiet.
+    auto_suppressed: dict[str, str] = field(default_factory=dict)
+    # Technology stack signals the crawl collected (``DetectedTech.to_dict`` rows),
+    # refined at the end of the scan and stored in the result as ``stack``.
+    stack: list[dict] = field(default_factory=list)
 
 
 def _env_flag(name: str) -> bool:
@@ -1071,6 +1081,7 @@ class AppState(IdentityMixin):
             result=record.result,
         )
         self.repo.save_findings(record.id, record.findings)
+        record.auto_suppressed = self.apply_suppression_rules(record)
         self.audit.record(
             "mobile.scanned", scan_id=record.id, target=result.package_ref,
             platform=result.platform, findings=len(record.findings),
@@ -1094,6 +1105,171 @@ class AppState(IdentityMixin):
 
     def triage_for(self, fingerprints: list[str]) -> dict[str, dict]:
         return self.repo.get_triage_map(fingerprints)
+
+    # ------------------------------------------------------- suppression rules
+    #: ``updated_by`` prefix on triage written by a rule, so history shows which
+    #: verdicts a person made and which a rule applied on their behalf.
+    RULE_ACTOR_PREFIX = "rule:"
+
+    @staticmethod
+    def _rule_eligible(t: dict | None) -> bool:
+        """A rule may only triage a finding nobody has made a decision about: still
+        "new", and that status written by scan bookkeeping, not by a person (a
+        finding someone deliberately reopened to "new" keeps their decision)."""
+        t = t or {}
+        return t.get("status", "new") == "new" and not (t.get("updated_by") or "")
+
+    def _rule_note(self, rule: dict) -> str:
+        from reports.suppression import describe
+
+        note = f"Auto-triaged by suppression rule {rule['id'][:8]} ({describe(rule)})."
+        return f"{note} {rule['note']}".strip() if rule.get("note") else note
+
+    def suppression_matches(
+        self, rule: dict, scans: list[dict], exclude: set[str] | None = None
+    ) -> list[str]:
+        """Fingerprints in ``scans`` (same workspace as the rule) that the rule covers
+        and is allowed to triage, excluding ``exclude``. Read-only."""
+        from reports.suppression import matches
+
+        exclude = exclude or set()
+        candidates: dict[str, Finding] = {}
+        for scan in scans:
+            if scan.get("workspace_id") != rule.get("workspace_id"):
+                continue
+            for f in self.repo.get_findings(scan["id"]):
+                if f.fingerprint not in exclude and matches(rule, f):
+                    candidates.setdefault(f.fingerprint, f)
+        if not candidates:
+            return []
+        triage = self.repo.get_triage_map(list(candidates))
+        return sorted(fp for fp in candidates if self._rule_eligible(triage.get(fp)))
+
+    def create_suppression_rule(
+        self,
+        fingerprint: str,
+        *,
+        scans: list[dict],
+        scope: str,
+        status: str,
+        note: str,
+        actor: str,
+        apply_existing: bool = True,
+        dry_run: bool = False,
+    ) -> tuple[dict, list[str]] | None:
+        """Generalise a verdict on ``fingerprint`` into a rule.
+
+        ``scans`` are the scan rows the caller can see; the finding is looked up in
+        them and the rule takes the workspace of the newest scan that holds it.
+        Returns ``(rule, fingerprints)`` — the fingerprints the rule triaged now (or,
+        with ``dry_run``, *would* triage; nothing is written then) — or None when
+        the fingerprint is not in ``scans``. The source finding itself is triaged
+        as ``actor``'s own verdict, not as the rule's.
+        """
+        from reports.suppression import shape_for
+
+        source: Finding | None = None
+        workspace_id: str | None = None
+        for scan in sorted(
+            scans,
+            key=lambda d: d.get("created_at") or datetime.min.replace(tzinfo=UTC),
+            reverse=True,
+        ):
+            hit = next(
+                (f for f in self.repo.get_findings(scan["id"]) if f.fingerprint == fingerprint),
+                None,
+            )
+            if hit is not None:
+                source, workspace_id = hit, scan.get("workspace_id")
+                break
+        if source is None:
+            return None
+        shape = shape_for(
+            source.check_id, source.target_url, source.param, source.location, scope
+        )
+        rule = {
+            "id": uuid.uuid4().hex,
+            **shape.to_dict(),
+            "status": status,
+            "note": note,
+            "source_fingerprint": fingerprint,
+            "owner": actor or None,
+            "workspace_id": workspace_id,
+            "created_at": _utcnow(),
+        }
+        targets = (
+            self.suppression_matches(rule, scans, exclude={fingerprint})
+            if apply_existing
+            else []
+        )
+        if dry_run:
+            return {**rule, "hits": 0, "last_matched_at": None}, targets
+        stored = self.repo.create_suppression_rule(rule)
+        current = self.repo.get_triage_map([fingerprint]).get(fingerprint, {})
+        if current.get("status") != status or (current.get("note") or "") != note:
+            self.set_triage(fingerprint, status, note, actor)
+        self._apply_rule(stored, targets)
+        self.audit.record(
+            "suppression_rule.created", actor=actor, rule_id=stored["id"],
+            check_id=stored["check_id"], host=stored["host"],
+            path_pattern=stored["path_pattern"], param=stored["param"],
+            status=status, scope=scope, source=fingerprint, applied=len(targets),
+        )
+        return stored, targets
+
+    def _apply_rule(self, rule: dict, fingerprints: list[str]) -> None:
+        now = _utcnow()
+        note = self._rule_note(rule)
+        for fp in fingerprints:
+            self.repo.set_triage(
+                fp, rule["status"], note, f"{self.RULE_ACTOR_PREFIX}{rule['id']}", now
+            )
+        if fingerprints:
+            self.repo.record_suppression_hits({rule["id"]: len(fingerprints)}, now)
+
+    def apply_suppression_rules(self, record: ScanRecord) -> dict[str, str]:
+        """Triage this scan's eligible findings with the first matching rule of its
+        workspace (oldest rule wins). Returns ``{fingerprint: rule_id}``. Called
+        after the scan's findings are saved, so lifecycle rows exist."""
+        from reports.suppression import matches
+
+        rules = [
+            r for r in self.repo.list_suppression_rules()
+            if r.get("workspace_id") == record.workspace_id
+        ]
+        if not rules or not record.findings:
+            return {}
+        fps = list({f.fingerprint for f in record.findings})
+        triage = self.repo.get_triage_map(fps)
+        applied: dict[str, str] = {}
+        by_rule: dict[str, list[str]] = {}
+        for f in record.findings:
+            fp = f.fingerprint
+            if fp in applied or not self._rule_eligible(triage.get(fp)):
+                continue
+            rule = next((r for r in rules if matches(r, f)), None)
+            if rule is None:
+                continue
+            applied[fp] = rule["id"]
+            by_rule.setdefault(rule["id"], []).append(fp)
+        rules_by_id = {r["id"]: r for r in rules}
+        for rule_id, matched in by_rule.items():
+            self._apply_rule(rules_by_id[rule_id], matched)
+        if applied:
+            self.audit.record(
+                "suppression_rule.applied", scan_id=record.id, target=record.target,
+                count=len(applied), rules=sorted(by_rule),
+            )
+        return applied
+
+    def delete_suppression_rule(self, rule_id: str, actor: str) -> bool:
+        """Remove a rule. Findings it already triaged keep their verdict (and the
+        note naming the rule) — deleting a rule stops future matches, it does not
+        rewrite history. Reopen those findings explicitly if that is wanted."""
+        if not self.repo.delete_suppression_rule(rule_id):
+            return False
+        self.audit.record("suppression_rule.deleted", actor=actor, rule_id=rule_id)
+        return True
 
     def finding_history(self, fingerprint: str) -> list[dict]:
         """Triage verdicts and retest outcomes for one fingerprint, merged newest
@@ -1125,6 +1301,7 @@ class AppState(IdentityMixin):
         returns every issue so the filters compose in one place.
         """
         from integrations.sla import due_date, is_breached
+        from reports.prioritize import prioritize
 
         now = now or _utcnow()
         by_fp: dict[str, dict] = {}
@@ -1133,13 +1310,22 @@ class AppState(IdentityMixin):
             for f in self.repo.get_findings(scan["id"]):
                 entry = by_fp.setdefault(
                     f.fingerprint,
-                    {"finding": f, "count": 0, "scan_ids": [], "workspaces": set()},
+                    {
+                        "finding": f, "count": 0, "scan_ids": [],
+                        "workspaces": set(), "any_anonymous": False,
+                    },
                 )
                 entry["count"] += 1
                 if scan["id"] not in entry["scan_ids"]:
                     entry["scan_ids"].append(scan["id"])
                 if scan.get("workspace_id"):
                     entry["workspaces"].add(scan["workspace_id"])
+                # Exposure signal for prioritisation: a scan with no authenticated
+                # session reached this finding as an anonymous visitor would, so it
+                # is reachable without a login. ``authenticated`` is None for a scan
+                # with no credentials configured, True once a login succeeded.
+                if not (scan.get("result") or {}).get("authenticated"):
+                    entry["any_anonymous"] = True
                 if _SEVERITY_ORDER.get(str(f.severity), 9) < _SEVERITY_ORDER.get(
                     str(entry["finding"].severity), 9
                 ):
@@ -1156,34 +1342,47 @@ class AppState(IdentityMixin):
             )
             # Closed verdicts are not "overdue": the SLA only runs while it is open.
             open_ = status in {"new", "confirmed"}
-            issues.append(
-                {
-                    "fingerprint": fp,
-                    "check_id": f.check_id,
-                    "title": f.title,
-                    "severity": str(f.severity),
-                    "cwe": f.cwe,
-                    "target_url": f.target_url,
-                    "param": f.param,
-                    "occurrences": entry["count"],
-                    "status": status,
-                    "note": t.get("note", ""),
-                    "assignee": t.get("assignee"),
-                    "due_at": t.get("due_at"),
-                    "first_seen": first_seen,
-                    "last_seen": t.get("last_seen"),
-                    "age_days": (now - first_seen).days if first_seen else None,
-                    "sla_due": due,
-                    "sla_breached": bool(open_ and is_breached(due, now)),
-                    "updated_by": t.get("updated_by") or "",
-                    "updated_at": t.get("updated_at"),
-                    "scan_ids": entry["scan_ids"],
-                    "workspace_ids": sorted(entry["workspaces"]),
-                    "ticket_url": t.get("ticket_url"),
-                    "ticket_key": t.get("ticket_key"),
-                }
+            issue = {
+                "fingerprint": fp,
+                "check_id": f.check_id,
+                "title": f.title,
+                "severity": str(f.severity),
+                "cvss_score": f.cvss_score,
+                "verified": f.verified,
+                "requires_auth": not entry["any_anonymous"],
+                "cwe": f.cwe,
+                "target_url": f.target_url,
+                "param": f.param,
+                "occurrences": entry["count"],
+                "status": status,
+                "note": t.get("note", ""),
+                "assignee": t.get("assignee"),
+                "due_at": t.get("due_at"),
+                "first_seen": first_seen,
+                "last_seen": t.get("last_seen"),
+                "age_days": (now - first_seen).days if first_seen else None,
+                "sla_due": due,
+                "sla_breached": bool(open_ and is_breached(due, now)),
+                "updated_by": t.get("updated_by") or "",
+                "updated_at": t.get("updated_at"),
+                "scan_ids": entry["scan_ids"],
+                "workspace_ids": sorted(entry["workspaces"]),
+                "ticket_url": t.get("ticket_url"),
+                "ticket_key": t.get("ticket_key"),
+            }
+            # Deterministic triage priority (0–100 + band + reasons), computed from
+            # the signals just assembled. No model, no network — see reports.prioritize.
+            issue["priority"] = prioritize(issue).to_dict()
+            issues.append(issue)
+        # Highest priority first; severity then recurrence breaks a tie so the order
+        # is stable and matches what the score already ranks on.
+        issues.sort(
+            key=lambda i: (
+                -i["priority"]["score"],
+                _SEVERITY_ORDER.get(i["severity"], 9),
+                -i["occurrences"],
             )
-        issues.sort(key=lambda i: (_SEVERITY_ORDER.get(i["severity"], 9), -i["occurrences"]))
+        )
         return issues
 
     # --------------------------------------------------------- scheduling
@@ -2597,6 +2796,26 @@ class AppState(IdentityMixin):
             **kwargs,
         )
 
+    @staticmethod
+    def _detect_stack(crawl_stack: list[dict], engine: Any, findings: list[Finding]) -> list[dict]:
+        """Merge the stack evidence of one scan. Never fails a scan."""
+        from scanner.stack import StackObserver
+
+        observer = StackObserver()
+        try:
+            observer.merge(crawl_stack)
+            observer.observe_cookies(c.name for c in engine.cookies.jar)
+            for f in findings:
+                tx = f.transaction
+                if tx is not None:
+                    # Stored Set-Cookie values are masked; the jar gave the names.
+                    headers = {k: v for k, v in (tx.response_headers or {}).items()
+                               if k.lower() != "set-cookie"}
+                    observer.observe(headers, tx.text or "")
+        except Exception:  # noqa: BLE001 — stack detection only decorates the result
+            pass
+        return [d.to_dict() for d in observer.detected()]
+
     async def _reverify_findings(
         self, record: ScanRecord, findings: list[Finding], prober: Prober
     ) -> tuple[list[Finding], dict[str, int]]:
@@ -2797,6 +3016,7 @@ class AppState(IdentityMixin):
                     record.spa_suspected = bool(getattr(crawl, "spa_suspected", False))
                     record.waf_challenge = getattr(crawl, "challenge", None)
                     record.links_found = int(getattr(crawl, "links_found", 0))
+                    record.stack = list(getattr(crawl, "stack", None) or [])
                 record.inputs = scan_inputs
 
                 testing_extra = {
@@ -2947,6 +3167,10 @@ class AppState(IdentityMixin):
                         *findings,
                     ]
                 record.findings = findings
+                # What the target runs on, for fixes written in its own syntax: the
+                # crawl's signals, the session's cookie names, and the proving
+                # responses (the only source for an API scan, which does not crawl).
+                record.stack = self._detect_stack(record.stack, engine, findings)
                 # If the authenticated session was lost mid-pass and could not be
                 # restored, everything probed after that point tested a logged-out
                 # app. Record it so the report warns instead of reading as clean.
@@ -2993,6 +3217,7 @@ class AppState(IdentityMixin):
                 "reverified": reverified,
                 "backoff_events": dict(record.backoff_events),
                 "rate_limited_hosts": sorted(governed.rate_limited_hosts),
+                "stack": record.stack,
                 "findings": len(findings),
                 "findings_by_severity": _severity_counts(findings),
             }
@@ -3008,6 +3233,18 @@ class AppState(IdentityMixin):
             fps = list({f.fingerprint for f in record.findings})
             pre_triage = self.repo.get_triage_map(fps) if fps else {}
             self.repo.save_findings(record.id, record.findings)
+            # Generalised false-positive / accepted-risk verdicts: triage the new
+            # findings that match a rule. Best-effort — a rule problem must never
+            # fail a scan whose findings are already saved.
+            try:
+                record.auto_suppressed = self.apply_suppression_rules(record)
+            except Exception as exc:  # noqa: BLE001
+                self.audit.record(
+                    "suppression_rule.apply_failed", scan_id=record.id,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            if record.result is not None:
+                record.result["auto_suppressed"] = len(record.auto_suppressed)
         except ScopeError as exc:
             record.status = "refused"
             record.error = f"{type(exc).__name__}: {exc.reason}"
@@ -3157,6 +3394,8 @@ class AppState(IdentityMixin):
                 seen.add(fp)
                 if (pre_triage.get(fp) or {}).get("first_seen") is not None:
                     continue  # seen by an earlier scan: not new
+                if fp in record.auto_suppressed:
+                    continue  # a suppression rule already triaged it
                 await self._emit(
                     notifier, "finding.new_high",
                     {**base, "finding": {**finding_to_dict(f), "status": "new"}},
@@ -3288,6 +3527,8 @@ class AppState(IdentityMixin):
                 if f.fingerprint in seen or str(f.severity) not in {"high", "critical"}:
                     continue
                 seen.add(f.fingerprint)
+                if f.fingerprint in record.auto_suppressed:
+                    continue  # a suppression rule already triaged it
                 if (pre_triage.get(f.fingerprint) or {}).get("first_seen") is None:
                     fresh.append(f)
             if fresh:

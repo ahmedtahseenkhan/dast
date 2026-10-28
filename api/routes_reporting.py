@@ -8,6 +8,7 @@ Routes (roles via ``_required_role`` in main):
   DELETE /report-schedules/{id}            operator
   POST   /report-schedules/{id}/send-now   operator   run it now (next_run_at unchanged)
   GET    /metrics/trend                    viewer     open-findings trend + MTTR
+  GET    /metrics/forecast                 viewer     time-to-fix forecast + SLA breach risk
   GET    /exports/findings.ndjson          operator   SIEM-shaped NDJSON dump (admin: all
                                                       scans; operator: visible scans)
 
@@ -35,6 +36,7 @@ from fastapi.responses import StreamingResponse
 from scanner.scope import host_of
 
 from .schemas import (
+    ForecastOut,
     ReportScheduleIn,
     ReportScheduleOut,
     ReportSchedulePatchIn,
@@ -589,6 +591,48 @@ async def trend_metrics(
             "fixed_last_7d": sum(p.fixed for p in week),
         },
     )
+    if len(cache) > 500:
+        cache.clear()
+    cache[key] = (time.monotonic() + _TREND_CACHE_TTL_S, out)
+    return out
+
+
+@router.get("/metrics/forecast", response_model=ForecastOut)
+async def forecast_metrics(
+    request: Request,
+    workspace_id: str | None = None,
+    target: Annotated[str | None, Query(description="Substring of the host.")] = None,
+    horizon_days: Annotated[int, Query(ge=1, le=365)] = 30,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+) -> ForecastOut:
+    """When open issues are likely to be fixed and which will miss their SLA, from
+    the visible issues' own triage history (Kaplan–Meier; see reports/forecast.py).
+    ``issues`` holds the ``limit`` most urgent; ``summary`` counts all of them.
+    Cached for 60 s per visibility scope and parameters."""
+    from reports.forecast import build_forecast
+
+    m = _m()
+    caller = m._caller(request)
+    key = ("forecast", _visibility_key(m, caller), workspace_id, (target or "").lower(),
+           horizon_days, limit)
+    cache: dict = getattr(m.state, "_trend_cache", None) or {}
+    m.state._trend_cache = cache
+    hit = cache.get(key)
+    if hit is not None and hit[0] > time.monotonic():
+        return hit[1]
+
+    scans = m._visible_scan_rows(caller)
+    if workspace_id is not None:
+        scans = [d for d in scans if d.get("workspace_id") == workspace_id]
+    issues = [
+        i for i in m.state.list_issues(scans)
+        if not target or target.lower() in (host_of(i["target_url"]) or "").lower()
+    ]
+    history = m.state.repo.triage_history_for([i["fingerprint"] for i in issues])
+    result = build_forecast(issues, history, now=_utcnow(), horizon_days=horizon_days)
+    data = result.to_dict()
+    out = ForecastOut(**{**data, "issues": data["issues"][:limit],
+                         "issues_total": len(data["issues"])})
     if len(cache) > 500:
         cache.clear()
     cache[key] = (time.monotonic() + _TREND_CACHE_TTL_S, out)

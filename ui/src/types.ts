@@ -1,5 +1,28 @@
+/** A technology the scan detected on the target, and the evidence it rests on. */
+export interface StackTech {
+  tech: string
+  label: string
+  layer: 'server' | 'cdn' | 'platform' | 'frontend'
+  evidence: string[]
+}
+
+/** A fix snippet written for one detected technology. */
+export interface FixSnippet {
+  tech: string
+  label: string
+  /** Where the snippet goes ("nginx.conf — server block"). */
+  where: string
+  language: string
+  code: string
+  note: string
+  /** The evidence the technology was detected from. */
+  because: string
+}
+
 export interface ScanResult {
   phase?: string
+  /** Technologies detected from the scan's own responses. */
+  stack?: StackTech[]
   // Sub-phase progress within `phase`. The crawl and the active pass each run for
   // most of a scan, so without these the bar has nothing to move on.
   phase_done?: number
@@ -204,6 +227,17 @@ export interface ApiDefinitionPreview {
   inputs: number
 }
 
+/** An OpenAPI 3 document inferred from a HAR capture (statistics, not a model). */
+export interface ApiInferResult {
+  openapi: Record<string, unknown>
+  operations: number
+  /** Requests that contributed to the document. */
+  samples: number
+  /** Entries left out, by reason: static, analytics, other_host, page, preflight, … */
+  skipped: Record<string, number>
+  warnings: string[]
+}
+
 /** A registered application or API: scanned from the dashboard, a schedule or CI. */
 export interface Target {
   id: string
@@ -351,6 +385,8 @@ export interface Finding {
   note?: string
   assignee?: string | null
   due_at?: string | null
+  /** Snippets for the detected stack; empty when nothing specific applies. */
+  fixes?: FixSnippet[]
 }
 
 export interface Transaction {
@@ -580,11 +616,21 @@ export interface AuditEvent {
   detail: Record<string, unknown>
 }
 
+export interface Priority {
+  score: number
+  band: string
+  factors: string[]
+}
+
 export interface Issue {
   fingerprint: string
   check_id: string
   title: string
   severity: string
+  cvss_score?: number
+  verified?: boolean
+  requires_auth?: boolean
+  priority?: Priority | null
   cwe: string
   target_url: string
   param: string | null
@@ -602,6 +648,83 @@ export interface Issue {
   scan_ids?: string[]
   ticket_url?: string | null
   ticket_key?: string | null
+}
+
+export type SuppressionScope = 'similar' | 'check_on_host'
+
+export interface SuppressionRule {
+  id: string
+  check_id: string
+  host: string
+  path_pattern: string
+  param: string | null
+  location: string | null
+  status: 'false_positive' | 'accepted_risk'
+  note: string
+  source_fingerprint: string
+  owner?: string | null
+  workspace_id?: string | null
+  created_at?: string | null
+  hits: number
+  last_matched_at?: string | null
+  /** One readable line: what the rule covers. */
+  description: string
+}
+
+export interface SuppressionRuleBody {
+  fingerprint: string
+  scope: SuppressionScope
+  status: 'false_positive' | 'accepted_risk'
+  note: string
+  apply_existing?: boolean
+  dry_run?: boolean
+}
+
+export interface SuppressionRuleCreated {
+  rule: SuppressionRule
+  /** Fingerprints triaged now (or that would be, for a dry run). */
+  applied: string[]
+  dry_run: boolean
+}
+
+/** Kaplan–Meier remediation forecast (GET /metrics/forecast). */
+export interface ForecastModel {
+  severity: string
+  /** 'severity' — its own curve; 'pooled' — too few fixes, all severities; null — none. */
+  basis: 'severity' | 'pooled' | null
+  events: number
+  censored: number
+  median_days: number | null
+  p80_days: number | null
+  longest_days: number | null
+}
+
+export type ForecastBand = 'overdue' | 'likely' | 'at_risk' | 'on_track' | 'unknown' | 'no_deadline'
+
+export interface ForecastIssue {
+  fingerprint: string
+  title: string
+  severity: string
+  target_url: string
+  age_days: number
+  due: string | null
+  band: ForecastBand
+  p_breach: number | null
+  predicted_fix: string | null
+  basis: string | null
+}
+
+export interface Forecast {
+  generated_at: string
+  models: ForecastModel[]
+  issues: ForecastIssue[]
+  issues_total: number
+  summary: Record<string, number>
+  flow: {
+    weeks: number; open_now: number; arrivals_per_week: number; closures_per_week: number
+    projected: Record<string, number>; clears_in_weeks: number | null; sentence: string
+  }
+  notes: string[]
 }
 
 export interface IssueFilters {

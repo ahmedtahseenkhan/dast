@@ -84,6 +84,15 @@ class ScanReport:
             key=lambda f: (order.get(f.severity, 9), -f.confidence),
         )
 
+    def detected_stack(self) -> list[dict]:
+        """The technologies the scan detected (``scanner.stack.DetectedTech``
+        dicts): from the result when the scan recorded them, else read off the
+        stored proving responses."""
+        from .fixes import stack_from_findings
+
+        stored = (self.stats or {}).get("stack")
+        return stored if isinstance(stored, list) else stack_from_findings(self.findings)
+
     @property
     def brand_name(self) -> str:
         """Who the report is issued by: the white-label org, else the tool."""

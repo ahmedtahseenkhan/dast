@@ -1,7 +1,9 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api, hasRole } from '../api'
-import type { HistoryEntry, Issue, IssueFilters, RetestResult, TriageStatus, Workspace } from '../types'
+import type {
+  HistoryEntry, Issue, IssueFilters, Priority, RetestResult, SuppressionRule, SuppressionScope, TriageStatus, Workspace,
+} from '../types'
 import { SEVERITIES, TRIAGE_STATUSES } from '../types'
 import {
   Card, Empty, Icon, Notice, SeverityBadge, SEV_RANK, dateToIso, errText, fmtDateTime, relTime, useDebounced,
@@ -11,9 +13,31 @@ import { SyncTicketsButton, TicketControl, TicketLink, useTrackers } from './Tic
 /** Statuses that record a risk decision: the API refuses them without a note. */
 const NEEDS_NOTE = new Set<string>(['false_positive', 'accepted_risk'])
 const label = (s: string) => s.replace('_', ' ')
+/** Who made a triage change. Verdicts a suppression rule applied are recorded as
+ *  ``rule:<id>``; show them as the rule, not a raw id. */
+const actorLabel = (who: string) => (who.startsWith('rule:') ? `suppression rule ${who.slice(5, 13)}` : who)
 
+/** Deterministic triage-priority badge: band + rounded score, reasons on hover.
+ *  The band carries the colour; the number and a letter keep it readable without
+ *  relying on colour alone. Nothing here calls a model — see reports/prioritize.py. */
+function PriorityBadge({ priority }: { priority?: Priority | null }) {
+  if (!priority) return <span className="muted">—</span>
+  const band = priority.band.toLowerCase()
+  const reasons = priority.factors.length ? `Why:\n· ${priority.factors.join('\n· ')}` : ''
+  return (
+    <span className={`pill prio-${band}`} title={`Priority ${Math.round(priority.score)}/100${reasons ? `\n\n${reasons}` : ''}`}>
+      {priority.band} · {Math.round(priority.score)}
+    </span>
+  )
+}
+
+// Highest triage priority first, with severity then recurrence as tiebreakers so
+// the order matches the Priority column. Issues without a score fall back to
+// severity order (treated as score 0), so a mixed list stays sensible.
 const bySeverity = (a: Issue, b: Issue) =>
-  (SEV_RANK[a.severity] - SEV_RANK[b.severity]) || b.occurrences - a.occurrences
+  ((b.priority?.score ?? 0) - (a.priority?.score ?? 0)) ||
+  (SEV_RANK[a.severity] - SEV_RANK[b.severity]) ||
+  b.occurrences - a.occurrences
 
 type RetestState = { result?: RetestResult; error?: string }
 
@@ -67,7 +91,40 @@ export function Issues() {
   const [retests, setRetests] = useState<Record<string, RetestState>>({})
   const [busy, setBusy] = useState<string | null>(null)
   // A per-row status change that needs a note before it can be saved.
-  const [pending, setPending] = useState<{ fp: string; status: TriageStatus; note: string; due: string } | null>(null)
+  const [pending, setPending] = useState<{
+    fp: string; status: TriageStatus; note: string; due: string; scope: '' | SuppressionScope
+  } | null>(null)
+  // Dry-run of the suppression rule the pending verdict would create: how many other
+  // open findings it would triage now, and the pattern it would match on.
+  const [preview, setPreview] = useState<{ count?: number; pattern?: string; error?: string } | null>(null)
+  const [rules, setRules] = useState<SuppressionRule[]>([])
+  const [rulesErr, setRulesErr] = useState<string | null>(null)
+  const loadRules = useCallback(async () => {
+    try { setRules(await api.listSuppressionRules()); setRulesErr(null) }
+    catch (e) { setRulesErr(errText(e)) }
+  }, [])
+  useEffect(() => { loadRules() }, [loadRules])
+
+  const pendingFp = pending?.fp
+  const pendingStatus = pending?.status
+  const pendingScope = pending?.scope
+  useEffect(() => {
+    if (!pendingFp || !pendingScope || (pendingStatus !== 'false_positive' && pendingStatus !== 'accepted_risk')) {
+      setPreview(null)
+      return
+    }
+    let live = true
+    setPreview({})
+    api.createSuppressionRule({
+      // The API wants a note even for a dry run; nothing is stored either way.
+      fingerprint: pendingFp, scope: pendingScope, status: pendingStatus, note: 'preview', dry_run: true,
+    }).then((r) => {
+      if (!live) return
+      const where = r.rule.path_pattern === '*' ? `anywhere on ${r.rule.host}` : `${r.rule.host}${r.rule.path_pattern}`
+      setPreview({ count: r.applied.length, pattern: where })
+    }).catch((e) => { if (live) setPreview({ error: errText(e) }) })
+    return () => { live = false }
+  }, [pendingFp, pendingStatus, pendingScope])
 
   const shown = useMemo(() => [...issues].sort(bySeverity), [issues])
   // Drop selections that the current filter no longer shows.
@@ -110,7 +167,7 @@ export function Issues() {
 
   const triage = async (i: Issue, next: TriageStatus) => {
     if (NEEDS_NOTE.has(next)) {
-      setPending({ fp: i.fingerprint, status: next, note: '', due: '' })
+      setPending({ fp: i.fingerprint, status: next, note: '', due: '', scope: '' })
       return
     }
     setBusy(i.fingerprint); setActionErr(null)
@@ -127,6 +184,15 @@ export function Issues() {
       await api.setTriage(pending.fp, pending.status, pending.note.trim(),
         pending.status === 'accepted_risk' && dateToIso(pending.due) ? { due_at: dateToIso(pending.due) } : {})
       const fp = pending.fp
+      if (pending.scope && (pending.status === 'false_positive' || pending.status === 'accepted_risk')) {
+        const r = await api.createSuppressionRule({
+          fingerprint: fp, scope: pending.scope, status: pending.status, note: pending.note.trim(),
+        })
+        const n = r.applied.length
+        setBulkOk(`Rule saved: ${r.rule.description}. ${n} other open finding${n === 1 ? '' : 's'} triaged now; ` +
+          'later scans will triage matches the same way.')
+        await loadRules()
+      }
       setPending(null)
       await load()
       if (expanded.has(fp)) loadHistory(fp)
@@ -155,7 +221,7 @@ export function Issues() {
   }
   const filtered = sev.length > 0 || status || target || assignee || overdue || q || workspace
 
-  const colCount = canWrite ? 8 : 6
+  const colCount = canWrite ? 9 : 7
 
   const renderRow = (i: Issue, indent = false) => {
     const fp = i.fingerprint
@@ -173,6 +239,7 @@ export function Issues() {
             </td>
           )}
           <td style={{ paddingLeft: indent ? 28 : undefined }}><SeverityBadge severity={i.severity} /></td>
+          <td style={{ whiteSpace: 'nowrap' }}><PriorityBadge priority={i.priority} /></td>
           <td>
             <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
               <button type="button" className="disclosure" aria-expanded={isOpen} aria-controls={bodyId}
@@ -255,8 +322,28 @@ export function Issues() {
                     onChange={(e) => setPending({ ...pending, due: e.target.value })} />
                 </div>
               )}
+              <div style={{ maxWidth: 520, marginTop: 8 }}>
+                <label className="fld" htmlFor={`scope-${fp}`}>Apply to similar findings</label>
+                <select id={`scope-${fp}`} value={pending.scope}
+                  onChange={(e) => setPending({ ...pending, scope: e.target.value as '' | SuppressionScope })}>
+                  <option value="">Only this finding</option>
+                  <option value="similar">Same check and parameter on pages like this one</option>
+                  <option value="check_on_host">This check anywhere on this host</option>
+                </select>
+                {pending.scope && (
+                  <div className="hint" role="status" style={{ marginTop: 4 }}>
+                    {preview?.error ? <span style={{ color: 'var(--crit)' }}>Preview failed: {preview.error}</span>
+                      : preview?.count === undefined ? <><span className="spinner" /> Checking what this matches…</>
+                      : <>Matches <span className="mono">{preview.pattern}</span>. {preview.count} other open finding
+                        {preview.count === 1 ? '' : 's'} would be marked {label(pending.status)} now, and later scans
+                        will mark matches the same way. Findings someone already triaged are left alone.</>}
+                  </div>
+                )}
+              </div>
               <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-                <button className="sm" disabled={!pending.note.trim() || busy === fp} onClick={savePending}>Save</button>
+                <button className="sm" disabled={!pending.note.trim() || busy === fp} onClick={savePending}>
+                  {pending.scope ? 'Save and create rule' : 'Save'}
+                </button>
                 <button className="ghost sm" onClick={() => setPending(null)}>Cancel</button>
               </div>
             </td>
@@ -336,6 +423,8 @@ export function Issues() {
 
       <Card pad={false}>
         {loaded && shown.length === 0 ? <Empty>No issues match.</Empty> : (
+          // Scroll the table, not the page, when its columns outgrow the viewport.
+          <div style={{ overflowX: 'auto' }}>
           <table className="tbl">
             <thead>
               <tr>
@@ -346,7 +435,7 @@ export function Issues() {
                       onChange={toggleAll} />
                   </th>
                 )}
-                <th>Severity</th><th>Issue</th><th>Seen</th><th>Age</th><th>Assignee</th><th>Status</th>
+                <th>Severity</th><th title="Deterministic triage priority — score, band and reasons">Priority</th><th>Issue</th><th>Seen</th><th>Age</th><th>Assignee</th><th>Status</th>
                 {canWrite && <th><span className="sr-only">Actions</span></th>}
               </tr>
             </thead>
@@ -388,9 +477,67 @@ export function Issues() {
               })}
             </tbody>
           </table>
+          </div>
         )}
       </Card>
+
+      <SuppressionRules rules={rules} error={rulesErr} canWrite={canWrite}
+        onDeleted={() => { loadRules() }} />
     </>
+  )
+}
+
+/** Rules that generalise a false-positive / accepted-risk verdict. Deleting one
+ *  stops future matches; findings it already triaged keep their verdict. */
+function SuppressionRules({ rules, error, canWrite, onDeleted }: {
+  rules: SuppressionRule[]; error: string | null; canWrite: boolean; onDeleted: () => void
+}) {
+  const [busy, setBusy] = useState<string | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  if (!error && rules.length === 0) return null
+  const remove = async (r: SuppressionRule) => {
+    if (!window.confirm(`Delete this rule?\n\n${r.description}\n\nFindings it already marked keep their status.`)) return
+    setBusy(r.id); setErr(null)
+    try { await api.deleteSuppressionRule(r.id); onDeleted() }
+    catch (e) { setErr(errText(e)) } finally { setBusy(null) }
+  }
+  return (
+    <div style={{ marginTop: 16 }}><Card title="Suppression rules">
+      <p className="muted" style={{ fontSize: 13, marginTop: 0 }}>
+        Each rule repeats one person's verdict on findings of the same shape. Rules only touch findings nobody has
+        triaged yet. Deleting a rule stops future matches; findings it already marked keep their status.
+      </p>
+      <Notice error={error ?? err} />
+      {rules.length > 0 && (
+        <div style={{ overflowX: 'auto' }}>
+        <table className="tbl">
+          <thead>
+            <tr><th>Covers</th><th>Marks as</th><th>Why</th><th>Matched</th>{canWrite && <th><span className="sr-only">Actions</span></th>}</tr>
+          </thead>
+          <tbody>
+            {rules.map((r) => (
+              <tr key={r.id}>
+                <td className="mono" style={{ fontSize: 12 }}>{r.description}</td>
+                <td><span className="chip">{label(r.status)}</span></td>
+                <td style={{ maxWidth: 320 }}><span className="pre-wrap">{r.note}</span></td>
+                <td style={{ whiteSpace: 'nowrap' }}>
+                  {r.hits} finding{r.hits === 1 ? '' : 's'}
+                  {r.last_matched_at && <div className="hint" style={{ marginTop: 0 }} title={fmtDateTime(r.last_matched_at)}>last {relTime(r.last_matched_at)}</div>}
+                </td>
+                {canWrite && (
+                  <td style={{ textAlign: 'right' }}>
+                    <button className="ghost sm" disabled={busy === r.id} onClick={() => remove(r)}>
+                      {busy === r.id ? <span className="spinner" /> : null} Delete
+                    </button>
+                  </td>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        </div>
+      )}
+    </Card></div>
   )
 }
 
@@ -402,7 +549,7 @@ function IssueDetail({ issue, history }: { issue: Issue; history: HistoryEntry[]
           <dt>Note</dt><dd>{issue.note ? <span className="pre-wrap">{issue.note}</span> : <span className="muted">—</span>}</dd>
           <dt>Last updated</dt>
           <dd>{issue.updated_at ? <span title={fmtDateTime(issue.updated_at)}>{relTime(issue.updated_at)}</span> : '—'}
-            {issue.updated_by ? ` by ${issue.updated_by}` : ''}</dd>
+            {issue.updated_by ? ` by ${actorLabel(issue.updated_by)}` : ''}</dd>
           <dt>First seen</dt><dd>{fmtDateTime(issue.first_seen)}</dd>
           <dt>Last seen</dt><dd>{fmtDateTime(issue.last_seen)}</dd>
           {issue.due_at && <><dt>Due</dt><dd>{fmtDateTime(issue.due_at)}</dd></>}
@@ -439,7 +586,7 @@ export function HistoryTimeline({ entries }: { entries: HistoryEntry[] }) {
         <li key={`${h.at}-${idx}`} className={h.kind}>
           <div>
             <b>{h.kind === 'triage' ? `Triaged ${h.status ? label(h.status) : ''}` : `Retest: ${h.outcome ?? 'run'}`}</b>
-            {h.actor && <span className="muted"> by {h.actor}</span>}
+            {h.actor && <span className="muted"> by {actorLabel(h.actor)}</span>}
             <span className="muted" title={fmtDateTime(h.at)}> · {relTime(h.at)}</span>
           </div>
           {h.assignee && <div className="muted" style={{ fontSize: 12 }}>assignee: {h.assignee}</div>}

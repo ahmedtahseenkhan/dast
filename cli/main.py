@@ -9,7 +9,8 @@ Exit codes (chosen so CI can branch on them):
 Remote mode: with ``--server URL`` (or ``NOVASCAN_SERVER``) the same command drives a
 running NovaScan server over its REST API instead of scanning in-process; see
 ``cli/remote.py``. ``dast-scan remote status|wait|report|cancel SCAN_ID`` scripts an
-existing server-side scan without starting one.
+existing server-side scan without starting one. ``dast-scan infer-openapi FILE.har``
+writes an OpenAPI 3 document inferred from a HAR capture (offline; see ``cli/infer.py``).
 
 Safety: a scan refuses to start without an explicit ``--authorized-by`` attestation
 and a scope, exactly like the API's authorization gate.
@@ -50,7 +51,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="novascan",
         description="Run a NovaScan scan (headless), in-process or on a NovaScan server.",
         epilog="Scripting an existing server-side scan: "
-               "dast-scan remote {status,wait,report,cancel} SCAN_ID  (see: dast-scan remote -h)",
+               "dast-scan remote {status,wait,report,cancel} SCAN_ID  (see: dast-scan remote -h). "
+               "Describing an undocumented API: dast-scan infer-openapi capture.har -o api.yaml",
     )
     p.add_argument("target", nargs="?", default=None,
                    help="Seed URL to scan, e.g. https://staging.example.com/ (omit with "
@@ -621,6 +623,10 @@ def main(argv: list[str] | None = None) -> int:
         from cli.remote import remote_main
 
         return remote_main(argv[1:])
+    if argv and argv[0] == "infer-openapi":
+        from cli.infer import infer_main
+
+        return infer_main(argv[1:])
     opts = build_parser().parse_args(argv)
     _fill_defaults(opts)
     server = opts.server if opts.server is not None else os.environ.get("NOVASCAN_SERVER", "")

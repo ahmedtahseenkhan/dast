@@ -30,9 +30,11 @@ from collections import deque
 from collections.abc import Callable
 from urllib.parse import parse_qsl, urldefrag, urlsplit
 
+from scanner import formfill
 from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint, path_inputs
 from scanner.scope import ScopeManager
 from scanner.scope.egress import egress_refusal
+from scanner.stack import StackObserver
 
 from . import discovery
 from .crawler import CrawlConfig, CrawlResult
@@ -50,11 +52,28 @@ _FORM_EXTRACT_JS = """
   method: (f.getAttribute('method') || 'GET').toUpperCase(),
   fields: Array.from(f.querySelectorAll('input,textarea,select'))
     .filter(el => el.name)
-    .map(el => ({
-      name: el.name,
-      value: el.value || '',
-      injectable: !['submit','button','image','reset'].includes((el.type||'').toLowerCase())
-    }))
+    .map(el => {
+      const tag = el.tagName.toLowerCase();
+      const type = tag === 'input' ? (el.type || 'text').toLowerCase() : tag;
+      const lab = (el.id && document.querySelector('label[for="' + CSS.escape(el.id) + '"]'))
+        || el.closest('label');
+      const a = (k) => el.getAttribute(k);
+      return {
+        name: el.name,
+        type: type,
+        // The page's own default, not what the browser auto-filled.
+        value: tag === 'select' ? '' : (tag === 'textarea' ? el.defaultValue : (a('value') || '')),
+        checked: !!el.defaultChecked,
+        id: el.id || null, placeholder: a('placeholder'), autocomplete: a('autocomplete'),
+        pattern: a('pattern'), min: a('min'), max: a('max'), step: a('step'),
+        minlength: a('minlength'), maxlength: a('maxlength'),
+        label: lab ? lab.textContent.replace(/\\s+/g, ' ').trim().slice(0, 80) : null,
+        options: tag === 'select' ? Array.from(el.options).map(o => o.value) : null,
+        selected: tag === 'select'
+          ? (Array.from(el.options).find(o => o.defaultSelected) || {}).value || null : null,
+        injectable: !['submit','button','image','reset'].includes(type)
+      };
+    })
 }))
 """
 
@@ -157,6 +176,7 @@ class DynamicCrawler:
         discovered: set[str] = set()
         blocked_hosts: set[str] = set()
         queue: deque[tuple[str, int]] = deque([(urldefrag(seed_url).url, 0)])
+        stack = StackObserver()  # technology signals from the pages the browser loads
 
         def add_input(inp: InjectableInput) -> None:
             if inp.key not in seen_inputs:
@@ -232,8 +252,15 @@ class DynamicCrawler:
                     visited.add(url)
                     if not self._allowed(url):
                         continue
-                    if not await self._visit(page, url):
+                    visited_ok, headers = await self._visit(page, url)
+                    if not visited_ok:
                         continue
+                    if result.pages_crawled < 20:
+                        try:
+                            body = await page.content()
+                        except Exception:  # noqa: BLE001
+                            body = ""
+                        stack.observe(headers, body)
 
                     result.pages_crawled += 1
                     result.urls_visited.append(url)
@@ -242,12 +269,22 @@ class DynamicCrawler:
                     _capture_query_params(page.url, add_input)
                     for inp in path_inputs(page.url, "GET"):
                         add_input(inp)
-                    await self._extract_forms(page, add_input)
+                    submissions = await self._extract_forms(page, add_input)
                     await self._enqueue_links(
                         page, visited, discovered, queue, depth, result, add_input
                     )
+                    self._enqueue_urls(
+                        [u for u in submissions if not self._excluded(u)],
+                        visited, discovered, queue, depth, result, add_input,
+                    )
+                try:
+                    jar = await context.cookies()
+                    stack.observe_cookies(str(c.get("name") or "") for c in jar)
+                except Exception:  # noqa: BLE001 — cookie names only refine the stack
+                    pass
             finally:
                 await browser.close()
+        result.stack = [d.to_dict() for d in stack.detected()]
 
         if self._config.emit_header_and_cookie_inputs:
             # Same synthesized header inputs as the static crawler, so a dynamic scan
@@ -263,28 +300,55 @@ class DynamicCrawler:
                     add_input(inp)
         return result
 
-    async def _visit(self, page, url: str) -> bool:  # type: ignore[no-untyped-def]
+    async def _visit(self, page, url: str) -> tuple[bool, dict[str, str]]:  # type: ignore[no-untyped-def]
+        """Load ``url``; returns whether it loaded and the document's response
+        headers (for stack detection — empty when the browser gave none)."""
         try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=15000)
             await page.wait_for_timeout(400)  # let client-side JS run
-            return True
         except Exception:  # noqa: BLE001 — a bad page must not kill the crawl
-            return False
+            return False, {}
+        try:
+            headers = await response.all_headers() if response is not None else {}
+        except Exception:  # noqa: BLE001
+            headers = {}
+        return True, dict(headers)
 
-    async def _extract_forms(self, page, add_input) -> None:  # type: ignore[no-untyped-def]
+    async def _extract_forms(self, page, add_input) -> list[str]:  # type: ignore[no-untyped-def]
+        """Record each form's inputs; return the URLs its GET forms lead to (see
+        scanner.formfill.get_submission_url) for the caller to queue."""
         try:
             forms = await page.evaluate(_FORM_EXTRACT_JS)
         except Exception:  # noqa: BLE001
-            return
+            return []
+        submissions: list[str] = []
         for form in forms or []:
             action = form.get("action") or page.url
             if not self._allowed(action):
                 continue
             method = (form.get("method") or "GET").upper()
             location = InputLocation.BODY if method == "POST" else InputLocation.QUERY
-            all_fields = {
-                f["name"]: f.get("value") or "" for f in form.get("fields", []) if f.get("name")
-            }
+            fields = [f for f in form.get("fields", []) if f.get("name")]
+            # Realistic values so a probe passes the form's validation; checkboxes
+            # keep their own value (a box is never ticked on our behalf).
+            all_fields: dict[str, str] = {}
+            for f in fields:
+                kind = str(f.get("type") or "").lower()
+                if kind == "file":
+                    continue
+                if kind == "radio":
+                    if f["name"] not in all_fields:
+                        group = [g for g in fields if g["name"] == f["name"]]
+                        chosen = next((g for g in group if g.get("checked")), group[0])
+                        all_fields[f["name"]] = formfill.value_for(chosen)
+                elif kind == "checkbox":
+                    all_fields[f["name"]] = f.get("value") or ""
+                else:
+                    all_fields[f["name"]] = formfill.value_for(f)
+            if self._config.submit_get_forms:
+                target = formfill.get_submission_url(action, method, fields)
+                if target is not None:
+                    submissions.append(target)
             for field in form.get("fields", []):
                 name = field.get("name")
                 if not name or not field.get("injectable"):
@@ -295,10 +359,15 @@ class DynamicCrawler:
                         method=method,
                         location=location,
                         name=name,
-                        example_value=field.get("value") or "",
+                        example_value=all_fields.get(name, field.get("value") or ""),
                         siblings={k: v for k, v in all_fields.items() if k != name},
                     )
                 )
+        return submissions
+
+    def _excluded(self, url: str) -> bool:
+        low = url.lower()
+        return any(pat in low for pat in self._config.exclude_patterns)
 
     async def _enqueue_links(  # type: ignore[no-untyped-def]
         self, page, visited, discovered, queue, depth, result, add_input
@@ -307,7 +376,12 @@ class DynamicCrawler:
             hrefs = await page.eval_on_selector_all("a[href]", "els => els.map(e => e.href)")
         except Exception:  # noqa: BLE001
             return
-        for href in hrefs or []:
+        self._enqueue_urls(hrefs or [], visited, discovered, queue, depth, result, add_input)
+
+    def _enqueue_urls(  # type: ignore[no-untyped-def]
+        self, hrefs, visited, discovered, queue, depth, result, add_input
+    ) -> None:
+        for href in hrefs:
             target = urldefrag(href).url
             if urlsplit(target).scheme not in _FETCHABLE_SCHEMES:
                 continue

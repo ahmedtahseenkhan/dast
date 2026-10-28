@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { api, hasRole } from '../api'
 import type { Issue, Scan, Schedule, Severity, Target, Trend, TrendDay } from '../types'
 import { SEVERITIES } from '../types'
+import { ForecastPanel } from './ForecastPanel'
 import { TrendPanel } from './TrendChart'
 import { phasePercent } from './ScanDetail'
 import {
@@ -404,6 +405,10 @@ export function Overview() {
           </table></div>
         )}
       </Card>
+
+      {/* ---- remediation forecast */}
+      <div style={{ height: 16 }} />
+      <ForecastPanel />
 
       {/* ---- risks + recent scans */}
       <div style={{ height: 16 }} />

@@ -141,3 +141,50 @@ async def test_dynamic_crawler_captures_json_and_form_bodies(writes_site) -> Non
     assert path.url == base + "/api/items/{id}" and path.example_value == "42"
     # Synthesized header inputs cover the visited endpoint.
     assert ("X-Forwarded-For", "GET", "header") in by_key
+
+
+# A JS-rendered contact form (filled, never submitted) and search form (submitted).
+FORMS = """<!doctype html><html><body><div id="app"></div>
+<script>
+  document.getElementById('app').innerHTML =
+    "<form method='post' action='/contact.html'>" +
+    "<label for='em'>Your email</label><input id='em' name='from'>" +
+    "<input name='postcode' pattern='\\\\d{5}'><textarea name='message'></textarea>" +
+    "<select name='topic'><option value=''>Pick</option>" +
+    "<option value='sales'>Sales</option></select>" +
+    "</form>" +
+    "<form method='get' action='/results.html'><input name='q'></form>";
+</script></body></html>"""
+
+
+@pytest.fixture
+def forms_site(tmp_path: Path):  # type: ignore[no-untyped-def]
+    (tmp_path / "index.html").write_text(FORMS)
+    (tmp_path / "results.html").write_text(
+        "<html><body><a href='/found.html'>hit</a></body></html>"
+    )
+    (tmp_path / "found.html").write_text("<html><body>found</body></html>")
+    handler = functools.partial(_Quiet, directory=str(tmp_path))
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://localhost:{port}", port
+    finally:
+        httpd.shutdown()
+
+
+async def test_dynamic_crawler_fills_forms_and_follows_get_forms(forms_site) -> None:  # type: ignore[no-untyped-def]
+    base, port = forms_site
+    result = await DynamicCrawler(_manager(port), CrawlConfig(max_depth=2, max_pages=6)).crawl(
+        base + "/"
+    )
+    msg = next(i for i in result.inputs if i.name == "message")
+    assert msg.siblings["from"] == "scanner@example.com"   # from the label
+    assert msg.siblings["postcode"] == "12345"            # from the pattern
+    assert msg.siblings["topic"] == "sales"
+    assert msg.example_value == "Hello from the security scan."
+    assert any(u.startswith(f"{base}/results.html?q=test") for u in result.urls_visited)
+    assert f"{base}/found.html" in result.urls_visited
+    assert not any("contact.html" in u for u in result.urls_visited)
