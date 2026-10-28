@@ -591,4 +591,5 @@ not do during an incident window, and it is preserved unmodified.
 
 ---
 
-*Document ends. Companion document: [Technical Documentation](TECHNICAL_DOCUMENTATION.md).*
+*Document ends. Companion documents: [Technical Documentation](TECHNICAL_DOCUMENTATION.md) ·
+[AI Governance & Assurance](AI_GOVERNANCE_AND_ASSURANCE.md).*
