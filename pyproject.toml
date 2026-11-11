@@ -23,7 +23,11 @@ dependencies = [
 
 [project.optional-dependencies]
 browser = [
-    "playwright>=1.40",
+    # Capped at the newest release verified in the image (1.65: Chromium launches as
+    # the non-root user). Uncapped, every rebuild took the latest, and 1.65's bundled
+    # Node needing libatomic broke a build that had worked the day before. Raise the
+    # cap after rebuilding and re-running that check.
+    "playwright>=1.40,<1.66",
     "websockets>=12.0",
 ]
 postgres = [

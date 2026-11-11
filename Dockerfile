@@ -1,5 +1,8 @@
 # Scanner control plane (Phase 1). Multi-stage kept simple; slim runtime image.
-FROM python:3.11-slim AS base
+# The Debian release is pinned: the bare 3.11-slim tag moved to trixie underneath us
+# and broke the Playwright step (see libatomic1 below). Changing it is a deliberate
+# upgrade, rebuilt and checked, not something a routine pull does.
+FROM python:3.11-slim-trixie AS base
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -34,8 +37,13 @@ RUN pip install --upgrade pip && pip install ".[postgres,browser]"
 # Chromium must be installed as root (--with-deps runs apt-get for the system libs).
 # PLAYWRIGHT_BROWSERS_PATH puts it outside root's home so the non-root runtime user
 # below can still find it; a+rX makes it readable to that user.
+# libatomic1 first: the Node runtime Playwright bundles links against it on arm64,
+# and the trixie-based slim image no longer ships it, so without it `playwright`
+# itself fails to start (exit 127) before --with-deps can install anything.
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-RUN playwright install --with-deps chromium && chmod -R a+rX /ms-playwright
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 && \
+    playwright install --with-deps chromium && chmod -R a+rX /ms-playwright && \
+    rm -rf /var/lib/apt/lists/*
 
 # nmap gives the recon port-scanner its preferred backend: -sV service/version
 # detection, whose version banners drive the component-CVE findings. Without it the
