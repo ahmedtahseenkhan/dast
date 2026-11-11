@@ -14,14 +14,7 @@ from scanner.transport import HttpTransaction
 
 from ..cvss import CLIENT_SCOPED_KEY, INFO_DISCLOSURE, REMOTE_FILE_READ, CvssMetrics
 from ..engine import Finding, Severity
-from ._components import (
-    CVE_VERIFICATION_NOTE,
-    cve_evidence,
-    cve_matches,
-    cvss_for_band,
-    header_components,
-    worst_severity,
-)
+from ._components import CVE_VERIFICATION_NOTE, cve_evidence, cve_matches, header_components
 from .base import PassiveCheck
 
 # High-signal framework / language error and stack-trace markers.
@@ -472,10 +465,13 @@ class SensitiveDataExposureCheck(PassiveCheck):
 
 class ServerBannerCheck(PassiveCheck):
     """``Server`` / ``X-Powered-By`` / ``X-AspNet-Version`` disclose a product and
-    version. The disclosure itself is Low; but when the disclosed version matches the
-    intelligence feed, the CVE ids ride along in the evidence and the finding is
-    raised to the worst CVE's band (the same rule ``KnownComponentsCheck`` applies),
-    so a banner that names a known-exploitable build is not buried as hygiene.
+    version. The disclosure is Low, and stays Low when the version matches the
+    intelligence feed: the CVE ids ride along in the evidence and the remediation,
+    but the CVE *band* is reported once, by ``KnownComponentsCheck`` on the same
+    header. Rating the banner by it too made every vulnerable PHP or Apache build two
+    Critical findings per URL, and the banner — ``verified``, because the header is an
+    observed fact — then outranked the component finding that actually carries the
+    CVE analysis. ZAP, Burp and Nuclei all rate the banner itself Info/Low.
     """
 
     check_id = "server-version-disclosure"
@@ -497,15 +493,11 @@ class ServerBannerCheck(PassiveCheck):
             return []
 
         evidence: dict[str, Any] = {"headers": disclosed}
-        severity = Severity.LOW
-        cvss = self.cvss
         matches = []
         components = header_components(disclosed)
         for product, version in components:
             matches.extend(cve_matches(product, version))
         if matches:
-            severity = worst_severity(matches)
-            cvss = cvss_for_band(severity)
             evidence["components"] = [f"{p} {v}" for p, v in components]
             evidence.update(cve_evidence(matches))
             evidence["verification"] = CVE_VERIFICATION_NOTE
@@ -518,14 +510,15 @@ class ServerBannerCheck(PassiveCheck):
             remediation += (
                 f" The disclosed version matches {len(matches)} known CVE(s)"
                 + (f", including {', '.join(top)}" if top else "")
-                + " — upgrade to a current supported release."
+                + " — upgrade to a current supported release. The Known-vulnerable "
+                "component finding for this header carries their severity."
             )
         return [
             Finding(
                 check_id=self.check_id,
                 title="Server version disclosure",
-                severity=severity,
-                cvss=cvss,
+                severity=Severity.LOW,
+                cvss=self.cvss,
                 confidence=0.85,
                 cwe=self.cwe,
                 target_url=tx.url,

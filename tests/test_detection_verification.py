@@ -193,11 +193,15 @@ async def test_reverify_skips_uncaptured_post_body() -> None:
 
 
 # --------------------------------------------------------- server banner CVEs
-def test_banner_with_vulnerable_version_carries_cves() -> None:
+def test_banner_with_vulnerable_version_carries_cves_but_stays_low() -> None:
+    """The CVE band is KnownComponentsCheck's to report, once. Rating the banner by it
+    too doubled every vulnerable build as a Critical per URL, and the verified banner
+    then outranked the component finding in triage."""
     [f] = ServerBannerCheck().inspect(_tx(response_headers={"server": "Apache/2.4.49"}))
     assert "CVE-2021-41773" in f.evidence["cves"]
-    assert f.severity is Severity.CRITICAL
-    assert f.cvss is not None and f.cvss.rating == "Critical"
+    assert "CVE-2021-41773" in f.remediation and "Known-vulnerable component" in f.remediation
+    assert f.severity is Severity.LOW
+    assert f.cvss is not None and f.cvss.rating != "Critical"
     nvd = "https://nvd.nist.gov/vuln/detail/CVE-"
     assert any(r.startswith(nvd) for r in f.evidence["references"])
     assert f.verified is True and "verification" in f.evidence
