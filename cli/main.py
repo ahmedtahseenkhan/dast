@@ -140,7 +140,16 @@ def build_parser() -> argparse.ArgumentParser:
     auth.add_argument("--login-cookie", action="append", default=[], metavar="NAME=VALUE",
                       help="Cookie to set before login (repeatable), e.g. security=low.")
     auth.add_argument("--login-extra", action="append", default=[], metavar="NAME=VALUE",
-                      help="Extra login form field (repeatable), e.g. Login=Login.")
+                      help="Extra login form field (repeatable), e.g. Login=Login. With "
+                           "--login-browser, NAME is the field's label as it reads on the "
+                           "page, e.g. Organization=acme.")
+    auth.add_argument("--login-browser", action="store_true",
+                      help="Log in through a real browser: for login pages drawn by "
+                           "JavaScript (React, Vue, Angular) and multi-step logins.")
+    auth.add_argument("--browser-session", metavar="FILE",
+                      help="Reuse a session you logged into by hand, saved with "
+                           "`dast-scan record-session URL` — for OTP, SSO and CAPTCHA "
+                           "logins. Replaces --login-url / --username / --password.")
     auth.add_argument("--idor-username",
                       help="Second identity's username — enables the IDOR/BOLA check.")
     auth.add_argument("--idor-password", help="Second identity's password.")
@@ -258,7 +267,23 @@ def _auth_headers_from_opts(opts: argparse.Namespace) -> dict[str, str]:
 
 
 def _login_from_opts(opts: argparse.Namespace) -> FormLoginConfig | None:
+    session_file = getattr(opts, "browser_session", None)
+    if session_file:
+        try:
+            state = Path(session_file).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"cannot read {session_file}: {exc.strerror or exc}") from exc
+        return FormLoginConfig(
+            login_url="", username_field="username", password_field="password",
+            username="", password="",
+            verify_url=opts.verify_url or opts.target,
+            success_contains=opts.success_contains,
+            failure_contains=opts.failure_contains,
+            browser_state=state,
+        )
     if not opts.login_url:
+        if getattr(opts, "login_browser", False):
+            raise ValueError("--login-browser requires --login-url")
         return None
     if not opts.username or not opts.password:
         raise ValueError("--login-url requires --username and --password")
@@ -274,6 +299,7 @@ def _login_from_opts(opts: argparse.Namespace) -> FormLoginConfig | None:
         verify_url=opts.verify_url,
         success_contains=opts.success_contains,
         failure_contains=opts.failure_contains,
+        browser=bool(getattr(opts, "login_browser", False)),
     )
 
 
@@ -627,6 +653,10 @@ def main(argv: list[str] | None = None) -> int:
         from cli.infer import infer_main
 
         return infer_main(argv[1:])
+    if argv and argv[0] == "record-session":
+        from cli.record_session import record_session_main
+
+        return record_session_main(argv[1:])
     opts = build_parser().parse_args(argv)
     _fill_defaults(opts)
     server = opts.server if opts.server is not None else os.environ.get("NOVASCAN_SERVER", "")

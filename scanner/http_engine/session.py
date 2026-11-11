@@ -148,18 +148,32 @@ class SessionKeeper:
             self._scheduled_refresh_failed = True
             self._session_lost = True
 
+    def _is_login_path(self, path_or_url: str) -> bool:
+        """Whether a path (or a redirect target) is the login page itself.
+
+        A login page at the site root is common for SPAs, and ``"/"`` is a substring
+        of every path: matched that way, every probe was "the login page" and every
+        redirect "back to the login page" — detection was off and on at once.
+        """
+        if not self._login_path:
+            return False
+        path = urlsplit(path_or_url).path or "/"
+        if self._login_path == "/":
+            return path == "/"
+        return self._login_path in path
+
     def _looks_logged_out(self, probe: ProbeRequest, result: ProbeResult) -> bool:
         tx = result.transaction
         if tx is None:
             return False
         # A request *to* the login page legitimately returns the login page.
-        if self._login_path and self._login_path in urlsplit(probe.url).path:
+        if self._is_login_path(probe.url):
             return False
 
         # Redirect back to the login page — the cookie-web-app case.
         if tx.status_code in _REDIRECT:
             location = tx.response_headers.get("location", "")
-            if self._login_path and self._login_path in location:
+            if self._is_login_path(location):
                 return True
             # A redirect whose target is login-shaped by name, even without a
             # configured login path (e.g. /signin, /account/login).

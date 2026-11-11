@@ -12,12 +12,20 @@ never cause us to touch a third-party host, even for a tracker or CDN script.
 
 The browser gets the *same session* as the HTTP engine, or it would crawl a
 logged-in app as a stranger and get bounced to the login page — one rendered page
-and nothing else. Three carriers, because SPAs pick different ones:
+and nothing else. Four carriers, because SPAs pick different ones:
   * ``headers``       — static auth (``Authorization: Bearer …``, API keys),
   * ``cookies``       — the engine's jar after a form login / session-cookie reuse,
   * ``local_storage`` — seeded *before* any page script runs, because a token-based
     SPA reads ``localStorage`` in its router and redirects to /login before it
-    would ever send the header we set.
+    would ever send the header we set,
+  * ``storage_state`` — a whole browser session (cookies with their real flags,
+    localStorage, sessionStorage) from a browser login or one a person recorded:
+    the only carrier for an app whose session is an HttpOnly cookie plus a
+    "signed in" marker the page checks for itself.
+
+What the app does with that session flows back: the cookies it holds at the end of
+the crawl (a refreshed session) and the auth headers it sent to its own API, so the
+active pass that follows is as logged in as the browser was.
 
 Playwright is an optional dependency (``pip install '.[browser]' && playwright
 install chromium``); importing it is lazy so the core product never requires it.
@@ -40,6 +48,24 @@ from . import discovery
 from .crawler import CrawlConfig, CrawlResult
 
 _FETCHABLE_SCHEMES = {"http", "https"}
+
+
+def browser_may_fetch(scope: ScopeManager, url: str) -> bool:
+    """Whether a browser the scanner drives may send this request.
+
+    The browser makes its own connections, so the engine's wire gate never sees
+    them: scope, authorization and the egress policy are all applied here.
+    """
+    parts = urlsplit(url)
+    if parts.scheme not in _FETCHABLE_SCHEMES:
+        return False
+    host = parts.hostname or ""
+    return (
+        scope.evaluate(url).allowed
+        and scope.is_authorized(host)
+        and egress_refusal(host) is None
+    )
+
 _CAPTURE_RESOURCE_TYPES = {"document", "xhr", "fetch"}
 _BODY_METHODS = {"POST", "PUT", "PATCH"}
 #: Bodies captured per crawl — an app polling an endpoint must not fill the input
@@ -131,25 +157,24 @@ class DynamicCrawler:
         headers: dict[str, str] | None = None,
         cookies: list[dict[str, str]] | None = None,
         local_storage: dict[str, str] | None = None,
+        storage_state: dict | None = None,
+        session_storage: dict[str, dict[str, str]] | None = None,
+        start_urls: list[str] | None = None,
     ) -> None:
+        """``start_urls`` are crawled alongside the seed, at depth 0: the page a
+        login landed on, which an app that keeps its login form at ``/`` is the only
+        way into once signed in."""
         self._scope = scope
         self._config = config or CrawlConfig()
         self._headers = headers or None
         self._cookies = cookies or None
         self._local_storage = local_storage or None
+        self._storage_state = storage_state or None
+        self._session_storage = session_storage or None
+        self._start_urls = [u for u in (start_urls or []) if u]
 
     def _allowed(self, url: str) -> bool:
-        parts = urlsplit(url)
-        if parts.scheme not in _FETCHABLE_SCHEMES:
-            return False
-        host = parts.hostname or ""
-        # The browser makes its own connections, so the engine's wire gate never
-        # sees them: apply scope, authorization AND the egress policy here.
-        return (
-            self._scope.evaluate(url).allowed
-            and self._scope.is_authorized(host)
-            and egress_refusal(host) is None
-        )
+        return browser_may_fetch(self._scope, url)
 
     async def crawl(
         self,
@@ -176,6 +201,9 @@ class DynamicCrawler:
         discovered: set[str] = set()
         blocked_hosts: set[str] = set()
         queue: deque[tuple[str, int]] = deque([(urldefrag(seed_url).url, 0)])
+        for extra in self._start_urls:
+            if urldefrag(extra).url != urldefrag(seed_url).url:
+                queue.append((urldefrag(extra).url, 0))
         stack = StackObserver()  # technology signals from the pages the browser loads
 
         def add_input(inp: InjectableInput) -> None:
@@ -188,9 +216,28 @@ class DynamicCrawler:
             context = await browser.new_context(
                 ignore_https_errors=True,
                 extra_http_headers=self._headers,
+                storage_state=self._storage_state,
             )
             if self._cookies:
-                await context.add_cookies(self._cookies)
+                # The browser's own copy of a cookie (from storage_state) keeps its
+                # real flags; the engine's lossy copy of the same name would replace
+                # it, and a ``__Host-`` cookie without Secure is refused outright.
+                native = {c.get("name") for c in (self._storage_state or {}).get("cookies", [])}
+                for cookie in self._cookies:
+                    if cookie.get("name") in native:
+                        continue
+                    try:
+                        await context.add_cookies([cookie])
+                    except Exception:  # noqa: BLE001 — one bad cookie must not end the crawl
+                        continue
+            if self._session_storage:
+                await context.add_init_script(
+                    "(() => { try { const all = "
+                    + json.dumps(self._session_storage)
+                    + "; const kv = all[location.origin] || {};"
+                    + " for (const k in kv) if (sessionStorage.getItem(k) === null)"
+                    + " sessionStorage.setItem(k, kv[k]); } catch (e) {} })()"
+                )
             if self._local_storage:
                 # Must run *before* the app's own scripts: a SPA router reads the
                 # token on boot and redirects to /login if it isn't already there.
@@ -209,6 +256,15 @@ class DynamicCrawler:
                     # An in-scope XHR/fetch/navigation reveals endpoint params: the
                     # query string of a GET, the JSON or form body of a write.
                     if req.resource_type in _CAPTURE_RESOURCE_TYPES:
+                        if req.resource_type != "document":
+                            # The app's own API calls carry its session the way the
+                            # app sends it; the active pass replays those headers.
+                            try:
+                                result.app_headers.update(
+                                    _replayable(req.headers or {})
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
                         if req.method == "GET":
                             _capture_query_params(req.url, add_input)
                         elif req.method in _BODY_METHODS and bodies_seen[0] < _MAX_BODIES:
@@ -280,6 +336,7 @@ class DynamicCrawler:
                 try:
                     jar = await context.cookies()
                     stack.observe_cookies(str(c.get("name") or "") for c in jar)
+                    result.browser_cookies = [dict(c) for c in jar]
                 except Exception:  # noqa: BLE001 — cookie names only refine the stack
                     pass
             finally:
@@ -400,6 +457,12 @@ class DynamicCrawler:
                 add_input(inp)
             if depth < self._config.max_depth and target not in visited:
                 queue.append((target, depth + 1))
+
+
+def _replayable(headers: dict[str, str]) -> dict[str, str]:
+    from .browser_login import replayable_headers
+
+    return replayable_headers(headers)
 
 
 def _capture_query_params(url: str, add_input) -> None:  # type: ignore[no-untyped-def]

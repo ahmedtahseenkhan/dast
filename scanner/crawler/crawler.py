@@ -114,6 +114,11 @@ class CrawlResult:
     # The technology stack the crawled responses revealed (``DetectedTech.to_dict``
     # rows), so findings can carry fixes written for it. See ``scanner.stack``.
     stack: list[dict] = field(default_factory=list)
+    # What a browser crawl's session ended as: the cookies the browser held at the
+    # end (a session the app refreshed mid-crawl) and the auth-relevant headers the
+    # app sent to its own API. A browser-session scan hands both to the active pass.
+    browser_cookies: list[dict] = field(default_factory=list)
+    app_headers: dict[str, str] = field(default_factory=dict)
 
     def input_count(self) -> int:
         return len(self.inputs)

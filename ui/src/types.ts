@@ -330,6 +330,9 @@ export interface LoginSummary {
   mode: 'form' | 'cookie'
   login_url: string
   username: string
+  browser?: boolean
+  /** A saved browser session is stored (the session itself is never sent back). */
+  has_browser_state?: boolean
   username_field: string
   password_field: string
   csrf_field?: string | null
@@ -907,6 +910,11 @@ export interface LoginConfig {
   /** Refines the Digest success check when a bad password still returns 200. */
   failure_contains?: string | null
   session_cookie?: string | null
+  /** Log in by driving the login page in a real browser (JS-drawn and multi-step logins). */
+  browser?: boolean
+  /** A browser session a person logged into: a session file, or localStorage copied
+   *  from the console. A live credential — never returned by the API. */
+  browser_state?: string | null
 }
 
 export interface ComplianceControl {

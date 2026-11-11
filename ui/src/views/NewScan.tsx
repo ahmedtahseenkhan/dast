@@ -62,6 +62,16 @@ export function NewScan() {
     'form' | 'cookie' | 'token' | 'digest' | 'oauth' | 'basic'
   >(preToken ? 'token' : (preLogin?.mode as 'form' | 'cookie' | 'digest' | undefined) ?? 'form')
   const [sessionCookie, setSessionCookie] = useState('')
+  // A browser session a person logged into: a session file, or storage copied from
+  // the console. Like the cookie, never sent back by the server, so never pre-filled.
+  const [browserState, setBrowserState] = useState('')
+  const [browserStateName, setBrowserStateName] = useState<string | null>(null)
+  // Log in through a real browser. Follows the JS / SPA rendering choice until the
+  // operator picks: an app that needs a browser to render usually needs one to log in.
+  const [browserLoginChoice, setBrowserLoginChoice] = useState<boolean | null>(
+    preLogin ? Boolean(preLogin.browser) : null,
+  )
+  const browserLogin = browserLoginChoice ?? dynamic
   // A fixed token can ride in a header, a query parameter or a cookie; a dynamic one
   // is fetched from the API's own auth endpoint and re-minted before it expires.
   const [tokenKind, setTokenKind] = useState<'fixed' | 'dynamic'>('fixed')
@@ -177,6 +187,12 @@ export function NewScan() {
     if (saveTarget && !targetName.trim()) { setErr('Give the target a name — pipelines and schedules refer to it by name.'); return }
     const sendCreds = replaceCreds
     const tokenMode = useLogin && authMode === 'token'
+    if (sendCreds && useLogin && authMode === 'cookie' && !sessionCookie.trim() && !browserState.trim()) {
+      setErr('Paste the session cookie, or add the browser session file.'); return
+    }
+    if (sendCreds && useLogin && authMode === 'form' && browserLogin && !login.login_url.trim()) {
+      setErr('Enter the login page URL.'); return
+    }
     if (sendCreds && tokenMode && tokenKind === 'fixed' && !headerValue.trim()) {
       setErr('Paste the API token to send.'); return
     }
@@ -227,7 +243,12 @@ export function NewScan() {
             }
           : null,
         secondary_login: useSecondary
-          ? { ...secondary, verify_url: secondary.verify_url || null }
+          ? {
+            ...secondary, verify_url: secondary.verify_url || null,
+            // The same app, so the same way in — and the same "Organization" field.
+            browser: authMode === 'form' && browserLogin,
+            extra_fields: authMode === 'form' && browserLogin ? parseKv(extraStr) : undefined,
+          }
           : null,
         // Basic is a header computed server-side from these two fields; it has no
         // login step, but the credentials travel in the login block to get there.
@@ -238,8 +259,11 @@ export function NewScan() {
           : authMode === 'cookie'
             ? {
                 ...login, login_url: '', username: '', password: '',
-                session_cookie: sessionCookie.trim(),
-                verify_url: login.verify_url || null,
+                session_cookie: sessionCookie.trim() || null,
+                browser_state: browserState.trim() || null,
+                // Storage copied from the console carries no address; the target's
+                // is where it came from.
+                verify_url: login.verify_url || (browserState.trim() ? url.trim() : null) || null,
                 success_contains: login.success_contains || null,
               }
             : authMode === 'digest'
@@ -260,6 +284,7 @@ export function NewScan() {
                 success_contains: login.success_contains || null,
                 cookies: parseKv(cookiesStr),
                 extra_fields: parseKv(extraStr),
+                browser: browserLogin,
               },
       }
       const endpointFilter = endpointFilterFor(preview, selected)
@@ -482,7 +507,7 @@ export function NewScan() {
                 <button type="button" className={authMode === 'form' ? 'on' : ''}
                   onClick={() => setAuthMode('form')}>Username &amp; password</button>
                 <button type="button" className={authMode === 'cookie' ? 'on' : ''}
-                  onClick={() => setAuthMode('cookie')}>Session cookie (OTP / 2FA / SSO)</button>
+                  onClick={() => setAuthMode('cookie')}>Browser session (OTP / 2FA / SSO)</button>
                 <button type="button" className={authMode === 'token' ? 'on' : ''}
                   onClick={() => setAuthMode('token')}>API token (Bearer / JWT)</button>
                 <button type="button" className={authMode === 'digest' ? 'on' : ''}
@@ -565,17 +590,54 @@ export function NewScan() {
               ) : authMode === 'cookie' ? (
                 <>
                   <p className="muted" style={{ marginTop: 0 }}>
-                    Log in on your site in the browser, open DevTools → Application → Cookies,
-                    copy the cookie(s), and paste the whole <code>name=value; name2=value2</code>
-                    {' '}string. The scanner reuses that session — the only way to get past OTP/2FA/SSO.
+                    For logins a script cannot do: a one-time code, SSO, a CAPTCHA. You log in
+                    yourself once, and the scanner reuses that session.
                   </p>
+                  <ol className="hint" style={{ paddingLeft: 18, marginTop: 0 }}>
+                    <li>
+                      <strong>Easiest:</strong> run <code>dast-scan record-session {url.trim() || 'https://your-app/login'}</code>.
+                      A browser window opens; log in, press Enter, and add the <code>session.json</code> it
+                      saves below. Without NovaScan installed,{' '}
+                      <code>npx playwright codegen --save-storage=session.json {url.trim() || 'https://your-app/login'}</code>{' '}
+                      does the same.
+                    </li>
+                    <li>
+                      Or, logged in in your own browser: DevTools → Console, run{' '}
+                      <code>{'copy(JSON.stringify({localStorage: {...localStorage}, sessionStorage: {...sessionStorage}}))'}</code>{' '}
+                      and paste it below. Add the cookie too (DevTools → Network → any request to the
+                      site → Request Headers → <code>cookie</code>): a page script cannot read the
+                      HttpOnly ones.
+                    </li>
+                  </ol>
+                  <label className="fld" htmlFor="browser-session-file">Session file</label>
+                  <input id="browser-session-file" type="file" accept=".json,application/json"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0]
+                      if (!file) return
+                      setBrowserState(await file.text())
+                      setBrowserStateName(file.name)
+                    }} />
+                  <label className="fld" htmlFor="browser-session-text">…or paste the browser storage</label>
+                  <textarea id="browser-session-text" rows={3}
+                    value={browserStateName ? `(${browserStateName} — ${browserState.length.toLocaleString()} characters)` : browserState}
+                    readOnly={Boolean(browserStateName)}
+                    placeholder={'{"localStorage": {…}, "sessionStorage": {…}}'}
+                    style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
+                    onChange={(e) => setBrowserState(e.target.value)} />
+                  {browserStateName && (
+                    <button type="button" className="linkish"
+                      onClick={() => { setBrowserState(''); setBrowserStateName(null) }}>Remove the file</button>
+                  )}
+                  {preLogin?.has_browser_state && !browserState && (
+                    <p className="hint">A browser session is stored for this scan; for security it is never shown again. Add a new one to replace it.</p>
+                  )}
                   <label className="fld">Session cookie header</label>
                   <textarea rows={3} value={sessionCookie}
                     placeholder="laravel_session=eyJ…; XSRF-TOKEN=…"
                     style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
                     onChange={(e) => setSessionCookie(e.target.value)} />
                   <div className="row" style={{ marginTop: 12 }}>
-                    <div><label className="fld">Verify URL (a page that needs login)</label>
+                    <div><label className="fld">Verify URL (a page that needs login; the crawl starts there too)</label>
                       <input type="text" value={login.verify_url || ''} placeholder="https://…/dashboard"
                         onChange={set('verify_url')} /></div>
                     <div><label className="fld">Success text on that page</label>
@@ -669,14 +731,27 @@ export function NewScan() {
                 </>
               ) : (
                 <>
-              <p className="muted" style={{ marginTop: 0 }}>
-                The scanner submits the page&apos;s login form and keeps the session cookie it
-                gets back. If the login answers with a token in JSON instead (a React / Vue /
-                Angular app on a JSON API), the token is sent as <code>Authorization: Bearer</code> on
-                every request. For a login that is pure JavaScript, with no form in the page,
-                use <button type="button" className="linkish" onClick={() => { setAuthMode('token'); setTokenKind('dynamic') }}>API token → Dynamic</button> and
-                point it at the API&apos;s own login endpoint.
+              <label className="check" style={{ marginTop: 0 }}>
+                <input type="checkbox" checked={browserLogin}
+                  onChange={(e) => setBrowserLoginChoice(e.target.checked)} />
+                Log in with a real browser
+              </label>
+              <p className="hint" style={{ marginTop: 4 }}>
+                {browserLogin
+                  ? <>The scanner opens the login page in Chromium, types the details below, presses
+                    Sign in, and keeps everything the app saves: cookies (including secure HttpOnly
+                    ones) and browser storage. For login pages built with React, Vue or Angular, and
+                    logins that ask for the email first.</>
+                  : <>The scanner posts the page&apos;s login form and keeps the session cookie, or a
+                    token the login returns in JSON. Tick the box if the login page is built with
+                    JavaScript.</>}
               </p>
+              {browserLogin && !dynamic && (
+                <div className="notice">
+                  Also tick <strong>JS / SPA (browser)</strong> rendering above, or the crawl will
+                  not see the app&apos;s pages.
+                </div>
+              )}
               <label className="fld">Login URL</label>
               <input type="text" value={login.login_url} placeholder="https://…/login"
                 onChange={set('login_url')} />
@@ -686,6 +761,22 @@ export function NewScan() {
                 <div><label className="fld">Password</label>
                   <input type="password" value={login.password} onChange={set('password')} /></div>
               </div>
+              {browserLogin && (
+                <>
+                  <label className="fld" htmlFor="login-other-fields">Other fields on the login page</label>
+                  <input id="login-other-fields" type="text" value={extraStr} placeholder="Organization=acme"
+                    onChange={(e) => setExtraStr(e.target.value)} />
+                  <p className="hint">
+                    The field&apos;s label as it reads on the page, then its value. Separate several
+                    with commas.
+                  </p>
+                </>
+              )}
+              <p className="hint">
+                If the app asks for a one-time code (MFA) or signs in through SSO, use{' '}
+                <button type="button" className="linkish" onClick={() => setAuthMode('cookie')}>Browser session</button>{' '}
+                instead.
+              </p>
               <details className="adv" style={{ marginTop: 12 }}>
                 <summary>Field names (detected automatically &mdash; override only if login fails)</summary>
                 <div className="row" style={{ marginTop: 10 }}>
@@ -714,8 +805,12 @@ export function NewScan() {
                 <input type="text" value={login.success_contains || ''} placeholder="Logout" onChange={set('success_contains')} />
                 <label className="fld">Pre-login cookies (name=value, comma-sep)</label>
                 <input type="text" value={cookiesStr} placeholder="security=low" onChange={(e) => setCookiesStr(e.target.value)} />
-                <label className="fld">Extra form fields (name=value, comma-sep)</label>
-                <input type="text" value={extraStr} placeholder="Login=Login" onChange={(e) => setExtraStr(e.target.value)} />
+                {!browserLogin && (
+                  <>
+                    <label className="fld">Extra form fields (name=value, comma-sep)</label>
+                    <input type="text" value={extraStr} placeholder="Login=Login" onChange={(e) => setExtraStr(e.target.value)} />
+                  </>
+                )}
               </details>
                 </>
               )}

@@ -744,9 +744,11 @@ def _login_summary_from(login) -> LoginSummaryOut | None:  # type: ignore[no-unt
             success_contains=get("success_contains"),
         )
     return LoginSummaryOut(
-        mode="cookie" if get("session_cookie") else "form",
+        mode="cookie" if get("session_cookie") or get("browser_state") else "form",
         login_url=get("login_url", "") or "",
         username=get("username", "") or "",
+        browser=bool(get("browser", False)),
+        has_browser_state=bool(get("browser_state")),
         username_field=get("username_field", "username") or "username",
         password_field=get("password_field", "password") or "password",
         csrf_field=get("csrf_field"),
@@ -1206,7 +1208,20 @@ def _login_from(login_in):  # type: ignore[no-untyped-def]
         success_contains=login_in.success_contains,
         failure_contains=login_in.failure_contains,
         session_cookie=login_in.session_cookie,
+        browser=bool(getattr(login_in, "browser", False)),
+        browser_state=(getattr(login_in, "browser_state", None) or "").strip() or None,
     )
+    if login.browser_state:
+        # Read it now, so a file that will not load is a clear 422 on submit rather
+        # than a scan that fails at its first step.
+        from scanner.crawler.browser_login import session_from_text
+
+        try:
+            session_from_text(login.browser_state, login.verify_url or login.login_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"browser session: {exc}") from exc
+    if login.browser and not login.login_url:
+        raise HTTPException(status_code=422, detail="browser login needs the login page URL")
     # Whatever URL the authenticator will actually fetch (login form, or the verify
     # page in cookie mode) must be in scope + authorized.
     check_url = login.login_url or login.verify_url or ""

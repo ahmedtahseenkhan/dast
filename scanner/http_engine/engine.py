@@ -156,6 +156,22 @@ class PinnedTransport(httpx.AsyncHTTPTransport):
         return await egress_policy.pinned_address(host)
 
 
+
+def jar_domain(domain: str) -> str:
+    """The domain to store a hand-set cookie under so the jar sends it back.
+
+    Python's cookie jar (which httpx uses) files every cookie from a host without a
+    dot under ``<host>.local`` — ``localhost`` becomes ``localhost.local`` — and only
+    returns a cookie whose domain matches that. A cookie set by hand under plain
+    ``localhost``, or a Docker service name like ``dvwa``, was stored and never sent:
+    a pasted session cookie, a pre-login cookie or a browser login's session reached
+    no request. Dotted names are returned unchanged.
+    """
+    bare = (domain or "").strip()
+    if bare and "." not in bare.strip("."):
+        return bare + ".local"
+    return bare
+
 class GuardedHttpEngine:
     def __init__(
         self,
@@ -198,6 +214,9 @@ class GuardedHttpEngine:
         # Credentials carried in the query string (an API key in the URL). Merged per
         # request rather than set on the client — see ``set_default_query_param``.
         self._default_query: dict[str, str] = {}
+        # The browser session a login produced (a ``BrowserSession``), kept so the
+        # browser crawl can start from it. None for every non-browser login.
+        self.browser_session = None
         self._verify_hosts = frozenset(_normalise_host(h) for h in (verify_hosts or ()) if h)
         # TLS verification is OFF by default: scan targets (test/staging/appliances)
         # routinely present self-signed, expired, or hostname-mismatched certificates,
@@ -318,6 +337,7 @@ class GuardedHttpEngine:
         attached to *every* host the engine talks to, which would hand the scan's
         token to any other in-scope host it happens to touch.
         """
+        domain = jar_domain(domain)
         self._client.cookies.set(name, value, domain=domain, path="/")
         if self._verified_client is not None:
             self._verified_client.cookies.set(name, value, domain=domain, path="/")

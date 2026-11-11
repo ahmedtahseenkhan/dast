@@ -388,6 +388,8 @@ def build_quickscan_payload(opts: argparse.Namespace) -> dict:
             "verify_url": login.verify_url,
             "success_contains": login.success_contains,
             "failure_contains": login.failure_contains,
+            "browser": login.browser,
+            "browser_state": login.browser_state,
         }
     if opts.workspace:
         payload["workspace_id"] = opts.workspace

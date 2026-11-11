@@ -52,6 +52,7 @@ from scanner.http_engine import (
     OAuth2Authenticator,
     OAuth2Config,
     SessionKeeper,
+    jar_domain,
 )
 from scanner.http_engine.auth import DigestAuthenticator, DigestLoginConfig
 from scanner.importers import (
@@ -2307,6 +2308,8 @@ class AppState(IdentityMixin):
         if not record.active or record.login is None or not record.login.login_url:
             return None
         login = record.login
+        if login.browser or login.browser_state:
+            return None  # an HTTP form login is what this check replays
         if not login.verify_url:
             return None  # can't judge auth state without a protected page to check
         try:
@@ -2327,7 +2330,7 @@ class AppState(IdentityMixin):
                 # Replay the captured session value, overriding any client-side clear.
                 host = urlsplit(login.verify_url).hostname or ""
                 for name, value in old_session.items():
-                    engine.cookies.set(name, value, domain=host, path="/")
+                    engine.cookies.set(name, value, domain=jar_domain(host), path="/")
                 after = await engine.get(login.verify_url)
                 if not _looks_authenticated(after.text, login):
                     return None  # session was invalidated → correct behaviour
@@ -2395,12 +2398,14 @@ class AppState(IdentityMixin):
         if not record.active or record.login is None or not record.login.login_url:
             return None
         login = record.login
+        if login.browser or login.browser_state:
+            return None  # compares cookies across an HTTP form login it replays
         try:
             async with self._engine_for(record) as engine:
                 if login.cookies:
                     host = urlsplit(login.login_url).hostname or ""
                     for name, value in login.cookies.items():
-                        engine.cookies.set(name, value, domain=host, path="/")
+                        engine.cookies.set(name, value, domain=jar_domain(host), path="/")
                 await engine.get(login.login_url)
                 pre = self._session_cookie_values(engine.cookies)
                 if not pre:
@@ -3024,17 +3029,38 @@ class AppState(IdentityMixin):
                             k.lower() == "authorization" for k in browser_headers
                         ):
                             browser_headers["Authorization"] = installed
+                        # A browser login, or a session a person recorded, is a whole
+                        # browser state: start the crawl inside it, and also from the
+                        # page the login landed on — an app that keeps its login form
+                        # at "/" shows that form to a signed-in visitor too.
+                        session = engine.browser_session
+                        starts: list[str] = []
+                        if session is not None:
+                            starts += [session.landing_url or ""]
+                            if record.login is not None and record.login.verify_url:
+                                starts.append(record.login.verify_url)
                         crawl = await DynamicCrawler(
                             self.scope,
                             crawl_config,
                             headers=browser_headers or None,
                             cookies=playwright_cookies(engine.cookies.jar, record.seed_url),
                             local_storage=storage_seed_from_headers(browser_headers),
+                            storage_state=session.storage_state() if session else None,
+                            session_storage=session.session_storage if session else None,
+                            start_urls=starts,
                         ).crawl(
                             record.seed_url,
                             on_page=on_page,
                             should_stop=crawl_should_stop,
                         )
+                        if session is not None:
+                            # Whatever the app did to its session while the browser
+                            # held it — renewed a cookie, sent a CSRF header — the
+                            # active pass gets too, or it tests a session the app has
+                            # already moved past.
+                            session.cookies = crawl.browser_cookies or session.cookies
+                            session.headers = {**crawl.app_headers, **session.headers}
+                            session.install(engine, replace_headers=False)
                     else:
                         crawl = await Crawler(engine, crawl_config).crawl(
                             record.seed_url,
@@ -3061,7 +3087,12 @@ class AppState(IdentityMixin):
                 self._set_phase(record, "testing", phase_done=0, **testing_extra)
                 # The crawl may have aged out or dropped the session; re-authenticate
                 # so the active pass tests behind the login wall, not the login page.
-                if record.login is not None:
+                # Not for a browser session: the crawl just handed the engine the
+                # session as the app last renewed it, which a fresh browser login
+                # would only replace (and a saved one would roll back).
+                if record.login is not None and not (
+                    record.login.browser or record.login.browser_state
+                ):
                     reauth = await FormLoginAuthenticator(record.login).authenticate(engine)
                     authenticated = reauth.success
                 elif record.digest is not None and digest_auth is not None:

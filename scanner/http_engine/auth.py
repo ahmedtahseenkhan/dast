@@ -26,7 +26,7 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
-from .engine import GuardedHttpEngine
+from .engine import GuardedHttpEngine, jar_domain
 
 
 def basic_auth_header(username: str, password: str) -> str:
@@ -160,6 +160,14 @@ class FormLoginConfig:
     # that can't be logged into programmatically. Domain is taken from verify_url
     # (preferred) or login_url.
     session_cookie: str | None = None
+    # Log in by driving the login page in a real browser instead of posting a form:
+    # for pages drawn by JavaScript, multi-step logins, and apps that keep their
+    # session where only a browser looks. See ``scanner.crawler.browser_login``.
+    browser: bool = False
+    # A whole browser session a person logged into (a session file, or localStorage
+    # copied from the console), reused like ``session_cookie`` but carrying the
+    # browser storage an app may check before it believes it is signed in.
+    browser_state: str | None = None
 
 
 def _same_host(a: str, b: str) -> bool:
@@ -273,14 +281,16 @@ class FormLoginAuthenticator:
 
         # Session-cookie mode: reuse an already-authenticated browser session instead
         # of submitting the login form (for OTP / 2FA / SSO logins).
-        if cfg.session_cookie:
+        if cfg.session_cookie or cfg.browser_state:
             return await self._authenticate_with_cookie(engine)
+        if cfg.browser:
+            return await self._authenticate_with_browser(engine)
 
         # Seed any pre-login cookies (e.g. DVWA's security level) on the login host.
         if cfg.cookies:
             host = urlsplit(cfg.login_url).hostname or ""
             for name, value in cfg.cookies.items():
-                engine.cookies.set(name, value, domain=host, path="/")
+                engine.cookies.set(name, value, domain=jar_domain(host), path="/")
 
         detected = LoginForm()
         post_url = cfg.login_url
@@ -434,16 +444,60 @@ class FormLoginAuthenticator:
             success=success, status_code=status, cookies_captured=[], detail=detail
         )
 
+    async def _authenticate_with_browser(self, engine: GuardedHttpEngine) -> AuthResult:
+        """Log in the way a person does, in Chromium, and keep everything it stored."""
+        from scanner.crawler.browser_login import browser_login
+
+        cfg = self._config
+        ok, detail, session = await browser_login(
+            engine.scope,
+            login_url=cfg.login_url,
+            username=cfg.username,
+            password=cfg.password,
+            extra_fields=cfg.extra_fields,
+            # The dataclass defaults are generic names; only an operator's own choice
+            # is a hint worth honouring over what the page shows.
+            username_field=None if cfg.username_field == "username" else cfg.username_field,
+            password_field=None if cfg.password_field == "password" else cfg.password_field,
+            cookies=cfg.cookies,
+            success_contains=cfg.success_contains,
+            failure_contains=cfg.failure_contains,
+        )
+        if session is not None:
+            session.install(engine)
+            engine.browser_session = session
+        engine.scope.audit.record(
+            "session.authenticated", target=None, login_url=cfg.login_url,
+            method="browser", success=ok, detail=detail,
+        )
+        return AuthResult(
+            success=ok, status_code=None,
+            cookies_captured=[c.get("name", "") for c in (session.cookies if session else [])],
+            detail=detail,
+        )
+
     async def _authenticate_with_cookie(self, engine: GuardedHttpEngine) -> AuthResult:
         cfg = self._config
         host = urlsplit(cfg.verify_url or cfg.login_url or "").hostname or ""
         pairs = _parse_cookie_header(cfg.session_cookie or "")
         for name, value in [*pairs, *cfg.cookies.items()]:
-            engine.cookies.set(name, value, domain=host, path="/")
+            engine.cookies.set(name, value, domain=jar_domain(host), path="/")
+        if cfg.browser_state:
+            from scanner.crawler.browser_login import session_from_text
+
+            try:
+                session = session_from_text(cfg.browser_state, cfg.verify_url or cfg.login_url)
+            except ValueError as exc:
+                return self._record(engine, False, None, f"saved browser session: {exc}")
+            session.install(engine)
+            engine.browser_session = session
 
         status: int | None = None
         ok = True
         detail = f"reused session ({len(pairs)} cookie(s))"
+        if cfg.browser_state:
+            kept = len(engine.browser_session.cookies)
+            detail = f"reused a saved browser session ({kept} cookie(s))"
         if cfg.verify_url:
             try:
                 r = await self._follow_once(

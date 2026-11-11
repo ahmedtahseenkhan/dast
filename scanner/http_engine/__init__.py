@@ -10,7 +10,13 @@ from .auth import (
     bearer_auth_header,
 )
 from .dynamic_token import DynamicTokenAuthenticator, DynamicTokenConfig
-from .engine import GuardedHttpEngine, PinnedTransport, interval_for_rps, parse_retry_after
+from .engine import (
+    GuardedHttpEngine,
+    PinnedTransport,
+    interval_for_rps,
+    jar_domain,
+    parse_retry_after,
+)
 from .oauth import OAuth2Authenticator, OAuth2Config
 from .session import FormLoginReauthenticator, Reauthenticator, SessionKeeper
 
@@ -30,5 +36,6 @@ __all__ = [
     "basic_auth_header",
     "bearer_auth_header",
     "interval_for_rps",
+    "jar_domain",
     "parse_retry_after",
 ]

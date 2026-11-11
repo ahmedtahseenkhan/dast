@@ -95,6 +95,23 @@ class LoginIn(BaseModel):
         description="Raw Cookie header from a logged-in browser (name=value; …). Reuses "
         "that session instead of form login — for OTP/2FA/SSO sites.",
     )
+    browser: bool = Field(
+        default=False,
+        description="Log in by driving the login page in a real browser: fills the "
+        "username, password and ``extra_fields`` (matched by label, placeholder or name, "
+        "e.g. {\"Organization\": \"acme\"}), presses the sign-in button, and keeps "
+        "every cookie and the browser storage the app sets. For login pages drawn by "
+        "JavaScript and multi-step logins.",
+    )
+    browser_state: str | None = Field(
+        default=None,
+        max_length=2_000_000,
+        description="A browser session a person logged into, as JSON: a session file "
+        "(``dast-scan record-session``, or ``npx playwright codegen --save-storage``), "
+        "or localStorage copied from the browser console. Reused like "
+        "``session_cookie``, for OTP/2FA/SSO sites and apps that check browser "
+        "storage before they believe they are signed in.",
+    )
     extra_fields: dict[str, str] = Field(default_factory=dict)
     prefetch: bool = True
     csrf_field: str | None = Field(
@@ -543,6 +560,10 @@ class LoginSummaryOut(BaseModel):
     mode: str = "form"  # form | cookie
     login_url: str = ""
     username: str = ""
+    # Logs in through a real browser (not a secret, so it survives to "Edit & re-run").
+    browser: bool = False
+    # A saved browser session is stored; like the cookie itself, never sent back.
+    has_browser_state: bool = False
     username_field: str = "username"
     password_field: str = "password"
     csrf_field: str | None = None

@@ -286,17 +286,52 @@ really on the form is ignored in favour of the one that is.
 If a login does fail, the error names the fields it submitted and the URL it posted
 to, so you can see what it tried.
 
-### Tab 2 — "Session cookie (OTP / 2FA / SSO)"
-For sites you **can't log into automatically** — because they use a one-time code,
-two-factor authentication, or a company single-sign-on. Also useful for apps that
-keep you logged in with a cookie.
+#### "Log in with a real browser"
+Tick this for **modern apps** — login pages built with React, Vue or Angular, or a
+login that asks for your email first and your password on the next screen. It is
+ticked for you when **JS / SPA (browser)** rendering is on.
 
-1. Log into the site yourself in your browser.
-2. Open the browser's developer tools (press **F12**) → **Application** →
-   **Cookies**.
-3. Copy the session cookie and paste it as `name=value` (e.g. `session=abc123`).
+The scanner then logs in the way a person does: it opens the login page in a real
+browser, types into the fields it finds by their labels, presses **Sign in**, and
+keeps **everything** the app saves — its cookies (including the secure "HttpOnly"
+ones no script can read) and its browser storage. It then crawls from the page the
+login landed on, so an app that keeps its login form at `/` is still crawled behind
+the login.
 
-The scanner reuses your already-logged-in session.
+- **Other fields on the login page** — anything besides username and password, as
+  *label=value*, e.g. `Organization=acme`. Use the label exactly as it reads on screen.
+- If the login fails, the error says what the page said ("Invalid credentials",
+  "Organization is required").
+- If the app asks for a **one-time code** after the password, the scanner stops and
+  says so — use **Browser session** (next tab) instead, or a test account without MFA.
+
+### Tab 2 — "Browser session (OTP / 2FA / SSO)"
+For sites you **can't log into automatically** — a one-time code, two-factor
+authentication, a company single-sign-on, or a CAPTCHA. **You** log in once, and the
+scanner reuses that session.
+
+**Easiest — record a session file:**
+
+1. Run `dast-scan record-session https://your-app/login`. A browser window opens.
+   (Without NovaScan installed: `npx playwright codegen --save-storage=session.json
+   https://your-app/login` does the same.)
+2. Log in as you normally would, including the code or SSO step.
+3. When you can see the app, press **Enter** in the terminal. It saves `session.json`.
+4. In the **Browser session** tab, choose that file under **Session file**.
+
+**Or copy it from your own browser:**
+
+1. Log into the site in your browser and press **F12**.
+2. In **Console**, run
+   `copy(JSON.stringify({localStorage: {...localStorage}, sessionStorage: {...sessionStorage}}))`
+   and paste the result into the box.
+3. In **Network**, click any request to the site, find **cookie** under *Request
+   Headers*, and paste its value into **Session cookie header**. This holds the
+   HttpOnly cookies the console cannot see.
+
+Put a page that needs login in **Verify URL** (e.g. `.../dashboard`); the crawl starts
+there too. A session file is a live login: keep it like a password, and record a new
+one when it expires.
 
 ### Tab 3 — "API token (Bearer / JWT)"
 
@@ -477,11 +512,18 @@ medium, 180 for low.
   - Login URL, your email + password, field names `email` / `password`
 - Confirm → **Start scan**
 
-### C. A modern app / dashboard (token login)
-- Target URL: the app, e.g. `.../admin`
+### C. A modern app / dashboard (React, Vue, Angular)
+- Target URL: the app, e.g. `https://app.example.com/`
 - Active: **on**, and keep **JS / SPA (browser)** ticked
-- Authenticated scan: **on** → **API token** tab
-  - Paste the token from the browser's Local Storage
+- Authenticated scan: **on** → **Username & password** tab, **Log in with a real
+  browser** ticked
+  - Login URL, email + password, and any other field, e.g. `Organization=acme`
+- Confirm → **Start scan**
+
+### D. An app with a one-time code, SSO or CAPTCHA
+- Record a session: `dast-scan record-session https://app.example.com/login`
+- Authenticated scan: **on** → **Browser session** tab → choose `session.json`
+- Verify URL: a page behind the login, e.g. `.../dashboard`
 - Confirm → **Start scan**
 
 ---
