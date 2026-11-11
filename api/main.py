@@ -1095,16 +1095,23 @@ def _authorize_token_endpoint(token_url: str, authorized_by: str, method: str) -
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         raise HTTPException(status_code=422, detail="oauth.token_url must be an http(s) URL")
     host = parts.hostname
+    port = parts.port or (443 if parts.scheme == "https" else 80)
     if state.scope.is_authorized(host) and state.scope.evaluate(token_url).allowed:
         return
-    if any(r.host_matches(host) for r in state.scope.config.rules):
+    if any(
+        r.host_matches(host) and parts.scheme in r.schemes and port in r.effective_ports()
+        for r in state.scope.config.rules
+    ):
+        # The operator scoped this origin some other way; leave it alone and let the
+        # caller report plainly if it is not authorized. A rule for the same host on
+        # another port is not that: a SPA scoped at :5173 says nothing about its API
+        # at :8000, and treating it as if it did refused every such token service.
         return
     egress = egress_refusal(host)
     if egress is not None:
         raise HTTPException(
             status_code=422, detail=f"OAuth2 token endpoint refused by egress policy ({egress})"
         )
-    port = parts.port or (443 if parts.scheme == "https" else 80)
     rule = ScopeRule(
         host=host, schemes=frozenset({parts.scheme}), ports=frozenset({port}),
         include_paths=("^" + re.escape(parts.path or "/") + "$",),
@@ -1607,9 +1614,12 @@ async def rerun_scan(scan_id: str, request: Request) -> ScanOut:
         dynamic=old.dynamic,
         profile=old.profile,
         auth_headers=old.auth_headers,
+        auth_query=old.auth_query,
+        auth_cookies=old.auth_cookies,
         login=login,
         digest=old.digest,
         oauth=old.oauth,
+        dynamic_token=old.dynamic_token,
         secondary_login=old.secondary_login,
         api_definition=old.api_definition,
         saved_target_id=old.saved_target_id,

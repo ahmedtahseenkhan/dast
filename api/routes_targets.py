@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
@@ -125,35 +126,64 @@ def _credentials_from(payload, *, authorized_by: str) -> dict:  # type: ignore[n
     )
 
 
-def _index() -> tuple[dict[str, dict], dict[str, list[str]]]:
-    """(latest scan row per target id, schedule ids per target id) — built once per
-    request so listing many targets does not re-read every scan per target."""
+def _origin_key(url: str | None) -> str:
+    """``host:port`` of a URL, lowercased — the same key the dashboard uses to tell two
+    services on one address apart. Empty when the URL does not parse."""
+    try:
+        return (urlsplit(url or "").netloc or "").lower()
+    except ValueError:
+        return ""
+
+
+def _created(d: dict) -> datetime:
+    return d.get("created_at") or datetime.min.replace(tzinfo=UTC)
+
+
+def _index() -> tuple[dict[str, dict], dict[str, list[str]], dict[str, dict]]:
+    """(latest scan row per target id, schedule ids per target id, latest *unlinked*
+    scan row per origin) — built once per request so listing many targets does not
+    re-read every scan per target.
+
+    Only a scan launched from a target carries its id. A quick scan, a New Scan
+    without "Save as target" or an "Edit & re-run" of the same site does not, so a
+    target whose newest scan was one of those read as stale on the dashboard — its
+    linked history was older — while the scan itself sat in the list, a day old.
+    The by-origin index lets ``_target_out`` take the newer of the two.
+    """
     m = _m()
     latest: dict[str, dict] = {}
+    unlinked: dict[str, dict] = {}
     for d in m.state.repo.list_scans():  # oldest first, so the last one wins
         if d.get("saved_target_id"):
             latest[d["saved_target_id"]] = d
+        elif key := _origin_key(d.get("seed_url")):
+            unlinked[key] = d
     schedules: dict[str, list[str]] = {}
     for d in m.state.repo.list_schedules():
         if d.get("target_id"):
             schedules.setdefault(d["target_id"], []).append(d["id"])
-    return latest, schedules
+    return latest, schedules, unlinked
 
 
 def _target_out(
     target: dict, index: tuple[dict[str, dict], dict[str, list[str]]] | None = None
 ) -> TargetOut:
     m = _m()
-    latest, schedules = index or _index()
+    latest, schedules, unlinked = index or _index()
     creds = m.state.repo.get_target_credentials(target["id"])
     oauth = creds.get("oauth") or {}
     last = None
     d = latest.get(target["id"])
+    other = unlinked.get(_origin_key(target["seed_url"]))
+    if other is not None and (d is None or _created(other) > _created(d)):
+        d = other
     if d is not None:
         last = TargetLastScanOut(
             id=d["id"], status=d["status"], created_at=d["created_at"],
             finished_at=d["finished_at"],
             findings_by_severity=dict((d.get("result") or {}).get("findings_by_severity") or {}),
+            error=d.get("error"),
+            stop_reason=(d.get("result") or {}).get("stop_reason"),
         )
     return TargetOut(
         id=target["id"],

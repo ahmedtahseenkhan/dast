@@ -241,3 +241,47 @@ async def test_a_search_box_is_not_mistaken_for_a_login_form(manager: ScopeManag
 
     body = handler.calls.last.request.content.decode()
     assert "username=alice" in body and "query=alice" not in body
+
+
+# ------------------------------------------------------ token in the login response
+@respx.mock
+async def test_form_login_carries_a_token_the_json_response_hands_back(
+    manager: ScopeManager,
+) -> None:
+    """A JSON API's login sets no cookie; the token is in the body. Until this the
+    authenticator judged that 200 "logged in", dropped the token and crawled the app
+    as a stranger while the scan reported itself authenticated."""
+    manager.authorize("app.example.com", authorized_by="tester@corp")
+    respx.get(host="app.example.com", path="/login").mock(return_value=httpx.Response(200))
+    respx.post(host="app.example.com", path="/login").mock(return_value=httpx.Response(
+        200, json={"access_token": "eyJ.T", "token_type": "bearer"},
+    ))
+    account = respx.get(host="app.example.com", path="/account").mock(
+        return_value=httpx.Response(
+            200, text="<h1>Account</h1>", headers={"content-type": "text/html"}
+        ))
+
+    async with GuardedHttpEngine(manager) as engine:
+        result = await FormLoginAuthenticator(
+            _cfg(verify_url="https://app.example.com/account")
+        ).authenticate(engine)
+        await engine.get("https://app.example.com/account")  # a later probe
+    assert result.success is True and "Authorization" in result.detail
+    assert account.calls.last.request.headers["authorization"] == "Bearer eyJ.T"
+
+
+@respx.mock
+async def test_form_login_fails_plainly_when_json_gives_neither_cookie_nor_token(
+    manager: ScopeManager,
+) -> None:
+    """No cookie before or after, no token field we know, a JSON reply: there is no
+    credential at all to carry, so calling it a login would scan unauthenticated."""
+    manager.authorize("app.example.com", authorized_by="tester@corp")
+    respx.get(host="app.example.com", path="/login").mock(return_value=httpx.Response(200))
+    respx.post(host="app.example.com", path="/login").mock(
+        return_value=httpx.Response(200, json={"ok": True, "session": {"id": 7}}))
+
+    async with GuardedHttpEngine(manager) as engine:
+        result = await FormLoginAuthenticator(_cfg()).authenticate(engine)
+    assert result.success is False
+    assert "Dynamic" in result.detail and "no session cookie" in result.detail

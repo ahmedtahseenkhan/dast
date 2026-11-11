@@ -15,7 +15,9 @@ export const EMPTY_DYNAMIC_TOKEN: DynamicTokenConfig = {
   method: 'POST',
   body: '',
   extract_kind: 'json',
-  extract_expr: 'data.access_token',
+  // Top-level `access_token` is what OAuth-style and FastAPI/Express logins return;
+  // wrapped responses (`data.access_token`) are the exception, not the default.
+  extract_expr: 'access_token',
   apply_location: 'header',
   apply_name: 'Authorization',
   apply_prefix: 'Bearer ',

@@ -28,6 +28,7 @@ import asyncio
 import os
 import shutil
 import tempfile
+from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -181,6 +182,7 @@ async def mobile_scan(
 
     tmp_dir, path = await _spool(request, _safe_basename(filename))
     try:
+        started_at = datetime.now(UTC)
         try:
             result = await asyncio.to_thread(scan_mobile, path)
         except (ApkError, IpaError) as exc:
@@ -198,6 +200,7 @@ async def mobile_scan(
         record = m.state.create_mobile_scan(
             result, owner=caller["id"], workspace_id=workspace_id,
             authorized_by=authorized_by, backend_scan_id=backend_scan_id,
+            started_at=started_at, finished_at=datetime.now(UTC),
         )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -17,7 +17,8 @@ import api.main as apimain
 import api.state as apistate
 from api.state import AppState, ScanRecord
 from detection import Finding, Severity
-from scanner.http_engine import FormLoginConfig, GuardedHttpEngine, OAuth2Config
+from scanner.crawler import CrawlResult
+from scanner.http_engine import DynamicTokenConfig, FormLoginConfig, GuardedHttpEngine, OAuth2Config
 from scanner.scope import ScopeConfig, ScopeRule
 
 HTML = {"content-type": "text/html"}
@@ -273,3 +274,38 @@ def test_unverified_target_refusal_wording(client: TestClient, monkeypatch) -> N
     # The dashboard recognises this refusal by the phrase "has not been verified" in
     # the detail. Changing the wording breaks its "verify this target" prompt.
     assert "has not been verified" in r.json()["detail"]
+
+
+# ------------------------------------------------ the browser gets the engine's token
+@respx.mock
+async def test_browser_crawl_carries_the_token_the_login_step_minted(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """A dynamic token lived only on the HTTP engine. The browser crawl was handed the
+    record's fixed headers — none, for this mode — and crawled the SPA logged out,
+    so a token-authenticated single-page app yielded one page."""
+    seen: dict = {}
+
+    class FakeDynamicCrawler:
+        def __init__(self, scope, config, **kwargs):  # type: ignore[no-untyped-def]
+            seen.update(kwargs)
+
+        async def crawl(self, seed_url, **_):  # type: ignore[no-untyped-def]
+            return CrawlResult(seed_url=seed_url, pages_crawled=1, urls_visited=[seed_url])
+
+    monkeypatch.setattr(apistate, "DynamicCrawler", FakeDynamicCrawler)
+    respx.post(host="app.example.com", path="/auth/login").mock(
+        return_value=httpx.Response(200, json={"access_token": "T0K"}))
+    _site()
+    state = _state()
+    record = state.create_scan(
+        "https://app.example.com/", max_pages=2, active=False, dynamic=True,
+        dynamic_token=DynamicTokenConfig(
+            token_url="https://app.example.com/auth/login", method="POST",
+            body="username=scanner&password=pw", extract_kind="json",
+            extract_expr="access_token", apply_location="header",
+            apply_name="Authorization", apply_prefix="Bearer ",
+        ),
+    )
+    await state.run_scan(record)
+    assert record.status == "completed", record.error
+    assert seen["headers"]["Authorization"] == "Bearer T0K"
+    assert "T0K" in seen["local_storage"].values()

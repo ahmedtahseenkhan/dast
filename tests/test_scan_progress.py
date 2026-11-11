@@ -25,7 +25,7 @@ from detection.orchestrator import LocalDetectionEngine
 from scanner.crawler import CrawlConfig, Crawler
 from scanner.http_engine import GuardedHttpEngine
 from scanner.inputs import InjectableInput, InputLocation
-from scanner.scope import ScopeManager
+from scanner.scope import ScopeConfig, ScopeManager, ScopeRule
 from worker.main import WorkerSettings, worker_concurrency
 
 # --------------------------------------------------------------- queue bounds
@@ -290,3 +290,22 @@ def test_phase_reporter_throttles_but_always_lands_the_last_tick() -> None:
     assert record.result["phase_done"] == 100
     assert record.result["phase_total"] == 100
     assert record.result["pages_crawled"] == 4
+
+
+# ------------------------------------------------------------- cancel while queued
+
+
+async def test_cancel_requested_while_queued_is_honoured_by_the_worker() -> None:
+    """Cancel set "cancelling"; the worker then picked the job up, saw a non-terminal
+    status, and run_scan overwrote it with "running". The cancel was silently lost."""
+    st = AppState(audit_path=None)
+    st.set_scope_config(ScopeConfig(rules=(ScopeRule(host="app.example.com"),)))
+    st.authorize("app.example.com", authorized_by="tester@corp")
+    record = st.create_scan("https://app.example.com/", max_pages=2, active=False)
+    assert st.request_cancel(record.id, actor="tester") == "cancelling"
+
+    await st.run_scan_by_id(record.id)
+
+    row = st.repo.get_scan(record.id)
+    assert row["status"] == "cancelled" and row["finished_at"] is not None
+    assert "before it started" in row["result"]["stop_reason"]

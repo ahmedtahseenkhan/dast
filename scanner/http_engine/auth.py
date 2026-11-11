@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import re
 import secrets
 from dataclasses import dataclass, field
@@ -333,6 +334,15 @@ class FormLoginAuthenticator:
         after = [c.name for c in engine.cookies.jar]
         new_cookies = [c for c in after if c not in before]
 
+        # A JSON API answers a login with a token in the body and sets no cookie.
+        # This authenticator was cookie-first: it judged that 200 "logged in", let the
+        # token fall on the floor, and crawled the app as a stranger while the scan
+        # reported itself authenticated. Carry the token the way the app's own client
+        # does. Re-login goes through here too, so an expired token is re-minted.
+        bearer = None if new_cookies else _bearer_from_login_response(resp)
+        if bearer:
+            engine.set_default_header("Authorization", bearer)
+
         # Judge against a protected page if given (login often 302s to an empty body).
         judged = resp
         if cfg.verify_url:
@@ -344,6 +354,24 @@ class FormLoginAuthenticator:
         # a failed login usually 302s back to the login form.
         judged = await self._follow_once(engine, judged, cfg.verify_url or post_url)
         success, detail = self._judge(judged.status_code, judged.text, new_cookies)
+        if success and bearer:
+            detail += "; token from the login response is sent as Authorization"
+        elif (
+            success
+            and cfg.success_contains is None
+            and cfg.failure_contains is None
+            and not new_cookies
+            and not before
+            and _json_body(resp) is not None
+        ):
+            # No cookie before or after, no token we recognise, and a JSON reply:
+            # there is no credential at all to carry, so this is not a login.
+            success = False
+            detail = (
+                "the login response was JSON with no session cookie and no token field "
+                "the scanner recognises — if the app returns a bearer token, use "
+                "'API token → Dynamic' and name the token's JSON path"
+            )
         if not success:
             # Say what we actually submitted and where. "Login failed" with no idea
             # which fields went over the wire is the single hardest thing to debug.
@@ -474,6 +502,47 @@ class FormLoginAuthenticator:
                 "were rejected, or the form needs a field that was not sent"
             )
         return False, f"the login request returned {status}"
+
+
+#: Where a JSON login puts its token, in the order APIs most often use. ``token_type``
+#: beside it (OAuth-style) names the scheme; otherwise it is a bearer token.
+_TOKEN_KEYS = ("access_token", "accessToken", "token", "jwt", "id_token", "idToken")
+
+
+def _json_body(resp) -> dict | None:  # type: ignore[no-untyped-def]
+    """The response body as a JSON object, or None when it is not one."""
+    text = resp.text or ""
+    ctype = resp.headers.get("content-type", "").lower()
+    if "json" not in ctype and not text.lstrip().startswith("{"):
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _bearer_from_login_response(resp) -> str | None:  # type: ignore[no-untyped-def]
+    """An ``Authorization`` value for the token a JSON login handed back, or None.
+
+    Looks at the top level and one envelope down (``data`` / ``result``), which is
+    where FastAPI, Express, Django REST and Laravel logins put it.
+    """
+    data = _json_body(resp)
+    if data is None:
+        return None
+    for obj in (data, data.get("data"), data.get("result")):
+        if not isinstance(obj, dict):
+            continue
+        for key in _TOKEN_KEYS:
+            token = obj.get(key)
+            if isinstance(token, str) and token.strip():
+                scheme = obj.get("token_type")
+                scheme = scheme.strip() if isinstance(scheme, str) and scheme.strip() else "Bearer"
+                if scheme.lower() == "bearer":
+                    scheme = "Bearer"
+                return f"{scheme} {token.strip()}"
+    return None
 
 
 def _request_uri(url: str) -> str:

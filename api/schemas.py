@@ -652,6 +652,10 @@ class TargetLastScanOut(BaseModel):
     created_at: datetime | None = None
     finished_at: datetime | None = None
     findings_by_severity: dict[str, int] = Field(default_factory=dict)
+    # Why a failed or stopped scan ended, so the dashboard and target list can say
+    # so instead of a bare status pill. Null for a scan that completed.
+    error: str | None = None
+    stop_reason: str | None = None
 
 
 class TargetOut(BaseModel):

@@ -402,44 +402,6 @@ export function NewScan() {
           </div>
         </Card>
 
-        <Card title={<label className="check" style={{ margin: 0, fontWeight: 600 }}>
-          <input type="checkbox" checked={useSecondary}
-            onChange={(e) => setUseSecondary(e.target.checked)} />
-          Second account (authorization testing)
-        </label>}>
-          {!useSecondary ? (
-            <p className="muted" style={{ margin: 0 }}>
-              Whether one user can reach another user&apos;s data cannot be judged from a
-              single identity. Give the scanner a second, lower-privilege account and it
-              additionally runs the BOLA/IDOR and privilege-escalation checks — the two
-              findings buyers ask about most. Without it they are skipped.
-            </p>
-          ) : (
-            <>
-              <p className="muted" style={{ marginTop: 0 }}>
-                Use a <strong>different</strong> account from the one above, with fewer
-                privileges. The scanner asks whether this account can reach the first
-                account&apos;s objects, and whether it can reach privileged endpoints.
-              </p>
-              <label className="fld">Login URL</label>
-              <input type="text" value={secondary.login_url} placeholder="https://…/login"
-                onChange={(e) => setSecondary({ ...secondary, login_url: e.target.value })} />
-              <div className="row" style={{ marginTop: 12 }}>
-                <div><label className="fld">Username</label>
-                  <input type="text" value={secondary.username}
-                    onChange={(e) => setSecondary({ ...secondary, username: e.target.value })} /></div>
-                <div><label className="fld">Password</label>
-                  <input type="password" value={secondary.password}
-                    onChange={(e) => setSecondary({ ...secondary, password: e.target.value })} /></div>
-              </div>
-              <p className="hint">
-                Field names are detected from the login page, as above. This account is
-                stored encrypted and is never returned to the browser.
-              </p>
-            </>
-          )}
-        </Card>
-
         {(siteType === 'api' || definition || editTarget?.api_definition) && (
           <ApiDefinitionCard
             baseUrl={url}
@@ -503,7 +465,9 @@ export function NewScan() {
         </label>}>
           {!useLogin ? (
             <p className="muted" style={{ margin: 0 }}>
-              Enable to scan pages behind a login. Handles CSRF tokens and session cookies.
+              Enable to scan pages behind a login: a username and password (session cookie
+              or a token in the login response), a pasted session cookie, an API token the
+              scanner fetches and refreshes itself, OAuth 2.0, HTTP Digest or Basic.
             </p>
           ) : (
             <>
@@ -705,6 +669,14 @@ export function NewScan() {
                 </>
               ) : (
                 <>
+              <p className="muted" style={{ marginTop: 0 }}>
+                The scanner submits the page&apos;s login form and keeps the session cookie it
+                gets back. If the login answers with a token in JSON instead (a React / Vue /
+                Angular app on a JSON API), the token is sent as <code>Authorization: Bearer</code> on
+                every request. For a login that is pure JavaScript, with no form in the page,
+                use <button type="button" className="linkish" onClick={() => { setAuthMode('token'); setTokenKind('dynamic') }}>API token → Dynamic</button> and
+                point it at the API&apos;s own login endpoint.
+              </p>
               <label className="fld">Login URL</label>
               <input type="text" value={login.login_url} placeholder="https://…/login"
                 onChange={set('login_url')} />
@@ -751,6 +723,44 @@ export function NewScan() {
           )}
         </Card>
         )}
+
+        <Card title={<label className="check" style={{ margin: 0, fontWeight: 600 }}>
+          <input type="checkbox" checked={useSecondary}
+            onChange={(e) => setUseSecondary(e.target.checked)} />
+          Second account (authorization testing)
+        </label>}>
+          {!useSecondary ? (
+            <p className="muted" style={{ margin: 0 }}>
+              Whether one user can reach another user&apos;s data cannot be judged from a
+              single identity. Give the scanner a second, lower-privilege account and it
+              additionally runs the BOLA/IDOR and privilege-escalation checks — the two
+              findings buyers ask about most. Without it they are skipped.
+            </p>
+          ) : (
+            <>
+              <p className="muted" style={{ marginTop: 0 }}>
+                Use a <strong>different</strong> account from the one above, with fewer
+                privileges. The scanner asks whether this account can reach the first
+                account&apos;s objects, and whether it can reach privileged endpoints.
+              </p>
+              <label className="fld">Login URL</label>
+              <input type="text" value={secondary.login_url} placeholder="https://…/login"
+                onChange={(e) => setSecondary({ ...secondary, login_url: e.target.value })} />
+              <div className="row" style={{ marginTop: 12 }}>
+                <div><label className="fld">Username</label>
+                  <input type="text" value={secondary.username}
+                    onChange={(e) => setSecondary({ ...secondary, username: e.target.value })} /></div>
+                <div><label className="fld">Password</label>
+                  <input type="password" value={secondary.password}
+                    onChange={(e) => setSecondary({ ...secondary, password: e.target.value })} /></div>
+              </div>
+              <p className="hint">
+                Field names are detected from the login page, as above. This account is
+                stored encrypted and is never returned to the browser.
+              </p>
+            </>
+          )}
+        </Card>
 
         <Card title="Advanced">
           <details className="adv" open={advancedPrefilled || undefined}>

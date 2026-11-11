@@ -271,6 +271,9 @@ export interface Target {
     created_at: string | null
     finished_at: string | null
     findings_by_severity: Record<string, number>
+    /** Why a failed / stopped scan ended; null when it completed. */
+    error?: string | null
+    stop_reason?: string | null
   } | null
   schedule_ids: string[]
   created_at: string | null

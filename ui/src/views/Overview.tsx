@@ -34,7 +34,11 @@ interface Surface {
   url: string
   kind: 'web' | 'api'
   targetId: string | null
-  last: { id: string; status: string; at: string | null; finishedAt: string | null; counts: Record<string, number> } | null
+  last: {
+    id: string; status: string; at: string | null; finishedAt: string | null; counts: Record<string, number>
+    /** Why it failed or stopped, when it did. */
+    reason: string | null
+  } | null
   scans30: number
   schedules: number
 }
@@ -129,17 +133,36 @@ export function Overview() {
 
   const surfaces = useMemo<Surface[]>(() => {
     const recent = (at: string | null) => (ageDays(at) ?? 99) < 30
+    const reasonOf = (s: Scan) => friendlyError(s.error) || friendlyError(s.result?.stop_reason) || null
+    const fromScan = (s: Scan): Surface['last'] =>
+      ({ id: s.id, status: s.status, at: s.started_at, finishedAt: s.finished_at, counts: s.result?.findings_by_severity ?? {}, reason: reasonOf(s) })
     if (targets.length) {
-      return targets.map((t) => ({
-        id: t.id, name: t.name, url: t.seed_url, kind: t.kind, targetId: t.id,
-        last: t.last_scan ? {
-          id: t.last_scan.id, status: t.last_scan.status, at: t.last_scan.created_at,
-          finishedAt: t.last_scan.finished_at, counts: t.last_scan.findings_by_severity,
-        } : null,
-        scans30: scans.filter((s) => recent(s.started_at) &&
-          (s.saved_target_id === t.id || (!s.saved_target_id && hostOf(s.seed_url) === (t.host ?? hostOf(t.seed_url))))).length,
-        schedules: t.schedule_ids.length,
-      }))
+      return targets.map((t) => {
+        // A scan belongs to this target when it was launched from it, or when it is
+        // an unlinked scan (quick scan, "Edit & re-run", New Scan without "Save as
+        // target") of the same host:port. The server's last_scan knows only the
+        // first kind, so a target whose newest scan was a quick scan read as stale
+        // while that scan — a day old — sat in the list below.
+        const mine = scans.filter((s) =>
+          s.saved_target_id === t.id || (!s.saved_target_id && hostOf(s.seed_url) === (t.host ?? hostOf(t.seed_url))))
+        const newest = mine.reduce<Scan | null>((best, s) =>
+          !best || new Date(s.started_at ?? Date.now()).getTime() >= new Date(best.started_at ?? Date.now()).getTime() ? s : best, null)
+        const server = t.last_scan
+        const serverAt = server ? new Date(server.created_at ?? 0).getTime() : -1
+        const last: Surface['last'] =
+          newest && new Date(newest.started_at ?? Date.now()).getTime() >= serverAt ? fromScan(newest)
+            : server ? {
+              id: server.id, status: server.status, at: server.created_at, finishedAt: server.finished_at,
+              counts: server.findings_by_severity,
+              reason: friendlyError(server.error) || friendlyError(server.stop_reason) || null,
+            } : null
+        return {
+          id: t.id, name: t.name, url: t.seed_url, kind: t.kind, targetId: t.id,
+          last,
+          scans30: mine.filter((s) => recent(s.started_at)).length,
+          schedules: t.schedule_ids.length,
+        }
+      })
     }
     // No saved targets yet: the inventory is every host that has been scanned.
     const byHost = new Map<string, Surface>()
@@ -154,14 +177,14 @@ export function Overview() {
           // real name rather than that same address.
           id: host, name: s.target && s.target !== host && !host.startsWith(`${s.target}:`) ? s.target : host,
           url: s.seed_url, kind: s.api_definition ? 'api' : 'web', targetId: null,
-          last: { id: s.id, status: s.status, at: s.started_at, finishedAt: s.finished_at, counts: s.result?.findings_by_severity ?? {} },
+          last: fromScan(s),
           scans30: recent(s.started_at) ? 1 : 0,
           schedules: schedules.filter((x) => hostOf(x.seed_url) === host && x.enabled).length,
         })
       } else {
         if (recent(s.started_at)) cur.scans30++
         if (cur.last && startedMs > new Date(cur.last.at ?? 0).getTime())
-          cur.last = { id: s.id, status: s.status, at: s.started_at, finishedAt: s.finished_at, counts: s.result?.findings_by_severity ?? {} }
+          cur.last = fromScan(s)
       }
     }
     return [...byHost.values()]
@@ -179,11 +202,21 @@ export function Overview() {
     .sort((a, b) => new Date(b.last?.at ?? 0).getTime() - new Date(a.last?.at ?? 0).getTime())
     .slice(0, 8), [surfaces])
 
-  const topRisks = useMemo(() => [...open]
-    .sort((a, b) => (SEV_RANK[a.severity] ?? 9) - (SEV_RANK[b.severity] ?? 9)
+  // One row per finding per site. A header check fires once per URL and the row
+  // shows no path, so without this the same title and host filled all six slots.
+  const topRisks = useMemo(() => {
+    const sorted = [...open].sort((a, b) => (SEV_RANK[a.severity] ?? 9) - (SEV_RANK[b.severity] ?? 9)
       || Number(!!b.sla_breached) - Number(!!a.sla_breached)
       || (b.age_days ?? 0) - (a.age_days ?? 0))
-    .slice(0, 6), [open])
+    const seen = new Map<string, Issue & { urls: number }>()
+    for (const i of sorted) {
+      const key = `${i.title}\u0000${hostOf(i.target_url)}`
+      const cur = seen.get(key)
+      if (cur) cur.urls++
+      else seen.set(key, { ...i, urls: 1 })
+    }
+    return [...seen.values()].slice(0, 6)
+  }, [open])
 
   const scanNow = async (s: Surface) => {
     if (!s.targetId) return
@@ -378,11 +411,14 @@ export function Overview() {
                     </td>
                     <td>
                       {!s.last ? <span className="muted">never</span> : (
-                        <span className={stampCls} title={lastFailed ? friendlyError(s.last.status) ?? s.last.status : undefined}>
+                        <span className={stampCls} title={lastFailed ? s.last.reason ?? s.last.status : undefined}>
                           {(lastFailed || fr === 'stale') && <Icon.alert />}
                           {relTime(s.last.finishedAt ?? s.last.at)}
                           {lastRunning ? <span className="pill running">{s.last.status}</span> : lastFailed && <StatusPill status={s.last.status} />}
                         </span>
+                      )}
+                      {s.last && lastFailed && s.last.reason && (
+                        <div className="hint" style={{ marginTop: 2 }}>{s.last.reason}</div>
                       )}
                     </td>
                     <td>
@@ -421,7 +457,7 @@ export function Overview() {
                   <SeverityBadge severity={i.severity} />
                   <span style={{ minWidth: 0 }}>
                     <div className="t">{i.title}</div>
-                    <div className="w">{hostOf(i.target_url)}{i.param ? ` · ${i.param}` : ''}{i.occurrences > 1 ? ` · ×${i.occurrences}` : ''}</div>
+                    <div className="w">{hostOf(i.target_url)}{i.param ? ` · ${i.param}` : ''}{i.urls > 1 ? ` · ${i.urls} URLs` : ''}</div>
                   </span>
                   <span className="age">
                     {fmtAge(i.age_days)}
@@ -443,7 +479,10 @@ export function Overview() {
                   {...clickableProps(() => nav(`/scans/${s.id}`), `Open scan of ${s.target ?? s.seed_url}`)}>
                   <span style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.target ?? s.seed_url}</div>
-                    <div className="muted" style={{ fontSize: 12 }}>{relTime(s.started_at)}{s.finished_at ? ` · ${fmtDuration(s.started_at, s.finished_at)}` : ''}</div>
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      {relTime(s.started_at)}{s.finished_at ? ` · ${fmtDuration(s.started_at, s.finished_at)}` : ''}
+                      {FAILED.has(s.status) && (friendlyError(s.error) || friendlyError(s.result?.stop_reason)) ? ` · ${friendlyError(s.error) || friendlyError(s.result?.stop_reason)}` : ''}
+                    </div>
                   </span>
                   {s.result?.findings_by_severity && !RUNNING.has(s.status) ? <FindingCounts counts={s.result.findings_by_severity} bar={false} /> : null}
                   {RUNNING.has(s.status) ? <span className="pill running"><span className="spinner" /></span> : <StatusPill status={s.status} />}

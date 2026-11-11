@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import struct
 import zipfile
+from datetime import datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -111,3 +112,26 @@ def test_mobile_scan_enforces_size_cap(client, monkeypatch) -> None:  # type: ig
         "/mobile/scan?authorized_by=t&confirm=true&filename=x.apk", content=big
     )
     assert r.status_code == 413
+
+
+def test_mobile_scan_duration_is_the_analysis_time(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Every APK scan showed 0s: the record was stamped after the analysis with one
+    "now" for both start and finish. The reviewer read that as a stubbed scan."""
+    import time
+
+    from mobile import scan_mobile as real_scan
+
+    def slow_scan(path):  # type: ignore[no-untyped-def]
+        time.sleep(0.05)
+        return real_scan(path)
+
+    # The route imports scan_mobile inside the handler, so patch it at its source.
+    monkeypatch.setattr("mobile.scan_mobile", slow_scan)
+    r = client.post(
+        "/mobile/scan?authorized_by=tester&confirm=true&filename=demo.apk", content=_apk_bytes()
+    )
+    assert r.status_code == 200, r.text
+    scan = client.get(f"/scans/{r.json()['id']}").json()
+    started = datetime.fromisoformat(scan["started_at"])
+    finished = datetime.fromisoformat(scan["finished_at"])
+    assert (finished - started).total_seconds() >= 0.05

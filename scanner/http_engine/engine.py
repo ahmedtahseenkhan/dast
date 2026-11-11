@@ -292,6 +292,11 @@ class GuardedHttpEngine:
         if self._verified_client is not None:
             self._verified_client.headers[name] = value
 
+    def default_header(self, name: str) -> str | None:
+        """The current value of a header installed with :meth:`set_default_header`,
+        or None — so a browser crawl can carry the same credential."""
+        return self._client.headers.get(name)
+
     def set_default_query_param(self, name: str, value: str) -> None:
         """Add a query parameter to every subsequent request — an API key carried in
         the URL rather than a header.

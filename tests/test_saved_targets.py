@@ -314,3 +314,79 @@ def test_url_schedule_still_needs_url_and_attestation(client) -> None:  # type: 
     assert client.post("/schedules", json={"cron": "0 3 * * *"}).status_code == 422
     r = client.post("/schedules", json={"target_url": API, "cron": "0 3 * * *"})
     assert r.status_code == 400
+
+
+# ---------------------------------------------------- what counts as the latest scan
+def test_an_unlinked_scan_of_the_same_origin_is_the_targets_latest(client) -> None:  # type: ignore[no-untyped-def]
+    """A quick scan or "Edit & re-run" of a target's site carries no target id. The
+    dashboard read such a target as stale — its linked history was older — while
+    the day-old scan sat in the list underneath. The newer scan wins, and its
+    failure reason rides along so the pill can say why."""
+    t = _target(client)
+    linked = client.post("/targets/orders-api/scan").json()
+    assert client.get(f"/targets/{t['id']}").json()["last_scan"]["id"] == linked["id"]
+
+    quick = client.post("/quickscan", json={
+        "target_url": API, "authorized_by": "t", "confirm": True,
+    }).json()
+    assert quick["saved_target_id"] is None
+    apimain.state.repo.update_scan(
+        quick["id"], status="failed", error="ConnectError: connection refused",
+        result={"stop_reason": None},
+    )
+    last = client.get(f"/targets/{t['id']}").json()["last_scan"]
+    assert last["id"] == quick["id"] and last["status"] == "failed"
+    assert last["error"] == "ConnectError: connection refused"
+
+    # A scan of another port on the same host is a different service, not this one.
+    other = client.post("/quickscan", json={
+        "target_url": "https://api.example.com:8443/", "authorized_by": "t", "confirm": True,
+    })
+    assert other.status_code == 201, other.text
+    assert client.get(f"/targets/{t['id']}").json()["last_scan"]["id"] == quick["id"]
+
+
+# ------------------------------------------------------- credentials across re-runs
+def test_rerun_keeps_every_kind_of_credential(client) -> None:  # type: ignore[no-untyped-def]
+    """Re-run copied the form login, headers and OAuth client but not the dynamic
+    token, query or cookie credentials, so a re-run of such a scan ran logged out."""
+    r = client.post("/quickscan", json={
+        "target_url": API, "authorized_by": "t", "confirm": True,
+        "auth_query": {"api_key": "k"},
+        "auth_cookies": {"sid": "c"},
+        "dynamic_token": {
+            "token_url": "https://api.example.com/auth/login", "method": "POST",
+            "body": "username=scanner&password=pw", "extract_kind": "json",
+            "extract_expr": "access_token", "apply_location": "header",
+            "apply_name": "Authorization", "apply_prefix": "Bearer ", "refresh_every_s": 600,
+        },
+    })
+    assert r.status_code == 201, r.text
+    rerun = client.post(f"/scans/{r.json()['id']}/rerun")
+    assert rerun.status_code == 201, rerun.text
+    loaded = apimain.state.load_scan_for_run(rerun.json()["id"])
+    assert loaded.auth_query == {"api_key": "k"} and loaded.auth_cookies == {"sid": "c"}
+    assert loaded.dynamic_token is not None
+    assert loaded.dynamic_token.token_url == "https://api.example.com/auth/login"
+
+
+def test_token_service_on_another_port_of_the_target_host_is_authorized(client) -> None:  # type: ignore[no-untyped-def]
+    """A SPA at :5173 whose API — and login — live at :8000 on the same host. The
+    host rule for the SPA said nothing about :8000, yet its existence made the token
+    endpoint look "already scoped", so nothing was added and the scan was refused."""
+    r = client.post("/quickscan", json={
+        "target_url": "https://app.example.com/", "authorized_by": "t", "confirm": True,
+        "dynamic_token": {
+            "token_url": "https://app.example.com:8000/api/auth/login", "method": "POST",
+            "body": "username=admin&password=admin123", "extract_kind": "json",
+            "extract_expr": "access_token", "apply_location": "header",
+            "apply_name": "Authorization", "apply_prefix": "Bearer ", "refresh_every_s": 600,
+        },
+    })
+    assert r.status_code == 201, r.text
+    scope = apimain.state.scope
+    assert scope.evaluate("https://app.example.com:8000/api/auth/login").allowed
+    # Only the login path on that port: configuring a token service never widens
+    # what the scanner may touch.
+    assert not scope.evaluate("https://app.example.com:8000/api/users").allowed
+    assert scope.evaluate("https://app.example.com/anything").allowed

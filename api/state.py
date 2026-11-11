@@ -1015,6 +1015,8 @@ class AppState(IdentityMixin):
         workspace_id: str | None = None,
         authorized_by: str = "",
         backend_scan_id: str | None = None,
+        started_at: datetime | None = None,
+        finished_at: datetime | None = None,
     ) -> ScanRecord:
         """Persist a completed mobile static analysis as a scan of kind ``mobile``.
 
@@ -1026,7 +1028,11 @@ class AppState(IdentityMixin):
         """
         from reports.mobile_report import masvs_summary
 
+        # The analysis ran before this record exists, so the caller passes when it
+        # began and ended; stamping both with "now" showed every APK scan as 0s.
         now = _utcnow()
+        started_at = started_at or now
+        finished_at = finished_at or now
         target = host_of(result.package_ref)
         masvs = masvs_summary(result)
         record = ScanRecord(
@@ -1037,9 +1043,9 @@ class AppState(IdentityMixin):
             dynamic=False,
             profile="mobile",
             status="completed",
-            created_at=now,
-            started_at=now,
-            finished_at=now,
+            created_at=started_at,
+            started_at=started_at,
+            finished_at=finished_at,
             owner=owner,
             workspace_id=workspace_id,
             findings=list(result.findings),
@@ -1077,7 +1083,7 @@ class AppState(IdentityMixin):
             "exclude_paths": None,
         })
         self.repo.update_scan(
-            record.id, status="completed", started_at=now, finished_at=now,
+            record.id, status="completed", started_at=started_at, finished_at=finished_at,
             result=record.result,
         )
         self.repo.save_findings(record.id, record.findings)
@@ -2066,6 +2072,15 @@ class AppState(IdentityMixin):
         # in-flight job on restart; this guard stops a cancelled/done scan resuming.
         if d.get("status") in {"completed", "failed", "refused", "stopped", "cancelled"}:
             return
+        if d.get("status") == "cancelling":
+            # Cancelled while it was still queued. Nothing has run, so there is no
+            # governor to stop it; close it here, or run_scan would flip it back to
+            # "running" and the cancel would be silently lost.
+            now = _utcnow()
+            result = {**(d.get("result") or {}), "stop_reason": "cancelled before it started"}
+            self.repo.update_scan(scan_id, status="cancelled", finished_at=now, result=result)
+            self.audit.record("scan.cancelled", target=d.get("target"), scan_id=scan_id)
+            return
         self.scope = self._hydrate_scope()
         # Reattach the stored (encrypted) login, auth headers and OAuth client so
         # a worker runs the scan exactly as authenticated as the API accepted it.
@@ -2145,7 +2160,12 @@ class AppState(IdentityMixin):
         auth = await FormLoginAuthenticator(record.secondary_login).authenticate(engine)
         if not auth.success:
             return None
-        return SessionKeeper(Executor(engine), engine, record.secondary_login)
+        # The keeper wants a reauthenticator, not the raw login config: handed the
+        # config, its first 401 called ``.reauthenticate`` on a dataclass and the
+        # BOLA/IDOR pass died with an AttributeError instead of logging back in.
+        return SessionKeeper(
+            Executor(engine), engine, FormLoginReauthenticator(record.secondary_login)
+        )
 
     async def _fetch_definition_for(
         self, record: ScanRecord, engine: GuardedHttpEngine
@@ -2992,12 +3012,24 @@ class AppState(IdentityMixin):
                     if record.dynamic:
                         # Hand the browser the same session the engine holds, or it
                         # crawls a logged-in app as a stranger and gets one page.
+                        # That session is the cookie jar plus whatever Authorization
+                        # the login step installed on the engine — a minted dynamic
+                        # token, an OAuth2 token, a Digest response, or a token a
+                        # form login got back in JSON. Only the operator's fixed
+                        # headers lived on the record, so every other mode crawled
+                        # the SPA logged out.
+                        browser_headers = dict(record.auth_headers or {})
+                        installed = engine.default_header("Authorization")
+                        if installed and not any(
+                            k.lower() == "authorization" for k in browser_headers
+                        ):
+                            browser_headers["Authorization"] = installed
                         crawl = await DynamicCrawler(
                             self.scope,
                             crawl_config,
-                            headers=record.auth_headers or None,
+                            headers=browser_headers or None,
                             cookies=playwright_cookies(engine.cookies.jar, record.seed_url),
-                            local_storage=storage_seed_from_headers(record.auth_headers),
+                            local_storage=storage_seed_from_headers(browser_headers),
                         ).crawl(
                             record.seed_url,
                             on_page=on_page,

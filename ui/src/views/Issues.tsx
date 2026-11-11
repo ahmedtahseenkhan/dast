@@ -11,6 +11,9 @@ import {
 import { SyncTicketsButton, TicketControl, TicketLink, useTrackers } from './Tickets'
 
 /** Statuses that record a risk decision: the API refuses them without a note. */
+/** Flat-list rows rendered before a "Show more" button. */
+const PAGE_SIZE = 150
+
 const NEEDS_NOTE = new Set<string>(['false_positive', 'accepted_risk'])
 const label = (s: string) => s.replace('_', ' ')
 /** Who made a triage change. Verdicts a suppression rule applied are recorded as
@@ -84,7 +87,14 @@ export function Issues() {
 
   // ---- selection, grouping, expansion
   const [selected, setSelected] = useState<Set<string>>(new Set())
-  const [grouped, setGrouped] = useState(false)
+  // Grouped by default: a header-derived check fires once per URL, so a flat list
+  // of one site is thirty identical "Server version disclosure" rows.
+  const [grouped, setGrouped] = useState(true)
+  // The flat list renders in pages. Every row carries a status select, a retest
+  // button and a ticket control, so 700+ rows in one DOM lagged well before anyone
+  // scrolled to them. Selection and bulk triage still work on the whole filtered set.
+  const [visible, setVisible] = useState(PAGE_SIZE)
+  useEffect(() => { setVisible(PAGE_SIZE) }, [issues])
   const [openGroups, setOpenGroups] = useState<Set<string>>(new Set())
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [history, setHistory] = useState<Record<string, HistoryEntry[] | string>>({})
@@ -409,7 +419,7 @@ export function Issues() {
         <span className="grow" />
         <span className="muted" role="status" style={{ fontSize: 12.5 }}>
           {loading ? <><span className="spinner" style={{ verticalAlign: -3, marginRight: 6 }} />Loading…</>
-            : loaded ? `${shown.length} issue${shown.length === 1 ? '' : 's'}` : ''}
+            : loaded ? `${shown.length} issue${shown.length === 1 ? '' : 's'}${grouped && shown.length ? ` in ${groups.length} check${groups.length === 1 ? '' : 's'}` : ''}` : ''}
         </span>
       </div>
 
@@ -440,7 +450,16 @@ export function Issues() {
               </tr>
             </thead>
             <tbody>
-              {!grouped && shown.map((i) => renderRow(i))}
+              {!grouped && shown.slice(0, visible).map((i) => renderRow(i))}
+              {!grouped && shown.length > visible && (
+                <tr>
+                  <td colSpan={colCount} style={{ textAlign: 'center' }}>
+                    <button type="button" className="ghost sm" onClick={() => setVisible((v) => v + PAGE_SIZE)}>
+                      Show {Math.min(PAGE_SIZE, shown.length - visible)} more ({shown.length - visible} not shown)
+                    </button>
+                  </td>
+                </tr>
+              )}
               {grouped && groups.map((g) => {
                 const open = openGroups.has(g.check)
                 const worst = g.rows[0].severity

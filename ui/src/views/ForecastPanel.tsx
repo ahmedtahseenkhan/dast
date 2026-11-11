@@ -49,7 +49,12 @@ export function ForecastPanel() {
     { key: 'at_risk', n: s.at_risk ?? 0, label: 'At risk' },
     { key: 'on_track', n: s.on_track ?? 0, label: 'On track' },
   ]
-  const urgent = f.issues.filter((i) => i.band === 'overdue' || i.band === 'likely' || i.band === 'at_risk').slice(0, 6)
+  // One row per finding per site, not per URL: a header check seen on thirty
+  // paths is one thing to fix, and the row shows no path, so thirty copies read
+  // as a rendering bug. The API ranks the list; the first of each group keeps its place.
+  const urgent = collapseByTitleAndHost(
+    f.issues.filter((i) => i.band === 'overdue' || i.band === 'likely' || i.band === 'at_risk'),
+  ).slice(0, 6)
   const modelled = f.models.filter((m) => m.basis)
 
   return (
@@ -121,14 +126,25 @@ function chanceText(p: number): string {
   return `${Math.round(p * 100)}% chance to miss`
 }
 
-function UrgentRow({ i }: { i: ForecastIssue }) {
+function collapseByTitleAndHost(issues: ForecastIssue[]): (ForecastIssue & { urls: number })[] {
+  const seen = new Map<string, ForecastIssue & { urls: number }>()
+  for (const i of issues) {
+    const key = `${i.title}\u0000${hostOf(i.target_url)}`
+    const cur = seen.get(key)
+    if (cur) cur.urls++
+    else seen.set(key, { ...i, urls: 1 })
+  }
+  return [...seen.values()]
+}
+
+function UrgentRow({ i }: { i: ForecastIssue & { urls: number } }) {
   const chance = i.p_breach != null ? chanceText(i.p_breach) : BAND_LABEL[i.band]
   return (
     <Link to={`/issues?target=${encodeURIComponent(hostOf(i.target_url))}`} className="risk">
       <SeverityBadge severity={i.severity} />
       <span style={{ minWidth: 0 }}>
         <div className="t">{i.title}</div>
-        <div className="w">{hostOf(i.target_url)} · due {day(i.due)}{i.predicted_fix ? ` · likely fixed ${day(i.predicted_fix)}` : ''}</div>
+        <div className="w">{hostOf(i.target_url)}{i.urls > 1 ? ` · ${i.urls} URLs` : ''} · due {day(i.due)}{i.predicted_fix ? ` · likely fixed ${day(i.predicted_fix)}` : ''}</div>
       </span>
       <span className="age">{i.band === 'overdue' ? <span className="over">overdue</span> : chance}</span>
     </Link>

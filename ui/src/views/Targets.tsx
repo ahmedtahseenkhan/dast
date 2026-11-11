@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { api, hasRole } from '../api'
 import type { ApiDefinitionSummary, Target } from '../types'
 import {
-  Card, ConfirmDialog, CopyButton, Empty, Icon, Notice, SevChips, StatusPill, errText, fmtDateTime, relTime,
+  Card, ConfirmDialog, CopyButton, Empty, Icon, Notice, SevChips, StatusPill, errText, fmtDateTime, friendlyError, relTime,
 } from '../ui'
 
 const AUTH_LABEL: Record<string, string> = {
@@ -139,6 +139,9 @@ export function Targets() {
                       {t.last_scan ? (
                         <>
                           <Link to={`/scans/${t.last_scan.id}`}><StatusPill status={t.last_scan.status} /></Link>
+                          {(friendlyError(t.last_scan.error) || friendlyError(t.last_scan.stop_reason)) && (
+                            <div className="hint" style={{ marginTop: 2 }}>{friendlyError(t.last_scan.error) || friendlyError(t.last_scan.stop_reason)}</div>
+                          )}
                           <div style={{ marginTop: 4 }}><SevChips counts={t.last_scan.findings_by_severity} /></div>
                           <div className="hint" title={fmtDateTime(t.last_scan.created_at)}>{relTime(t.last_scan.created_at)}</div>
                         </>
