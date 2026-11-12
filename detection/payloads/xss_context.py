@@ -73,6 +73,9 @@ class Breakout:
 
     payload: str
     proof: str
+    #: Where in ``proof`` the reflected value begins: 0, except for a ``javascript:``
+    #: URL, whose proof starts with the attribute's opening quote.
+    anchor: int = 0
 
 
 def find_reflections(body: str, token: str) -> list[Reflection]:
@@ -267,9 +270,11 @@ def breakouts(reflection: Reflection, token: str) -> list[Breakout]:
         # that genuinely *starts* with the live scheme does.
         q = reflection.quote or ""
         return [
-            Breakout(f"javascript:alert(1)//{token}", f"{q}javascript:alert(1)//{token}"),
+            Breakout(f"javascript:alert(1)//{token}", f"{q}javascript:alert(1)//{token}",
+                     len(q)),
             Breakout(
-                f"javascript:confirm(1)//{token}", f"{q}javascript:confirm(1)//{token}"
+                f"javascript:confirm(1)//{token}", f"{q}javascript:confirm(1)//{token}",
+                len(q),
             ),
         ]
     if ctx is Context.JS_STRING_DOUBLE:
@@ -308,9 +313,31 @@ def breakouts(reflection: Reflection, token: str) -> list[Breakout]:
     ]
 
 
-def broke_out(breakout: Breakout, body: str) -> bool:
-    """Did this break-out's escape survive verbatim? The single FP gate."""
-    return breakout.proof in body
+def context_at(body: str, index: int) -> Context:
+    """The context a value reflected at ``index`` sits in. It depends only on what
+    precedes it, so a payload cannot change the context of its own start."""
+    return _classify(body, index, "").context
+
+
+def _survives(body: str, proof: str, anchor: int, contexts: frozenset[Context] | None) -> bool:
+    start = 0
+    while (idx := body.find(proof, start)) >= 0:
+        if contexts is None or context_at(body, idx + anchor) in contexts:
+            return True
+        start = idx + 1
+    return False
+
+
+def broke_out(breakout: Breakout, body: str, context: Context | None = None) -> bool:
+    """Did this break-out's escape survive verbatim? The single FP gate.
+
+    With ``context``, it must survive *in that context*: the escape for an attribute
+    proves nothing when the page also echoes the value raw into a JSON blob, a comment
+    or a different element, and an HTML-text escape proves nothing inside a
+    ``<style>`` block. Without one, anywhere in the body counts.
+    """
+    contexts = None if context is None else frozenset({context})
+    return _survives(body, breakout.proof, breakout.anchor, contexts)
 
 
 #: A single payload that escapes the most common contexts at once — HTML text, and
@@ -320,11 +347,20 @@ def polyglot(token: str) -> str:
     return f"{token}\"'>{_TAG_A}"
 
 
+#: Where the polyglot's ``"'>`` really ends the context and its tag is parsed as
+#: markup. Inside a comment, a ``<style>`` or a ``<script>`` the same bytes are inert.
+POLYGLOT_CONTEXTS = frozenset({
+    Context.HTML_TEXT, Context.ATTR_DOUBLE_QUOTED, Context.ATTR_SINGLE_QUOTED,
+    Context.ATTR_UNQUOTED, Context.URL_ATTR,
+})
+
+
 def polyglot_broke_out(token: str, body: str) -> bool:
-    """The polyglot escaped *some* context if its tag survived past our quotes.
+    """The polyglot escaped a context if its tag survived past our quotes, at a place
+    where that ends the context: HTML text or an attribute.
 
     Requires the injected tag to appear immediately after the token and the break
     characters — so an app that encoded them shows ``&quot;&#39;&gt;`` and does not
     match.
     """
-    return f"{token}\"'>{_TAG_A}" in body
+    return _survives(body, polyglot(token), 0, POLYGLOT_CONTEXTS)

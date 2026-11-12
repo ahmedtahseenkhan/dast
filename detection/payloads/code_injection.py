@@ -3,8 +3,9 @@
 Same proof technique as SSTI: inject an arithmetic expression the interpreter will
 *evaluate* and look for the product while the literal expression is absent — that gap
 means the code ran, not that our input was echoed. Each ``%s`` is filled with the
-expression (e.g. ``191*7``). The wrappers are language-specific breakouts so a match
-points at an actual ``eval``/``Function``-style sink rather than template rendering.
+expression (e.g. ``4821*57303``, random per probe). The wrappers are language-specific
+breakouts so a match points at an actual ``eval``/``Function``-style sink rather than
+template rendering.
 """
 
 from __future__ import annotations

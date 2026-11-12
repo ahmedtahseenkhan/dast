@@ -26,6 +26,7 @@ from scanner.transport import Prober, ProbeRequest
 
 from ..cvss import INFO_DISCLOSURE
 from ..engine import Finding, Severity
+from ..responder import is_application, same_page
 from .base import SiteCheck
 
 #: A version segment in a base path: /v2, /api/v2, /2.0.
@@ -109,12 +110,12 @@ class ApiVersionSiblingCheck(SiteCheck):
         control = await prober.send(
             ProbeRequest("GET", at(f"{base_path.rstrip('/')}/dast-absent-9f2a1c"))
         )
+        control_tx = control.transaction if control.ok else None
         control_ok = (
-            control.ok
-            and control.transaction is not None
-            and 200 <= control.transaction.status_code < 300
+            control_tx is not None
+            and is_application(control_tx)
+            and 200 <= control_tx.status_code < 300
         )
-        control_body = control.transaction.text if control.ok and control.transaction else ""
 
         findings: list[Finding] = []
         for path, why in candidates:
@@ -122,10 +123,15 @@ class ApiVersionSiblingCheck(SiteCheck):
             if not result.ok or result.transaction is None:
                 continue
             tx = result.transaction
+            if not is_application(tx):
+                continue  # a limiter's, CDN's or WAF's page is not another version
             if not (200 <= tx.status_code < 300) or len(tx.text) < _MIN_BODY:
                 continue
-            if control_ok and tx.text.strip() == control_body.strip():
-                continue  # the host answers the same thing for anything
+            if control_ok and control_tx is not None and same_page(tx, control_tx):
+                # The host answers the same page for anything. Compared by status and
+                # size, not bytes: a shell that embeds a per-request nonce or CSRF token
+                # differs byte-for-byte from the control and is still that page.
+                continue
             findings.append(Finding(
                 check_id=self.check_id,
                 title=f"Another API version is reachable at {path}",

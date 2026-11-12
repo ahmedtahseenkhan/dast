@@ -228,10 +228,13 @@ class BotChallenge(_Wrapper):
 
 class CatchAllShell(_Wrapper):
     """A single-page-app host: every path that is not an API route returns the same
-    200 HTML shell, and the client-side router decides what to show."""
+    200 HTML shell, and the client-side router decides what to show. Its chunk names
+    are content hashes, so they carry arbitrary digit runs; these two hold 1337 and
+    1351, the products a fixed ``191*7`` / ``193*7`` oracle looks for."""
 
     SHELL = ("<!doctype html><html><head><title>App</title>"
-             "<script src='/_next/static/chunks/main-4f2a.js'></script></head>"
+             "<script src='/_next/static/chunks/app-9f1337ab.js'></script>"
+             "<script src='/_next/static/chunks/main-c1351e0d.js'></script></head>"
              "<body><div id='__next'></div></body></html>")
 
     def intercept(self, probe: ProbeRequest, url: str) -> HttpTransaction | None:

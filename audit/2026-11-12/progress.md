@@ -85,15 +85,67 @@ the 520s as application errors (27 on NexusLine).
 \* 0 only because nothing retried yet; with the retry and no opt-out it was 3
 (missing rate limiting, weak lockout, password-reset rate limit).
 
+**Phase 1c — evidence a page could carry without the app doing anything**
+
+Three classes, each fixed at a shared helper and tested with the shape that fired
+(every new test fails against the previous code):
+
+- *Fixed oracles* (`detection/checks/_arith.py`). SSTI and PHP/JS code injection
+  looked for 191*7 = 1337 and 193*7 = 1351; the harness's SPA shell, given
+  content-hashed chunk names `app-9f1337ab.js` / `main-c1351e0d.js`, produced 2
+  Critical + 1 High. Each probe now multiplies two random operands (8–9 digit
+  product, under 2**31), the second round goes through the template that worked, the
+  response must be the application's, and a locale-grouped product (Freemarker's
+  `276,257,763`) still counts and replays. ASPX cookieless XSS now needs its random
+  marker to survive, not just the well-known needle.
+- *"Signed in" / "registered" / "served the resource" read off a body*
+  (`detection/signed_in.py`). Logout-not-invalidated read a JSON 401, an SPA shell
+  or a 429 as "still signed in", and reported a session it never logged out of when
+  no logout path existed (or `/logout` was the catch-all). It now needs the replay to
+  match the pre-logout page and differ from an anonymous fetch, and a logout endpoint
+  that is not the catch-all. Registration counted any 2xx without a password field,
+  and any redirect, as an account created: it now needs a success phrase the sign-up
+  page did not already carry, or a redirect away from the form that is not an error.
+  API auth not enforced (9.8, verified) counted an SPA shell, a sign-in page, or HTML
+  where the API answers JSON; its replay "proof" was the string `200`, replayed with
+  the scan's credentials, and is gone. API version siblings compared the control
+  byte-for-byte, which a per-request nonce defeats; now by status and size.
+- *A reflection read as execution or acceptance* (`xss_context.context_at`).
+  Reflected XSS matched a break-out anywhere in any response (a validator's JSON 400,
+  a WAF page, an inert HTML comment); it must now land in the context it was built for,
+  in HTML, from the application. Stored XSS: same gates on the sink page, which is now
+  attached and replays. CSS injection must survive inside the `<style>` block, not in
+  a `<p>`. Mass assignment and read-only-field-writable took a 422 quoting the field,
+  or an endpoint echoing its request, as binding: they need a 2xx, and a control field
+  no model has must not come back. Mail header injection skips validation re-renders.
+
+Found by the full suite: email SPF/DMARC read a failed DNS lookup as "no record"
+(RC8). `recon/email_security._resolve_txt` returned an empty list for a timeout, an
+unreachable nameserver or no network, so a domain with both records got "No SPF
+record" and "No DMARC record" (Low, 0.9) whenever DNS was slow; its timeout was also
+set on a resolver it never used. Now NXDOMAIN/NoAnswer means absent, anything else
+means unknown: that half is not judged and the report says SPF/DMARC was not
+assessed. The suite stubs the lookup (tests/conftest.py), which also makes
+test_api_siem deterministic: it was the "flaky" test, failing whenever DNS was down.
+
+Not changed: the scan's own form login still treats "no password field" as logged
+in (scanner/http_engine/auth.py `_judge`). That decides whether a scan is really
+authenticated, a coverage question for phase 5, not a false finding.
+
 ## Still open (in order)
 
-1. RC2 remainder: digit-based template/code-evaluation oracles (per-run nonce);
-   reflection checks that confirm in the wrong context; css-injection; API-auth check
-   on SPA shells; OOB sink disambiguation.
-2. Login-burst checks read throttle phrases on any status, so a login page whose
+1. subdomain-takeover reports High when the root page contains a provider phrase
+   such as "Repository not found" or "No such app", which an ordinary app or its i18n
+   bundle can carry, and its evidence claims a dangling DNS record it never looked
+   up. Needs the CNAME to point at the provider, and the provider's own response
+   headers, before reporting.
+2. OOB: a callback proves a server-side fetch, not that the input reached a shell or
+   a database (command-injection-oob, sql-injection-oob, RFI), and one fetching sink
+   is reported once per check. Disambiguate and deduplicate.
+3. Login-burst checks read throttle phrases on any status, so a login page whose
    bundle contains "try again later" makes them stand down (safe, but a false
    negative). Compare against the first response instead.
-3. Phase 2 — finding model: kind (vulnerability / hardening / note), provenance,
+4. Phase 2 — finding model: kind (vulnerability / hardening / note), provenance,
    per-branch CVSS with a registry-wide consistency test, site-level aggregation.
-4. Phase 3–5 — remaining oracle fixes, report statements and mappings, scan execution
+5. Phase 3–5 — remaining oracle fixes, report statements and mappings, scan execution
    (pass order under a deadline, coverage comparability, attestation snapshot).

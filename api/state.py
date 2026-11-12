@@ -31,7 +31,9 @@ from detection.intel import load_feed_from_repository, set_feed_provider
 from detection.intel.feed import default_feed
 from detection.intel.update import _load_seed_records
 from detection.orchestrator import LocalDetectionEngine, build_default_engine
+from detection.responder import CATCH_ALL_PROBE_PATH, is_application, same_page
 from detection.retry import RetryingProber, ThrottleStats
+from detection.signed_in import signed_in_view, views_differ
 from integrations import NotificationRule, Notifier, finding_to_dict
 from oast import DbCollaborator
 from recon.cloud_storage import probe_cloud_storage
@@ -79,7 +81,7 @@ from scanner.scope import (
 from scanner.smuggling import probe_smuggling
 from scanner.tls_probe import probe_tls
 from scanner.tls_probe import weaknesses as tls_weaknesses
-from scanner.transport import Prober, ProbeRequest, ScanStopped
+from scanner.transport import HttpTransaction, Prober, ProbeRequest, ScanStopped
 from scanner.websocket import probe_origin_validation, unencrypted_ws
 from scheduling import Schedule, ScheduleSpec
 from storage import Database, Repository
@@ -241,20 +243,15 @@ def _passive_only() -> list:
     return [SecurityHeadersCheck()]
 
 
-# A password field means we are looking at a login page — i.e. NOT authenticated.
-_LOGIN_FORM_RE = re.compile(r"""<input[^>]*type=['"]?password""", re.IGNORECASE)
-
-
-def _looks_authenticated(body: str, login) -> bool:  # type: ignore[no-untyped-def]
-    """Judge whether a response body is an authenticated page.
-
-    Prefer the login's explicit ``success_contains`` marker; otherwise fall back to
-    'not showing a login form'. Used by the logout-invalidation probe to decide
-    whether a replayed session cookie is still valid.
-    """
-    if login.success_contains:
-        return login.success_contains in body
-    return _LOGIN_FORM_RE.search(body) is None
+def _as_tx(resp: Any, url: str) -> HttpTransaction:
+    """An engine response as a transaction the shared response judgements read. The
+    request headers are left out: they carry the session cookie."""
+    try:
+        elapsed_ms = resp.elapsed.total_seconds() * 1000
+    except Exception:  # noqa: BLE001 — a stubbed response has no timing
+        elapsed_ms = 0.0
+    return HttpTransaction("GET", url, resp.status_code, dict(resp.headers), resp.text,
+                           elapsed_ms)
 
 
 def _severity_counts(findings: list[Finding]) -> dict[str, int]:
@@ -363,6 +360,8 @@ class ScanRecord:
     pages_crawled: int = 0
     # Crawl fetches the rate limiter still refused after a retry (runtime only).
     pages_refused: int = 0
+    # DNS names whose SPF/DMARC lookup failed, so that policy was not assessed.
+    dns_unresolved: list[str] = field(default_factory=list)
     # HTTP-derived findings dropped because the seed was a WAF challenge page.
     withheld_findings: int = 0
     # Tenancy: who created the scan (caller id) and the workspace it belongs to.
@@ -1670,6 +1669,13 @@ class AppState(IdentityMixin):
         throttle = record.throttle_stats or {}
         lost = int(throttle.get("lost") or 0)
         recovered = int(throttle.get("recovered") or 0)
+        if record.dns_unresolved:
+            warnings.append(
+                "SPF/DMARC was not assessed for " + ", ".join(record.dns_unresolved)
+                + ": the DNS lookup failed (timeout or no reachable nameserver), which "
+                "says nothing about whether the record exists. No email-spoofing finding "
+                "was reported for it either way."
+            )
         if record.pages_refused:
             warnings.append(
                 f"{record.pages_refused} page(s) the crawler fetched were still refused by "
@@ -2378,13 +2384,19 @@ class AppState(IdentityMixin):
 
         Authenticate, capture the session cookie, call logout, then **replay the old
         cookie value** (re-set into the jar even if logout cleared it client-side)
-        against the protected page. If it still returns authenticated content, the
-        server never invalidated the session — a stolen or cached cookie stays valid
-        after the user "logs out".
+        against the protected page. If it still returns the signed-in page, the server
+        never invalidated the session: a stolen or cached cookie stays valid after the
+        user "logs out".
 
-        Needs a form login with a ``verify_url`` so authenticated-vs-not is judgeable,
-        and a way to reach logout: the scan's ``login.logout_url`` if set, else common
-        logout paths on the login host. Uses a fresh engine, same scope+auth gate.
+        "The signed-in page" is decided by comparison (detection/signed_in.py): the
+        replay must match what the session saw before logout and differ from what an
+        anonymous visitor gets. A page both see alike (an SPA shell) can't say either
+        way, and a 401, a redirect or a rate limiter's 429 is not "still signed in".
+
+        Needs a form login with a ``verify_url``, and a logout endpoint among the
+        common paths on the login host that is not the host's catch-all page. With no
+        logout found, nothing was tested and nothing is reported. Uses fresh engines,
+        same scope+auth gate.
         """
         if not record.active or record.login is None or not record.login.login_url:
             return None
@@ -2393,28 +2405,37 @@ class AppState(IdentityMixin):
             return None  # an HTTP form login is what this check replays
         if not login.verify_url:
             return None  # can't judge auth state without a protected page to check
+        marker = login.success_contains or ""
         try:
-            async with self._engine_for(record) as engine:
+            async with self._engine_for(record) as engine, \
+                    self._engine_for(record) as anonymous_engine:
                 auth = await FormLoginAuthenticator(login).authenticate(engine)
                 if not auth.success:
                     return None
                 old_session = self._session_cookie_values(engine.cookies)
                 if not old_session:
                     return None  # no session cookie to test
-                # Confirm we are actually authenticated first (baseline).
-                before = await engine.get(login.verify_url)
-                if not _looks_authenticated(before.text, login):
-                    return None  # not authenticated to begin with → inconclusive
+                before = _as_tx(await engine.get(login.verify_url), login.verify_url)
+                anonymous = _as_tx(
+                    await anonymous_engine.get(login.verify_url), login.verify_url
+                )
+                if not views_differ(before, anonymous, marker):
+                    return None  # signed in and signed out look alike: inconclusive
 
-                await self._invoke_logout(engine, login)
+                logout_url = await self._invoke_logout(engine, login)
+                if logout_url is None:
+                    return None  # no logout endpoint found: logout was never tested
 
                 # Replay the captured session value, overriding any client-side clear.
                 host = urlsplit(login.verify_url).hostname or ""
                 for name, value in old_session.items():
                     engine.cookies.set(name, value, domain=jar_domain(host), path="/")
-                after = await engine.get(login.verify_url)
-                if not _looks_authenticated(after.text, login):
-                    return None  # session was invalidated → correct behaviour
+                after = _as_tx(await engine.get(login.verify_url), login.verify_url)
+                verdict = signed_in_view(
+                    after, signed_in=before, anonymous=anonymous, marker=marker
+                )
+                if verdict is not True:
+                    return None  # invalidated, or the replay can't say
         except ScopeError:
             raise
         except Exception:  # noqa: BLE001 — an auth/transport hiccup must not fail the scan
@@ -2432,36 +2453,57 @@ class AppState(IdentityMixin):
             method="GET",
             owasp="A07:2021 Identification and Authentication Failures",
             evidence={
-                "note": "The session cookie captured before logout still returned "
-                "authenticated content after logout was called — the server did not "
-                "invalidate the session. A stolen or cached cookie remains valid.",
+                "note": "The session cookie captured before logout still returned the "
+                "signed-in page after logout was called, and that page differs from what "
+                "an anonymous visitor gets. The server did not invalidate the session, so "
+                "a stolen or cached cookie remains valid.",
                 "session_cookies": sorted(old_session),
+                "logout_url": logout_url,
+                "anonymous_status": anonymous.status_code,
+                "replay_status": after.status_code,
             },
             remediation=(
                 "Invalidate the session server-side on logout (destroy the session "
                 "record / rotate the identifier), not only by clearing the client "
                 "cookie. Enforce absolute and idle timeouts as defence in depth."
             ),
+            transaction=after,
         )
 
-    async def _invoke_logout(self, engine: GuardedHttpEngine, login) -> None:  # type: ignore[no-untyped-def]
-        """Trigger logout via a configured URL or common logout paths."""
+    async def _invoke_logout(self, engine: GuardedHttpEngine, login) -> str | None:  # type: ignore[no-untyped-def]
+        """Call the first common logout path the host really has, and return it.
+
+        A 404 is not a logout endpoint, and neither is the page the host serves for
+        every path: on an SPA host ``/logout`` returns the same shell as
+        ``/dast-nonexistent-…`` and logs nobody out. None when no candidate is real.
+        """
         base = login.verify_url or login.login_url
         parts = urlsplit(base)
         root = f"{parts.scheme}://{parts.netloc}"
+        catch_all = None
+        try:
+            bogus = _as_tx(await engine.get(f"{root}{CATCH_ALL_PROBE_PATH}"), root)
+            if is_application(bogus) and bogus.status_code < 400:
+                catch_all = bogus
+        except Exception:  # noqa: BLE001 — without a control, candidates stand on status
+            pass
         candidates = [
             "/logout", "/logoff", "/signout", "/sign-out", "/log-out",
             "/account/logout", "/auth/logout", "/users/sign_out", "/api/logout",
             "/session/logout",
         ]
         for path in candidates:
+            url = f"{root}{path}"
             try:
-                res = await engine.get(f"{root}{path}")
-                # A logout endpoint typically 200s or redirects; a 404 is not it.
-                if res.status_code < 400 or res.status_code in (301, 302, 303, 307, 308):
-                    return
+                res = _as_tx(await engine.get(url), url)
             except Exception:  # noqa: BLE001 — try the next candidate
                 continue
+            if res.status_code >= 400 or not is_application(res):
+                continue
+            if catch_all is not None and same_page(res, catch_all):
+                continue  # the page every path gets, not a logout
+            return url
+        return None
 
     async def _session_fixation_finding(self, record: ScanRecord) -> Finding | None:
         """Session fixation (CWE-384): if a session identifier issued to an anonymous
@@ -2646,11 +2688,12 @@ class AppState(IdentityMixin):
         if not host:
             return []
         try:
-            weaknesses = await probe_email_security(host)
+            result = await probe_email_security(host)
         except Exception:  # noqa: BLE001 — a DNS hiccup must not fail the scan
             return []
+        record.dns_unresolved = list(result.unresolved)
         findings: list[Finding] = []
-        for w in weaknesses:
+        for w in result.weaknesses:
             findings.append(
                 Finding(
                     check_id=f"email-{w.kind}",

@@ -18,12 +18,14 @@ from __future__ import annotations
 import uuid
 
 from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
-from scanner.transport import Prober, ProbeRequest, mutate
+from scanner.transport import HttpTransaction, Prober, ProbeRequest, mutate
 
 from ..cvss import STORED_XSS
 from ..engine import Finding, Severity
 from ..payloads.xss_context import polyglot, polyglot_broke_out
+from ..responder import is_application
 from .base import FlowCheck
+from .reflected_xss import parsed_as_html
 
 _MAX_INPUTS = 60  # bound the spray/sweep so a huge crawl can't explode traffic
 _MAX_ENDPOINTS = 60
@@ -77,9 +79,12 @@ class StoredXssCheck(FlowCheck):
             if len(seen_urls) > _MAX_ENDPOINTS:
                 break
             res = await prober.send(ProbeRequest("GET", endpoint, marker="stored-xss-sweep"))
-            if not res.ok or res.transaction is None:
+            tx = res.transaction
+            if not res.ok or tx is None:
                 continue
-            body = res.transaction.text
+            if not is_application(tx) or not parsed_as_html(tx):
+                continue  # a JSON or text body is not rendered; a limiter's page is not the app
+            body = tx.text
             for token, (inp, payload) in injected.items():
                 if token in matched:
                     continue
@@ -87,10 +92,13 @@ class StoredXssCheck(FlowCheck):
                 # on this page — the injected value is served as markup, not data.
                 if polyglot_broke_out(token, body):
                     matched.add(token)
-                    findings.append(self._finding(inp, endpoint, payload))
+                    findings.append(self._finding(inp, endpoint, payload, token, tx))
         return findings
 
-    def _finding(self, source: InjectableInput, sink_url: str, payload: str) -> Finding:
+    def _finding(
+        self, source: InjectableInput, sink_url: str, payload: str, token: str,
+        sink: HttpTransaction,
+    ) -> Finding:
         return Finding(
             check_id=self.check_id,
             title="Stored XSS — injected payload persisted and served unencoded",
@@ -107,9 +115,15 @@ class StoredXssCheck(FlowCheck):
                 "source_url": source.url,
                 "sink_url": sink_url,
                 "payload": payload,
+                # What a replay of the sink GET must show (verify.py): the stored value,
+                # still unencoded. The token is random, so no other page carries it.
+                "verification_proof": polyglot(token),
                 "note": "Payload injected at the source input surfaced unencoded on the "
-                "sink page; browser execution not confirmed (see Phase 7).",
+                "sink page, in HTML text or an attribute; browser execution not confirmed "
+                "(see Phase 7).",
             },
             remediation=_REMEDIATION,
+            # The sink page as fetched: the stored payload in it, unencoded.
+            transaction=sink,
             verified=True,
         )

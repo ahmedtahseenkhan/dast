@@ -1,9 +1,9 @@
 """Active checks: server-side code injection in PHP and JavaScript (CWE-94).
 
-Both work the way :mod:`detection.checks.ssti` does — inject an arithmetic expression
-the interpreter evaluates, and confirm the *product* surfaces while the literal
-expression does not. A two-round verification with a different product (191*7→1337,
-then 193*7→1351) rules out a stray number already on the page. Distinct from SSTI:
+Both work the way :mod:`detection.checks.ssti` does: inject a multiplication of two
+random operands that the interpreter evaluates, and confirm the *product* surfaces
+while the literal expression does not, then again with a second random multiplication
+through the same breakout (:mod:`detection.checks._arith`). Distinct from SSTI:
 these break out of raw language contexts (``eval``/``Function``/``preg_replace('/e')``)
 rather than a template, so they catch code-eval sinks a template check would miss.
 """
@@ -11,11 +11,12 @@ rather than a template, so they catch code-eval sinks a template check would mis
 from __future__ import annotations
 
 from scanner.inputs import InjectableInput, InputLocation
-from scanner.transport import HttpTransaction, Prober, mutate
+from scanner.transport import Prober
 
 from ..cvss import FULL_COMPROMISE
 from ..engine import Finding, Severity
 from ..payloads.code_injection import JS_TEMPLATES, PHP_TEMPLATES
+from ._arith import find_evaluation
 from .base import ActiveCheck, finding_for_input
 
 _REMEDIATION = (
@@ -50,14 +51,9 @@ class _ArithmeticCodeInjection(ActiveCheck):
         }
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
-        detected = await self._eval(inp, prober, "191*7", "1337")
-        if detected is None:
+        ev = await find_evaluation(inp, prober, self._templates)
+        if ev is None:
             return []
-        verified = await self._eval(inp, prober, "193*7", "1351")
-        if verified is None:
-            return []
-        detect_payload, _ = detected
-        verify_payload, proof = verified
         return [
             finding_for_input(
                 self,
@@ -66,31 +62,18 @@ class _ArithmeticCodeInjection(ActiveCheck):
                 confidence=0.9,
                 evidence={
                     "language": self._language,
-                    "detection_payload": detect_payload,
-                    "detection_result": "191*7 -> 1337",
-                    "verification_payload": verify_payload,
-                    "verification_result": "193*7 -> 1351",
-                    "verification_proof": "1351",  # what a replay must show (verify.py)
-                    "note": "Two arithmetic payloads evaluated to their products with the "
-                    "literal expression absent — the interpreter ran our input.",
+                    "detection_payload": ev.detect_payload,
+                    "detection_result": f"{ev.detect.expr} -> {ev.detect.product}",
+                    "verification_payload": ev.verify_payload,
+                    "verification_result": f"{ev.verify.expr} -> {ev.verify.product}",
+                    "verification_proof": ev.proof,  # what a replay must show (verify.py)
+                    "note": "Two multiplications of random operands came back computed, "
+                    "with the literal expression absent: the interpreter ran our input.",
                 },
                 remediation=_REMEDIATION,
-                transaction=proof,
+                transaction=ev.transaction,
             )
         ]
-
-    async def _eval(
-        self, inp: InjectableInput, prober: Prober, expr: str, expected: str
-    ) -> tuple[str, HttpTransaction] | None:
-        for template in self._templates:
-            payload = template % expr
-            r = await prober.send(mutate(inp, payload))
-            if not r.ok or r.transaction is None:
-                continue
-            text = r.transaction.text
-            if expected in text and expr not in text:
-                return payload, r.transaction
-        return None
 
 
 class PhpCodeInjectionCheck(_ArithmeticCodeInjection):

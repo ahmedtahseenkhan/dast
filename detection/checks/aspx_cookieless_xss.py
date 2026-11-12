@@ -108,10 +108,10 @@ class AspxCookielessXssCheck(SiteCheck):
             res = await prober.send(ProbeRequest("GET", probe_url))
             if not res.ok or res.transaction is None:
                 return None
-            # The exact breakout substring must survive unencoded (an encoded '&quot;'
-            # or '&lt;' means the app is safe).
-            needle = _NEEDLE
-            if needle in (res.transaction.text or ""):
+            # The whole breakout, random marker included, must survive unencoded (an
+            # encoded '&quot;' or '&lt;' means the app is safe). The marker is what
+            # ties it to this request: the bare needle is on any page about XSS.
+            if payload in (res.transaction.text or ""):
                 confirmations.append(payload)
                 proof = res.transaction
         if len(confirmations) < 2:
@@ -130,7 +130,9 @@ class AspxCookielessXssCheck(SiteCheck):
             evidence={
                 "technique": "cookieless (S(...)) path segment injection",
                 "payloads": confirmations,
-                "verification_proof": _NEEDLE,  # what a replay must show (see verify.py)
+                # What a replay must show (see verify.py): the proving request's own
+                # breakout, so a page that merely mentions the needle cannot pass.
+                "verification_proof": confirmations[-1],
                 "note": "Two independent break-outs injected into a cookieless session "
                 "path segment reflected unencoded into the response.",
             },

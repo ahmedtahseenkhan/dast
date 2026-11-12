@@ -49,6 +49,25 @@ SPEC = json.dumps({
 })
 
 
+def _bound(body: dict) -> dict:
+    """What a model-binding server stores and returns: the account model's fields."""
+    out = {k: body[k] for k in ("name", "id", "balance") if k in body}
+    if isinstance(body.get("owner"), dict) and "email" in body["owner"]:
+        out["owner"] = {"email": body["owner"]["email"]}
+    return out
+
+
+@respx.mock
+async def test_a_create_that_echoes_its_request_is_not_reported(manager: ScopeManager) -> None:
+    """It returns a field the definition does not have as readily as the read-only
+    one: the request echoed back, not the server honouring the field."""
+    manager.authorize("api.example.com", authorized_by="tester@corp")
+    respx.post(host="api.example.com", path="/accounts").mock(
+        side_effect=lambda r: httpx.Response(201, json=json.loads(r.content)))
+    parsed = _parsed()
+    assert await _run(manager, parsed.operations, parsed.inputs) == []
+
+
 def _parsed():  # type: ignore[no-untyped-def]
     return parse_definition("openapi", SPEC, base_url="https://api.example.com")
 
@@ -80,9 +99,13 @@ async def test_a_bound_read_only_field_is_reported(manager: ScopeManager) -> Non
     captured: dict = {}
 
     def echo(request: httpx.Request) -> httpx.Response:
-        captured["body"] = json.loads(request.content)
-        # A model-binding server reflects whatever it was handed.
-        return httpx.Response(201, json=captured["body"])
+        body = json.loads(request.content)
+        if any(k.startswith("dast_unknown_") for k in body):
+            return httpx.Response(201, json={"name": body.get("name")})
+        captured["body"] = body
+        # A model-binding server keeps every field its model has, read-only ones
+        # included, and returns the created object: model fields only.
+        return httpx.Response(201, json=_bound(body))
 
     respx.post(host="api.example.com", path="/accounts").mock(side_effect=echo)
     parsed = _parsed()
@@ -163,8 +186,10 @@ async def test_a_numeric_field_is_not_probed_with_a_string_marker(
     captured: dict = {}
 
     def echo(request: httpx.Request) -> httpx.Response:
-        captured["body"] = json.loads(request.content)
-        return httpx.Response(201, json=captured["body"])
+        body = json.loads(request.content)
+        if not any(k.startswith("dast_unknown_") for k in body):
+            captured["body"] = body
+        return httpx.Response(201, json=_bound(body))
 
     respx.post(host="api.example.com", path="/accounts").mock(side_effect=echo)
     op = Operation(method="POST", path="/accounts", url="https://api.example.com/accounts",

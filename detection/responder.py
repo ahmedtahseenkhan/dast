@@ -174,7 +174,8 @@ def is_refusal(tx: HttpTransaction | None) -> bool:
     return classify(tx) in {Responder.THROTTLED, Responder.CHALLENGE, Responder.BLOCK}
 
 
-_CATCHALL_PROBE_PATH = "/dast-nonexistent-a7f3e9c1b2"
+#: A path no real site has. What a host answers here is what it answers for anything.
+CATCH_ALL_PROBE_PATH = "/dast-nonexistent-a7f3e9c1b2"
 
 
 def same_page(a: HttpTransaction, b: HttpTransaction, tolerance: float = 0.15) -> bool:
@@ -200,7 +201,7 @@ async def serves_catch_all(base_url: str, prober) -> bool:  # type: ignore[no-un
     from scanner.transport import ProbeRequest
 
     root = await prober.send(ProbeRequest("GET", base_url))
-    bogus = await prober.send(ProbeRequest("GET", urljoin(base_url, _CATCHALL_PROBE_PATH)))
+    bogus = await prober.send(ProbeRequest("GET", urljoin(base_url, CATCH_ALL_PROBE_PATH)))
     if not root.ok or root.transaction is None or not bogus.ok or bogus.transaction is None:
         return False
     if not is_application(bogus.transaction):
@@ -223,7 +224,7 @@ async def catch_all_page(url: str, prober) -> HttpTransaction | None:  # type: i
     from scanner.transport import ProbeRequest
 
     parts = urlsplit(url)
-    bogus = urlunsplit((parts.scheme, parts.netloc, _CATCHALL_PROBE_PATH, "", ""))
+    bogus = urlunsplit((parts.scheme, parts.netloc, CATCH_ALL_PROBE_PATH, "", ""))
     res = await prober.send(ProbeRequest("GET", bogus))
     tx = res.transaction if res.ok else None
     if tx is None or not is_application(tx) or not 200 <= tx.status_code < 300:

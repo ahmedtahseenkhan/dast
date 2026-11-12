@@ -20,6 +20,7 @@ from scanner.transport import Prober, ProbeRequest
 
 from ..cvss import BROKEN_ACCESS_CONTROL
 from ..engine import Finding, Severity
+from ..responder import is_application
 from .base import FlowCheck
 
 _WRITE = {"POST", "PUT", "PATCH"}
@@ -74,26 +75,47 @@ class MassAssignmentCheck(FlowCheck):
                 findings.append(finding)
         return findings
 
+    @staticmethod
+    def _request(inp: InjectableInput, fields: dict[str, str], marker: str) -> ProbeRequest:
+        method = inp.method.upper()
+        if inp.location == InputLocation.JSON_POINTER:
+            return ProbeRequest(
+                method=method, url=inp.url, content=json.dumps(fields),
+                headers={"Content-Type": "application/json"}, marker=marker,
+            )
+        return ProbeRequest(method=method, url=inp.url, data=fields, marker=marker)
+
+    async def _comes_back(
+        self, inp: InjectableInput, fields: dict[str, str], marker: str, prober: Prober
+    ):  # type: ignore[no-untyped-def]
+        """The response, if the application accepted the request (2xx) and its body
+        carries ``marker``. A 4xx validation error quoting the rejected field, or a
+        WAF page quoting the request, carries it too and proves the opposite."""
+        res = await prober.send(self._request(inp, fields, marker))
+        tx = res.transaction if res.ok else None
+        if tx is None or not is_application(tx) or not 200 <= tx.status_code < 300:
+            return None
+        return tx if marker in (tx.text or "") else None
+
     async def _probe(self, inp: InjectableInput, prober: Prober) -> Finding | None:
         marker = "ma" + uuid.uuid4().hex[:10]
         priv = _privileged(marker)
         base_fields = {**inp.siblings, inp.name: inp.example_value or "1"}
-        merged = {**base_fields, **priv}
         method = inp.method.upper()
 
-        if inp.location == InputLocation.JSON_POINTER:
-            probe = ProbeRequest(
-                method=method, url=inp.url, content=json.dumps(merged),
-                headers={"Content-Type": "application/json"}, marker=marker,
-            )
-        else:
-            probe = ProbeRequest(method=method, url=inp.url, data=merged, marker=marker)
+        tx = await self._comes_back(inp, {**base_fields, **priv}, marker, prober)
+        if tx is None:
+            return None  # privileged field not accepted and returned → no evidence
 
-        res = await prober.send(probe)
-        if not res.ok or res.transaction is None:
+        # Control: a field no model has. An endpoint that returns it too is echoing
+        # its request (a create that returns the posted body, a debug endpoint), and
+        # the privileged field coming back says nothing about it being bound.
+        control = "dc" + uuid.uuid4().hex[:10]
+        echoed = await self._comes_back(
+            inp, {**base_fields, f"dast_unbound_{control[2:8]}": control}, control, prober
+        )
+        if echoed is not None:
             return None
-        if marker not in (res.transaction.text or ""):
-            return None  # privileged field not reflected → no evidence it was bound
         return Finding(
             check_id=self.check_id,
             title="Mass assignment — server accepted an unexpected privileged field",
@@ -108,12 +130,14 @@ class MassAssignmentCheck(FlowCheck):
             evidence={
                 "injected_fields": sorted(priv.keys()),
                 "sentinel": marker,
-                "note": "The response echoed a privileged field the client injected, so the "
-                "endpoint binds unlisted body fields. Confirm the field persists server-side.",
+                "note": "The server accepted (2xx) a request carrying privileged fields and "
+                "returned the injected value, while a field no model has, sent the same way, "
+                "did not come back: the endpoint binds unlisted privileged fields rather "
+                "than echoing its request. Confirm the field persists server-side.",
                 "verification": "Re-fetch the object and confirm the injected role value "
                 "was persisted, not merely echoed from the request.",
             },
             remediation=_REMEDIATION,
-            transaction=res.transaction,
-            verified=False,  # an echo is observed; binding/persistence is inferred
+            transaction=tx,
+            verified=False,  # a return is observed; persistence is inferred
         )

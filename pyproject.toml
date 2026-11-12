@@ -71,6 +71,9 @@ include = [
 asyncio_mode = "auto"
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+    "live_dns_stub_off: run against the real TXT resolver path instead of the suite's stub",
+]
 
 [tool.ruff]
 line-length = 100

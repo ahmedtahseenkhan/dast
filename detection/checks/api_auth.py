@@ -14,14 +14,19 @@ token — the same construction the IDOR check uses for its second identity. Str
 headers off a shared client would leave the session cookie jar behind and quietly
 test the authenticated path, reporting nothing and looking like a pass.
 
-False positives are controlled by three rules:
+False positives are controlled by four rules:
 
   1. Only operations whose definition declares ``security`` are tested. An endpoint
      nobody claimed to protect is not a finding.
   2. The anonymous response must be a substantive 2xx. An empty body, an empty JSON
      collection or a tiny stub is what a correctly-scoped public endpoint returns,
      and is not evidence of exposed data.
-  3. It must reproduce. A single 200 from a flaky gateway is not a finding.
+  3. It must be the resource, from the application. Not a rate limiter's, CDN's or
+     WAF's page; not a sign-in page (authentication working); not the page the host
+     serves for every path (an SPA shell, whose client then asks the API and gets a
+     401); and not a different kind of document from the one a credentialed caller
+     gets (HTML to the anonymous caller where the API answers JSON).
+  4. It must reproduce. A single 200 from a flaky gateway is not a finding.
 
 The authenticated request is sent too, purely to describe the finding honestly: when
 both identities get the same bytes, the evidence says the anonymous caller saw the
@@ -33,13 +38,16 @@ than overclaiming.
 from __future__ import annotations
 
 import json
+from urllib.parse import urlsplit
 
 from scanner.importers import Operation
 from scanner.inputs import InjectableInput
-from scanner.transport import Prober, ProbeRequest
+from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
 from ..cvss import AUTH_BYPASS
 from ..engine import Finding, Severity
+from ..responder import catch_all_page, is_application, same_page
+from ..signed_in import shows_login_form
 from .base import FlowCheck
 
 #: Operations probed per scan. A large spec can declare hundreds; this check sends
@@ -85,6 +93,22 @@ def _is_substantive(body: str) -> bool:
     return True
 
 
+def _kind(tx: HttpTransaction) -> str:
+    """What kind of document this is: json, html, xml or text, from the content type,
+    or from the body when the server sent none."""
+    ctype = next((v for k, v in tx.response_headers.items() if k.lower() == "content-type"),
+                 "").lower()
+    for kind in ("json", "html", "xml"):
+        if kind in ctype:
+            return kind
+    head = (tx.text or "").lstrip()[:1]
+    if head in ("{", "["):
+        return "json"
+    if head == "<":
+        return "html"
+    return "text"
+
+
 class ApiAuthNotEnforcedCheck(FlowCheck):
     """Probes each operation the definition marks as requiring authentication.
 
@@ -109,6 +133,7 @@ class ApiAuthNotEnforcedCheck(FlowCheck):
         self._operations = list(operations or [])
         self._anonymous = anonymous
         self._allow_destructive = allow_destructive
+        self._shells: dict[str, HttpTransaction | None] = {}
 
     async def run(
         self, inputs: list[InjectableInput], endpoints: list[str], prober: Prober
@@ -118,6 +143,7 @@ class ApiAuthNotEnforcedCheck(FlowCheck):
             return []
         findings: list[Finding] = []
         probed = 0
+        self._shells = {}
         for op in self._operations:
             if not op.auth or not op.url:
                 continue
@@ -139,8 +165,13 @@ class ApiAuthNotEnforcedCheck(FlowCheck):
         if not first.ok or first.transaction is None:
             return None
         tx = first.transaction
-        if not (200 <= tx.status_code < 300) or not _is_substantive(tx.text):
+        if not is_application(tx) or not (200 <= tx.status_code < 300):
             return None
+        if not _is_substantive(tx.text) or shows_login_form(tx):
+            return None  # a stub, or the sign-in page: authentication working
+        shell = await self._catch_all(op.url, anonymous)
+        if shell is not None and same_page(tx, shell):
+            return None  # the page this host serves for every path, not the resource
 
         # Rule 3: it must reproduce. One 200 from a flaky gateway is not a finding.
         second = await anonymous.send(self._request(op, "api-auth-anon-verify"))
@@ -148,12 +179,20 @@ class ApiAuthNotEnforcedCheck(FlowCheck):
             return None
         if not (200 <= second.transaction.status_code < 300):
             return None
+        if not is_application(second.transaction):
+            return None
 
         # Describe it honestly: did the anonymous caller see what a credentialed one
         # sees? Failure here never suppresses the finding — the declared requirement
         # went unenforced either way.
         authed = await prober.send(self._request(op, "api-auth-authenticated"))
         authed_tx = authed.transaction if authed.ok else None
+        if (authed_tx is not None and is_application(authed_tx)
+                and 200 <= authed_tx.status_code < 300 and _kind(authed_tx) != _kind(tx)):
+            # The credentialed caller gets JSON and the anonymous one HTML (or the other
+            # way about): they were answered by different things, and the anonymous
+            # caller did not get the resource.
+            return None
         same_as_authenticated = (
             authed_tx is not None
             and 200 <= authed_tx.status_code < 300
@@ -174,6 +213,7 @@ class ApiAuthNotEnforcedCheck(FlowCheck):
                 "declared_auth": list(op.auth),
                 "anonymous_status": tx.status_code,
                 "anonymous_body_bytes": len(tx.text),
+                "anonymous_content": _kind(tx),
                 "authenticated_status": (
                     authed_tx.status_code if authed_tx is not None else None
                 ),
@@ -192,12 +232,20 @@ class ApiAuthNotEnforcedCheck(FlowCheck):
                         "the data is the same."
                     )
                 ),
-                "verification_proof": str(tx.status_code),
+                # No replay marker: re-verification replays through the scan's own,
+                # credentialed prober, so a replayed 200 would prove nothing about an
+                # anonymous caller. The two credential-free requests above are the proof.
             },
             remediation=_REMEDIATION,
             transaction=tx,
             verified=True,
         )
+
+    async def _catch_all(self, url: str, anonymous: Prober) -> HttpTransaction | None:
+        host = urlsplit(url).netloc
+        if host not in self._shells:
+            self._shells[host] = await catch_all_page(url, anonymous)
+        return self._shells[host]
 
     @staticmethod
     def _request(op: Operation, marker: str) -> ProbeRequest:

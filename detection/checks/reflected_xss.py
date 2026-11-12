@@ -36,6 +36,7 @@ from ..payloads.xss_context import (
     broke_out,
     find_reflections,
 )
+from ..responder import is_application
 from .base import ActiveCheck, finding_for_input
 
 _REMEDIATION = (
@@ -62,7 +63,7 @@ def _snippet(body: str, needle: str, span: int = 40) -> str:
 _HTML_TYPES = ("text/html", "application/xhtml+xml", "image/svg+xml")
 
 
-def _html_response(tx) -> bool:  # type: ignore[no-untyped-def]
+def parsed_as_html(tx) -> bool:  # type: ignore[no-untyped-def]
     """Whether the response is parsed as HTML. An unset content-type is allowed, so a
     vulnerable app that simply omits the header is not missed; an explicit non-HTML
     type (text/plain, application/json) is excluded."""
@@ -111,7 +112,7 @@ class ReflectedXssCheck(ActiveCheck):
         probe = await prober.send(mutate(inp, marker, marker=marker))
         if not probe.ok or probe.transaction is None:
             return []
-        if not _html_response(probe.transaction):
+        if not parsed_as_html(probe.transaction) or not is_application(probe.transaction):
             # Reflected XSS needs the reflection to be parsed as HTML. A value echoed
             # into text/plain or application/json is not executable in a browser, and
             # flagging it is a false positive — a real one the detection benchmark
@@ -136,7 +137,7 @@ class ReflectedXssCheck(ActiveCheck):
         # Detection: send the primary break-out with its own token; require its escape
         # to survive unencoded.
         primary = breakouts(reflection, _marker())[0]
-        detected = await self._send_and_check(inp, prober, primary)
+        detected = await self._send_and_check(inp, prober, primary, reflection.context)
         if detected is None:
             return None
 
@@ -144,7 +145,7 @@ class ReflectedXssCheck(ActiveCheck):
         # must also survive — the false-positive control.
         verify_options = breakouts(reflection, _marker())
         verifier = verify_options[1] if len(verify_options) > 1 else verify_options[0]
-        confirmed = await self._send_and_check(inp, prober, verifier)
+        confirmed = await self._send_and_check(inp, prober, verifier, reflection.context)
         if confirmed is None:
             return None
 
@@ -174,14 +175,21 @@ class ReflectedXssCheck(ActiveCheck):
         )
 
     async def _send_and_check(
-        self, inp: InjectableInput, prober: Prober, breakout: Breakout
+        self, inp: InjectableInput, prober: Prober, breakout: Breakout, context: Context
     ) -> HttpTransaction | None:
-        """Send a break-out; return the proving transaction if its escape survived."""
+        """Send a break-out; return the proving transaction if its escape survived in
+        ``context``, in a response a browser parses as HTML, from the application.
+
+        The break-out's response is held to the same bar as the marker's. A value the
+        page encodes safely can still come back raw in a validator's JSON 400 (not
+        HTML, so not executable), in a WAF's block page quoting the request, or raw in
+        some other spot on the page than the context the break-out was built for."""
         result = await prober.send(mutate(inp, breakout.payload, marker=breakout.payload))
-        if not result.ok or result.transaction is None:
+        tx = result.transaction
+        if not result.ok or tx is None or not is_application(tx) or not parsed_as_html(tx):
             return None
-        if broke_out(breakout, result.transaction.text):
-            return result.transaction
+        if broke_out(breakout, tx.text, context):
+            return tx
         return None
 
 

@@ -15,10 +15,13 @@ They are therefore OFF unless a scan explicitly opts into destructive checks.
 
 Success detection is deliberately conservative — a false "weak password policy" on a
 customer's own app is worse than a miss. A submission counts as *accepted* only when
-the response leaves the registration form behind with a clear success signal
-(redirect, a "welcome / verify your email / account created" marker, or the form is
-simply gone) AND shows no validation or password-strength error. Any re-render of the
-form, any error text, or any 4xx/5xx is treated as a rejection and never flagged.
+the application answers with a positive signal the sign-up page did not already
+carry (a "welcome / verify your email / account created" marker), or redirects away
+from the form and not to an error, AND shows no validation or password-strength error.
+Any re-render of the form, any error text, any 4xx/5xx, the host's catch-all page, or
+an answer from a rate limiter, CDN or WAF is a rejection and never flagged. "The form
+is gone" is not success: an SPA shell, a CAPTCHA step or a JSON envelope has no
+password field either.
 
 Everything goes through the scope-guarded :class:`Prober`; this module contains no
 HTTP code and imports no engine, so the intelligence layer stays network-free.
@@ -27,8 +30,8 @@ HTTP code and imports no engine, so the intelligence layer stays network-free.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
-from urllib.parse import urljoin
+from dataclasses import dataclass, field, replace
+from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 
 from bs4 import BeautifulSoup
@@ -38,6 +41,7 @@ from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
 from ..cvss import CREDENTIAL_ATTACK_ENABLER
 from ..engine import Finding, RiskClass, Severity
+from ..responder import catch_all_page, is_application, same_page
 from ._login_probe import _PASSWORD_FIELD
 from .base import SiteCheck
 
@@ -59,6 +63,8 @@ _REGISTRATION_PATH = re.compile(
 )
 
 _REDIRECT = {301, 302, 303, 307, 308}
+#: A redirect target that is a rejection, whatever path it names.
+_REDIRECT_ERROR = re.compile(r"error|fail|invalid|weak|denied|reject|captcha", re.IGNORECASE)
 
 # A clear "you're registered now" signal.
 _SUCCESS_MARKER = re.compile(
@@ -100,6 +106,10 @@ class RegistrationForm:
     email_field: str | None = None
     confirm_password_field: str | None = None
     defaults: dict[str, str] = field(default_factory=dict)
+    #: Where the form was found, and that page's text: a success marker the page
+    #: always carried ("Welcome to Acme") says nothing about the submission.
+    page_url: str = field(default="", compare=False)
+    page_text: str = field(default="", repr=False, compare=False)
 
     def build_probe(self, username: str, email: str, password: str) -> ProbeRequest:
         data = dict(self.defaults)
@@ -224,7 +234,7 @@ async def _find_registration_form(
         strict = _REGISTRATION_PATH.search(url) is None
         form = parse_registration_form(url, result.transaction.text, strict=strict)
         if form is not None:
-            return form
+            return replace(form, page_url=url, page_text=result.transaction.text or "")
     return None
 
 
@@ -239,14 +249,44 @@ async def _submit_registration(
     return (result.transaction if result.ok else None), username, email
 
 
-def _looks_registered(tx: HttpTransaction | None) -> bool:
+def _path(url: str) -> str:
+    return (urlsplit(url).path or "/").rstrip("/") or "/"
+
+
+def _redirect_leaves_form(tx: HttpTransaction, form: RegistrationForm) -> bool:
+    """A redirect counts as "registered" only when it goes somewhere other than the
+    form, and not to an error: ``/register?error=weak`` is the form saying no."""
+    location = next((v for k, v in tx.response_headers.items() if k.lower() == "location"),
+                    "")
+    if not location:
+        return False
+    target = urljoin(form.action, location)
+    if _REDIRECT_ERROR.search(target):
+        return False
+    back_to_form = {_path(form.action)} | ({_path(form.page_url)} if form.page_url else set())
+    return _path(target) not in back_to_form
+
+
+def _new_success_marker(body: str, page_text: str) -> bool:
+    """A success phrase in the response that the sign-up page did not already show."""
+    before = {m.group(0).lower() for m in _SUCCESS_MARKER.finditer(page_text or "")}
+    return any(m.group(0).lower() not in before for m in _SUCCESS_MARKER.finditer(body))
+
+
+def _looks_registered(
+    tx: HttpTransaction | None,
+    form: RegistrationForm,
+    catch_all: HttpTransaction | None = None,
+) -> bool:
     """Conservative "the account was created" judgement.
 
-    True only when the response has clearly left the registration form behind with a
-    positive success signal and shows no validation or password-strength error. Any
-    re-rendered form, error text, or 4xx/5xx is a rejection → False.
+    True only when the application itself answered, shows no validation or
+    password-strength error, and either redirected away from the form (not to an
+    error) or shows a success phrase the sign-up page did not already carry. A
+    re-rendered form, error text, a 4xx/5xx, the host's catch-all page (``catch_all``)
+    or a rate limiter's/CDN's/WAF's page is a rejection → False.
     """
-    if tx is None:
+    if tx is None or not is_application(tx):
         return False
     body = tx.text or ""
     if _PASSWORD_FIELD.search(body):
@@ -256,11 +296,10 @@ def _looks_registered(tx: HttpTransaction | None) -> bool:
     if _WEAK_PASSWORD_ERROR.search(body) or _GENERIC_ERROR.search(body):
         return False
     if tx.status_code in _REDIRECT:
-        return True  # redirected away from the form
-    if _SUCCESS_MARKER.search(body):
-        return True  # explicit "welcome / account created / verify your email"
-    # 2xx, the form is gone, and there is no error text — treat as success.
-    return True
+        return _redirect_leaves_form(tx, form)
+    if catch_all is not None and same_page(tx, catch_all):
+        return False  # the page this host gives every path
+    return _new_success_marker(body, form.page_text)
 
 
 _REG_REMEDIATION = (
@@ -286,8 +325,9 @@ class RegistrationWeaknessCheck(SiteCheck):
         form = await _find_registration_form(base_url, endpoints, prober)
         if form is None:
             return []
+        catch_all = await catch_all_page(form.action, prober)
         tx, username, email = await _submit_registration(form, _WEAK_PASSWORD, prober)
-        if not _looks_registered(tx):
+        if not _looks_registered(tx, form, catch_all):
             return []
         return [self._finding(form, username, email, tx)]
 
@@ -314,8 +354,8 @@ class RegistrationWeaknessCheck(SiteCheck):
                 "detail": (
                     f"Registering with the weak password {_WEAK_PASSWORD!r} produced a "
                     "response consistent with a successful sign-up (no strength error, "
-                    "form gone / success marker) — so there is no effective password "
-                    "policy at account creation."
+                    "and a success message or a redirect away from the form) — so there "
+                    "is no effective password policy at account creation."
                 ),
                 "note": (
                     "Heuristic (confidence 0.6): success is inferred from the response, "
@@ -347,6 +387,7 @@ class PasswordPolicyCheck(SiteCheck):
         form = await _find_registration_form(base_url, endpoints, prober)
         if form is None:
             return []
+        catch_all = await catch_all_page(form.action, prober)
         weakest: str | None = None
         accepted: list[str] = []
         proof_tx: HttpTransaction | None = None
@@ -354,7 +395,7 @@ class PasswordPolicyCheck(SiteCheck):
         # Strongest → weakest: the last one accepted is the weakest accepted.
         for password in _PASSWORD_LADDER:
             tx, username, email = await _submit_registration(form, password, prober)
-            if _looks_registered(tx):
+            if _looks_registered(tx, form, catch_all):
                 weakest = password
                 accepted.append(password)
                 proof_tx = tx

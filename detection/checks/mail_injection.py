@@ -15,6 +15,7 @@ as "confirm the field reaches an email header", not as a proven send.
 
 from __future__ import annotations
 
+import re
 import uuid
 
 from scanner.inputs import InjectableInput, InputLocation
@@ -22,7 +23,17 @@ from scanner.transport import Prober, mutate
 
 from ..cvss import CvssMetrics, Impact
 from ..engine import Finding, Severity
+from ..responder import is_application
 from .base import ActiveCheck, finding_for_input
+
+#: A validation message next to the reflected value: the form refusing the address.
+_REJECTED = re.compile(
+    r"invalid|not (?:a )?valid|enter a valid|valid e-?mail|is required|could not be"
+    r"|must be a|malformed|not allowed",
+    re.IGNORECASE,
+)
+#: How far around the reflection a validation message is looked for.
+_NEAR = 400
 
 # Input names that plausibly feed an email message.
 _EMAIL_FIELDS = {
@@ -87,10 +98,21 @@ class MailHeaderInjectionCheck(ActiveCheck):
         # A real CRLF followed by an injected header carrying the token.
         payload = f"{base}\r\nBcc: {token}@dast.invalid"
         r = await prober.send(mutate(inp, payload, marker=token))
-        if not r.ok or r.transaction is None:
+        tx = r.transaction
+        if not r.ok or tx is None:
             return None
-        body = r.transaction.text
+        # A form that accepted the address, from the application. A 4xx, or a WAF's
+        # page, quoting the value back is the submission being refused.
+        if not is_application(tx) or tx.status_code >= 400:
+            return None
+        body = tx.text or ""
         # Proof: the newline AND the injected header token both survived verbatim.
-        if f"\r\nBcc: {token}" in body or f"\nBcc: {token}" in body:
-            return payload, r.transaction
-        return None
+        idx = body.find(f"\nBcc: {token}")
+        if idx < 0:
+            return None
+        # A re-rendered form telling the user the address is invalid quotes what it
+        # rejected; that is validation working, not the value reaching a mail header.
+        near = body[max(0, idx - _NEAR) : idx + _NEAR].replace(f"{token}@dast.invalid", "")
+        if _REJECTED.search(near):
+            return None
+        return payload, tx

@@ -23,8 +23,10 @@ from scanner.transport import Prober, mutate
 
 from ..cvss import CvssMetrics, Impact, UserInteraction
 from ..engine import Finding, Severity
-from ..payloads.xss_context import Context, find_reflections
+from ..payloads.xss_context import Breakout, Context, broke_out, find_reflections
+from ..responder import is_application
 from .base import ActiveCheck, finding_for_input
+from .reflected_xss import parsed_as_html
 
 _CSS_INJECT = CvssMetrics(
     user_interaction=UserInteraction.REQUIRED,
@@ -60,6 +62,8 @@ class CssInjectionCheck(ActiveCheck):
         marker = _marker()
         probe = await prober.send(mutate(inp, marker, marker=marker))
         if not probe.ok or probe.transaction is None:
+            return []
+        if not is_application(probe.transaction) or not parsed_as_html(probe.transaction):
             return []
         if not any(
             r.context is Context.CSS
@@ -98,8 +102,12 @@ class CssInjectionCheck(ActiveCheck):
         # Stays in-context: closes the current rule, adds one with a url() callback.
         payload = f"{token}}}*{{background:url(//{token}.dast.invalid/x)}}"
         r = await prober.send(mutate(inp, payload, marker=token))
-        if not r.ok or r.transaction is None:
+        tx = r.transaction
+        if not r.ok or tx is None or not is_application(tx) or not parsed_as_html(tx):
             return None
-        if payload in r.transaction.text:
-            return payload, r.transaction
+        # Inside the <style> block, not anywhere: a page that CSS-escapes the value in
+        # its stylesheet and HTML-escapes it in a <p> leaves { } : ( ) intact in the
+        # <p>, where they are text.
+        if broke_out(Breakout(payload, payload), tx.text, Context.CSS):
+            return payload, tx
         return None

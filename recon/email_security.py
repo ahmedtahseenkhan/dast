@@ -15,12 +15,19 @@ Two layers, mirroring :mod:`scanner.tls_probe`:
 
 Only the apex domain is queried; a subdomain seed URL is reduced to its registrable
 apex for the SPF/DMARC lookup (both are apex-level policies in practice).
+
+"No record" and "no answer" are different results. NXDOMAIN or an empty answer means
+the domain publishes nothing, which is the finding. A timeout, an unreachable or
+failing nameserver, or a scanner host without DNS means nothing is known, and that
+half is not judged: reporting "No SPF record" because the lookup timed out is a false
+finding at 0.9 confidence. The caller is told which names went unresolved, so the
+report can say SPF/DMARC was not assessed.
 """
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .psl import registrable_domain
 
@@ -38,17 +45,20 @@ def _spf_records(txt: list[str]) -> list[str]:
 
 
 def classify_email_security(
-    domain: str, apex_txt: list[str], dmarc_txt: list[str]
+    domain: str, apex_txt: list[str] | None, dmarc_txt: list[str] | None
 ) -> list[EmailWeakness]:
     """Judge SPF/DMARC posture from resolved TXT records.
 
     ``apex_txt`` is the TXT set on ``domain``; ``dmarc_txt`` is the TXT set on
-    ``_dmarc.<domain>``. Returns one weakness per issue, empty when both are strong.
+    ``_dmarc.<domain>``. ``None`` means that lookup failed, and that half is not
+    judged. Returns one weakness per issue, empty when both are strong.
     """
     out: list[EmailWeakness] = []
 
-    spf = _spf_records(apex_txt)
-    if not spf:
+    spf = _spf_records(apex_txt or [])
+    if apex_txt is None:
+        pass  # unknown, not missing
+    elif not spf:
         out.append(
             EmailWeakness(
                 "spf-missing",
@@ -74,8 +84,10 @@ def classify_email_security(
                 )
             )
 
-    dmarc = [t for t in dmarc_txt if t.lower().startswith("v=dmarc1")]
-    if not dmarc:
+    dmarc = [t for t in (dmarc_txt or []) if t.lower().startswith("v=dmarc1")]
+    if dmarc_txt is None:
+        pass  # unknown, not missing
+    elif not dmarc:
         out.append(
             EmailWeakness(
                 "dmarc-missing",
@@ -109,19 +121,23 @@ def apex_domain(host: str) -> str:
     return registrable_domain(host)
 
 
-async def _resolve_txt(name: str, *, timeout: float) -> list[str]:
-    """Resolve TXT records for ``name``. Empty list on any failure or if dnspython is
-    unavailable — a lookup failure is not a finding, and must never crash a scan."""
+async def _resolve_txt(name: str, *, timeout: float) -> list[str] | None:
+    """TXT records for ``name``: ``[]`` when the name has none (NXDOMAIN, or an
+    answer without TXT), ``None`` when the lookup itself failed (timeout, no reachable
+    or working nameserver, dnspython unavailable). Never raises."""
     try:
         import dns.asyncresolver  # lazy: soft dependency
+        import dns.resolver
     except ImportError:
-        return []
-    resolver = dns.asyncresolver.Resolver()
-    resolver.lifetime = timeout
+        return None
     try:
-        answer = await dns.asyncresolver.resolve(name, "TXT")
-    except Exception:  # noqa: BLE001 — NXDOMAIN / NoAnswer / timeout all mean "absent"
-        return []
+        resolver = dns.asyncresolver.Resolver()
+        resolver.lifetime = timeout
+        answer = await resolver.resolve(name, "TXT")
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+        return []  # the domain answered: it publishes nothing here
+    except Exception:  # noqa: BLE001 — timeout, SERVFAIL, no resolver config: unknown
+        return None
     records: list[str] = []
     for rdata in answer:
         # Each TXT rdata is one or more quoted strings; join them into the record.
@@ -133,21 +149,29 @@ async def _resolve_txt(name: str, *, timeout: float) -> list[str]:
     return records
 
 
-async def probe_email_security(
-    host: str, *, timeout: float = 5.0
-) -> list[EmailWeakness]:
+@dataclass(frozen=True)
+class EmailSecurityResult:
+    weaknesses: list[EmailWeakness] = field(default_factory=list)
+    #: Names whose TXT lookup failed, so their policy was not assessed.
+    unresolved: list[str] = field(default_factory=list)
+
+
+async def probe_email_security(host: str, *, timeout: float = 5.0) -> EmailSecurityResult:
     """Resolve SPF/DMARC for ``host``'s apex and classify. Never raises."""
     domain = apex_domain(host)
     if not domain:
-        return []
+        return EmailSecurityResult()
+    dmarc_name = f"_dmarc.{domain}"
     apex_txt, dmarc_txt = await asyncio.gather(
         _resolve_txt(domain, timeout=timeout),
-        _resolve_txt(f"_dmarc.{domain}", timeout=timeout),
+        _resolve_txt(dmarc_name, timeout=timeout),
     )
-    return classify_email_security(domain, apex_txt, dmarc_txt)
+    unresolved = [n for n, txt in ((domain, apex_txt), (dmarc_name, dmarc_txt)) if txt is None]
+    return EmailSecurityResult(classify_email_security(domain, apex_txt, dmarc_txt), unresolved)
 
 
 __all__ = [
+    "EmailSecurityResult",
     "EmailWeakness",
     "apex_domain",
     "classify_email_security",

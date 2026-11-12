@@ -48,3 +48,21 @@ def scope_config() -> ScopeConfig:
 @pytest.fixture
 def manager(scope_config: ScopeConfig) -> ScopeManager:
     return ScopeManager(scope_config, audit=AuditLog())
+
+
+@pytest.fixture(autouse=True)
+def _no_live_dns(request, monkeypatch):  # type: ignore[no-untyped-def]
+    """Whole scans look up the target's SPF/DMARC over real DNS, so a test that ran
+    one depended on the network: with DNS up, example.com's strong records gave no
+    finding, and with DNS down (or a slow resolver) the result changed. That made
+    test_api_siem flaky. Every test now sees what example.com really publishes, an
+    enforcing SPF and a p=reject DMARC, without a lookup. Tests of the resolver
+    itself opt out with ``@pytest.mark.live_dns_stub_off``."""
+    if request.node.get_closest_marker("live_dns_stub_off"):
+        return
+
+    async def _strong(name: str, *, timeout: float) -> list[str]:
+        del timeout
+        return ["v=DMARC1; p=reject"] if name.startswith("_dmarc.") else ["v=spf1 -all"]
+
+    monkeypatch.setattr("recon.email_security._resolve_txt", _strong)

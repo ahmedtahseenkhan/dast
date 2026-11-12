@@ -34,6 +34,7 @@ from scanner.transport import Prober, ProbeRequest, json_body
 
 from ..cvss import BROKEN_ACCESS_CONTROL
 from ..engine import Finding, Severity
+from ..responder import is_application
 from .base import FlowCheck
 
 _WRITE = {"POST", "PUT", "PATCH"}
@@ -92,6 +93,18 @@ class ApiReadOnlyWriteCheck(FlowCheck):
                 findings.append(finding)
         return findings
 
+    @staticmethod
+    async def _send(op: Operation, fields: dict[str, str], prober: Prober):  # type: ignore[no-untyped-def]
+        """The application's 2xx reply to the operation's request with ``fields``."""
+        result = await prober.send(ProbeRequest(
+            method=op.method, url=op.url, content=json.dumps(json_body(fields)),
+            headers={"Content-Type": "application/json"}, marker="api-read-only",
+        ))
+        tx = result.transaction if result.ok else None
+        if tx is None or not is_application(tx) or not 200 <= tx.status_code < 300:
+            return None
+        return tx
+
     async def _probe(
         self, op: Operation, base_body: dict[str, str], prober: Prober
     ) -> Finding | None:
@@ -105,15 +118,20 @@ class ApiReadOnlyWriteCheck(FlowCheck):
         if not reflected:
             return None  # nothing whose acceptance we could prove by reflection
 
-        body = json_body({**base_body, **injected})
-        result = await prober.send(ProbeRequest(
-            method=op.method, url=op.url, content=json.dumps(body),
-            headers={"Content-Type": "application/json"}, marker="api-read-only",
-        ))
-        if not result.ok or result.transaction is None:
+        tx = await self._send(op, {**base_body, **injected}, prober)
+        if tx is None:
             return None
-        tx = result.transaction
-        if not (200 <= tx.status_code < 300) or marker not in tx.text:
+        reflected = [name for name in reflected if _value_returned(tx.text, name, marker)]
+        if not reflected:
+            return None  # the marker is not the value of a read-only field in the reply
+
+        # Control: a field the definition does not have. A create that returns the
+        # posted body verbatim returns this too, and then the read-only field coming
+        # back is the request echoed, not the server honouring it.
+        control = f"dast{uuid.uuid4().hex[:12]}"
+        name = f"dast_unknown_{control[4:10]}"
+        echo = await self._send(op, {**base_body, name: control}, prober)
+        if echo is not None and _value_returned(echo.text, name, control):
             return None
 
         return Finding(
@@ -137,8 +155,11 @@ class ApiReadOnlyWriteCheck(FlowCheck):
                     "The API definition marks "
                     f"{', '.join(reflected)} as readOnly — a property that may appear "
                     "in a response and must not be sent in a request. The server "
-                    "accepted the field and returned the value we supplied, so a "
-                    "client can set what the contract reserves for the server."
+                    "accepted the field and returned the value we supplied for it, while "
+                    "a field the definition does not have, sent the same way, did not "
+                    "come back: the server honoured the read-only field rather than "
+                    "echoing the request, so a client can set what the contract "
+                    "reserves for the server."
                 ),
                 "verification_proof": marker,
             },
@@ -146,6 +167,28 @@ class ApiReadOnlyWriteCheck(FlowCheck):
             transaction=tx,
             verified=True,
         )
+
+
+def _value_returned(text: str, name: str, value: str) -> bool:
+    """Whether the JSON reply holds ``value`` under the field ``name`` (a key, or a
+    JSON pointer such as ``/owner/email``, matched on its last segment), at any depth:
+    a created object is often wrapped, ``{"data": {...}}``. A non-JSON reply falls
+    back to the value appearing at all."""
+    try:
+        parsed = json.loads(text or "")
+    except ValueError:
+        return value in (text or "")
+    key = name.rstrip("/").rsplit("/", 1)[-1] if name.startswith("/") else name
+    stack = [parsed]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.get(key) == value:
+                return True
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return False
 
 
 def _is_stringy(value: str) -> bool:

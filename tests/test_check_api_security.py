@@ -26,16 +26,28 @@ def _json_input() -> InjectableInput:
     )
 
 
-class _EchoBinder:
-    """Echoes back whatever body fields it received — models an ORM that binds the
-    whole body and serialises the created object (the mass-assignment smell)."""
+#: The model behind the endpoint: what a serialiser can return.
+_USER_MODEL = ("name", "email", "role", "is_admin", "verified")
 
-    def __init__(self, bind_all: bool) -> None:
+
+class _EchoBinder:
+    """Models an ORM endpoint. ``bind_all`` binds every body field the model has
+    (privileged ones included) and serialises the created object, so the response
+    holds model fields only: the mass-assignment smell. Otherwise only the allow-listed
+    name and email are bound. ``echo`` returns the request body verbatim, model or not."""
+
+    def __init__(self, bind_all: bool, echo: bool = False) -> None:
         self._bind_all = bind_all
+        self._echo = echo
 
     async def send(self, probe: ProbeRequest) -> ProbeResult:
         body = json.loads(probe.content) if probe.content else dict(probe.data)
-        out = body if self._bind_all else {"name": body.get("name"), "email": body.get("email")}
+        if self._echo:
+            out = body
+        elif self._bind_all:
+            out = {k: v for k, v in body.items() if k in _USER_MODEL}
+        else:
+            out = {"name": body.get("name"), "email": body.get("email")}
         tx = HttpTransaction(probe.method, probe.url, 200, {"content-type": "application/json"},
                              json.dumps(out), 1.0)
         return ProbeResult(probe, tx)
@@ -49,6 +61,28 @@ async def test_mass_assignment_detected_when_privileged_field_bound() -> None:
 async def test_no_mass_assignment_when_fields_allowlisted() -> None:
     findings = await MassAssignmentCheck().run([_json_input()], [], _EchoBinder(bind_all=False))
     assert findings == []
+
+
+async def test_an_endpoint_that_echoes_its_request_is_not_mass_assignment() -> None:
+    """It returns a field no model has as readily as `role`: the request echoed back,
+    which says nothing about what was bound."""
+    findings = await MassAssignmentCheck().run(
+        [_json_input()], [], _EchoBinder(bind_all=False, echo=True))
+    assert findings == []
+
+
+async def test_a_validation_error_quoting_the_field_is_not_mass_assignment() -> None:
+    class _Rejects:
+        async def send(self, probe: ProbeRequest) -> ProbeResult:
+            body = json.loads(probe.content) if probe.content else dict(probe.data)
+            extra = sorted(set(body) - {"name", "email"})
+            tx = HttpTransaction(probe.method, probe.url, 422,
+                                 {"content-type": "application/json"},
+                                 json.dumps({"error": f"unexpected fields {extra}",
+                                             "got": body}), 1.0)
+            return ProbeResult(probe, tx)
+
+    assert await MassAssignmentCheck().run([_json_input()], [], _Rejects()) == []
 
 
 # ------------------------------------------------------------------- BOPLA

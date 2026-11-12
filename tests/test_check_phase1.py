@@ -9,6 +9,7 @@ the detections.
 from __future__ import annotations
 
 import httpx
+import pytest
 import respx
 
 from detection.checks import (
@@ -120,6 +121,25 @@ async def test_mail_crlf_stripped_not_flagged(manager: ScopeManager) -> None:
         return httpx.Response(200, text=f"copy to: {v}", headers=HTML)
 
     respx.route(host="app.example.com", path="/x").mock(side_effect=handler)
+    async with GuardedHttpEngine(manager) as e:
+        fs = await MailHeaderInjectionCheck().run(_inp("email", value="a@b.com"), Executor(e))
+    assert fs == []
+
+
+@respx.mock
+@pytest.mark.parametrize("status,template", [
+    # The audit's simulation: a 422 re-render quoting the rejected address.
+    (422, "<p class=err>Invalid e-mail</p><input value='{v}'>"),
+    # The same, as a 200 re-render of the form.
+    (200, "<form><p>Please enter a valid email address</p><input value='{v}'></form>"),
+], ids=["422-rerender", "200-rerender"])
+async def test_mail_crlf_quoted_by_a_validation_error_not_flagged(
+    manager: ScopeManager, status: int, template: str,
+) -> None:
+    manager.authorize("app.example.com", authorized_by="t")
+    respx.route(host="app.example.com", path="/x").mock(
+        side_effect=lambda r: httpx.Response(status, text=template.format(v=_val(r)),
+                                             headers=HTML))
     async with GuardedHttpEngine(manager) as e:
         fs = await MailHeaderInjectionCheck().run(_inp("email", value="a@b.com"), Executor(e))
     assert fs == []

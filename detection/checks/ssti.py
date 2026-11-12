@@ -1,19 +1,22 @@
 """Active check: server-side template injection (CWE-1336).
 
-Detection: inject ``{{191*7}}`` (and other engine syntaxes) and look for ``1337``
-in the response while the literal ``191*7`` is absent — that gap means the template
-engine evaluated the expression rather than echoing it. Verification: repeat with
-``193*7 = 1351`` so a stray ``1337`` on the page can't cause a false positive.
+Detection: inject a multiplication of two operands picked at random for the probe
+(``{{4821*57303}}``, and the other engines' syntaxes) and look for its product in the
+response while the literal expression is absent: the template engine evaluated it
+rather than echoing it. Verification repeats it with a second random multiplication
+through the same syntax. See :mod:`detection.checks._arith` for why the operands are
+random: a fixed ``191*7 = 1337`` is in hashed asset names on static pages.
 """
 
 from __future__ import annotations
 
 from scanner.inputs import InjectableInput, InputLocation
-from scanner.transport import Prober, mutate
+from scanner.transport import Prober
 
 from ..cvss import FULL_COMPROMISE
 from ..engine import Severity
 from ..payloads.ssti import SSTI_TEMPLATES
+from ._arith import find_evaluation
 from .base import ActiveCheck, Finding, finding_for_input
 
 _REMEDIATION = (
@@ -46,14 +49,9 @@ class SstiCheck(ActiveCheck):
         }
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
-        detected = await self._eval(inp, prober, "191*7", "1337")
-        if detected is None:
+        ev = await find_evaluation(inp, prober, SSTI_TEMPLATES)
+        if ev is None:
             return []
-        verified = await self._eval(inp, prober, "193*7", "1351")
-        if verified is None:
-            return []
-        detect, _ = detected
-        verify, proof = verified
         return [
             finding_for_input(
                 self,
@@ -61,26 +59,16 @@ class SstiCheck(ActiveCheck):
                 title="Server-side template injection — expression evaluated",
                 confidence=0.9,
                 evidence={
-                    "detection_payload": detect,
-                    "detection_result": "191*7 -> 1337",
-                    "verification_payload": verify,
-                    "verification_result": "193*7 -> 1351",
-                    "verification_proof": "1351",  # what a replay must show (verify.py)
+                    "detection_payload": ev.detect_payload,
+                    "detection_result": f"{ev.detect.expr} -> {ev.detect.product}",
+                    "verification_payload": ev.verify_payload,
+                    "verification_result": f"{ev.verify.expr} -> {ev.verify.product}",
+                    "verification_proof": ev.proof,  # what a replay must show (verify.py)
                 },
                 remediation=_REMEDIATION,
-                # The verification response shows the engine-computed 1351 with the
-                # literal 193*7 absent — evaluation, not reflection.
-                transaction=proof,
+                # The verification response shows the engine-computed product of two
+                # random operands with the literal expression absent: evaluation, not
+                # reflection.
+                transaction=ev.transaction,
             )
         ]
-
-    async def _eval(self, inp, prober, expr: str, expected: str):  # type: ignore[no-untyped-def]
-        for template in SSTI_TEMPLATES:
-            payload = template % expr
-            r = await prober.send(mutate(inp, payload))
-            if not r.ok or r.transaction is None:
-                continue
-            text = r.transaction.text
-            if expected in text and expr not in text:
-                return payload, r.transaction
-        return None
