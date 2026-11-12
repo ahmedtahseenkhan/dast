@@ -5,7 +5,7 @@ COPY package.json package-lock.json* ./
 RUN npm ci
 COPY . .
 # The browser reaches the API at this URL (host-mapped). CORS on the API allows it.
-ARG VITE_API_BASE=http://localhost:48000
+ARG VITE_API_BASE=http://localhost:27311
 ENV VITE_API_BASE=$VITE_API_BASE
 RUN npm run build
 

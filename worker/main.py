@@ -45,7 +45,7 @@ async def _startup(ctx: dict) -> None:
     state = AppState(
         audit_path=os.environ.get("DAST_AUDIT_LOG"),
         db_url=os.environ.get("DAST_DATABASE_URL"),
-        oast_base_url=os.environ.get("DAST_OAST_BASE_URL", "http://localhost:48000/oast"),
+        oast_base_url=os.environ.get("DAST_OAST_BASE_URL", "http://localhost:27311/oast"),
     )
     ctx["state"] = state
     # Register the DB-backed intelligence feed for this worker (and seed an empty

@@ -3,23 +3,33 @@
 #
 #   docker compose up --build
 #
-# Dashboard:  http://localhost:45173
-# API:        http://localhost:48000  (docs at /docs)
-# Juice Shop: http://localhost:43000
+# Dashboard:  http://localhost:27310
+# API:        http://localhost:27311  (docs at /docs)
+# Juice Shop: http://localhost:27312
+# DVWA:       http://localhost:27313
 #
-# NOTE: ports 45173/48000/43000 must be free. Juice Shop is INTENTIONALLY VULNERABLE,
-# bound to localhost only, and is solely a scan target. Do not expose it.
+# Host ports come from one block, 27310-27313 (`npm run dev` in ui/ takes 27314),
+# chosen so this stack runs beside other projects without fighting over the usual
+# 3000/5173/8000/8080. Override any of them in .env: DAST_UI_PORT, DAST_API_PORT,
+# DAST_JUICE_SHOP_PORT, DAST_DVWA_PORT. Changing DAST_API_PORT needs `--build`,
+# because the dashboard bakes the API's URL in at build time. The ports *inside*
+# the containers (API 48000, UI 80) never touch the host, so they don't change.
+# The dashboard and API listen on every interface so a server is reachable at
+# PUBLIC_HOST; on a laptop set DAST_BIND_ADDRESS=127.0.0.1 to keep them off the LAN.
+#
+# Juice Shop is INTENTIONALLY VULNERABLE, bound to localhost only, and is solely a
+# scan target. Do not expose it.
 
 services:
   api:
     build: .
     image: dast-scanner-api:0.1.0
     ports:
-      - "48000:48000"
+      - "${DAST_BIND_ADDRESS:-0.0.0.0}:${DAST_API_PORT:-27311}:48000"
     environment:
       DAST_AUDIT_LOG: /app/data/audit.jsonl
       # Public dashboard origin allowed to call this API (from .env).
-      DAST_CORS_ORIGINS: "http://${PUBLIC_HOST}:45173"
+      DAST_CORS_ORIGINS: "http://${PUBLIC_HOST}:${DAST_UI_PORT:-27310}"
       # Auth is ON: on first start the api logs print a bootstrap admin token and a
       # login account (username + password) once — store them, then sign in on the
       # dashboard. For a throwaway local run only, set DAST_AUTH_DISABLED=1 in .env;
@@ -30,7 +40,7 @@ services:
       # multi-tenant deployments); DAST_ALLOW_PRIVATE_TARGETS=1 lifts every limit.
       DAST_BLOCK_PRIVATE_TARGETS: "${DAST_BLOCK_PRIVATE_TARGETS:-}"
       DAST_ALLOW_PRIVATE_TARGETS: "${DAST_ALLOW_PRIVATE_TARGETS:-}"
-      DAST_PUBLIC_URL: "${DAST_PUBLIC_URL:-http://${PUBLIC_HOST}:45173}"
+      DAST_PUBLIC_URL: "${DAST_PUBLIC_URL:-http://${PUBLIC_HOST}:${DAST_UI_PORT:-27310}}"
       DAST_REQUIRE_TARGET_VERIFICATION: "${DAST_REQUIRE_TARGET_VERIFICATION:-}"
       DAST_DEFAULT_RPS: "${DAST_DEFAULT_RPS:-}"
       DAST_REVERIFY: "${DAST_REVERIFY:-}"
@@ -45,7 +55,7 @@ services:
       DAST_NOTIFY_MIN_SEVERITY: "${DAST_NOTIFY_MIN_SEVERITY:-}"
       # OOB callback URL the *target* must be able to reach — public so external
       # scan targets can call back for out-of-band detection.
-      DAST_OAST_BASE_URL: "http://${PUBLIC_HOST}:48000/oast"
+      DAST_OAST_BASE_URL: "http://${PUBLIC_HOST}:${DAST_API_PORT:-27311}/oast"
       DAST_DATABASE_URL: "postgresql+psycopg://dast:dast@postgres:5432/dast"
       DAST_REDIS_URL: "redis://redis:6379"
       # Inside a container, "localhost" is the container itself — so map the
@@ -87,13 +97,13 @@ services:
     command: ["arq", "worker.main.WorkerSettings"]
     environment:
       DAST_AUDIT_LOG: /app/data/audit.jsonl
-      DAST_OAST_BASE_URL: "http://${PUBLIC_HOST}:48000/oast"
+      DAST_OAST_BASE_URL: "http://${PUBLIC_HOST}:${DAST_API_PORT:-27311}/oast"
       DAST_DATABASE_URL: "postgresql+psycopg://dast:dast@postgres:5432/dast"
       DAST_REDIS_URL: "redis://redis:6379"
       DAST_HOST_GATEWAY: "host.docker.internal"
       DAST_BLOCK_PRIVATE_TARGETS: "${DAST_BLOCK_PRIVATE_TARGETS:-}"
       DAST_ALLOW_PRIVATE_TARGETS: "${DAST_ALLOW_PRIVATE_TARGETS:-}"
-      DAST_PUBLIC_URL: "${DAST_PUBLIC_URL:-http://${PUBLIC_HOST}:45173}"
+      DAST_PUBLIC_URL: "${DAST_PUBLIC_URL:-http://${PUBLIC_HOST}:${DAST_UI_PORT:-27310}}"
       DAST_REQUIRE_TARGET_VERIFICATION: "${DAST_REQUIRE_TARGET_VERIFICATION:-}"
       DAST_DEFAULT_RPS: "${DAST_DEFAULT_RPS:-}"
       DAST_REVERIFY: "${DAST_REVERIFY:-}"
@@ -161,10 +171,10 @@ services:
     build:
       context: ./ui
       args:
-        VITE_API_BASE: http://${PUBLIC_HOST}:48000
+        VITE_API_BASE: http://${PUBLIC_HOST}:${DAST_API_PORT:-27311}
     image: dast-scanner-ui:0.1.0
     ports:
-      - "45173:80"
+      - "${DAST_BIND_ADDRESS:-0.0.0.0}:${DAST_UI_PORT:-27310}:80"
     depends_on:
       - api
     restart: unless-stopped
@@ -173,7 +183,7 @@ services:
     # Local intentionally-vulnerable target used by scans/tests only.
     image: bkimminich/juice-shop:latest
     ports:
-      - "127.0.0.1:43000:3000"
+      - "127.0.0.1:${DAST_JUICE_SHOP_PORT:-27312}:3000"
     restart: unless-stopped
 
   dvwa:
@@ -183,7 +193,7 @@ services:
     # (for the one-time DB setup via SSH tunnel); do NOT expose it publicly.
     image: vulnerables/web-dvwa:latest
     ports:
-      - "127.0.0.1:44280:80"
+      - "127.0.0.1:${DAST_DVWA_PORT:-27313}:80"
     restart: unless-stopped
 
 volumes:

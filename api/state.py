@@ -426,7 +426,7 @@ class AppState(IdentityMixin):
         self,
         audit_path: str | None = None,
         db_url: str | None = None,
-        oast_base_url: str = "http://localhost:48000/oast",
+        oast_base_url: str = "http://localhost:27311/oast",
         auth_enabled: bool | None = None,
     ) -> None:
         self.audit = AuditLog(audit_path)

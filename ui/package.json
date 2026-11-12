@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview --port 45173"
+    "preview": "vite preview"
   },
   "dependencies": {
     "react": "^18.3.1",

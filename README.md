@@ -149,22 +149,31 @@ tests/                 scope/engine/auth/crawler/checks/detection tests (built)
 docker compose up --build
 ```
 
-- Dashboard:  http://localhost:45173  (the React UI)
-- API:        http://localhost:48000  (interactive docs at `/docs`)
-- Juice Shop: http://localhost:43000  (the intentionally-vulnerable scan target)
+- Dashboard:  http://localhost:27310  (the React UI)
+- API:        http://localhost:27311  (interactive docs at `/docs`)
+- Juice Shop: http://localhost:27312  (the intentionally-vulnerable scan target)
+- DVWA:       http://localhost:27313  (a second vulnerable target)
 
-The compose stack runs 6 services: `api`, `worker` (Arq), `redis`, `postgres`,
-`ui`, and `juice-shop`. Scans are enqueued to the worker and stored in Postgres.
+The compose stack runs 7 services: `api`, `worker` (Arq), `redis`, `postgres`,
+`ui`, and two scan targets, `juice-shop` and `dvwa`. Scans are enqueued to the worker
+and stored in Postgres.
 
-> Ports 45173/48000/43000 must be free. To run the dashboard in dev mode instead:
-> `cd ui && npm install && npm run dev` (it proxies `/api` → the API on :48000).
+> The stack takes its own port block, 27310–27314, so it runs beside other
+> projects. If one of them is taken anyway, set `DAST_UI_PORT`, `DAST_API_PORT`,
+> `DAST_JUICE_SHOP_PORT` or `DAST_DVWA_PORT` in `.env` (see `.env.example`) and run
+> `docker compose up -d --build`. To run the dashboard in dev mode instead:
+> `cd ui && npm install && npm run dev` — it serves on :27314 and proxies `/api` →
+> the API on :27311.
+>
+> Client bundles (`tools/client_templates/`) keep 45173/48000: installs already in
+> the field use them.
 
 ## Run it (local, without Docker)
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-uvicorn api.main:app --reload --port 48000
+uvicorn api.main:app --reload --port 27311
 ```
 
 ## Tests
@@ -180,36 +189,36 @@ refused, never put on the wire, and audited.
 ## Try the gate by hand
 
 ```bash
-# 1. Define scope (localhost:43000 = the Juice Shop target)
-curl -X PUT localhost:48000/scope -H 'content-type: application/json' -d '{
-  "rules": [{"host": "localhost", "schemes": ["http"], "ports": [43000]}]
+# 1. Define scope (localhost:27312 = the Juice Shop target)
+curl -X PUT localhost:27311/scope -H 'content-type: application/json' -d '{
+  "rules": [{"host": "localhost", "schemes": ["http"], "ports": [27312]}]
 }'
 
 # 2. A scan is REFUSED (403) until the target is authorized
-curl -i -X POST localhost:48000/scans -H 'content-type: application/json' \
-  -d '{"seed_url": "http://localhost:43000/"}'
+curl -i -X POST localhost:27311/scans -H 'content-type: application/json' \
+  -d '{"seed_url": "http://localhost:27312/"}'
 
 # 3. Authorize the target (the visible gate — confirm must be true)
-curl -X POST localhost:48000/authorizations -H 'content-type: application/json' -d '{
+curl -X POST localhost:27311/authorizations -H 'content-type: application/json' -d '{
   "target": "localhost", "authorized_by": "you@example.com", "confirm": true
 }'
 
 # 4. Now the scan is accepted — it crawls and extracts injectable inputs
-curl -X POST localhost:48000/scans -H 'content-type: application/json' \
-  -d '{"seed_url": "http://localhost:43000/", "max_depth": 2, "max_pages": 50}'
+curl -X POST localhost:27311/scans -H 'content-type: application/json' \
+  -d '{"seed_url": "http://localhost:27312/", "max_depth": 2, "max_pages": 50}'
 
 # 5. Poll the scan, then list inputs and findings
-curl localhost:48000/scans/<scan_id>
-curl localhost:48000/scans/<scan_id>/inputs
-curl localhost:48000/scans/<scan_id>/findings   # verified vulns w/ CWE, confidence, evidence
+curl localhost:27311/scans/<scan_id>
+curl localhost:27311/scans/<scan_id>/inputs
+curl localhost:27311/scans/<scan_id>/findings   # verified vulns w/ CWE, confidence, evidence
 
 # 6. Download reports
-curl localhost:48000/scans/<scan_id>/report.json          # lossless, machine-readable
-curl localhost:48000/scans/<scan_id>/report.sarif         # CI / code-scanning
-curl localhost:48000/scans/<scan_id>/report.html -o report.html   # open in a browser
+curl localhost:27311/scans/<scan_id>/report.json          # lossless, machine-readable
+curl localhost:27311/scans/<scan_id>/report.sarif         # CI / code-scanning
+curl localhost:27311/scans/<scan_id>/report.html -o report.html   # open in a browser
 
 # 7. Inspect the audit trail
-curl localhost:48000/audit
+curl localhost:27311/audit
 ```
 
 Pass `"active": false` to a scan for a passive-only run (security headers/cookies,
@@ -234,10 +243,10 @@ Pass a `login` block to log in first; the captured session cookie is reused for
 the whole crawl:
 
 ```bash
-curl -X POST localhost:48000/scans -H 'content-type: application/json' -d '{
-  "seed_url": "http://localhost:43000/",
+curl -X POST localhost:27311/scans -H 'content-type: application/json' -d '{
+  "seed_url": "http://localhost:27312/",
   "login": {
-    "login_url": "http://localhost:43000/login",
+    "login_url": "http://localhost:27312/login",
     "username_field": "email", "password_field": "password",
     "username": "user@example.com", "password": "hunter2",
     "success_contains": "Logout"

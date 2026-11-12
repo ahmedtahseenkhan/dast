@@ -44,7 +44,7 @@ def test_cors_exposes_retry_after_and_content_disposition() -> None:
     from fastapi.testclient import TestClient
 
     r = TestClient(apimain.app).get(
-        "/healthz", headers={"Origin": "http://localhost:45173"}
+        "/healthz", headers={"Origin": "http://localhost:27310"}
     )
     exposed = {h.strip().lower() for h in r.headers["access-control-expose-headers"].split(",")}
     assert {"retry-after", "content-disposition"} <= exposed
@@ -55,7 +55,7 @@ def test_cors_default_is_not_permissive() -> None:
     # control plane cross-origin; only the local dashboard is allowed.
     assert "*" not in apimain._cors_origins(None)
     assert "*" not in apimain._cors_origins("  ")
-    assert apimain._cors_origins(None) == ["http://localhost:45173", "http://127.0.0.1:45173"]
+    assert apimain._cors_origins(None) == ["http://localhost:27310", "http://127.0.0.1:27310"]
     # Explicit configuration wins, including an explicit wildcard.
     assert apimain._cors_origins("https://scan.example.com/, http://10.0.0.5:45173") == [
         "https://scan.example.com", "http://10.0.0.5:45173",

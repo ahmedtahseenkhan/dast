@@ -407,7 +407,7 @@ async def license_status() -> JSONResponse:
 # plane of an install that forgot to configure it. Set DAST_CORS_ORIGINS
 # (comma-separated) to the dashboard's public origin; "*" is honoured only when set
 # explicitly. No cookies are used, so credentials stay off.
-_DEFAULT_CORS_ORIGINS = ("http://localhost:45173", "http://127.0.0.1:45173")
+_DEFAULT_CORS_ORIGINS = ("http://localhost:27310", "http://127.0.0.1:27310")
 
 
 def _cors_origins(value: str | None) -> list[str]:
@@ -431,7 +431,7 @@ app.add_middleware(
 state = AppState(
     audit_path=os.environ.get("DAST_AUDIT_LOG", "data/audit.jsonl"),
     db_url=os.environ.get("DAST_DATABASE_URL", DEFAULT_URL),
-    oast_base_url=os.environ.get("DAST_OAST_BASE_URL", "http://localhost:48000/oast"),
+    oast_base_url=os.environ.get("DAST_OAST_BASE_URL", "http://localhost:27311/oast"),
 )
 
 
