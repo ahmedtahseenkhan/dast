@@ -28,6 +28,7 @@ from scanner.transport import Prober, ProbeRequest
 
 from ..cvss import BROKEN_ACCESS_CONTROL
 from ..engine import Finding, Severity
+from ..responder import all_application, catch_all_page, is_application, same_page
 from .base import FlowCheck
 
 _FORBIDDEN = {401, 403}
@@ -53,6 +54,16 @@ _PRIVILEGED_PATH = re.compile(
 
 def _ratio(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b).ratio()
+
+
+async def _catch_all(url: str, prober: Prober, cache: dict):  # type: ignore[no-untyped-def]
+    """The host's catch-all page (see ``responder.catch_all_page``), fetched once per
+    host per run."""
+    parts = urlsplit(url)
+    host = f"{parts.scheme}://{parts.netloc}"
+    if host not in cache:
+        cache[host] = await catch_all_page(url, prober)
+    return cache[host]
 
 
 def _bypass_variants(url: str) -> list[tuple[str, ProbeRequest]]:
@@ -91,6 +102,7 @@ class AuthorizationBypassCheck(FlowCheck):
         self, inputs: list, endpoints: list[str], prober: Prober
     ) -> list[Finding]:
         del inputs
+        self._catch_all_cache: dict = {}
         findings: list[Finding] = []
         seen: set[str] = set()
         for url in endpoints:
@@ -111,12 +123,18 @@ class AuthorizationBypassCheck(FlowCheck):
             return None
         if base.transaction.status_code not in _FORBIDDEN:
             return None  # not a denied endpoint → nothing to bypass
+        if not is_application(base.transaction):
+            # A WAF block or bot challenge 403 is the edge refusing us, not the app's
+            # access rule. A variant that slips past the WAF has bypassed nothing the
+            # application enforces.
+            return None
+        shell = await _catch_all(url, prober, self._catch_all_cache)
 
         for label, req in _bypass_variants(url):
-            hit = await self._variant_grants(prober, req)
+            hit = await self._variant_grants(prober, req, shell)
             if hit is None:
                 continue
-            confirm = await self._variant_grants(prober, req)  # reproduce
+            confirm = await self._variant_grants(prober, req, shell)  # reproduce
             if confirm is None:
                 continue
             return Finding(
@@ -149,14 +167,18 @@ class AuthorizationBypassCheck(FlowCheck):
         return None
 
     @staticmethod
-    async def _variant_grants(prober: Prober, req: ProbeRequest):  # type: ignore[no-untyped-def]
+    async def _variant_grants(prober: Prober, req: ProbeRequest, shell=None):  # type: ignore[no-untyped-def]
         r = await prober.send(req)
         if not r.ok or r.transaction is None:
             return None
         tx = r.transaction
-        if tx.status_code == 200 and len(tx.text) >= _MIN_BODY:
-            return tx
-        return None
+        if tx.status_code != 200 or len(tx.text) < _MIN_BODY or not is_application(tx):
+            return None
+        if shell is not None and same_page(tx, shell):
+            # /API/admin falling through to the single-page app's shell: the host
+            # serves that page for every path, so reaching it reached nothing.
+            return None
+        return tx
 
 
 class VerticalPrivEscCheck(FlowCheck):
@@ -190,6 +212,7 @@ class VerticalPrivEscCheck(FlowCheck):
         del inputs
         if self._secondary is None:
             return []
+        self._catch_all_cache: dict = {}
         findings: list[Finding] = []
         seen: set[str] = set()
         # Spec-tagged privileged operations first: the document naming a route
@@ -221,6 +244,14 @@ class VerticalPrivEscCheck(FlowCheck):
         b = await self._secondary.send(ProbeRequest("GET", url))  # type: ignore[union-attr]
         if not b.ok or b.transaction is None or b.transaction.status_code != 200:
             return None  # secondary was correctly denied → no escalation
+        if not all_application(a.transaction, b.transaction):
+            return None  # a challenge or block page served to both is not the resource
+        shell = await _catch_all(url, primary, self._catch_all_cache)
+        if shell is not None and same_page(a.transaction, shell):
+            # The "privileged page" is the single-page app's shell, which every path and
+            # every identity gets. The real authorization happens in the API calls the
+            # shell makes; equal shells say nothing about them.
+            return None
         if _ratio(a.transaction.text[:20000], b.transaction.text[:20000]) < _SAME:
             return None  # different content → not the same privileged resource
 

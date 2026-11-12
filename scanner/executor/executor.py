@@ -78,7 +78,19 @@ class Executor:
                 request=probe, transaction=None, error=f"{type(exc).__name__}: {exc}"
             )
 
+        # Time on the wire, not time spent here: the engine paces and backs off *inside*
+        # request(), so the wall clock around it includes the scanner's own sleeps (up
+        # to 60 s after a throttle). A timing check that compared those would read our
+        # waiting as the server's — a held baseline made time-based detection blind, and
+        # a held probe looked like a server-side delay. httpx records the send→response
+        # time itself; fall back to the wall clock only when the transport did not.
         elapsed_ms = (loop.time() - start) * 1000.0
+        try:
+            wire = resp.elapsed.total_seconds() * 1000.0
+            if wire > 0:
+                elapsed_ms = wire
+        except (RuntimeError, AttributeError):
+            pass
         tx = HttpTransaction(
             method=probe.method,
             url=url,

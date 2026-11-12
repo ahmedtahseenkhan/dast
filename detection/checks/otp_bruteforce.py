@@ -23,10 +23,27 @@ from scanner.transport import Prober, ProbeRequest
 
 from ..cvss import AUTH_BYPASS
 from ..engine import Finding, Severity
+from ._login_probe import is_lockout_or_throttle
 from .base import SiteCheck
 
-_OTP_FIELD = re.compile(r"otp|2fa|mfa|totp|one[_-]?time|auth(?:entication)?code|^code$|pin|token",
-                        re.IGNORECASE)
+#: Names of a field a person types a one-time code into. Deliberately not bare
+#: "token": that matched ``csrf_token``, the hidden anti-forgery field in nearly every
+#: login form, and the check then reported a High "brute-forceable OTP" after posting
+#: ten wrong "codes" into the CSRF token. Nor bare "pin", which is in "shipping".
+_OTP_FIELD = re.compile(
+    r"otp|2fa|mfa|totp|one[_-]?time|auth(?:entication)?[_-]?code|verif(?:y|ication)[_-]?code"
+    r"|security[_-]?code|^code$|(?:^|[_-])pin(?:$|[_-])|^token$|(?:otp|mfa|2fa|totp)[_-]?token",
+    re.IGNORECASE,
+)
+#: Fields that carry a code but are not one a person enters: anti-forgery tokens,
+#: OAuth state, nonces, CAPTCHA responses.
+_NOT_OTP_FIELD = re.compile(
+    r"csrf|xsrf|authenticity|requestverification|nonce|^_token$|^state$|captcha",
+    re.IGNORECASE,
+)
+#: Input types a person cannot type a code into.
+_NOT_TYPED = frozenset({"hidden", "submit", "button", "checkbox", "radio", "file", "image",
+                        "reset", "email"})
 _OTP_PATH = re.compile(
     r"otp|2fa|mfa|verify|verification|totp|challenge|authenticate", re.IGNORECASE)
 _THROTTLE = re.compile(
@@ -43,6 +60,7 @@ class OtpBruteForceCheck(SiteCheck):
     owasp = "A07:2021 Identification and Authentication Failures"
     severity = Severity.HIGH
     cvss = AUTH_BYPASS
+    observes_throttling = True  # its finding is that a burst of codes drew no throttle
 
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober
@@ -74,11 +92,11 @@ class OtpBruteForceCheck(SiteCheck):
             r = await prober.send(ProbeRequest(method, action, data=data))
             if not r.ok or r.transaction is None:
                 continue
-            sent += 1
             tx = r.transaction
-            if tx.status_code == 429 or _THROTTLE.search(tx.text or ""):
+            if is_lockout_or_throttle(tx) or _THROTTLE.search(tx.text or ""):
                 throttled = True
                 break
+            sent += 1
         if throttled or sent < _BURST:
             return None
         return Finding(
@@ -122,7 +140,7 @@ class OtpBruteForceCheck(SiteCheck):
                 if not name:
                     continue
                 fields[name] = el.get("value") or ""
-                if _OTP_FIELD.search(name):
+                if otp_field is None and _is_otp_input(el, name):
                     otp_field = name
             if otp_field is None:
                 continue
@@ -131,3 +149,14 @@ class OtpBruteForceCheck(SiteCheck):
             others = {k: v for k, v in fields.items() if k != otp_field}
             return action, method, otp_field, others
         return None
+
+
+def _is_otp_input(el, name: str) -> bool:  # type: ignore[no-untyped-def]
+    """A field a person types a one-time code into."""
+    if (el.get("autocomplete") or "").strip().lower() == "one-time-code":
+        return True  # the browser's own standard marker for exactly this field
+    if el.name == "input" and (el.get("type") or "text").strip().lower() in _NOT_TYPED:
+        return False
+    if _NOT_OTP_FIELD.search(name):
+        return False
+    return bool(_OTP_FIELD.search(name))

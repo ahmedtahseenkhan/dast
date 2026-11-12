@@ -30,6 +30,7 @@ from scanner.transport import HttpTransaction, Prober, mutate
 
 from ..cvss import BROKEN_ACCESS_CONTROL, SINGLE_USE_BYPASS
 from ..engine import Finding, RiskClass, Severity
+from ..responder import all_application, is_application
 from ._diff import normalize, ratio
 from .base import ActiveCheck, finding_for_input
 
@@ -73,6 +74,9 @@ class BusinessLogicNumericCheck(ActiveCheck):
         control = await prober.send(mutate(inp, "notanumber"))
         if not control.ok or control.transaction is None:
             return []
+        if not is_application(control.transaction):
+            # A 429 or WAF block on the junk control is not "the endpoint validates".
+            return []
         control_rejected = self._rejected(control.transaction)
 
         for tampered, label in (("-1", "negative"), ("0", "zero")):
@@ -80,6 +84,8 @@ class BusinessLogicNumericCheck(ActiveCheck):
             if not res.ok or res.transaction is None:
                 continue
             tx = res.transaction
+            if not is_application(tx):
+                continue  # refused by something in front of the app: no verdict
             if tx.status_code >= 400 or self._rejected(tx):
                 continue  # the tampered value was rejected → good
             # Accepted, and the endpoint DOES validate (it rejected the junk control):
@@ -300,7 +306,11 @@ class BusinessLogicReuseCheck(ActiveCheck):
         if control is None or not self._refused_visibly(first, code, control, bogus):
             return []
         second = await self._send(inp, prober, code)
-        if second is None or not self._accepted_again(first, second, code, control, bogus):
+        if second is None or not all_application(first, control, second):
+            # "Unknown code refused" must be the application refusing it, not a 429
+            # or a WAF block landing on the control request.
+            return []
+        if not self._accepted_again(first, second, code, control, bogus):
             return []
 
         before, after = _amounts(first), _amounts(second)

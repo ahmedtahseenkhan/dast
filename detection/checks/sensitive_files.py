@@ -13,10 +13,11 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
-from scanner.transport import Prober, ProbeRequest
+from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
 from ..cvss import CONFIG_FILE_READ, REMOTE_FILE_READ, CvssMetrics
 from ..engine import Finding, Severity
+from ..responder import is_application, same_page
 from .base import SiteCheck
 
 
@@ -122,6 +123,11 @@ class SensitiveFilesCheck(SiteCheck):
         del endpoints  # sensitive-file probing is host-root scoped, not per-endpoint
         parts = urlsplit(base_url)
         root = f"{parts.scheme}://{parts.netloc}/"
+        # How the host answers a path that cannot exist. A single-page-app shell, a
+        # catch-all route or a login wall answers 200 with the same page for every
+        # path; a keyword in *that* page (a login form says "password") is not the
+        # file. Learned once per host.
+        absent = await self._absent_page(root, prober)
         findings: list[Finding] = []
         for entry in _PATHS:
             url = urljoin(root, entry.path)
@@ -131,6 +137,10 @@ class SensitiveFilesCheck(SiteCheck):
             tx = result.transaction
             if tx.status_code != 200 or not tx.text:
                 continue
+            if not is_application(tx):
+                continue  # a CDN/WAF/challenge page, not the file
+            if absent is not None and same_page(absent, tx):
+                continue  # the host's answer to every path, not this file
             if not entry.signature.search(tx.text):
                 continue
             findings.append(
@@ -155,3 +165,13 @@ class SensitiveFilesCheck(SiteCheck):
                 )
             )
         return findings
+
+    @staticmethod
+    async def _absent_page(root: str, prober: Prober) -> HttpTransaction | None:
+        """The host's 200 answer to a path that cannot exist, or None when it answers
+        such paths with a real error (the normal, well-behaved case)."""
+        res = await prober.send(ProbeRequest("GET", urljoin(root, "dast-absent-7c41e2/x.cfg")))
+        if not res.ok or res.transaction is None:
+            return None
+        tx = res.transaction
+        return tx if tx.status_code == 200 and is_application(tx) else None

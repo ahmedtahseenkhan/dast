@@ -32,6 +32,7 @@ class ApiRateLimitCheck(SiteCheck):
     owasp = "API4:2023 Unrestricted Resource Consumption"
     severity = Severity.LOW
     cvss = MISSING_THROTTLING
+    observes_throttling = True  # its finding is that a burst drew no 429
 
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober

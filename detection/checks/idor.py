@@ -24,6 +24,7 @@ from scanner.transport import Prober, mutate
 
 from ..cvss import BROKEN_ACCESS_CONTROL
 from ..engine import Finding, Severity
+from ..responder import all_application
 from .base import FlowCheck
 
 _ID_NAMES = {
@@ -176,6 +177,12 @@ class IdorCheck(FlowCheck):
         alt = _alt_value(value)
         ctrl = await self._secondary.send(mutate(inp, alt))  # type: ignore[union-attr]
         if not ctrl.ok or ctrl.transaction is None:
+            return None
+        # Three responses are compared; the application must have answered all three.
+        # A 429 on the control "differs" from B's page and read as "the id is
+        # object-scoped", and a challenge page served to both A and B read as "B got
+        # A's object".
+        if not all_application(a.transaction, b.transaction, ctrl.transaction):
             return None
         ctrl_norm = _norm(ctrl.transaction.text, alt)
         if _ratio(b_norm, ctrl_norm) >= _DIFFERENT:

@@ -11,6 +11,20 @@ Verification and false-positive control: a finding requires (a) a baseline reque
 with the normal value that does *not* error, (b) the malformed value producing a 5xx
 or a language stack-trace signature, and (c) that failure reproducing on a second
 send. An endpoint that is simply always-500 (no working baseline) is never flagged.
+
+Two kinds of 5xx are *not* the application failing, and never count:
+
+  * an error page a CDN or edge proxy generated itself (Cloudflare's 520-527 pages,
+    CloudFront, Akamai, Fastly). It proves something between the edge and the app
+    broke, not that the app mishandled the value — the request may never have
+    reached it;
+  * a 503 carrying ``Retry-After`` — the target throttling the scanner.
+
+And the oversized value is sized to the input's position: in a URL it stays well
+under the 8 KB request line nginx, Apache and most CDNs accept, because past that the
+*web server* refuses the request (414, or a dropped connection a CDN reports as 520)
+before the application sees it — a finding about infrastructure limits, not input
+handling. A body carries no such limit, so there it stays large.
 """
 
 from __future__ import annotations
@@ -22,6 +36,7 @@ from scanner.transport import Prober, mutate
 
 from ..cvss import INFO_DISCLOSURE
 from ..engine import Finding, Severity
+from ..responder import is_application
 from .base import ActiveCheck, finding_for_input
 
 # Language-agnostic unhandled-exception / stack-trace signatures.
@@ -37,10 +52,29 @@ _STACK_TRACE = re.compile(
 )
 
 
-def _malformed_values(base: str) -> list[tuple[str, str]]:
+#: Oversized value length per input position. 4000 characters still overflows the
+#: column and buffer sizes apps really have (VARCHAR(255), fixed-size parsers) while
+#: keeping the whole request line under the 8 KB servers and CDNs accept.
+_OVERSIZED_IN_URL = 4000
+_OVERSIZED_IN_BODY = 20000
+
+def _app_error(tx) -> bool:  # type: ignore[no-untyped-def]
+    """The application itself failed on the value: a stack trace in the body, or a 5xx.
+    Only an application response counts — a CDN error page, a throttle (any 429/503,
+    with or without Retry-After), a challenge or a WAF block is decided by the shared
+    classifier (detection/responder.py) and never read as the app failing."""
+    if not is_application(tx):
+        return False
+    if _STACK_TRACE.search(tx.text or ""):
+        return True
+    return tx.status_code >= 500
+
+
+def _malformed_values(base: str, location: InputLocation | None = None) -> list[tuple[str, str]]:
     """(label, value) pairs, each a differently-malformed version of the input."""
+    size = _OVERSIZED_IN_BODY if location == InputLocation.BODY else _OVERSIZED_IN_URL
     return [
-        ("oversized", "A" * 20000),
+        ("oversized", "A" * size),
         ("null-byte", f"{base}\x00{base}"),
         ("invalid-utf8-escape", "%c0%ae%c0%ae"),
         ("deep-nesting", "[" * 500),
@@ -64,12 +98,16 @@ class MalformedInputCheck(ActiveCheck):
         base = await prober.send(mutate(inp, base_value))
         if not base.ok or base.transaction is None:
             return []
+        # The baseline must be the application answering; a challenge or block page
+        # as the "normal" response makes every comparison against it meaningless.
+        if not is_application(base.transaction):
+            return []
         # A working baseline is required — an endpoint that already 5xxs or already
         # shows a stack trace on the normal value is out of scope for this check.
         if base.transaction.status_code >= 500 or _STACK_TRACE.search(base.transaction.text):
             return []
 
-        for label, value in _malformed_values(base_value):
+        for label, value in _malformed_values(base_value, inp.location):
             hit = await self._provokes_error(inp, prober, value)
             if hit is None:
                 continue
@@ -107,6 +145,4 @@ class MalformedInputCheck(ActiveCheck):
         if not r.ok or r.transaction is None:
             return None
         tx = r.transaction
-        if tx.status_code >= 500 or _STACK_TRACE.search(tx.text):
-            return tx
-        return None
+        return tx if _app_error(tx) else None

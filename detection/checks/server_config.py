@@ -30,6 +30,7 @@ from scanner.transport import Prober, ProbeRequest
 
 from ..cvss import CORS_MISCONFIG, INFO_DISCLOSURE, WEAK_HARDENING
 from ..engine import Finding, Severity
+from ..responder import is_application
 from .base import SiteCheck
 
 # Directory-listing signatures — Apache autoindex, nginx, Python http.server, IIS.
@@ -237,17 +238,24 @@ class ServerConfigCheck(SiteCheck):
         return findings
 
     async def _security_txt(self, root: str, prober: Prober) -> list[Finding]:
-        reached = False
+        # RFC 9116 puts the file at /.well-known/security.txt; the bare /security.txt is
+        # only a legacy fallback. "Missing" is only safe to assert once the canonical
+        # location got a real application response — a throttle/challenge/edge answer
+        # there means we never actually checked, so we must not conclude anything.
+        canonical_checked = False
         for path in (".well-known/security.txt", "security.txt"):
             res = await prober.send(ProbeRequest("GET", urljoin(root, path)))
             if not res.ok or res.transaction is None:
                 continue  # probe errored — no evidence either way
-            reached = True
             tx = res.transaction
+            if not is_application(tx):
+                continue  # a CDN/WAF/challenge answered — we did not reach the origin
+            if path == ".well-known/security.txt":
+                canonical_checked = True
             if tx.status_code == 200 and "contact:" in (tx.text or "").lower():
                 return []  # a real security.txt is present — nothing to report
-        if not reached:
-            return []  # host was unreachable; don't claim a missing file we never probed
+        if not canonical_checked:
+            return []  # the canonical path never reached the app; don't claim it's missing
         return [
             Finding(
                 check_id="security-txt-missing",

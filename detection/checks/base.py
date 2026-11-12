@@ -33,6 +33,10 @@ class PassiveCheck(ABC):
     severity: Severity = Severity.LOW
     risk_class: RiskClass = RiskClass.PASSIVE
     cvss: CvssMetrics | None = None
+    #: True for a check whose verdict is *whether the target throttles it* (lockout,
+    #: rate limiting). It gets the raw prober: the shared one retries a 429/503 once,
+    #: which would hide the very refusal this check is looking for.
+    observes_throttling: bool = False
 
     def applies_to_endpoint(self, url: str) -> bool:  # noqa: ARG002
         return True
@@ -49,6 +53,10 @@ class ActiveCheck(ABC):
     severity: Severity = Severity.MEDIUM
     risk_class: RiskClass = RiskClass.INTRUSIVE
     cvss: CvssMetrics | None = None
+    #: True for a check whose verdict is *whether the target throttles it* (lockout,
+    #: rate limiting). It gets the raw prober: the shared one retries a 429/503 once,
+    #: which would hide the very refusal this check is looking for.
+    observes_throttling: bool = False
 
     @abstractmethod
     def applies_to(self, inp: InjectableInput) -> bool: ...
@@ -70,6 +78,10 @@ class FlowCheck(ABC):
     severity: Severity = Severity.HIGH
     risk_class: RiskClass = RiskClass.INTRUSIVE
     cvss: CvssMetrics | None = None
+    #: True for a check whose verdict is *whether the target throttles it* (lockout,
+    #: rate limiting). It gets the raw prober: the shared one retries a 429/503 once,
+    #: which would hide the very refusal this check is looking for.
+    observes_throttling: bool = False
 
     @abstractmethod
     async def run(
@@ -89,6 +101,10 @@ class SiteCheck(ABC):
     severity: Severity = Severity.MEDIUM
     risk_class: RiskClass = RiskClass.INTRUSIVE
     cvss: CvssMetrics | None = None
+    #: True for a check whose verdict is *whether the target throttles it* (lockout,
+    #: rate limiting). It gets the raw prober: the shared one retries a 429/503 once,
+    #: which would hide the very refusal this check is looking for.
+    observes_throttling: bool = False
 
     @abstractmethod
     async def scan(

@@ -68,6 +68,14 @@ class GovernedProber:
         hosts = getattr(engine, "rate_limited_hosts", None)
         return set(hosts) if isinstance(hosts, set | frozenset) else set()
 
+    @property
+    def edge_error_events(self) -> dict[str, int]:
+        """Per-host count of probes the CDN answered with its own origin-error page
+        (Cloudflare 520-527/530). Those probes tested the CDN, not the application."""
+        engine = _find_engine(self._inner)
+        events = getattr(engine, "edge_error_events", None)
+        return dict(events) if isinstance(events, dict) else {}
+
 
 _ENGINE_LINKS = ("_engine", "engine", "_inner", "inner", "_prober", "prober")
 

@@ -42,6 +42,7 @@ from scanner.transport import HttpTransaction, Prober, ProbeRequest
 from .engine import Finding, Severity
 from .evidence import REDACTED
 from .payloads.traversal import PASSWD_SIG
+from .responder import not_application
 
 #: Findings below this band are not worth a replay in a final confidence pass.
 _BANDS = frozenset({Severity.HIGH, Severity.CRITICAL})
@@ -161,6 +162,17 @@ async def reverify(
         result = await prober.send(request)
         if not result.ok or result.transaction is None:
             out.append(_annotate(finding, reverify_error=result.error or "no response"))
+            continue
+        refused_by = not_application(result.transaction)
+        if refused_by is not None:
+            # The rate limiter, CDN, bot challenge or WAF answered the replay, not the
+            # application. That is no verdict either way: marking the finding
+            # "not reproduced" would demote a real High because the target was busy.
+            out.append(_annotate(
+                finding,
+                reverify_error=f"replay answered by {refused_by.value}, not the application "
+                f"(HTTP {result.transaction.status_code})",
+            ))
             continue
         confirmed = bool(proof(result.transaction))
         out.append(

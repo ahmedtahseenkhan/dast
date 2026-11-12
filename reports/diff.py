@@ -22,8 +22,10 @@ loads each scan's findings (and, optionally, triage state) and hands them in.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from html import escape
+from urllib.parse import urlsplit, urlunsplit
 
 from detection import Finding, Severity
 
@@ -43,6 +45,36 @@ FIXED_TRIAGE_STATUSES = frozenset({"fixed", "resolved", "remediated"})
 
 def _by_severity(findings: list[Finding]) -> list[Finding]:
     return sorted(findings, key=lambda f: (_RANK.get(f.severity, 9), -f.confidence))
+
+
+_DEFAULT_PORT = {"http": 80, "https": 443}
+
+
+def _same_place(url: str) -> str:
+    """``url`` with the spelling differences that don't change the resource removed:
+    an empty path is ``/``, scheme and host are lower-case, a default port is dropped.
+    Seeds typed with and without a trailing slash are the same target, and a finding
+    recorded against each must not show up as "new" *and* "fixed" in one diff."""
+    try:
+        parts = urlsplit(url or "")
+        port = parts.port
+    except ValueError:
+        return url or ""
+    if not parts.scheme or not parts.hostname:
+        return url or ""
+    scheme = parts.scheme.lower()
+    host = parts.hostname.lower()
+    if port is not None and port != _DEFAULT_PORT.get(scheme):
+        host = f"{host}:{port}"
+    return urlunsplit((scheme, host, parts.path or "/", parts.query, ""))
+
+
+def diff_key(f: Finding) -> str:
+    """What the diff matches findings on: the fingerprint's own fields, with the URL
+    normalised. The fingerprint itself is left alone — triage verdicts hang off it."""
+    check_id, url, param, location = f.dedup_key
+    raw = "|".join((check_id, _same_place(url), param, location))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
@@ -66,6 +98,9 @@ class ScanDiff:
     unchanged: list[Finding]
     regressed: list[Finding] = field(default_factory=list)
     severity_increased: list[SeverityChange] = field(default_factory=list)
+    #: In the baseline, absent now, but the current scan stopped before it finished —
+    #: so their absence proves nothing. Never counted as fixed.
+    not_retested: list[Finding] = field(default_factory=list)
 
     def summary(self) -> dict[str, int]:
         return {
@@ -74,6 +109,7 @@ class ScanDiff:
             "unchanged": len(self.unchanged),
             "regressed": len(self.regressed),
             "severity_increased": len(self.severity_increased),
+            "not_retested": len(self.not_retested),
             "total_current": len(self.new) + len(self.unchanged) + len(self.regressed),
         }
 
@@ -91,6 +127,7 @@ def compute_diff(
     previously_fixed: set[str] | None = None,
     baseline_triage: dict[str, dict] | None = None,
     known_fingerprints: set[str] | None = None,
+    current_complete: bool = True,
 ) -> ScanDiff:
     """Classify ``current`` against ``baseline`` by fingerprint.
 
@@ -109,6 +146,13 @@ def compute_diff(
     ``known_fingerprints``: fingerprints seen in *any* earlier scan of this target.
     A current finding absent from the baseline but present here is **regressed**
     (it went away and came back) rather than new.
+
+    ``current_complete``: False when the current scan stopped early (time limit,
+    page budget, a stop). A baseline finding it did not report then lands in
+    ``not_retested`` instead of ``fixed`` — the scan may simply not have got to it.
+
+    Findings are matched on :func:`diff_key` (the fingerprint's fields with the URL
+    normalised), so ``https://host`` and ``https://host/`` are the same place.
     """
     fixed_fps: set[str] = set(previously_fixed or ())
     for fp, entry in (baseline_triage or {}).items():
@@ -116,35 +160,40 @@ def compute_diff(
             fixed_fps.add(fp)
     known = known_fingerprints or set()
 
-    # Keep the highest-confidence instance per fingerprint on each side.
+    # Keep the highest-confidence instance per place on each side.
     def index(findings: list[Finding]) -> dict[str, Finding]:
         out: dict[str, Finding] = {}
         for f in findings:
-            existing = out.get(f.fingerprint)
+            key = diff_key(f)
+            existing = out.get(key)
             if existing is None or f.confidence > existing.confidence:
-                out[f.fingerprint] = f
+                out[key] = f
         return out
 
     base = index(baseline_findings)
     current = index(current_findings)
+    # Triage and history are keyed by the real fingerprint; a baseline finding
+    # spelled differently still carries the verdict for the same place.
+    fixed_keys = {diff_key(f) for f in baseline_findings if f.fingerprint in fixed_fps}
 
     new: list[Finding] = []
     regressed: list[Finding] = []
     unchanged: list[Finding] = []
     severity_increased: list[SeverityChange] = []
-    for fp, f in current.items():
-        if fp in fixed_fps:
+    for key, f in current.items():
+        if f.fingerprint in fixed_fps or key in fixed_keys:
             regressed.append(f)
-        elif fp in base:
+        elif key in base:
             unchanged.append(f)
-            prev = base[fp].severity
+            prev = base[key].severity
             if _RANK.get(f.severity, 9) < _RANK.get(prev, 9):
                 severity_increased.append(SeverityChange(finding=f, previous_severity=prev))
-        elif fp in known:
+        elif f.fingerprint in known:
             regressed.append(f)
         else:
             new.append(f)
-    fixed = [f for fp, f in base.items() if fp not in current]
+    gone = [f for key, f in base.items() if key not in current]
+    fixed, not_retested = (gone, []) if current_complete else ([], gone)
 
     return ScanDiff(
         current_scan_id=current_scan_id,
@@ -157,6 +206,7 @@ def compute_diff(
             severity_increased,
             key=lambda c: (_RANK.get(c.severity, 9), -c.finding.confidence),
         ),
+        not_retested=_by_severity(not_retested),
     )
 
 
@@ -181,6 +231,7 @@ def to_diff_json(diff: ScanDiff) -> dict:
         "new": [_finding_row(f) for f in diff.new],
         "regressed": [_finding_row(f) for f in diff.regressed],
         "fixed": [_finding_row(f) for f in diff.fixed],
+        "not_retested": [_finding_row(f) for f in diff.not_retested],
         "unchanged": [_finding_row(f) for f in diff.unchanged],
         "severity_increased": [
             _finding_row(c.finding) | {"previous_severity": str(c.previous_severity)}
@@ -204,6 +255,7 @@ _CATEGORY_COLOR = {
     "severity_increased": "#fab219",
     "fixed": "#0ca30c",
     "unchanged": "#898781",
+    "not_retested": "#b4b2a9",
 }
 
 
@@ -260,14 +312,23 @@ def render_diff_html(diff: ScanDiff) -> str:
             f"<b>{s['severity_increased']}</b> increased in severity, "
             f"<b>{s['fixed']}</b> fixed, <b>{s['unchanged']}</b> unchanged."
         )
+        if s["not_retested"]:
+            lead += (
+                f" <b>{s['not_retested']}</b> baseline finding(s) were not seen, but this "
+                "scan stopped before finishing, so they are listed as not re-tested "
+                "rather than fixed."
+            )
+    categories = [
+        ("regressed", "regressed"), ("new", "new"),
+        ("severity_increased", "severity up"), ("fixed", "fixed"),
+        ("unchanged", "unchanged"),
+    ]
+    if s["not_retested"]:
+        categories.append(("not_retested", "not re-tested"))
     chips = "".join(
         f'<span class="chip" style="background:{_CATEGORY_COLOR[key]};color:#fff">'
         f"{s[key]} {escape(label)}</span> "
-        for key, label in (
-            ("regressed", "regressed"), ("new", "new"),
-            ("severity_increased", "severity up"), ("fixed", "fixed"),
-            ("unchanged", "unchanged"),
-        )
+        for key, label in categories
     )
     sections = (
         _list("Regressed — closed before, present again", "regressed",
@@ -288,6 +349,9 @@ def render_diff_html(diff: ScanDiff) -> str:
         )
         + _list("Fixed — in the baseline, not seen now", "fixed",
                 [_row(f, link=False) for f in diff.fixed])
+        + _list("Not re-tested — in the baseline; this scan stopped before it could "
+                "confirm either way", "not_retested",
+                [_row(f, link=False) for f in diff.not_retested])
     )
     if not sections:
         sections = '<p class="none" style="margin-top:12px">No changes since the baseline.</p>'

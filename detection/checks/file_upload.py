@@ -25,6 +25,7 @@ from scanner.transport import Prober, ProbeRequest
 from ..cvss import UNRESTRICTED_UPLOAD
 from ..engine import Finding, Severity
 from ..payloads.upload import UPLOAD_PROBES, marker_token
+from ..responder import is_application
 from .base import ActiveCheck
 
 _REMEDIATION = (
@@ -102,8 +103,17 @@ class FileUploadCheck(ActiveCheck):
             if urlsplit(candidate).netloc != action_host:
                 continue  # never chase an upload URL off the authorized host
             got = await prober.send(ProbeRequest("GET", candidate))
-            if got.ok and got.transaction and marker in got.transaction.text:
-                return got.transaction.text, candidate
+            if not got.ok or got.transaction is None:
+                continue
+            tx = got.transaction
+            # Only a successful response from the application can be the stored file.
+            # A 404 page that echoes the requested path ("Cannot GET /uploads/<name>"),
+            # a CDN error page or a WAF block contains the name without the file
+            # existing at all.
+            if not 200 <= tx.status_code < 300 or not is_application(tx):
+                continue
+            if marker in tx.text:
+                return tx.text, candidate
         return None
 
     def _candidate_urls(self, action_url: str, resp_text: str, filename: str) -> list[str]:

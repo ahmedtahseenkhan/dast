@@ -134,8 +134,14 @@ async def test_vertical_privesc_is_inferential() -> None:
     body = "<html>" + "admin console " * 10 + "</html>"
 
     class Same:
+        """Both identities get the same admin page. Unknown paths 404, as on a real
+        server: one that answers every path with that page is a catch-all, and equal
+        catch-all pages say nothing about privilege."""
+
         async def send(self, probe: ProbeRequest) -> ProbeResult:
-            return ProbeResult(probe, _tx(url=probe.url, text=body))
+            if probe.url.rstrip("/").endswith("/admin"):
+                return ProbeResult(probe, _tx(url=probe.url, text=body))
+            return ProbeResult(probe, _tx(url=probe.url, text="Not found", status_code=404))
 
     fs = await VerticalPrivEscCheck(Same()).run([], ["https://a/admin"], Same())
     assert fs and fs[0].verified is False

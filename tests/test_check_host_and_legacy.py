@@ -14,15 +14,29 @@ def _tx(url: str, text: str = "body", status: int = 200, headers: dict | None = 
 
 # ---------------------------------------------------------------- host header
 class _Server:
-    """Serves the same page regardless of Host (rebinding-susceptible)."""
+    """Serves its real content for any Host (rebinding-susceptible) but still answers
+    unknown paths with a 404 — so it is a Host-validation bug, not a catch-all that
+    serves one page for everything (which would not be exploitable and must not fire)."""
 
     def __init__(self, *, validates_host: bool) -> None:
         self._validates = validates_host
 
     async def send(self, probe: ProbeRequest) -> ProbeResult:
+        from urllib.parse import urlsplit
+
+        if (urlsplit(probe.url).path or "/") != "/":
+            return ProbeResult(probe, _tx(probe.url, "<html>not found</html>", status=404))
         if probe.headers.get("Host") and self._validates:
             return ProbeResult(probe, _tx(probe.url, "Bad Request", status=400))
-        return ProbeResult(probe, _tx(probe.url, "<html>welcome</html>"))
+        return ProbeResult(probe, _tx(probe.url, "<html>welcome to the real site</html>"))
+
+
+class _CatchAll:
+    """Serves the same 200 shell for every path and Host — an SPA/catch-all host that
+    is NOT meaningfully rebinding-vulnerable and must not be flagged."""
+
+    async def send(self, probe: ProbeRequest) -> ProbeResult:
+        return ProbeResult(probe, _tx(probe.url, "<html><div id='__next'></div></html>"))
 
 
 async def test_dns_rebinding_flagged_when_forged_host_served() -> None:
@@ -36,6 +50,13 @@ async def test_no_rebinding_when_host_validated() -> None:
     findings = await HostHeaderCheck().scan(
         "http://app.example.com/", [], _Server(validates_host=True)
     )
+    assert not any(f.check_id == "dns-rebinding" for f in findings)
+
+
+async def test_no_rebinding_on_catch_all_host() -> None:
+    # A host that serves one page for every path serves it for every Host too; that is
+    # not a usable rebinding primitive and must not be reported.
+    findings = await HostHeaderCheck().scan("http://app.example.com/", [], _CatchAll())
     assert not any(f.check_id == "dns-rebinding" for f in findings)
 
 

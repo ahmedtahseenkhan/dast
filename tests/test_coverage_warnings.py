@@ -151,8 +151,41 @@ async def test_waf_challenge_withholds_http_findings() -> None:
     assert record.status == "completed"
     assert record.result is not None
     assert record.result["waf_challenge"] == "Cloudflare"
-    # The missing-security-headers findings the interstitial would have produced
-    # are withheld and counted, and the warning says so.
-    assert record.result["withheld_findings"] >= 1
+    # No header/path findings about the interstitial. Since the response classifier
+    # (detection/responder.py) the passive checks never inspect a challenge page at all,
+    # so there is nothing left to withhold — the outcome, not the old withhold count,
+    # is what matters.
     assert not any(f.check_id.startswith("security-headers") for f in record.findings)
-    assert any("withheld" in w for w in record.result["coverage_warnings"])
+    assert not any(f.check_id.startswith("missing-") for f in record.findings)
+    assert any("bot-challenge page" in w for w in record.result["coverage_warnings"])
+
+
+# ------------------------------------------------- probes a rate limiter refused
+def test_lost_probes_are_reported_with_the_checks_that_lost_them() -> None:
+    state = _state()
+    record = state.create_scan("https://client.example.com/", active=True)
+    record.backoff_events = {"client.example.com": 40}
+    record.throttle_stats = {"retried": 30, "recovered": 18, "lost": 12,
+                             "lost_by_check": {"sql-injection": 9, "passive": 3}}
+    warning = next(w for w in state.coverage_warnings(record) if "after a retry" in w)
+    assert warning.startswith("12 probe(s) were still refused")
+    assert "sql-injection (9), passive (3)" in warning
+    assert "'not tested', not 'secure'" in warning
+
+
+def test_recovered_probes_say_coverage_is_complete() -> None:
+    state = _state()
+    record = state.create_scan("https://client.example.com/", active=True)
+    record.backoff_events = {"client.example.com": 5}
+    record.throttle_stats = {"retried": 5, "recovered": 5, "lost": 0, "lost_by_check": {}}
+    warnings = state.coverage_warnings(record)
+    assert any("All 5 refused probe(s) went through on a retry" in w for w in warnings)
+    assert not any("after a retry, so the inputs" in w for w in warnings)
+
+
+def test_refused_crawl_pages_are_reported() -> None:
+    state = _state()
+    record = state.create_scan("https://client.example.com/", active=True)
+    record.pages_refused = 4
+    assert any(w.startswith("4 page(s) the crawler fetched were still refused")
+               for w in state.coverage_warnings(record))

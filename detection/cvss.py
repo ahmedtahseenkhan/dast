@@ -319,6 +319,15 @@ WEAK_TRANSPORT = CvssMetrics(
     integrity=Impact.HIGH,
 )
 
+#: TLS 1.0 / 1.1 still accepted next to modern versions: a client must be downgraded
+#: and a CBC-mode attack landed, and what leaks is partial (a cookie, a byte at a
+#: time) — Low impact both ways, not WEAK_TRANSPORT's High. Scores 4.8 (Medium).
+DEPRECATED_TLS = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH,
+    confidentiality=Impact.LOW,
+    integrity=Impact.LOW,
+)
+
 #: Request smuggling / cache poisoning: high complexity to land, but it poisons
 #: responses served to other users, so Scope is Changed.
 REQUEST_DESYNC = CvssMetrics(

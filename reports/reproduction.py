@@ -85,6 +85,16 @@ def curl_command(finding: Finding) -> str:
     return " \\\n  ".join(parts)
 
 
+def is_out_of_band(finding: Finding) -> bool:
+    """True when the finding was proved by a collaborator callback rather than a
+    response. Every blind check records the URL it planted (``oob_url``); the
+    out-of-band-only checks are also named ``*-oob``, which covers a finding built
+    without that evidence. One definition, used by every report surface."""
+    if (finding.evidence or {}).get("oob_url"):
+        return True
+    return str(finding.check_id or "").endswith("-oob")
+
+
 def reproduction_notes(finding: Finding) -> list[str]:
     """Caveats the reader needs before trusting the command above.
 
@@ -93,10 +103,16 @@ def reproduction_notes(finding: Finding) -> list[str]:
     """
     tx = finding.transaction
     if tx is None:
+        if is_out_of_band(finding):
+            return [
+                "This finding was proved out-of-band — the evidence is a callback the "
+                "target made to the scanner's collaborator, not a response it returned, "
+                "so there is no single request to replay."
+            ]
         return [
-            "This finding was proved out-of-band — the evidence is a callback the "
-            "target made to the scanner's collaborator, not a response it returned, "
-            "so there is no single request to replay."
+            "This finding was read directly from the target (its headers, DNS records, "
+            "TLS handshake or the scan's coverage data), so there is no single request "
+            "to replay; the recorded evidence is the observation itself."
         ]
 
     notes: list[str] = []

@@ -27,8 +27,11 @@ from scanner.transport import HttpTransaction, Prober
 
 from ..cvss import INFO_DISCLOSURE
 from ..engine import Finding, Severity
-from ._login_probe import LoginForm, find_login_form, submit
+from ._login_probe import LoginForm, find_login_form, is_lockout_or_throttle, submit
 from .base import SiteCheck
+
+#: Sentinel returned by an observation when the target locked/throttled/blocked us.
+_THROTTLED: tuple[int, str] = (-1, "__throttled__")
 
 _WRONG_PASSWORD = "dast-wrong-Pw-90d1f7c2"  # never a real password
 _BASELINE_USERS = ("dast_nouser_a1b2c3d4", "dast_nouser_e5f6a7b8")  # definitely absent
@@ -49,6 +52,7 @@ class UserEnumerationCheck(SiteCheck):
     owasp = "A07:2021 Identification and Authentication Failures"
     severity = Severity.MEDIUM
     cvss = INFO_DISCLOSURE
+    observes_throttling = True  # a throttle means stop sending logins, not resend one
     # Sends failed-login attempts — intrusive, but bounded and non-destructive.
 
     async def scan(
@@ -78,16 +82,27 @@ class UserEnumerationCheck(SiteCheck):
 
     async def _probe_enumeration(self, form: LoginForm, prober: Prober) -> list[Finding]:
         async def observe(username: str) -> tuple[int, str] | None:
-            return self._normalize(await self._attempt(form, username, prober), username)
+            tx = await self._attempt(form, username, prober)
+            if is_lockout_or_throttle(tx):
+                # A lockout/throttle/block answers everyone the same way and says
+                # nothing about which accounts exist. Signal "stop" with a sentinel.
+                return _THROTTLED
+            return self._normalize(tx, username)
 
         base_a = await observe(_BASELINE_USERS[0])
         base_b = await observe(_BASELINE_USERS[1])
+        if base_a is _THROTTLED or base_b is _THROTTLED:
+            return []
         if base_a is None or base_b is None or base_a != base_b:
             # No usable transactions, or the endpoint is noisy → don't risk a FP.
             return []
         baseline = base_a
         for candidate in _CANDIDATE_USERS:
-            observed = self._normalize(await self._attempt(form, candidate, prober), candidate)
+            observed = await observe(candidate)
+            if observed is _THROTTLED:
+                # The target started pushing back mid-series; a later candidate's
+                # different response would be the throttle, not account existence.
+                break
             if observed is not None and observed != baseline:
                 return [self._finding(form, candidate, baseline, observed)]
         return []

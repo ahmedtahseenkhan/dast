@@ -23,6 +23,7 @@ from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
 from ..cvss import REDIRECT_PHISHING
 from ..engine import Finding, Severity
+from ..responder import is_application, serves_catch_all
 from .base import SiteCheck
 
 _FORGED_HOST = "dast-rebind-probe.invalid"
@@ -60,15 +61,23 @@ class HostHeaderCheck(SiteCheck):
         base = await prober.send(ProbeRequest("GET", base_url))
         if not base.ok or base.transaction is None or base.transaction.status_code >= 400:
             return []
+        if not is_application(base.transaction):
+            return []
         baseline = base.transaction
         findings: list[Finding] = []
+
+        # A host that serves one page for every path serves it for every Host too; the
+        # forged-Host response proving "the same page" then proves nothing.
+        catch_all = await serves_catch_all(base_url, prober)
 
         forged = await prober.send(
             ProbeRequest("GET", base_url, headers={"Host": _FORGED_HOST})
         )
         if (
-            forged.ok
+            not catch_all
+            and forged.ok
             and forged.transaction is not None
+            and is_application(forged.transaction)
             and forged.transaction.status_code < 400
             and _similar(baseline, forged.transaction)
         ):

@@ -408,12 +408,13 @@ const COVERAGE_MEANING: Record<ApiCoverageStatus, string> = {
   rejected: 'Rejected the request its own definition describes. Payloads sent here were graded by the validator, not the application.',
   server_error: 'Failed with a server error on its own documented request. Later probes hit the same broken handler.',
   unreachable: 'Could not be reached at all.',
+  refused: 'Answered by a rate limiter, the CDN\'s error page, a bot challenge or a WAF — not the API — even after a retry. Nothing here was tested.',
   not_baselined: 'A write operation — not sent, because confirming it would change real data. Its inputs were still fuzzed.',
 }
 
 const COVERAGE_TONE: Record<ApiCoverageStatus, string> = {
   tested: 'ok', needs_credentials: 'warn', not_found: 'warn', rejected: 'warn',
-  server_error: 'warn', unreachable: 'warn', not_baselined: '',
+  server_error: 'warn', unreachable: 'warn', refused: 'warn', not_baselined: '',
 }
 
 /** Which declared endpoints the scan actually reached.

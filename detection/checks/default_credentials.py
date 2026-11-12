@@ -26,7 +26,13 @@ from scanner.transport import HttpTransaction, Prober
 
 from ..cvss import AUTH_BYPASS
 from ..engine import Finding, RiskClass, Severity
-from ._login_probe import LoginForm, find_login_form, response_shows_login_form, submit
+from ._login_probe import (
+    LoginForm,
+    find_login_form,
+    is_lockout_or_throttle,
+    response_shows_login_form,
+    submit,
+)
 from .base import SiteCheck
 
 # A deliberately-absent account, to characterise the "login failed" response.
@@ -66,6 +72,7 @@ class DefaultCredentialsCheck(SiteCheck):
     severity = Severity.CRITICAL
     cvss = AUTH_BYPASS
     risk_class = RiskClass.DESTRUCTIVE  # attempts real logins → opt-in only
+    observes_throttling = True  # a throttle means stop sending logins, not resend one
 
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober
@@ -74,10 +81,14 @@ class DefaultCredentialsCheck(SiteCheck):
         if form is None:
             return []
         baseline = await submit(form, _FAIL_USER, _FAIL_PASS, prober)
-        if baseline is None:
-            return []
+        if baseline is None or is_lockout_or_throttle(baseline):
+            return []  # can't establish a clean "failed login" baseline
         for username, password in _DEFAULT_PAIRS:
             tx = await submit(form, username, password, prober)
+            if is_lockout_or_throttle(tx):
+                # The target is now locking or throttling us. Stop: more attempts risk
+                # locking the account, and this response is not a login signal.
+                break
             if self._looks_logged_in(tx, baseline):
                 return [self._finding(form, username, password, baseline, tx)]
         return []
@@ -85,7 +96,7 @@ class DefaultCredentialsCheck(SiteCheck):
     def _looks_logged_in(
         self, tx: HttpTransaction | None, baseline: HttpTransaction
     ) -> bool:
-        if tx is None or response_shows_login_form(tx):
+        if tx is None or is_lockout_or_throttle(tx) or response_shows_login_form(tx):
             return False  # still being shown the login form → not authenticated
         # Strongest signal: the failed attempt re-showed the form, this one didn't.
         if response_shows_login_form(baseline):

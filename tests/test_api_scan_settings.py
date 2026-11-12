@@ -133,10 +133,13 @@ async def test_scan_engine_gets_rate_limit_and_reports_backoff(monkeypatch) -> N
     assert calls and calls[0]["rate_limit_rps"] == 5.0 and calls[0]["verify_hosts"] == []
     assert record.result["backoff_events"] == {"app.example.com": 3}
     assert record.result["rate_limited_hosts"] == ["app.example.com"]
-    assert (
-        "The target rate-limited the scanner 3 times (429/503); some probes were delayed "
-        "and results may be incomplete. Lower the rate limit and re-run."
-    ) in record.result["coverage_warnings"]
+    # The 429s fell on the crawl (the fake detection engine sent nothing), so no check
+    # lost a probe and the warning must not claim one did.
+    assert any(
+        w.startswith("The target rate-limited the scanner 3 times (429/503).")
+        and "checks' own probes were not refused" in w
+        for w in record.result["coverage_warnings"]
+    ), record.result["coverage_warnings"]
 
 
 # ------------------------------------------------------------ re-verification

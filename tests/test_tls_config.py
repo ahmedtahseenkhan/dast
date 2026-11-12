@@ -20,10 +20,19 @@ def _info(**kw) -> TlsInfo:
     return TlsInfo(**base)  # type: ignore[arg-type]
 
 
-def test_weak_protocol_is_high() -> None:
+def test_deprecated_tls_versions_are_medium() -> None:
+    # TLS 1.0/1.1 are deprecated (RFC 8996) and fail PCI DSS, but exploiting them needs a
+    # downgraded CBC session; Tenable, Qualys and ASV scans rate them Medium. Rating them
+    # High made every Cloudflare-default site read "High risk" on this alone.
     ws = weaknesses(_info(weak_protocols=("TLSv1", "TLSv1.1")))
-    assert any(w.kind == "weak-protocol" and w.severity == "high" for w in ws)
+    assert any(w.kind == "weak-protocol" and w.severity == "medium" for w in ws)
     assert "TLSv1" in ws[0].detail
+
+
+def test_sslv3_is_high() -> None:
+    # SSLv3 is broken outright (POODLE) and stays High.
+    ws = weaknesses(_info(weak_protocols=("SSLv3", "TLSv1")))
+    assert any(w.kind == "weak-protocol" and w.severity == "high" for w in ws)
 
 
 def test_weak_cipher_is_medium() -> None:

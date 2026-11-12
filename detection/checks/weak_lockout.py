@@ -23,7 +23,7 @@ from scanner.transport import HttpTransaction, Prober
 
 from ..cvss import CREDENTIAL_ATTACK_ENABLER
 from ..engine import Finding, RiskClass, Severity
-from ._login_probe import LoginForm, find_login_form, submit
+from ._login_probe import LoginForm, find_login_form, is_lockout_or_throttle, submit
 from .base import SiteCheck
 
 _CANDIDATE_USER = "admin"
@@ -32,9 +32,12 @@ _WRONG_PASSWORDS = tuple(f"dast-wrong-{i}-9d1f" for i in range(_ATTEMPTS))
 
 _LOCKOUT_SIGNS = re.compile(
     r"too many|locked|rate.?limit|throttl|try again (later|in)|temporarily (blocked|disabled)"
-    r"|exceeded|slow down|captcha",
+    r"|exceeded|slow down|captcha|attempts? (?:remaining|left)|remaining attempts",
     re.IGNORECASE,
 )
+#: A per-response value: an anti-CSRF token, a nonce, a request id. Long runs only, so
+#: a short counter ("3 attempts remaining" → "2") still makes two responses differ.
+_VOLATILE = re.compile(r"[A-Za-z0-9_\-+/=]{16,}")
 
 _REMEDIATION = (
     "Enforce progressive delays, account lockout, or CAPTCHA after a small number of "
@@ -51,6 +54,7 @@ class WeakLockoutCheck(SiteCheck):
     severity = Severity.MEDIUM
     cvss = CREDENTIAL_ATTACK_ENABLER
     risk_class = RiskClass.DESTRUCTIVE  # bursts failed logins → opt-in only
+    observes_throttling = True  # its finding is that failed logins drew no lockout or throttle
 
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober
@@ -63,25 +67,25 @@ class WeakLockoutCheck(SiteCheck):
             tx = await submit(form, _CANDIDATE_USER, password, prober)
             if tx is None:
                 return []  # transport trouble — inconclusive
-            if self._is_lockout(tx):
-                return []  # a lockout/throttle kicked in → control present
+            if is_lockout_or_throttle(tx) or _LOCKOUT_SIGNS.search(tx.text or ""):
+                return []  # a lockout/throttle kicked in → control present, stop
             responses.append(tx)
 
         if not self._all_similar(responses):
             return []  # noisy responses — cannot conclude the control is missing
         return [self._finding(form, len(responses))]
 
-    def _is_lockout(self, tx: HttpTransaction) -> bool:
-        if tx.status_code == 429 or "retry-after" in tx.response_headers:
-            return True
-        return bool(_LOCKOUT_SIGNS.search(tx.text or ""))
-
     @staticmethod
     def _all_similar(responses: list[HttpTransaction]) -> bool:
         """Every attempt returned essentially the same failed-login response — the
         signature of an endpoint that never throttles."""
+        # Masks per-response values first. A correctly built login form carries a fresh
+        # CSRF token on every render, so comparing raw bodies made every response
+        # "different" and the check could never fire on exactly the apps that do CSRF
+        # properly.
         shapes = {
-            (tx.status_code, re.sub(r"\s+", " ", (tx.text or "")).strip().lower())
+            (tx.status_code,
+             _VOLATILE.sub("<v>", re.sub(r"\s+", " ", (tx.text or "")).strip().lower()))
             for tx in responses
         }
         return len(shapes) == 1

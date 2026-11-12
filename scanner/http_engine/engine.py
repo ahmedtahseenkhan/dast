@@ -50,13 +50,18 @@ import httpx
 
 from scanner.scope import BlockedEgressError, ScopeManager
 from scanner.scope import egress as egress_policy
+from scanner.transport import RATE_LIMIT_STATUSES
 
 DEFAULT_PER_HOST_INTERVAL = 0.1  # 10 rps per host
 MAX_REQUESTS_PER_SECOND = 100.0
 BACKOFF_INITIAL_SECONDS = 1.0
 BACKOFF_MAX_SECONDS = 30.0
 RETRY_AFTER_CAP_SECONDS = 60.0
-_RATE_LIMIT_STATUSES = frozenset({429, 503})
+_RATE_LIMIT_STATUSES = RATE_LIMIT_STATUSES
+#: Cloudflare-style "the origin failed or was unreachable" statuses. Counted (so a scan
+#: can say how many probes got the CDN's own error page instead of the app) but never
+#: a reason to slow down.
+_CDN_ORIGIN_ERRORS = frozenset(range(520, 528)) | {530}
 
 
 def _default_interval() -> float:
@@ -210,6 +215,7 @@ class GuardedHttpEngine:
         self._host_not_before: dict[str, float] = {}
         self.backoff_events: dict[str, int] = {}
         self.rate_limited_hosts: set[str] = set()
+        self.edge_error_events: dict[str, int] = {}
         self._sleep = asyncio.sleep  # patched by tests to avoid real waits
         # Credentials carried in the query string (an API key in the URL). Merged per
         # request rather than set on the client — see ``set_default_query_param``.
@@ -389,8 +395,18 @@ class GuardedHttpEngine:
             self._host_last_sent[host] = loop.time()
 
     def _record_response(self, host: str, response: httpx.Response) -> None:
-        retry_after = parse_retry_after(response.headers.get("Retry-After"))
-        limited = response.status_code in _RATE_LIMIT_STATUSES or retry_after is not None
+        # Only an explicit refusal (429 Too Many Requests, 503 Service Unavailable)
+        # means "slow down". Retry-After is honoured *on those* — RFC 6585/9110 define
+        # it for 429 and 503. On any other status it is not a rate-limit signal: a CDN
+        # attaches ``Retry-After: 60`` to its own 520 "origin error" page, and treating
+        # that as throttling paused a whole scan for ~54 of its 60 minutes when the
+        # 520s were caused by the scanner's own oversized probes, not by the target.
+        limited = response.status_code in _RATE_LIMIT_STATUSES
+        retry_after = (
+            parse_retry_after(response.headers.get("Retry-After")) if limited else None
+        )
+        if response.status_code in _CDN_ORIGIN_ERRORS:
+            self.edge_error_events[host] = self.edge_error_events.get(host, 0) + 1
         if not limited:
             # Decay: halve the ladder on each success until it is below the base.
             current = self._host_backoff.get(host)

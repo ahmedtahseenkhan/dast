@@ -22,10 +22,46 @@ from bs4 import BeautifulSoup
 from scanner.inputs import canonical_endpoint
 from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
+from ..responder import is_refusal, throttle_phrase
+
 _PASSWORD_FIELD = re.compile(r"""<input[^>]*type=['"]?password""", re.IGNORECASE)
 _USERNAME_HINT = re.compile(r"user|email|login|name|account|ident", re.IGNORECASE)
 _TEXTUAL_INPUT = {"text", "email", "", "tel"}
 _MAX_PAGES_SCANNED = 8
+
+_LOCKOUT_PHRASES = re.compile(
+    r"too many (?:attempts|requests)|account (?:is )?locked|try again (?:later|in)|"
+    r"temporarily (?:locked|blocked|unavailable)|rate limit|has been locked|"
+    r"locked out|please wait|access denied",
+    re.IGNORECASE,
+)
+
+
+def is_lockout_or_throttle(tx: HttpTransaction | None) -> bool:
+    """True when the response is the target refusing the attempt (lockout, rate limit,
+    throttle, CDN/WAF block) rather than answering it.
+
+    The login-burst checks (default credentials, user enumeration, weak lockout, OTP)
+    must stop as soon as this is true: continuing sends more failed logins against a
+    target that is already pushing back — the account may be locking — and a refusal
+    page must never be read as a login signal, a "no lockout" result, or an
+    enumeration difference.
+    """
+    if tx is None:
+        return False
+    # The shared classifier decides throttles (423/429/503, Retry-After, throttle
+    # phrases on a refusal status), bot challenges and WAF blocks for every check alike.
+    if is_refusal(tx):
+        return True
+    # A login form typically re-renders with 200 and "too many attempts". The shared
+    # classifier ignores throttle phrases on a 2xx (SPA bundles carry them as
+    # furniture); for a login response they are the signal to stop.
+    if throttle_phrase(tx.text):
+        return True
+    # Login-specific extra: a 403 whose body says the account is denied/locked. A bare
+    # 403 is also an ordinary "wrong credentials" answer on some apps, so the status
+    # alone is not enough.
+    return tx.status_code == 403 and bool(_LOCKOUT_PHRASES.search(tx.text or ""))
 
 
 @dataclass(frozen=True)

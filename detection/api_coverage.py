@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 from scanner.importers import Operation
 from scanner.transport import Prober, ProbeRequest
 
+from .responder import not_application
+
 #: Methods safe to send once, purely to observe. A write is not baselined: finding
 #: out whether ``DELETE /orders/1`` works means deleting it.
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -39,6 +41,10 @@ NOT_FOUND = "not_found"
 REJECTED = "rejected"
 SERVER_ERROR = "server_error"
 UNREACHABLE = "unreachable"
+#: Answered by something in front of the API (a rate limiter, the CDN's error page, a
+#: bot challenge or a WAF block) even after a retry. Before this existed a 429 fell
+#: through to TESTED and a WAF 403 to NEEDS_CREDENTIALS.
+REFUSED = "refused"
 NOT_BASELINED = "not_baselined"
 
 #: Short label for a coverage summary line ("3 rejected the sample, 1 not found").
@@ -48,6 +54,7 @@ API_COVERAGE_LABELS = {
     REJECTED: "rejected the request the definition describes",
     SERVER_ERROR: "failed with a server error",
     UNREACHABLE: "could not be reached",
+    REFUSED: "were answered by a rate limiter, CDN or WAF, not the API",
 }
 
 #: Plain-English meaning, shown in the report beside each endpoint.
@@ -70,6 +77,11 @@ STATUS_MEANING = {
         "the same broken handler, so results for this endpoint are unreliable."
     ),
     UNREACHABLE: "Could not be reached at all (connection refused, DNS, timeout).",
+    REFUSED: (
+        "Answered by a rate limiter, the CDN's error page, a bot challenge or a WAF, "
+        "not by the API, even after a retry. Nothing here was tested. Lower the scan "
+        "rate, or allow-list the scanner at the edge."
+    ),
     NOT_BASELINED: (
         "A write operation, not sent: confirming it would change real data. Its "
         "inputs were still fuzzed if you selected it."
@@ -207,6 +219,16 @@ async def measure(operations: list[Operation], prober: Prober) -> ApiCoverage:
             ))
             continue
         tx = result.transaction
+        refused_by = not_application(tx)
+        if refused_by is not None:
+            results.append(EndpointCoverage(
+                operation=op.key, method=op.method, path=op.path, url=op.url,
+                status=REFUSED, status_code=tx.status_code,
+                content_type=tx.response_headers.get("content-type"),
+                bytes=len(tx.text), elapsed_ms=tx.elapsed_ms,
+                detail=f"answered by {refused_by.value}",
+            ))
+            continue
         status = _classify(tx.status_code)
         if status == TESTED and op.sample_body and _graphql_errored(tx.text):
             # GraphQL reports refusal in the body with a 200. Reading the status

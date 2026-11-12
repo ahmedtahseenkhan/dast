@@ -18,6 +18,11 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from scanner.inputs import InjectableInput, InputLocation
 
+#: Statuses a rate limiter refuses with: 429 Too Many Requests, and 503, which nginx
+#: ``limit_req`` answers by default. The engine backs off on exactly these (honouring
+#: Retry-After), and every layer that retries a refused request retries on these.
+RATE_LIMIT_STATUSES = frozenset({429, 503})
+
 
 class ScanStopped(Exception):
     """Signals that a scan must stop early — time limit, request budget, or a user

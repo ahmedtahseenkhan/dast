@@ -61,10 +61,14 @@ def weaknesses(info: TlsInfo) -> list[TlsWeakness]:
     """Pure classifier: TlsInfo → weakness records. No I/O."""
     out: list[TlsWeakness] = []
     if info.weak_protocols:
+        # SSLv3 is broken outright (POODLE). TLS 1.0/1.1 are deprecated (RFC 8996) and
+        # fail PCI DSS, but exploiting them needs a downgraded, CBC-mode session — the
+        # rating Tenable, Qualys and ASV scans give them is Medium, not High. A High
+        # here made every Cloudflare-default site read "High risk" on this alone.
         out.append(
             TlsWeakness(
                 "weak-protocol",
-                "high",
+                "high" if "SSLv3" in info.weak_protocols else "medium",
                 "server accepts deprecated protocol(s): " + ", ".join(info.weak_protocols),
             )
         )

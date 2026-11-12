@@ -54,14 +54,42 @@ async def test_429_backs_off_exponentially_and_is_counted(engine: GuardedHttpEng
 
 
 @respx.mock
-async def test_503_and_bare_retry_after_also_back_off(engine: GuardedHttpEngine) -> None:
-    _responses(httpx.Response(503), httpx.Response(200, headers={"Retry-After": "3"}))
+async def test_503_backs_off_and_honours_its_retry_after(engine: GuardedHttpEngine) -> None:
+    _responses(httpx.Response(503), httpx.Response(503, headers={"Retry-After": "3"}))
     async with engine:
         await engine.get(URL)
         assert engine.backoff_events[HOST] == 1
         await engine.get(URL)
         assert engine.backoff_events[HOST] == 2
         assert engine.pending_delay(HOST) == pytest.approx(3.0, abs=0.05)
+
+
+@respx.mock
+async def test_retry_after_on_a_success_is_not_throttling(engine: GuardedHttpEngine) -> None:
+    # Retry-After is defined for 429/503. On a 200 it is not a refusal, so it must not
+    # pause the scan or be counted as rate limiting.
+    _responses(httpx.Response(200, headers={"Retry-After": "3"}))
+    async with engine:
+        await engine.get(URL)
+        assert engine.backoff_events.get(HOST, 0) == 0
+        assert engine.rate_limited_hosts == set()
+        assert engine.pending_delay(HOST) == pytest.approx(0.0, abs=0.05)
+
+
+@respx.mock
+async def test_cdn_520_with_retry_after_does_not_pause_the_scan(engine: GuardedHttpEngine) -> None:
+    # The NexusLine failure: Cloudflare answered the scanner's oversized probes with its
+    # own 520 page carrying Retry-After: 60, and the engine slept 60 s each time. A 520
+    # is the origin failing on our probe, not the target throttling us.
+    _responses(*(httpx.Response(520, headers={"Retry-After": "60", "Server": "cloudflare"})
+                 for _ in range(3)))
+    async with engine:
+        for _ in range(3):
+            await engine.get(URL)
+        assert engine.backoff_events.get(HOST, 0) == 0
+        assert engine.rate_limited_hosts == set()
+        assert engine.edge_error_events == {HOST: 3}
+    assert not [s for s in engine.sleeps if s > 0.5]  # type: ignore[attr-defined]
 
 
 @respx.mock

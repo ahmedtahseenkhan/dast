@@ -223,6 +223,7 @@ class PasswordResetAbuseCheck(SiteCheck):
     severity = Severity.MEDIUM
     cvss = CREDENTIAL_ATTACK_ENABLER  # class-level default; per-finding cvss below
     risk_class = RiskClass.DESTRUCTIVE  # sends real reset requests → opt-in only
+    observes_throttling = True  # its rate-limit finding is that a burst drew no 429
 
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober

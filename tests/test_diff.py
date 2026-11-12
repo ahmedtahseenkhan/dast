@@ -30,6 +30,7 @@ def test_diff_classifies_new_fixed_unchanged() -> None:
     assert {f.check_id for f in diff.unchanged} == {"xss"}
     assert diff.summary() == {
         "new": 1, "fixed": 1, "unchanged": 1, "regressed": 0, "severity_increased": 0,
+        "not_retested": 0,
         "total_current": 2,
     }
 
@@ -105,6 +106,7 @@ def test_diff_endpoint() -> None:
     assert doc["baseline_scan_id"] == "prev"
     assert doc["summary"] == {
         "new": 1, "fixed": 1, "unchanged": 1, "regressed": 0, "severity_increased": 0,
+        "not_retested": 0,
         "total_current": 2,
     }
     assert {f["check_id"] for f in doc["new"]} == {"idor"}

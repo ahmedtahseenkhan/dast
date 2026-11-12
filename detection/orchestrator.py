@@ -118,6 +118,8 @@ from .checks import (
     XxeCheck,
 )
 from .engine import Finding, Severity
+from .responder import is_application
+from .retry import RetryingProber, ThrottleStats
 
 _DEFAULT_MAX_HEADER_INPUT_ENDPOINTS = 10
 
@@ -311,6 +313,9 @@ class LocalDetectionEngine:
         self._passive = passive_checks
         self._site = site_checks or []
         self._flow = flow_checks or []
+        #: Probes a rate limiter refused: retried once, and the ones still refused
+        #: counted per check. Reset on every ``run``; read by the scan's report.
+        self.throttle_stats = ThrottleStats()
 
     @property
     def active_checks(self) -> list[ActiveCheck]:
@@ -367,14 +372,29 @@ class LocalDetectionEngine:
         findings: list[Finding] = []
         total = self.work_units(inputs, endpoints) if on_progress is not None else 0
         tick = _Progress(on_progress, total)
+        self.throttle_stats = ThrottleStats()
+        retrying = RetryingProber(prober, self.throttle_stats)
         try:
-            await self._passive_pass(prober, endpoints, findings, tick)
-            await self._active_pass(prober, inputs, findings, tick)
-            await self._flow_pass(prober, inputs, endpoints, findings, tick)
-            await self._site_pass(prober, endpoints, findings, tick)
+            await self._passive_pass(retrying.for_label("passive"), endpoints, findings, tick)
+            await self._active_pass(retrying, inputs, findings, tick)
+            await self._flow_pass(retrying, inputs, endpoints, findings, tick)
+            await self._site_pass(retrying, endpoints, findings, tick)
         except ScanStopped:
             pass
         return self._finalize(findings)
+
+    def _prober_for(self, check, retrying: Prober) -> Prober:  # type: ignore[no-untyped-def]
+        """What ``check`` sends through. Every check gets one retry of a probe the rate
+        limiter refused (a lost probe is an untested input), reported under its own
+        id. A check whose verdict *is* whether the target throttles it gets the raw
+        prober, since a retry would hide the refusal it is looking for."""
+        if not isinstance(retrying, RetryingProber):
+            return retrying
+        if getattr(check, "observes_throttling", False):
+            return retrying.inner
+        # Every registered check has an id; a missing one must cost a label, not a scan.
+        label = getattr(check, "check_id", "") or type(check).__name__
+        return retrying.for_label(label)
 
     @staticmethod
     def _scored(check, produced: list[Finding]) -> list[Finding]:  # type: ignore[no-untyped-def]
@@ -407,9 +427,9 @@ class LocalDetectionEngine:
             by_host.setdefault(host_root, []).append(url)
         for host_root, host_endpoints in by_host.items():
             for check in self._site:
-                findings.extend(
-                    self._scored(check, await check.scan(host_root, host_endpoints, prober))
-                )
+                findings.extend(self._scored(check, await check.scan(
+                    host_root, host_endpoints, self._prober_for(check, prober),
+                )))
                 tick.advance()
 
     async def _passive_pass(
@@ -426,6 +446,12 @@ class LocalDetectionEngine:
             tick.advance()
             if not result.ok or result.transaction is None:
                 continue
+            # Passive checks read headers and body as the application's. If a CDN error
+            # page, a throttle, a bot challenge or a WAF block answered instead, none of
+            # that is the app's — inspecting it reports the intermediary's headers as
+            # the target's (missing CSP on a Cloudflare 520, etc.). Skip the endpoint.
+            if not is_application(result.transaction):
+                continue
             for check in self._passive:
                 if check.applies_to_endpoint(endpoint):
                     findings.extend(self._scored(check, check.inspect(result.transaction)))
@@ -437,7 +463,9 @@ class LocalDetectionEngine:
         for inp in _budgeted_inputs(inputs):
             for check in self._active:
                 if check.applies_to(inp):
-                    findings.extend(self._scored(check, await check.run(inp, prober)))
+                    findings.extend(self._scored(
+                        check, await check.run(inp, self._prober_for(check, prober))
+                    ))
                     # One tick per applicable pair — the unit ``work_units`` sizes the
                     # bar with. Inputs no check accepts advance nothing (and add nothing
                     # to the total), so the bar tracks real probing work.
@@ -448,7 +476,9 @@ class LocalDetectionEngine:
         findings: list[Finding], tick: _Progress = _NO_PROGRESS,
     ) -> None:
         for check in self._flow:
-            findings.extend(self._scored(check, await check.run(inputs, endpoints, prober)))
+            findings.extend(self._scored(
+                check, await check.run(inputs, endpoints, self._prober_for(check, prober))
+            ))
             tick.advance()
 
     def _finalize(self, findings: list[Finding]) -> list[Finding]:
@@ -483,8 +513,9 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     Each is omitted when its collaborator is absent.
 
     ``allow_destructive`` — when True, adds the DESTRUCTIVE checks (default-credential
-    login attempts, login-lockout bursting). They are excluded by default because they
-    send real logins that can lock accounts or authenticate; a scan must opt in and the
+    login attempts, user enumeration, login-lockout bursting). They are excluded by
+    default because they send real logins that can lock accounts or authenticate; a
+    scan must opt in and the
     opt-in is audit-logged upstream.
 
     ``site_type="api"`` drops the checks that only apply to HTML (see
@@ -531,7 +562,6 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         HostHeaderCheck(),
         SubdomainTakeoverCheck(),
         CachePoisoningCheck(),
-        UserEnumerationCheck(),
         GraphqlIntrospectionCheck(),
         GraphqlInjectionCheck(),
         ServerConfigCheck(),
@@ -544,6 +574,10 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         SessionTokenQualityCheck(),
     ]
     if allow_destructive:
+        # User enumeration submits real wrong-password logins for common usernames
+        # (admin, root, …). Each one counts toward the target's lockout, so it is a
+        # login-sending check like the rest of this list, not a safe default.
+        site_checks.append(UserEnumerationCheck())
         site_checks.append(DefaultCredentialsCheck())
         site_checks.append(WeakLockoutCheck())
         site_checks.append(ApiRateLimitCheck())

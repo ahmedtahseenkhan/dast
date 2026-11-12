@@ -119,3 +119,80 @@ def test_destructive_checks_present_when_opted_in() -> None:
     ids = {c.check_id for c in engine.site_checks}
     assert "default-credentials" in ids
     assert "weak-lockout" in ids
+
+
+# ------------------------------------------------- safety: lockout/throttle handling
+# A target that locks or rate-limits after a few bad logins must never have its
+# refusal page read as a success, and the burst must stop rather than keep hammering
+# a possibly-locking account. These pin the shared is_lockout_or_throttle() wiring.
+
+
+class _CountingLoginServer(_LoginServer):
+    """Records how many POST attempts were made, and can start locking after N."""
+
+    def __init__(self, responder) -> None:  # type: ignore[no-untyped-def]
+        super().__init__(responder)
+        self.posts = 0
+
+    async def send(self, probe: ProbeRequest) -> ProbeResult:
+        if probe.method != "GET":
+            self.posts += 1
+        return await super().send(probe)
+
+
+def _locks_after(n: int, status: int = 423):
+    """Responder that answers wrong-password for the first n posts, then locks."""
+    state = {"posts": 0}
+
+    def responder(user, pw):  # type: ignore[no-untyped-def]
+        state["posts"] += 1
+        if state["posts"] > n:
+            return status, "<html><body>Account locked. Try again later.</body></html>", {}
+        return 200, "<html><body>Incorrect password. " + _LOGIN_PAGE + "</body></html>", {}
+
+    return responder
+
+
+async def test_default_credentials_not_claimed_from_lockout_page() -> None:
+    # The lockout page has no password field, which the old check read as "logged in".
+    findings = await _run(DefaultCredentialsCheck(), _locks_after(2))
+    assert findings == [], "a lockout page must not be reported as default credentials"
+
+
+async def test_default_credentials_stops_bursting_once_locked() -> None:
+    server = _CountingLoginServer(_locks_after(2))
+    await DefaultCredentialsCheck().scan("https://app.example.com/login", [], server)
+    # 1 failed-login baseline + at most 2 real attempts before the lock is seen, then stop.
+    assert server.posts <= 4, f"kept sending after lockout: {server.posts} posts"
+
+
+async def test_default_credentials_bails_when_baseline_is_throttled() -> None:
+    def always_429(user, pw):  # type: ignore[no-untyped-def]
+        return 429, "<html><body>Too many requests</body></html>", {"retry-after": "60"}
+
+    assert await _run(DefaultCredentialsCheck(), always_429) == []
+
+
+async def test_weak_lockout_not_reported_when_already_locked_423() -> None:
+    # Uniform 423 with no lockout *word* used to slip past (not 429) and be read as
+    # "all responses identical → no lockout". It must be recognised as a lockout.
+    def always_locked(user, pw):  # type: ignore[no-untyped-def]
+        return 423, "<html><body>denied</body></html>", {}
+
+    assert await _run(WeakLockoutCheck(), always_locked) == []
+
+
+async def test_user_enumeration_not_claimed_from_late_throttle() -> None:
+    from detection.checks import UserEnumerationCheck
+
+    # Both baseline probes answer the same; then a per-IP limit trips for later
+    # candidates. The differing throttle response must not read as "account exists".
+    state = {"posts": 0}
+
+    def responder(user, pw):  # type: ignore[no-untyped-def]
+        state["posts"] += 1
+        if state["posts"] > 2:
+            return 429, "<html><body>Too many requests</body></html>", {"retry-after": "30"}
+        return 200, "<html><body>Invalid credentials." + _LOGIN_PAGE + "</body></html>", {}
+
+    assert await _run(UserEnumerationCheck(), responder) == []

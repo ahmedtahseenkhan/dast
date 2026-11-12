@@ -27,7 +27,7 @@ from .diff import render_diff_html
 from .fixes import fixes_for
 from .model import ScanReport
 from .references import cve_ids, cve_url, cwe_url, finding_references, owasp_url
-from .reproduction import curl_command, reproduction_notes
+from .reproduction import curl_command, is_out_of_band, reproduction_notes
 
 _CRIT, _HIGH, _MED, _LOW, _INFO = (
     Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW, Severity.INFO
@@ -692,9 +692,11 @@ def _analysis(report: ScanReport, findings: list[Finding], summary: dict[str, in
     prio = summary.get("critical", 0) + summary.get("high", 0)
     if prio:
         parts.append(f"<b>{prio}</b> are high-severity or above — remediate these first.")
-    owasp = _by_owasp(findings)
-    if owasp and owasp[0][0] != "Category not determined":
-        parts.append(f"The dominant category is <b>{escape(owasp[0][0])}</b> ({owasp[0][1]}).")
+    # _by_owasp is in A01..A10 order (for the chart); "dominant" means the most findings.
+    owasp = [kv for kv in _by_owasp(findings) if kv[0] != "Category not determined"]
+    if owasp:
+        top = max(owasp, key=lambda kv: kv[1])  # max keeps the first on a tie
+        parts.append(f"The dominant category is <b>{escape(top[0])}</b> ({top[1]}).")
     verified = sum(1 for f in findings if f.verified)
     parts.append(f"{round(verified / total * 100)}% carry reproducible, verified evidence.")
     return " ".join(parts)
@@ -807,11 +809,13 @@ def _description(f: Finding) -> str:
     """A human-readable description — the check's own detail/note if present, else a
     templated sentence from the classification."""
     detail = f.evidence.get("detail") or f.evidence.get("note")
-    where = ""
+    where = " on"
     if f.param:
-        where = f' via the <code>{escape(f.param)}</code> {escape(f.location or "parameter")}'
-    lead = (f'A <b>{escape(f.title)}</b> ({escape(f.cwe)}) weakness was confirmed'
-            f'{where} of <code>{escape(f.method)} {escape(f.target_url)}</code>.')
+        where = (f' via the <code>{escape(f.param)}</code> '
+                 f'{escape(f.location or "parameter")} of')
+    article = "An" if (f.title or "x")[0].lower() in "aeiou" else "A"
+    lead = (f'{article} <b>{escape(f.title)}</b> ({escape(f.cwe)}) weakness was confirmed'
+            f'{where} <code>{escape(f.method)} {escape(f.target_url)}</code>.')
     if detail:
         return f'{lead} {escape(str(detail))}'
     return f'{lead} Confidence {f.confidence:.0%}; evidence is reproduced below.'
@@ -851,6 +855,27 @@ def _response_block(tx) -> str:  # type: ignore[no-untyped-def]
     return block
 
 
+#: What a finding with no proving transaction was read from, by its ``location``.
+_OBSERVED_FROM = {
+    "dns": "the domain's DNS records",
+    "transport": "a TLS handshake with the server",
+    "header": "the response headers the target returned",
+    "cookie": "the cookies the target set",
+    "coverage": "the scan's own coverage measurements",
+    "path": "the target's response to that path",
+}
+
+
+def _no_transaction_basis(f: Finding) -> str:
+    if is_out_of_band(f):
+        return ("This vulnerability was confirmed out-of-band: the proof is a callback "
+                "the target made to the scanner's collaborator, not a response it "
+                "returned. The evidence below records that interaction.")
+    source = _OBSERVED_FROM.get(f.location or "", "what the scanner observed of the target")
+    return (f"Observed directly from {source}; there is no single exploit request to "
+            "replay. The evidence below is what the scanner read.")
+
+
 def _http_evidence(f: Finding) -> str:
     """The exploitation request and the response proving it, as actually observed.
 
@@ -868,13 +893,12 @@ def _http_evidence(f: Finding) -> str:
 
     tx = f.transaction
     if tx is None:
-        # Blind findings (out-of-band callback proofs) have no proving response from
-        # the target. Say so rather than showing a request that proves nothing.
+        # No single request/response proves this finding. Say what the proof *is* —
+        # a collaborator callback only for genuinely out-of-band checks; claiming that
+        # for a header, DNS or TLS read is false, and readers notice.
         return f"""
       <div class="sec-h">Vulnerability evidence</div>
-      <div class="desc">This vulnerability was confirmed out-of-band: the proof is a
-      callback the target made to the scanner's collaborator, not a response it
-      returned. The evidence below records that interaction.</div>
+      <div class="desc">{_no_transaction_basis(f)}</div>
       {proof}"""
 
     return f"""

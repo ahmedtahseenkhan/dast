@@ -195,7 +195,7 @@ export interface ApiAuthScheme {
 
 export type ApiCoverageStatus =
   | 'tested' | 'needs_credentials' | 'not_found' | 'rejected'
-  | 'server_error' | 'unreachable' | 'not_baselined'
+  | 'server_error' | 'unreachable' | 'refused' | 'not_baselined'
 
 export interface ApiEndpointCoverage {
   operation: string

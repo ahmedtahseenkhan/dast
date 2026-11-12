@@ -19,6 +19,7 @@ from ..payloads.injection_misc import (
     LDAP_FALSE,
     LDAP_WILDCARD,
 )
+from ..responder import is_application
 from ._diff import normalize, ratio
 from .base import ActiveCheck, finding_for_input
 
@@ -89,6 +90,11 @@ class LdapInjectionCheck(ActiveCheck):
             w = await prober.send(mutate(inp, base_value + LDAP_WILDCARD))
             f = await prober.send(mutate(inp, base_value + LDAP_FALSE))
             if not w.ok or w.transaction is None or not f.ok or f.transaction is None:
+                return None
+            # A WAF that blocks the LDAP metacharacters, or a rate limiter that refuses
+            # one of the pair, makes the two responses differ for a reason that has
+            # nothing to do with an LDAP filter. Only compare application responses.
+            if not is_application(w.transaction) or not is_application(f.transaction):
                 return None
             wn = normalize(w.transaction.text, base_value + LDAP_WILDCARD)
             fn = normalize(f.transaction.text, base_value + LDAP_FALSE)

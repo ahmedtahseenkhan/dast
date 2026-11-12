@@ -31,6 +31,7 @@ from detection.intel import load_feed_from_repository, set_feed_provider
 from detection.intel.feed import default_feed
 from detection.intel.update import _load_seed_records
 from detection.orchestrator import LocalDetectionEngine, build_default_engine
+from detection.retry import RetryingProber, ThrottleStats
 from integrations import NotificationRule, Notifier, finding_to_dict
 from oast import DbCollaborator
 from recon.cloud_storage import probe_cloud_storage
@@ -216,7 +217,8 @@ TRIAGE_STATUSES = ("new", "confirmed", "false_positive", "accepted_risk", "fixed
 # every scan so the report never implies full coverage of these. Consistent with the
 # honest compliance vocabulary (gap / no_issues_observed, never "compliant").
 _MANUAL_ONLY_COVERAGE = (
-    "MFA bypass beyond brute-forceable OTP (which IS tested) — e.g. skipping the "
+    "MFA bypass beyond brute-forceable OTP (tested only with destructive checks on) — "
+    "e.g. skipping the "
     "second-factor step, or backup-code/recovery-flow abuse — needs a manual tester "
     "driving the app's specific 2FA flow.",
     "Business-logic flaws beyond numeric money/quantity tampering and sequential reuse "
@@ -358,6 +360,9 @@ class ScanRecord:
     spa_suspected: bool = False
     waf_challenge: str | None = None
     links_found: int = 0
+    pages_crawled: int = 0
+    # Crawl fetches the rate limiter still refused after a retry (runtime only).
+    pages_refused: int = 0
     # HTTP-derived findings dropped because the seed was a WAF challenge page.
     withheld_findings: int = 0
     # Tenancy: who created the scan (caller id) and the workspace it belongs to.
@@ -372,6 +377,11 @@ class ScanRecord:
     exclude_paths: list[str] | None = None
     # Rate-limit backoffs the engine recorded this run (runtime only).
     backoff_events: dict[str, int] = field(default_factory=dict)
+    # Probes the CDN answered with its own origin-error page (runtime only).
+    edge_error_events: dict[str, int] = field(default_factory=dict)
+    # Probes a rate limiter refused: retried, recovered, and still lost per check
+    # (``ThrottleStats.to_dict()``; runtime only).
+    throttle_stats: dict = field(default_factory=dict)
     # The saved target this scan was started from, if any.
     saved_target_id: str | None = None
     # The API definition this scan imports: {"format", "content", "environment"?,
@@ -1657,11 +1667,45 @@ class AppState(IdentityMixin):
         """
         warnings: list[str] = []
         backoffs = sum(int(n) for n in (record.backoff_events or {}).values())
-        if backoffs:
+        throttle = record.throttle_stats or {}
+        lost = int(throttle.get("lost") or 0)
+        recovered = int(throttle.get("recovered") or 0)
+        if record.pages_refused:
             warnings.append(
-                f"The target rate-limited the scanner {backoffs} times (429/503); some "
-                "probes were delayed and results may be incomplete. Lower the rate "
-                "limit and re-run."
+                f"{record.pages_refused} page(s) the crawler fetched were still refused by "
+                "the target's rate limiter (429/503) after a retry. Links on those pages "
+                "were never seen, so the crawl, and every check after it, covered less of "
+                "the site than it reached. Lower the scan's rate limit and re-run."
+            )
+        if lost:
+            by_check = throttle.get("lost_by_check") or {}
+            worst = sorted(by_check.items(), key=lambda kv: (-int(kv[1]), kv[0]))
+            named = ", ".join(f"{name} ({n})" for name, n in worst[:6])
+            more = f" and {len(worst) - 6} more" if len(worst) > 6 else ""
+            warnings.append(
+                f"{lost} probe(s) were still refused by the target's rate limiter (429/503) "
+                f"after a retry, so the inputs they belonged to were not fully tested. "
+                f"Lost by: {named}{more}. Lower the scan's rate limit and re-run; until "
+                "then, no finding from these checks means 'not tested', not 'secure'."
+            )
+        elif backoffs:
+            warnings.append(
+                f"The target rate-limited the scanner {backoffs} times (429/503). "
+                + (
+                    f"All {recovered} refused probe(s) went through on a retry, so "
+                    "coverage is complete, but the scan ran slower."
+                    if recovered
+                    else "The checks' own probes were not refused; the refusals fell on "
+                    "the crawl, the login, or the lockout and rate-limit checks, which "
+                    "look for them."
+                )
+            )
+        edge_errors = sum(int(n) for n in (record.edge_error_events or {}).values())
+        if edge_errors:
+            warnings.append(
+                f"{edge_errors} probe(s) were answered by the CDN's own error page "
+                "(e.g. Cloudflare 520: the origin dropped or refused the request) instead "
+                "of the application. Those probes tested the CDN, not the app."
             )
         if not record.active:
             warnings.append(
@@ -1709,6 +1753,27 @@ class AppState(IdentityMixin):
                 "longer-lived credentials — or a form login the scanner can refresh."
             )
 
+        # Signed in, rendered with a browser, and still found no links: the crawl read
+        # the app's loading shell (or a dead end) rather than its navigation. The same
+        # target gave 26 pages one run and 2 the next this way; without this note the
+        # 2-page run reads as a complete, clean scan of a two-page site.
+        if (
+            record.imported_inputs is None
+            and record.dynamic
+            and record.login is not None
+            and not record.waf_challenge
+            and record.links_found == 0
+            and record.pages_crawled <= 2
+        ):
+            warnings.append(
+                f"The crawl signed in but found no links on the {record.pages_crawled} "
+                "page(s) it rendered, so almost none of the authenticated application was "
+                "tested. Usually the app was still loading its navigation (a slow API) or "
+                "the landing page is a dead end. Re-run; if it repeats, compare 'Pages "
+                "crawled' with an earlier scan of this target before trusting this one, "
+                "or give the scan an API definition so the endpoints need no crawl."
+            )
+
         if record.waf_challenge:
             withheld = (
                 f" {record.withheld_findings} finding(s) about that interstitial were "
@@ -1722,6 +1787,15 @@ class AppState(IdentityMixin):
                 f"that interstitial, so HTTP results would describe the WAF, not the "
                 f"target.{withheld} Allow-list the scanner's address at the WAF (or "
                 "supply a bypass cookie/header) and re-run."
+            )
+
+        if not record.allow_destructive:
+            warnings.append(
+                "Checks that send logins or change data were not run (destructive checks "
+                "off): default credentials, user enumeration, account lockout, OTP rate "
+                "limiting, registration and password policy, password-reset abuse, and "
+                "API rate limiting. Enable destructive checks against a test account to "
+                "cover them."
             )
 
         if not self.oast_status(record)["reachable_by_target"]:
@@ -1884,6 +1958,12 @@ class AppState(IdentityMixin):
             if created is not None and t is not None and t >= created:
                 continue
             known.update(f.fingerprint for f in self.repo.get_findings(s["id"]))
+        # A scan that stopped early (time limit, a stop, a budget) can't say a baseline
+        # finding is fixed — only that it didn't get to it. Same test the report's
+        # "Partial results" banner uses.
+        complete = current.get("status") == "completed" and not (
+            (current.get("result") or {}).get("stop_reason")
+        )
         return compute_diff(
             baseline_findings,
             current_findings,
@@ -1891,6 +1971,7 @@ class AppState(IdentityMixin):
             baseline_scan_id=baseline_id,
             previously_fixed=previously_fixed,
             known_fingerprints=known,
+            current_complete=complete,
         )
 
     def api_contract_drift(self, record: ScanRecord) -> dict | None:
@@ -2479,7 +2560,8 @@ class AppState(IdentityMixin):
                     severity=Severity.HIGH if w.severity == "high" else Severity.MEDIUM,
                     confidence=0.9,
                     cwe="CWE-327",
-                    cvss=cvss.WEAK_TRANSPORT,
+                    cvss=(cvss.WEAK_TRANSPORT if w.severity == "high" or w.kind != "weak-protocol"
+                          else cvss.DEPRECATED_TLS),
                     target_url=f"https://{parts.hostname}:{parts.port or 443}/",
                     location="transport",
                     method="GET",
@@ -2494,7 +2576,9 @@ class AppState(IdentityMixin):
                     remediation=(
                         "Disable SSLv3, TLS 1.0 and TLS 1.1 and all weak/legacy ciphers "
                         "(RC4, 3DES, DES, EXPORT, NULL). Require TLS 1.2+ with modern AEAD "
-                        "cipher suites, and enable HSTS."
+                        "cipher suites, and enable HSTS. Change it where TLS terminates: "
+                        "behind a CDN or load balancer that is the edge, not the origin "
+                        "server's own config."
                     ),
                 )
             )
@@ -3074,6 +3158,8 @@ class AppState(IdentityMixin):
                     record.spa_suspected = bool(getattr(crawl, "spa_suspected", False))
                     record.waf_challenge = getattr(crawl, "challenge", None)
                     record.links_found = int(getattr(crawl, "links_found", 0))
+                    record.pages_crawled = int(pages_seen)
+                    record.pages_refused = int(getattr(crawl, "pages_refused", 0) or 0)
                     record.stack = list(getattr(crawl, "stack", None) or [])
                 record.inputs = scan_inputs
 
@@ -3143,11 +3229,16 @@ class AppState(IdentityMixin):
                 # API rejects produces no findings and reads as clean when it was
                 # never tested. Runs inside the governed prober, so it respects the
                 # scan's budget and cancel like everything else.
+                # One retry for a probe the rate limiter refused, outside the check
+                # passes too: a refused baseline marked an endpoint untested, a refused
+                # re-verification demoted a real finding.
+                throttle = ThrottleStats()
                 if record.imported_operations:
                     self._set_phase(record, "baselining")
                     try:
                         record.api_coverage = await measure_api_coverage(
-                            record.imported_operations, governed
+                            record.imported_operations,
+                            RetryingProber(governed, throttle, "api-baseline"),
                         )
                     except ScanStopped:
                         raise
@@ -3161,6 +3252,17 @@ class AppState(IdentityMixin):
                     idor_secondary = await self._secondary_identity(record, extra)
                     dom_renderer = await self._dom_renderer(record, extra)
                     anonymous_prober = await self._anonymous_prober(record, extra)
+                    # The second identity and the credential-free caller send through
+                    # their own engines; a refusal there loses an IDOR or auth verdict
+                    # just the same, so they get the same retry and the same count.
+                    if idor_secondary is not None:
+                        idor_secondary = RetryingProber(
+                            idor_secondary, throttle, "second-identity"
+                        )
+                    if anonymous_prober is not None:
+                        anonymous_prober = RetryingProber(
+                            anonymous_prober, throttle, "anonymous-caller"
+                        )
                     engine_det = (
                         build_default_engine(
                             oast=self.oast,
@@ -3193,6 +3295,9 @@ class AppState(IdentityMixin):
                     except TimeoutError:
                         findings = []
                         governed.stopped_reason = "time limit reached (hard stop)"
+                    run_stats = getattr(engine_det, "throttle_stats", None)
+                    if isinstance(run_stats, ThrottleStats):
+                        throttle.merge(run_stats)
                 reverified = {"attempted": 0, "confirmed": 0}
                 if (
                     record.active
@@ -3201,8 +3306,9 @@ class AppState(IdentityMixin):
                     and os.environ.get("DAST_REVERIFY", "1").strip() != "0"
                 ):
                     findings, reverified = await self._reverify_findings(
-                        record, findings, governed
+                        record, findings, RetryingProber(governed, throttle, "re-verification")
                     )
+                record.throttle_stats = throttle.to_dict()
                 if record.waf_challenge:
                     # Every HTTP-derived finding describes the WAF's interstitial, not
                     # the application: withhold them (counted, so the report can say
@@ -3245,6 +3351,7 @@ class AppState(IdentityMixin):
             # half-crawled target reports as a clean, complete scan.
             stop_reason = governed.stopped_reason or crawl_stop["reason"]
             record.backoff_events = governed.backoff_events
+            record.edge_error_events = getattr(governed, "edge_error_events", {}) or {}
             unreachable = (
                 pages_seen == 0 and record.imported_inputs is None and stop_reason is None
             )
@@ -3279,6 +3386,9 @@ class AppState(IdentityMixin):
                 "oast": self.oast_status(record),
                 "reverified": reverified,
                 "backoff_events": dict(record.backoff_events),
+                "edge_error_events": dict(record.edge_error_events),
+                "throttled_probes": dict(record.throttle_stats),
+                "pages_refused": record.pages_refused,
                 "rate_limited_hosts": sorted(governed.rate_limited_hosts),
                 "stack": record.stack,
                 "findings": len(findings),

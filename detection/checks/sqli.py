@@ -35,6 +35,7 @@ from ..payloads.sqli import (
     zero_delay,
 )
 from ..payloads.variants import looks_filtered, variants_for
+from ..responder import all_application, is_application
 from .base import ActiveCheck, finding_for_input
 
 _MAX = 20000  # cap body length fed to the similarity comparison
@@ -88,6 +89,10 @@ class SqlInjectionCheck(ActiveCheck):
         base = await prober.send(mutate(inp, base_value))
         if not base.ok or base.transaction is None:
             return []
+        # Every technique below compares against the baseline. If a rate limiter, CDN,
+        # challenge or WAF answered it, there is nothing to compare against.
+        if not is_application(base.transaction):
+            return []
         base_text = base.transaction.text
 
         error_finding = await self._error_based(inp, prober, base_value, base_text)
@@ -110,7 +115,7 @@ class SqlInjectionCheck(ActiveCheck):
         if has_sql_error(base_text):
             return None  # target is already spewing SQL errors; too noisy to trust
         q = await prober.send(mutate(inp, base_value + QUOTE))
-        if not q.ok or q.transaction is None:
+        if not q.ok or q.transaction is None or not is_application(q.transaction):
             return None
         signature = has_sql_error(q.transaction.text)
         if not signature:
@@ -120,6 +125,10 @@ class SqlInjectionCheck(ActiveCheck):
         balanced = await prober.send(mutate(inp, base_value + BALANCED_QUOTE))
         requote = await prober.send(mutate(inp, base_value + QUOTE))
         if not balanced.ok or not requote.ok:
+            return None
+        # A throttle page has no SQL error in it either: "cleared" must be the
+        # application answering the balanced quote, not the limiter refusing it.
+        if not all_application(balanced.transaction, requote.transaction):
             return None
         cleared = has_sql_error(balanced.transaction.text) is None
         reproduced = has_sql_error(requote.transaction.text) is not None
@@ -222,9 +231,14 @@ class SqlInjectionCheck(ActiveCheck):
             r = await prober.send(mutate(inp, payload))
             if not r.ok or r.transaction is None or r.transaction.elapsed_ms < threshold:
                 continue
+            if not is_application(r.transaction):
+                continue  # a tarpitting limiter is slow too
             control = await prober.send(mutate(inp, zero_delay(payload, delay)))
             reinject = await prober.send(mutate(inp, payload))
             if not control.ok or not reinject.ok:
+                continue
+            # A limiter's fast 429 is not "the zero-delay control stayed fast".
+            if not all_application(control.transaction, reinject.transaction):
                 continue
             if (
                 control.transaction.elapsed_ms < fast_ceiling
@@ -288,6 +302,9 @@ class SqlInjectionCheck(ActiveCheck):
         true_r = await prober.send(mutate(inp, base_value + true_suffix))
         false_r = await prober.send(mutate(inp, base_value + false_suffix))
         if not true_r.ok or not false_r.ok:
+            return False, {}, None
+        # A 429 for one half and the page for the other is the limiter, not a boolean.
+        if not all_application(true_r.transaction, false_r.transaction):
             return False, {}, None
         true_norm = _norm(true_r.transaction.text, base_value + true_suffix)
         false_norm = _norm(false_r.transaction.text, base_value + false_suffix)

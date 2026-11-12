@@ -49,6 +49,7 @@ from scanner.inputs import (
     template_url,
 )
 from scanner.stack import StackObserver
+from scanner.transport import RATE_LIMIT_STATUSES
 
 from . import discovery
 from .page_signals import detect_challenge, looks_like_spa
@@ -108,6 +109,10 @@ class CrawlResult:
     # In-scope endpoint URLs mined from JavaScript bundles (deduplicated, in discovery
     # order). They are also queued like links; this list is the audit trail.
     endpoints_from_js: list[str] = field(default_factory=list)
+    # Fetches (pages, scripts, robots/sitemaps) the rate limiter still refused with
+    # 429/503 after one retry. Their links were never seen, so the crawl is short by
+    # an unknown amount; the report says so instead of reading as complete.
+    pages_refused: int = 0
     # Distinct URL templates (``/users/{id}``) that had at least one concrete instance
     # skipped because enough samples of the route had already been fetched.
     templates_collapsed: int = 0
@@ -249,7 +254,7 @@ class Crawler:
             return
 
         try:
-            resp = await self._engine.get(url)
+            resp = await self._get(url, state)
         except Exception:  # noqa: BLE001 — a dead link must not kill the crawl
             return
 
@@ -338,7 +343,7 @@ class Crawler:
                 continue
             state.scripts_fetched.add(src)
             try:
-                resp = await self._engine.get(src)
+                resp = await self._get(src, state)
             except Exception:  # noqa: BLE001
                 continue
             if resp.status_code != 200:
@@ -364,7 +369,7 @@ class Crawler:
         sitemaps: list[str] = [urljoin(origin + "/", "sitemap.xml")]
         robots_url = urljoin(origin + "/", "robots.txt")
         if self._allowed(robots_url):
-            text = await self._fetch_text(robots_url)
+            text = await self._fetch_text(robots_url, state)
             robots_sitemaps, disallows = discovery.parse_robots(text, origin)
             sitemaps = [s for s in robots_sitemaps if s not in sitemaps] + sitemaps
             for url in disallows:
@@ -380,7 +385,7 @@ class Crawler:
                 continue
             fetched.add(sitemap)
             files += 1
-            text = await self._fetch_text(sitemap, binary=True)
+            text = await self._fetch_text(sitemap, state, binary=True)
             children, pages = discovery.parse_sitemap(text)
             pending.extend(children)
             for url in pages:
@@ -389,9 +394,24 @@ class Crawler:
                 urls_seen += 1
                 self._consider(url, 0, state)
 
-    async def _fetch_text(self, url: str, *, binary: bool = False) -> str:
-        try:
+    async def _get(self, url: str, state: _CrawlState) -> httpx.Response:
+        """GET ``url``, once more if the rate limiter refused it.
+
+        The engine has already scheduled the wait the 429/503 asked for (Retry-After,
+        or its backoff ladder), so the retry goes out after it. A page still refused is
+        counted: a 429 page has no links, and reading it as an ordinary page silently
+        cut the crawl short (a refused seed page made a one-page crawl).
+        """
+        resp = await self._engine.get(url)
+        if resp.status_code in RATE_LIMIT_STATUSES:
             resp = await self._engine.get(url)
+            if resp.status_code in RATE_LIMIT_STATUSES:
+                state.result.pages_refused += 1
+        return resp
+
+    async def _fetch_text(self, url: str, state: _CrawlState, *, binary: bool = False) -> str:
+        try:
+            resp = await self._get(url, state)
         except Exception:  # noqa: BLE001
             return ""
         if resp.status_code != 200:

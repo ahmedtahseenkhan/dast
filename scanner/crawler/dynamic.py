@@ -49,6 +49,30 @@ from .crawler import CrawlConfig, CrawlResult
 
 _FETCHABLE_SCHEMES = {"http", "https"}
 
+#: How long a rendered page may take to go quiet before its links are read. An app
+#: shell that draws its navigation only after its own API calls return (session
+#: check, feature flags) shows a "Loading…" placeholder with no links until then; a
+#: fixed short delay read that placeholder whenever the API was a little slow, so the
+#: same scan found 26 pages one run and 2 the next. Capped, because a page that polls
+#: or streams never goes idle.
+_NETWORK_IDLE_TIMEOUT_MS = 6000
+#: After the network settles, React and friends still need a tick to paint.
+_POST_IDLE_MS = 250
+
+
+async def _settle(page) -> None:  # type: ignore[no-untyped-def]
+    """Wait for client-side rendering to finish: the network goes idle (no request
+    for 500 ms, Playwright's definition), bounded by ``_NETWORK_IDLE_TIMEOUT_MS``.
+    Timing out is normal for a polling page and is not an error."""
+    try:
+        await page.wait_for_load_state("networkidle", timeout=_NETWORK_IDLE_TIMEOUT_MS)
+    except Exception:  # noqa: BLE001 — still busy at the cap: read what is there
+        pass
+    try:
+        await page.wait_for_timeout(_POST_IDLE_MS)
+    except Exception:  # noqa: BLE001 — the page closed under us
+        pass
+
 
 def browser_may_fetch(scope: ScopeManager, url: str) -> bool:
     """Whether a browser the scanner drives may send this request.
@@ -362,9 +386,9 @@ class DynamicCrawler:
         headers (for stack detection — empty when the browser gave none)."""
         try:
             response = await page.goto(url, wait_until="domcontentloaded", timeout=15000)
-            await page.wait_for_timeout(400)  # let client-side JS run
         except Exception:  # noqa: BLE001 — a bad page must not kill the crawl
             return False, {}
+        await _settle(page)
         try:
             headers = await response.all_headers() if response is not None else {}
         except Exception:  # noqa: BLE001

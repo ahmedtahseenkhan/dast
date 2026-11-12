@@ -219,3 +219,48 @@ async def test_links_found_counts_every_distinct_link(manager: ScopeManager) -> 
     # The seed lists 8 http(s) links (mailto excluded); fetched or not, all count.
     assert result.links_found == 8
     assert not result.spa_suspected
+
+
+# ------------------------------------------------- a rate limiter during the crawl
+async def _no_wait(_seconds: float) -> None:
+    return None
+
+
+@respx.mock
+async def test_a_refused_page_is_fetched_again_and_its_links_followed(
+    manager: ScopeManager,
+) -> None:
+    """A 429 page has no links. Read as an ordinary page it silently ended the crawl
+    there; a refused seed made a one-page crawl."""
+    _authorized_manager(manager)
+    respx.get(host="app.example.com", path="/robots.txt").mock(return_value=httpx.Response(404))
+    respx.get(host="app.example.com", path="/sitemap.xml").mock(return_value=httpx.Response(404))
+    seed = respx.get(host="app.example.com", path="/").mock(side_effect=[
+        httpx.Response(429, headers={"retry-after": "1"}, text="Too Many Requests"),
+        _html('<a href="/about">about</a>'),
+    ])
+    respx.get(host="app.example.com", path="/about").mock(return_value=_html("<p>about</p>"))
+    async with GuardedHttpEngine(manager) as engine:
+        engine._sleep = _no_wait
+        result = await Crawler(engine, CrawlConfig(max_depth=2, max_pages=50)).crawl(
+            "https://app.example.com/"
+        )
+    assert seed.call_count == 2
+    assert any(u.endswith("/about") for u in result.urls_visited)
+    assert result.pages_refused == 0
+
+
+@respx.mock
+async def test_a_page_refused_twice_is_counted(manager: ScopeManager) -> None:
+    _authorized_manager(manager)
+    respx.get(host="app.example.com", path="/robots.txt").mock(return_value=httpx.Response(404))
+    respx.get(host="app.example.com", path="/sitemap.xml").mock(return_value=httpx.Response(404))
+    respx.get(host="app.example.com", path="/").mock(
+        return_value=httpx.Response(503, text="503 Service Temporarily Unavailable")
+    )
+    async with GuardedHttpEngine(manager) as engine:
+        engine._sleep = _no_wait
+        result = await Crawler(engine, CrawlConfig(max_depth=2, max_pages=50)).crawl(
+            "https://app.example.com/"
+        )
+    assert result.pages_refused == 1

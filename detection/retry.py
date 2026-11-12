@@ -1,0 +1,118 @@
+"""Retry a probe the target's rate limiter refused, once, and count the ones still lost.
+
+Without this a throttled probe was simply dropped: the check got a 429 back, the
+response classifier (correctly) refused to read a verdict off it, and the input was
+never tested. On a rate-limited target that is silent under-coverage, the false
+negative side of the same problem the classifier fixed on the false positive side.
+The report said nothing, so a scan that tested a third of its inputs read as clean.
+
+What counts as a refusal here is deliberately narrow: **429 Too Many Requests and 503
+Service Unavailable** (nginx ``limit_req`` answers 503 by default). Those are the
+statuses the HTTP engine itself backs off on, honouring ``Retry-After``, so the
+retry is sent only after the wait the target asked for. A lockout page (423, or
+"account locked" on a 200/403) is not retried: the lockout outlasts any retry, and
+another login attempt only deepens it.
+
+**Checks that observe throttling opt out** (``observes_throttling = True``). A
+weak-lockout or missing-rate-limit check sends a burst *to see whether the target
+refuses it*. Retrying the refusal away would hand it a clean burst and turn a
+working rate limiter into a "no rate limiting" finding. Those checks get the raw
+prober; every other check gets this one.
+
+A circuit breaker stops retrying once :data:`GIVE_UP_AFTER` retries in a row were
+refused again, since against a hard block every retry is a wasted request and
+a doubled wait. The next probe that goes through first time re-arms it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from scanner.transport import RATE_LIMIT_STATUSES, Prober, ProbeRequest, ProbeResult
+
+#: Statuses a rate limiter refuses with. The engine backs off on exactly these.
+RETRY_STATUSES = RATE_LIMIT_STATUSES
+#: Consecutive refused retries after which retrying stops paying for itself.
+GIVE_UP_AFTER = 10
+
+
+@dataclass
+class ThrottleStats:
+    """Shared across every check of one scan, so the report states one total."""
+
+    retried: int = 0
+    recovered: int = 0
+    lost: int = 0
+    lost_by_check: dict[str, int] = field(default_factory=dict)
+    _consecutive_lost: int = 0
+
+    def merge(self, other: ThrottleStats) -> None:
+        """Fold another pass's counts into this one (one total per scan)."""
+        if other is self:
+            return
+        self.retried += other.retried
+        self.recovered += other.recovered
+        self.lost += other.lost
+        for name, n in other.lost_by_check.items():
+            self.lost_by_check[name] = self.lost_by_check.get(name, 0) + n
+
+    def to_dict(self) -> dict:
+        return {
+            "retried": self.retried,
+            "recovered": self.recovered,
+            "lost": self.lost,
+            "lost_by_check": dict(sorted(self.lost_by_check.items())),
+        }
+
+
+def is_rate_limited(result: ProbeResult) -> bool:
+    tx = result.transaction
+    return tx is not None and tx.status_code in RETRY_STATUSES
+
+
+class RetryingProber:
+    """A :class:`Prober` that resends a 429/503'd probe once.
+
+    ``label`` names who the probes belong to (a check id, ``passive``,
+    ``re-verification``) so a lost probe is reported against the check that lost it.
+    """
+
+    def __init__(self, inner: Prober, stats: ThrottleStats, label: str = "") -> None:
+        self._inner = inner
+        self.stats = stats
+        self.label = label
+
+    @property
+    def inner(self) -> Prober:
+        """The prober underneath, which does not retry."""
+        return self._inner
+
+    def for_label(self, label: str) -> RetryingProber:
+        """The same retry policy and counters, reporting losses under ``label``."""
+        return RetryingProber(self._inner, self.stats, label)
+
+    async def send(self, probe: ProbeRequest) -> ProbeResult:
+        result = await self._inner.send(probe)
+        if not is_rate_limited(result):
+            self.stats._consecutive_lost = 0
+            return result
+        if self.stats._consecutive_lost >= GIVE_UP_AFTER:
+            # Retries have stopped recovering anything: count the loss, skip the resend.
+            self._lose()
+            return result
+        self.stats.retried += 1
+        # ScanStopped (deadline, budget, cancel) propagates: a retry is a real request
+        # and is governed like one.
+        again = await self._inner.send(probe)
+        if is_rate_limited(again):
+            self.stats._consecutive_lost += 1
+            self._lose()
+            return again
+        self.stats._consecutive_lost = 0
+        self.stats.recovered += 1
+        return again
+
+    def _lose(self) -> None:
+        self.stats.lost += 1
+        key = self.label or "other"
+        self.stats.lost_by_check[key] = self.stats.lost_by_check.get(key, 0) + 1

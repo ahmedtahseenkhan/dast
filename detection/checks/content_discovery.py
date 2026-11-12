@@ -23,23 +23,49 @@ and a locked-down 401/403 are different security stories:
 
 from __future__ import annotations
 
+import re
 from urllib.parse import urljoin, urlsplit
 
 from scanner.transport import Prober, ProbeRequest
 
 from ..cvss import INFO_DISCLOSURE
 from ..engine import Finding, Severity
+from ..responder import is_application
 from ._login_probe import response_shows_login_form
 from .base import SiteCheck
 
 # Curated: admin consoles, management UIs, and tooling that should not be exposed.
+# Administrative by name: a login form or a real page here is an admin interface.
 _ADMIN_PATHS: tuple[str, ...] = (
     "admin", "admin/", "administrator", "administrator/", "admin/login", "admin.php",
-    "wp-admin/", "wp-login.php", "manage", "manager", "management", "console",
-    "dashboard", "phpmyadmin/", "pma/", "adminer.php", "cpanel", "webadmin",
-    "user/login", "login", "auth/login", "controlpanel", "admin/index.php",
-    "system", "backend", "portal", "cms",
+    "wp-admin/", "wp-login.php", "manager", "phpmyadmin/", "pma/", "adminer.php",
+    "cpanel", "webadmin", "controlpanel", "admin/index.php",
 )
+# Just as often the product's own pages: the sign-in every user sees, a customer
+# dashboard or portal. Reported only when the page calls itself administrative.
+# Listing /login as an admin path made "Administrative login interface exposed" fire
+# on nearly every application with a sign-in page.
+_AMBIGUOUS_PATHS: tuple[str, ...] = (
+    "manage", "management", "console", "dashboard", "user/login", "login",
+    "auth/login", "system", "backend", "portal", "cms",
+)
+#: Words a page uses to say it is administrative. Read from the title and headings
+#: only: a SPA bundle carries ``role:"admin"`` in its body on every route.
+_ADMIN_MARKER = re.compile(
+    r"\badmin(?:istrator|istration)?\b|control panel|management console|site administration"
+    r"|phpmyadmin|adminer|cpanel|webmin|tomcat (?:web application )?manager|back ?office",
+    re.IGNORECASE,
+)
+_TITLE_AND_HEADINGS = re.compile(
+    r"<title[^>]*>(.*?)</title>|<h[1-3][^>]*>(.*?)</h[1-3]>", re.IGNORECASE | re.DOTALL
+)
+
+
+def _calls_itself_admin(text: str) -> bool:
+    for title, heading in _TITLE_AND_HEADINGS.findall(text or ""):
+        if _ADMIN_MARKER.search(re.sub(r"<[^>]+>", " ", title or heading)):
+            return True
+    return False
 
 
 class ContentDiscoveryCheck(SiteCheck):
@@ -60,24 +86,35 @@ class ContentDiscoveryCheck(SiteCheck):
         # Learn the soft-404 shape so a catch-all 200 site does not light up every path,
         # and whether the site answers 401/403 to *anything* (WAF / deny-all), in which
         # case a 403 on an admin path is not evidence the path exists.
-        soft404, blanket_denied = await self._baseline(root, prober)
+        soft404, blanket_denied, login_everywhere = await self._baseline(root, prober)
 
         findings: list[Finding] = []
         seen_paths: set[str] = set()
-        for rel in _ADMIN_PATHS:
+        ambiguous = frozenset(_AMBIGUOUS_PATHS)
+        for rel in (*_ADMIN_PATHS, *_AMBIGUOUS_PATHS):
             url = urljoin(root, rel)
             res = await prober.send(ProbeRequest("GET", url))
             if not res.ok or res.transaction is None:
                 continue
             tx = res.transaction
+            # A WAF block, bot challenge, throttle or CDN error page on this one path
+            # says nothing about whether the path exists in the application.
+            if not is_application(tx):
+                continue
             status = tx.status_code
-            is_login = response_shows_login_form(tx)
+            # On a site that shows its sign-in page for *every* path (signed-out
+            # visitors are sent to login), a login form here is that page, not an
+            # administrative interface.
+            is_login = response_shows_login_form(tx) and not login_everywhere
             exists = (
                 (status in (401, 403) and not blanket_denied)
                 or is_login
                 or (status == 200 and self._distinct_from_soft404(tx.text, soft404))
             )
             if not exists:
+                continue
+            if rel in ambiguous and status == 200 and not _calls_itself_admin(tx.text):
+                # /login, /dashboard, /portal answering 200 is the product working.
                 continue
             norm = rel.rstrip("/")
             if norm in seen_paths:
@@ -89,17 +126,19 @@ class ContentDiscoveryCheck(SiteCheck):
         return findings
 
     @staticmethod
-    async def _baseline(root: str, prober: Prober) -> tuple[int | None, bool]:
+    async def _baseline(root: str, prober: Prober) -> tuple[int | None, bool, bool]:
         """How the site answers a definitely-absent path: (soft-404 body length or
-        None if it 404s cleanly, whether it answers 401/403 to anything)."""
+        None if it 404s cleanly, whether it answers 401/403 to anything, whether it
+        shows a login form for it — i.e. a login wall in front of every path)."""
         probe = urljoin(root, "dast-nope-" + "x" * 12)
         res = await prober.send(ProbeRequest("GET", probe))
         if not res.ok or res.transaction is None:
-            return None, False
-        status = res.transaction.status_code
-        if status == 200:
-            return len(res.transaction.text or ""), False
-        return None, status in (401, 403)
+            return None, False, False
+        tx = res.transaction
+        login_everywhere = response_shows_login_form(tx)
+        if tx.status_code == 200:
+            return len(tx.text or ""), False, login_everywhere
+        return None, tx.status_code in (401, 403), login_everywhere
 
     @staticmethod
     def _distinct_from_soft404(body: str, soft404_len: int | None) -> bool:

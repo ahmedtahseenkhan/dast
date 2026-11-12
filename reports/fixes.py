@@ -87,6 +87,7 @@ TOPIC_BY_CHECK: dict[str, str] = {
     "jwt-weakness": "jwt",
     "jwt-signature-not-verified": "jwt",
     "dangerous-http-methods": "methods",
+    "tls-configuration": "tls",
 }
 
 #: Topics fixed in server/CDN configuration as well as (or instead of) app code: a
@@ -513,6 +514,38 @@ _LIB: dict[str, dict[str, Snippet]] = {
               </requestFiltering>
             </security>
         """), ""),
+    },
+    # Where TLS terminates is what the internet negotiates with: behind a CDN the
+    # origin's own ssl_protocols line is never seen, so the CDN setting comes first.
+    "tls": {
+        "cloudflare": ("Cloudflare dashboard (TLS ends at Cloudflare's edge)", "text",
+                       "SSL/TLS → Edge Certificates → Minimum TLS Version: TLS 1.2",
+                       "The origin's own TLS config is not what visitors negotiate while "
+                       "the site is proxied through Cloudflare."),
+        "cloudfront": ("CloudFront distribution → Settings (TLS ends at CloudFront)",
+                       "text", "Security policy: TLSv1.2_2021 (or newer)",
+                       "Applies to the viewer connection; set the origin protocol policy "
+                       "to TLSv1.2 as well."),
+        "fastly": ("Fastly TLS configuration (TLS ends at Fastly)", "text",
+                   "Use a TLS configuration whose minimum protocol is TLS 1.2", ""),
+        "akamai": ("Akamai Property Manager / certificate settings", "text",
+                   "Disable TLS 1.0 and 1.1 on the edge hostname's certificate deployment",
+                   ""),
+        "nginx": ("nginx.conf — the server block listening on 443", "nginx",
+                  "ssl_protocols TLSv1.2 TLSv1.3;", ""),
+        "apache": ("ssl.conf / the HTTPS VirtualHost", "apache",
+                   "SSLProtocol -all +TLSv1.2 +TLSv1.3", ""),
+        "caddy": ("Caddyfile — the site block", "text", _c("""
+            tls {
+                protocols tls1.2 tls1.3
+            }
+        """), "Caddy already defaults to TLS 1.2+; an explicit tls1.0/1.1 setting is "
+              "what re-enables them."),
+        "iis": ("Windows registry (SCHANNEL), then reboot", "text", _c("""
+            HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols
+              TLS 1.0\\Server  Enabled=0  DisabledByDefault=1
+              TLS 1.1\\Server  Enabled=0  DisabledByDefault=1
+        """), "IIS Crypto can set the same keys."),
     },
     "https": {
         "nginx": ("nginx.conf — a server block for port 80", "nginx", _c("""
@@ -1147,7 +1180,10 @@ def fixes_for(finding: Any, stack: list[dict], limit: int = 3) -> list[Fix]:
         return fixes[:limit]
 
     groups = [platforms]
-    if topic in _CONFIG_TOPICS:
+    if topic == "tls":
+        # The application framework never terminates TLS; the edge does, then the server.
+        groups = [cdns, servers]
+    elif topic in _CONFIG_TOPICS:
         groups = [platforms, servers, cdns]
     seen: set[str] = set()
     for group in groups:

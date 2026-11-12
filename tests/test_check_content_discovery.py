@@ -81,3 +81,30 @@ async def test_soft_404_site_yields_nothing() -> None:
 async def test_clean_site_no_admin_paths() -> None:
     # Real 404s for everything → nothing reported.
     assert await _run({}) == []
+
+
+async def test_ordinary_sign_in_page_is_not_an_admin_interface() -> None:
+    # Every application has a /login. A user sign-in page there is the product
+    # working, not an exposed administrative interface.
+    page = "<title>Sign in · Acme</title><h1>Welcome back</h1>" + _LOGIN
+    findings = await _run({"login": (200, page), "dashboard": (200, "<h1>Your projects</h1>" * 20)})
+    assert findings == []
+
+
+async def test_sign_in_page_that_says_admin_is_reported() -> None:
+    page = "<title>Site administration | Django</title><h1>Django administration</h1>" + _LOGIN
+    findings = await _run({"login": (200, page)})
+    assert [f.title for f in findings] == ["Administrative login interface exposed"]
+
+
+async def test_admin_word_in_a_script_does_not_count() -> None:
+    # SPA bundles carry role names in their JavaScript on every route.
+    page = '<title>Acme</title><script>var roles=["admin","member"]</script>' + _LOGIN
+    assert await _run({"login": (200, page)}) == []
+
+
+async def test_restricted_ambiguous_path_is_still_present() -> None:
+    # A 401/403 on /console (on a site that 404s unknown paths) is still a locked
+    # door worth listing, whatever the page says.
+    findings = await _run({"console": (403, "Forbidden")})
+    assert [f.evidence["path"] for f in findings] == ["console"]
