@@ -69,6 +69,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
+from detection.aggregation import find_fingerprint
 from licensing import check_license, licensing_active
 from recon import DEFAULT_PORTS, ReconGuard, discover, findings_for, scan_hosts
 from reports import ScanReport, render_html, to_json, to_sarif
@@ -649,9 +650,8 @@ def _fingerprint_visible(caller: dict, fingerprint: str) -> bool:
     if _is_admin(caller):
         return True
     return any(
-        f.fingerprint == fingerprint
+        find_fingerprint(state.repo.get_findings(d["id"]), fingerprint) is not None
         for d in _visible_scan_rows(caller)
-        for f in state.repo.get_findings(d["id"])
     )
 
 

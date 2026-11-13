@@ -107,6 +107,9 @@ class ClientStorageCheck(FlowCheck):
                         method="GET",
                         owasp=self.owasp,
                         evidence={
+                            # Which matcher fired: two kinds of secret in one page's
+                            # storage are two findings, not one (aggregation subject).
+                            "matched": hit.title,
                             "storage_finding": hit.evidence,
                             "note": "A secret/PII pattern matched a value in "
                             "localStorage/sessionStorage. Client storage is readable by "

@@ -27,6 +27,7 @@ from scanner.importers import Operation
 from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
 from scanner.transport import Prober, ProbeRequest, ScanStopped
 
+from .aggregation import normalize
 from .checks import (
     ActiveCheck,
     ActiveDeserializationCheck,
@@ -483,16 +484,14 @@ class LocalDetectionEngine:
             tick.advance()
 
     def _finalize(self, findings: list[Finding]) -> list[Finding]:
-        deduped: dict[tuple[str, str, str, str], Finding] = {}
-        for f in findings:
-            key = f.dedup_key
-            existing = deduped.get(key)
-            if existing is None or f.confidence > existing.confidence:
-                deduped[key] = f
+        # Deduplicate on the corrected key, keep distinct things one check found at
+        # one URL apart, and report host-wide conditions once per host rather than once
+        # per crawled page (detection/aggregation.py).
+        normalized = normalize(findings)
         # One out-of-band fetch can satisfy several OOB checks (a URL fetcher trips
         # both ssrf and rfi). Collapse the family per injection point so one fetch is
         # one finding, keeping only sinks the callback actually proved.
-        reconciled = reconcile_oob(list(deduped.values()))
+        reconciled = reconcile_oob(normalized)
         return sorted(
             reconciled,
             key=lambda f: (_SEVERITY_ORDER.get(f.severity, 9), -f.confidence),

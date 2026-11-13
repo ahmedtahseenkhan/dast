@@ -447,6 +447,12 @@ class FindingRow(Base):
     # that already exist, so without this the column cannot be added NOT NULL to a
     # populated table — by ALTER, by migration, or by the reconciler in db.py.
     cvss_vector: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    # What, within one check at one place, the finding is about (a component, a header,
+    # a directive). Part of the fingerprint when set, so it must round-trip: a reloaded
+    # finding without it would come back under a different fingerprint than its triage
+    # verdict. Empty for every row written before it existed, which is exactly right —
+    # those were fingerprinted without one. See detection/aggregation.py.
+    subject: Mapped[str] = mapped_column(String(255), default="", server_default="")
 
 
 class WorkspaceRow(Base):

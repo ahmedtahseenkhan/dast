@@ -24,6 +24,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from detection import Finding, cvss, reverify
+from detection.aggregation import find_fingerprint, normalize
 from detection.api_coverage import API_COVERAGE_LABELS, ApiCoverage
 from detection.api_coverage import measure as measure_api_coverage
 from detection.engine import Severity
@@ -168,6 +169,24 @@ def stale_scan_age_seconds() -> float:
 
 
 _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+
+def _verdict_from(rows: list[dict]) -> dict:
+    """The triage state of an issue that has no row of its own, read from the rows of
+    the fingerprints it replaces (detection/aggregation.py). The same rule as the
+    repository's carry-over when a scan is saved: a verdict all of them agree on
+    applies; when they disagree the issue is "new", so nobody's verdict is stretched
+    over something it was not given for. Its first sighting is the earliest one."""
+    if not rows:
+        return {}
+    firsts = [r["first_seen"] for r in rows if r.get("first_seen") is not None]
+    lasts = [r["last_seen"] for r in rows if r.get("last_seen") is not None]
+    dates = {"first_seen": min(firsts) if firsts else None,
+             "last_seen": max(lasts) if lasts else None}
+    if len({r.get("status") for r in rows}) != 1:
+        return {"status": "new", **dates}
+    latest = max(rows, key=lambda r: r.get("updated_at") or datetime.min.replace(tzinfo=UTC))
+    return {**latest, **dates}
 
 
 def _notifier_from_env() -> Notifier:
@@ -1192,10 +1211,7 @@ class AppState(IdentityMixin):
             key=lambda d: d.get("created_at") or datetime.min.replace(tzinfo=UTC),
             reverse=True,
         ):
-            hit = next(
-                (f for f in self.repo.get_findings(scan["id"]) if f.fingerprint == fingerprint),
-                None,
-            )
+            hit = find_fingerprint(self.repo.get_findings(scan["id"]), fingerprint)
             if hit is not None:
                 source, workspace_id = hit, scan.get("workspace_id")
                 break
@@ -1324,14 +1340,18 @@ class AppState(IdentityMixin):
         by_fp: dict[str, dict] = {}
         scan_rows = scans if scans is not None else self.repo.list_scans()
         for scan in scan_rows:
-            for f in self.repo.get_findings(scan["id"]):
+            # In the current shape: a scan stored before host-level reporting listed a
+            # site-wide condition once per page, which would otherwise show here as
+            # dozens of open issues beside the one that replaced them.
+            for f in normalize(self.repo.get_findings(scan["id"])):
                 entry = by_fp.setdefault(
                     f.fingerprint,
                     {
                         "finding": f, "count": 0, "scan_ids": [],
-                        "workspaces": set(), "any_anonymous": False,
+                        "workspaces": set(), "any_anonymous": False, "legacy": set(),
                     },
                 )
+                entry["legacy"] |= f.legacy_fingerprints
                 entry["count"] += 1
                 if scan["id"] not in entry["scan_ids"]:
                     entry["scan_ids"].append(scan["id"])
@@ -1347,11 +1367,14 @@ class AppState(IdentityMixin):
                     str(entry["finding"].severity), 9
                 ):
                     entry["finding"] = f  # keep the most severe representative
-        triage = self.repo.get_triage_map(list(by_fp.keys())) if by_fp else {}
+        wanted = set(by_fp) | {fp for e in by_fp.values() for fp in e["legacy"]}
+        triage = self.repo.get_triage_map(list(wanted)) if wanted else {}
         issues = []
         for fp, entry in by_fp.items():
             f = entry["finding"]
-            t = triage.get(fp, {})
+            t = triage.get(fp) or _verdict_from(
+                [triage[o] for o in entry["legacy"] if o in triage]
+            )
             status = t.get("status", "new")
             first_seen = t.get("first_seen")
             due = t.get("due_at") or (
@@ -1964,7 +1987,9 @@ class AppState(IdentityMixin):
             t = s.get("created_at")
             if created is not None and t is not None and t >= created:
                 continue
-            known.update(f.fingerprint for f in self.repo.get_findings(s["id"]))
+            # In the current shape: an older scan listed host-wide conditions once per
+            # page, under fingerprints no current finding has.
+            known.update(f.fingerprint for f in normalize(self.repo.get_findings(s["id"])))
         # A scan that stopped early (time limit, a stop, a budget) can't say a baseline
         # finding is fixed — only that it didn't get to it. Same test the report's
         # "Partial results" banner uses.
@@ -2047,9 +2072,7 @@ class AppState(IdentityMixin):
         Retest sends real traffic, so it goes through the same scope+authorization
         gate; if the target is no longer in scope/authorized it is refused, not run.
         """
-        target = next(
-            (f for f in self.repo.list_all_findings() if f.fingerprint == fingerprint), None
-        )
+        target = find_fingerprint(self.repo.list_all_findings(), fingerprint)
         if target is None:
             return None
         previous = self.repo.get_triage_map([fingerprint]).get(fingerprint, {})
@@ -2076,8 +2099,13 @@ class AppState(IdentityMixin):
                     )
                     results = await active_by_id[target.check_id].run(inp, executor)
                 else:
-                    # passive finding (e.g. security-headers): refetch + re-inspect
-                    probe = ProbeRequest("GET", target.target_url, marker="retest")
+                    # passive finding (e.g. security-headers): refetch + re-inspect. A
+                    # host-level finding's target is the host root, which need not show
+                    # the condition; refetch the page that proved it.
+                    pages = (target.evidence or {}).get("affected_urls") or []
+                    url = (target.transaction.url if target.transaction is not None
+                           else (pages[0] if pages else target.target_url))
+                    probe = ProbeRequest("GET", url, marker="retest")
                     res = await executor.send(probe)
                     if res.ok and res.transaction is not None:
                         for check in engine.passive_checks:
@@ -2091,7 +2119,12 @@ class AppState(IdentityMixin):
             )
             raise
 
-        still_present = any(f.fingerprint == fingerprint for f in results)
+        # Compare in both shapes: the checks emit raw per-page findings, and a finding
+        # stored since host-level reporting carries the normalised fingerprint (host
+        # root, subject), while one stored before it carries the raw one. Raw only
+        # would call every host-level finding "fixed" on its first retest.
+        found = {f.fingerprint for f in results} | {f.fingerprint for f in normalize(results)}
+        still_present = fingerprint in found
         self.repo.append_retest_outcome(
             fingerprint, "still_present" if still_present else "absent"
         )

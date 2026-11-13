@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
+from detection.aggregation import find_fingerprint
 from storage.repository import (
     CHANNEL_INTEGRATION_KINDS,
     SIEM_INTEGRATION_KINDS,
@@ -416,10 +417,7 @@ async def create_ticket(fingerprint: str, payload: TicketIn, request: Request) -
     )
     finding, scan_id = None, None
     for d in rows:
-        finding = next(
-            (f for f in m.state.repo.get_findings(d["id"]) if f.fingerprint == fingerprint),
-            None,
-        )
+        finding = find_fingerprint(m.state.repo.get_findings(d["id"]), fingerprint)
         if finding is not None:
             scan_id = d["id"]
             break

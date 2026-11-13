@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
+from detection.aggregation import HOST_LEVEL
 from scanner.inputs import canonical_endpoint, template_url
 
 #: How broadly a rule generalises its source finding. See the module docstring.
@@ -111,10 +112,27 @@ def shape_for(
     return RuleShape(
         check_id=check_id,
         host=_host(target_url),
-        path_pattern=path_pattern(target_url),
+        # A host-level finding is about the host, not one kind of page: its target is
+        # the host root, and a rule templated from that would match nothing next scan.
+        path_pattern=ANY_PATH if check_id in HOST_LEVEL else path_pattern(target_url),
         param=param or None,
         location=location or None,
     )
+
+
+def _paths_match(pattern: str, finding: Any) -> bool:
+    """Whether ``finding`` sits on ``pattern``. A host-level finding lists the pages it
+    was seen on; a path-scoped rule (written for one kind of page, before host-level
+    reporting) covers it only when *every* page does. Otherwise the condition is still
+    present somewhere the rule was never written for. If the list was capped, the
+    unlisted pages cannot be checked, so it does not match."""
+    evidence = getattr(finding, "evidence", None)
+    pages = evidence.get("affected_urls") if isinstance(evidence, dict) else None
+    if finding.check_id not in HOST_LEVEL or not isinstance(pages, list) or not pages:
+        return path_pattern(finding.target_url) == pattern
+    if int(evidence.get("affected_url_count") or len(pages)) > len(pages):
+        return False
+    return all(path_pattern(str(u)) == pattern for u in pages)
 
 
 def matches(rule: RuleShape | dict, finding: Any) -> bool:
@@ -128,7 +146,7 @@ def matches(rule: RuleShape | dict, finding: Any) -> bool:
         return False
     if _host(finding.target_url) != r.host:
         return False
-    if r.path_pattern != ANY_PATH and path_pattern(finding.target_url) != r.path_pattern:
+    if r.path_pattern != ANY_PATH and not _paths_match(r.path_pattern, finding):
         return False
     if r.param is not None and (finding.param or None) != r.param:
         return False

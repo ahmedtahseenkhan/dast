@@ -179,10 +179,34 @@ baseline only on a real refusal, not on a furniture phrase. Tests:
 tests/test_login_burst_furniture.py (four furniture FNs that fail against HEAD, plus
 emerging-throttle cases that still stop).
 
+**Phase 2c — aggregation and the dedup key (RC7)** (2026-11-13,
+`detection/aggregation.py`). The key `(check_id, target_url, param, location)` was
+wrong both ways: a host-wide condition was one finding per page (a 26-page crawl of a
+site missing six headers: 52 findings, the NexusLine count), and distinct things one
+check found at one URL collapsed into the most confident (Apache + OpenSSL + PHP kept
+only Apache; two JWT weaknesses, two secret kinds, Unix + Windows paths, CSP
+directives kept one).
+- `normalize()` in the orchestrator's `_finalize`: security-headers split per missing
+  header; a `subject` for multi-finding checks (component+version, directive, cookie
+  attributes, CORS behaviour, or the branch's fixed title), joining the key only when
+  set so no other fingerprint changes; host-level findings merged to one per host and
+  subject (target `scheme://host/`, pages in `affected_urls`). Same crawl: 7 findings.
+- `findings.subject` is stored (migration c18062792150). Old scans are not rewritten;
+  every fingerprint consumer handles both shapes. Triage carries a verdict only when
+  all replaced fingerprints agree, and only from the instance the old key kept (a
+  revealed PHP finding does not inherit Apache's verdict). Diff and "seen before"
+  normalize both sides. Retest refetches the proving page and compares both shapes:
+  it used to close a host-level finding still on every page as **fixed**. Suppression
+  rules: host-wide when made from a host-level finding; an older path rule hides one
+  only if every affected page matches. Issue list, drill-down, rules and tickets find a
+  fingerprint in either shape.
+
 ## Still open (in order)
 
-1. Phase 2 — finding model: kind (vulnerability / hardening / note), provenance,
-   per-branch CVSS with a registry-wide consistency test, site-level aggregation.
+1. Phase 2 (rest) — finding model: kind (vulnerability / hardening / note),
+   provenance and `observed_at`; per-branch CVSS with a registry-wide consistency
+   test. Waiting on the per-finding classification of kind and provenance, to be
+   supplied by the product owner.
 2. Phase 3–5 — remaining oracle fixes, report statements and mappings, scan execution
    (pass order under a deadline, coverage comparability, attestation snapshot,
    end-of-scan OAST sweep).

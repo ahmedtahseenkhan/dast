@@ -116,6 +116,17 @@ class Finding:
     #: The metrics are the source of truth; score and vector are derived from them
     #: so the two can never disagree.
     cvss: CvssMetrics | None = None
+    #: What, within one check at one place, this finding is about — the component, the
+    #: header, the directive, the kind of secret — when a check reports several
+    #: distinct things at one URL. Part of :attr:`dedup_key` only when non-empty, so
+    #: every finding without one keeps the fingerprint it always had. Set by
+    #: :func:`detection.aggregation.normalize`, not by checks.
+    subject: str = ""
+    #: The fingerprints this finding replaces (the per-page instances it aggregates, or
+    #: the subject-less key it was reported under before). In memory only: the
+    #: repository reads it once, to carry a recorded triage verdict over to the new
+    #: fingerprint. Not part of equality.
+    legacy_fingerprints: frozenset[str] = field(default_factory=frozenset, compare=False)
 
     def __post_init__(self) -> None:
         # Sanitise the proving transaction and the evidence at the one point every
@@ -161,15 +172,21 @@ class Finding:
         return self.cvss.vector if self.cvss is not None else ""
 
     @property
-    def dedup_key(self) -> tuple[str, str, str, str]:
+    def dedup_key(self) -> tuple[str, ...]:
         """Identity of the *vulnerability*, not of the evidence for it.
 
         Deliberately excludes ``transaction`` (and ``evidence``): triage state and
         retest results are persisted against :attr:`fingerprint`, which is derived
         from this tuple. Letting captured evidence into it would mint a new
         fingerprint every scan and orphan every verdict a user has recorded.
+
+        ``subject`` is appended only when set. Without it, two distinct findings from
+        one check at one URL (two components, two kinds of secret) shared a key and
+        all but one were silently dropped; appending it unconditionally would have
+        changed every fingerprint, including the ones that never collided.
         """
-        return (self.check_id, self.target_url, self.param or "", self.location or "")
+        key = (self.check_id, self.target_url, self.param or "", self.location or "")
+        return (*key, self.subject) if self.subject else key
 
     @property
     def fingerprint(self) -> str:

@@ -28,6 +28,7 @@ from html import escape
 from urllib.parse import urlsplit, urlunsplit
 
 from detection import Finding, Severity
+from detection.aggregation import normalize
 
 _SEVERITY_ORDER = [
     Severity.CRITICAL,
@@ -72,8 +73,8 @@ def _same_place(url: str) -> str:
 def diff_key(f: Finding) -> str:
     """What the diff matches findings on: the fingerprint's own fields, with the URL
     normalised. The fingerprint itself is left alone — triage verdicts hang off it."""
-    check_id, url, param, location = f.dedup_key
-    raw = "|".join((check_id, _same_place(url), param, location))
+    check_id, url, param, location, *subject = f.dedup_key
+    raw = "|".join((check_id, _same_place(url), param, location, *subject))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -153,7 +154,15 @@ def compute_diff(
 
     Findings are matched on :func:`diff_key` (the fingerprint's fields with the URL
     normalised), so ``https://host`` and ``https://host/`` are the same place.
+
+    Both sides first go through :func:`detection.aggregation.normalize`. A baseline
+    stored before host-level aggregation listed a site-wide header once per page; the
+    current scan lists it once per host. Compared raw, every per-page instance would be
+    "fixed" and the host-level one "new" although nothing changed. Normalising is
+    idempotent, so scans already in the new shape are unaffected.
     """
+    baseline_findings = normalize(baseline_findings)
+    current_findings = normalize(current_findings)
     fixed_fps: set[str] = set(previously_fixed or ())
     for fp, entry in (baseline_triage or {}).items():
         if str((entry or {}).get("status", "")).lower() in FIXED_TRIAGE_STATUSES:
@@ -174,7 +183,12 @@ def compute_diff(
     current = index(current_findings)
     # Triage and history are keyed by the real fingerprint; a baseline finding
     # spelled differently still carries the verdict for the same place.
-    fixed_keys = {diff_key(f) for f in baseline_findings if f.fingerprint in fixed_fps}
+    # A normalised baseline finding also answers for the per-page fingerprints it
+    # replaced, which is where an older verdict was recorded.
+    fixed_keys = {
+        diff_key(f) for f in baseline_findings
+        if f.fingerprint in fixed_fps or f.legacy_fingerprints & fixed_fps
+    }
 
     new: list[Finding] = []
     regressed: list[Finding] = []

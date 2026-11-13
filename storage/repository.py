@@ -217,34 +217,35 @@ class Repository:
                     verified=f.verified,
                     transaction=tx_to_dict(f.transaction),
                     cvss_vector=f.cvss_vector,
+                    subject=f.subject,
                 )
                 for f in findings
             )
             fingerprints = {f.fingerprint for f in findings}
             if not fingerprints:
                 return
+            # Fingerprints a finding replaces (per-page instances now reported once per
+            # host, a key that now carries a subject). See detection/aggregation.py.
+            legacy: dict[str, set[str]] = {}
+            for f in findings:
+                if f.legacy_fingerprints:
+                    legacy.setdefault(f.fingerprint, set()).update(f.legacy_fingerprints)
+            wanted = fingerprints | {fp for fps in legacy.values() for fp in fps}
             existing = {
                 r.fingerprint: r
                 for r in s.scalars(
                     select(FindingTriageRow).where(
-                        FindingTriageRow.fingerprint.in_(list(fingerprints))
+                        FindingTriageRow.fingerprint.in_(list(wanted))
                     )
                 ).all()
             }
             for fp in fingerprints:
                 row = existing.get(fp)
                 if row is None:
-                    s.add(
-                        FindingTriageRow(
-                            fingerprint=fp,
-                            status="new",
-                            note="",
-                            updated_by="",
-                            updated_at=seen_at,
-                            first_seen=seen_at,
-                            last_seen=seen_at,
-                        )
-                    )
+                    s.add(self._carried_triage(
+                        fp, [existing[o] for o in legacy.get(fp, ()) if o in existing],
+                        seen_at,
+                    ))
                     continue
                 if row.first_seen is None:
                     row.first_seen = seen_at
@@ -924,6 +925,44 @@ class Repository:
             return [self._finding_from_row(r) for r in rows]
 
     @staticmethod
+    def _carried_triage(
+        fp: str, previous: list[FindingTriageRow], seen_at: datetime
+    ) -> FindingTriageRow:
+        """The triage row for a fingerprint seen for the first time.
+
+        ``previous`` are the rows of the fingerprints it replaces. When they agree on a
+        verdict, the verdict carries over with its note, owner and original time, so a
+        finding reported once per host keeps what the user decided about its per-page
+        instances. When they disagree (one page marked false positive, another not),
+        or there are none, it starts as "new" so the user looks again: no verdict is
+        stretched over something it was not given for.
+        """
+        statuses = {r.status for r in previous}
+        if len(statuses) == 1 and next(iter(statuses)) != "new":
+            src = max(previous, key=lambda r: _aware(r.updated_at) or seen_at)
+            firsts = [_aware(r.first_seen) for r in previous if r.first_seen is not None]
+            return FindingTriageRow(
+                fingerprint=fp,
+                status=src.status,
+                note=src.note,
+                updated_by=src.updated_by,
+                updated_at=src.updated_at,
+                assignee=src.assignee,
+                due_at=src.due_at,
+                first_seen=min(firsts) if firsts else seen_at,
+                last_seen=seen_at,
+            )
+        return FindingTriageRow(
+            fingerprint=fp,
+            status="new",
+            note="",
+            updated_by="",
+            updated_at=seen_at,
+            first_seen=seen_at,
+            last_seen=seen_at,
+        )
+
+    @staticmethod
     def _finding_from_row(r: FindingRow) -> Finding:
         return Finding(
             check_id=r.check_id,
@@ -941,6 +980,7 @@ class Repository:
             verified=r.verified,
             transaction=tx_from_dict(r.transaction),
             cvss=cvss_from_vector(r.cvss_vector or ""),
+            subject=r.subject or "",
         )
 
     # -------------------------------------------------------------- triage
