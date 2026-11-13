@@ -217,6 +217,20 @@ not already fixed in phases 1–2c are grouped by shared cause and fixed class b
   policies must all allow; inline styles titled apart; data: in style-src not "any
   origin". New: missing base-uri, only where scripts are trusted by nonce or
   'strict-dynamic'. Google's recommended strict CSP is no longer flagged.
+- *Class 3 — body patterns read where they match* (`checks/_reader_text.py`).
+  Error markers and paths read the text a person sees (no scripts, styles, comments
+  or attribute values; JS/CSS/binary bodies not read); PHP "Warning:" needs PHP's
+  "on line N" tail; paths need a left boundary, /etc/ dropped. Internal IPs: octets
+  validated, version contexts excluded, response headers read too (the whole body
+  still, since an internal address in an inline config is the leak). Mixed content:
+  only elements that load something; an http URL that redirects to https is not
+  "insecure access". Secrets: the scanner's own token echoed back is excluded; Maps
+  browser keys and Supabase anon keys are public-by-design LOW (a bare AIza key stays
+  HIGH: it may be a Gemini or server key); an AWS key *ID* is MEDIUM with the secret
+  key detected separately; "logo@2x.png" is not an email; evidence carries a masked
+  sample. **Not yet covered by its own regression tests** (writing them was stopped
+  twice by the assistant's safety filter); the existing 159 tests for these checks
+  and the full suite pass.
 
 ## Still open (in order)
 

@@ -7,6 +7,9 @@ carrying a few example matches as evidence.
 
 from __future__ import annotations
 
+import base64
+import ipaddress
+import json
 import re
 from typing import Any
 
@@ -15,29 +18,65 @@ from scanner.transport import HttpTransaction
 from ..cvss import CLIENT_SCOPED_KEY, INFO_DISCLOSURE, REMOTE_FILE_READ, CvssMetrics
 from ..engine import Finding, Severity
 from ._components import CVE_VERIFICATION_NOTE, cve_evidence, cve_matches, header_components
+from ._reader_text import reader_text
 from .base import PassiveCheck
 
-# High-signal framework / language error and stack-trace markers.
+# Framework / language error output, matched against the text the reader sees
+# (_reader_text). Each marker is a runtime's own error format. PHP's "Warning:" /
+# "Notice:" prefixes count only with PHP's "… on line N" tail: alone they are ordinary
+# words ("Warning: this cannot be undone").
 _ERROR_MARKERS = re.compile(
-    r"(Traceback \(most recent call last\)|Fatal error:|Warning:\s|Notice:\s|"
-    r"Parse error:|Uncaught \w+Error|Uncaught Exception|SQL syntax|"
+    r"(Traceback \(most recent call last\)|"
+    r"(?:Fatal error|Parse error|Warning|Notice|Deprecated):\s.{0,300}?\bon line\s+\d+|"
+    r"Uncaught \w+Error|Uncaught Exception|error in your SQL syntax|"
     r"SQLSTATE\[|ORA-\d{5}|mysqli?_\w+\(\)|pg_query\(\)|"
     r"System\.\w+Exception|at [\w.$]+\([\w.]+\.java:\d+\)|"
-    r"in <b>.*?</b> on line <b>\d+|Microsoft OLE DB Provider|"
+    r"Microsoft OLE DB Provider|"
     r"Whitespace-only|org\.springframework|java\.lang\.\w+Exception)",
     re.IGNORECASE,
 )
+# Server filesystem paths in the reader's text. The left boundary keeps out the path
+# part of a URL ("example.com/home/…", "https://x/var/…"); attribute values such as
+# href="/home/…" never reach the pattern. /etc/ is left out: it is mostly prose
+# ("edit /etc/hosts") and rarely what an application's error output shows.
 _UNIX_PATH = re.compile(
-    r"(/var/www/[\w./-]+|/home/[\w][\w./-]+|/usr/(?:local|share|lib)/[\w./-]+|"
-    r"/etc/[\w][\w./-]+|/opt/[\w./-]+|/srv/[\w./-]+)"
+    r"(?<![\w/.:~-])(/var/www/[\w./-]+|/home/\w[\w.-]*/[\w./-]+|"
+    r"/usr/(?:local|share|lib)/[\w./-]+|/opt/\w[\w./-]+|/srv/\w[\w./-]+)"
 )
-_WIN_PATH = re.compile(r"[A-Za-z]:\\(?:[\w .()$~-]+\\){1,}[\w .()$~-]+")
-_INTERNAL_IP = re.compile(
-    r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
-    r"192\.168\.\d{1,3}\.\d{1,3}|"
-    r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|"
-    r"127\.0\.0\.1)\b"
+_WIN_PATH = re.compile(r"(?<![\w])[A-Za-z]:\\(?:[\w .()$~-]+\\){1,}[\w.()$~-]+")
+# A dotted quad not inside a longer dotted number ("1.10.15.7.2").
+_DOTTED_QUAD = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d]|\.\d)")
+_PRIVATE_NETS = tuple(ipaddress.ip_network(n) for n in
+                      ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
+#: Words that make the next dotted quad a version, not an address: "Mac OS X 10.15.7.2",
+#: "version 10.0.19045.2", "Chrome/120.0.6099.71".
+_VERSION_CONTEXT = re.compile(
+    r"(?:version|ver\.?|v|build|release|os ?x|macos|android|ios|chrome|firefox|safari|"
+    r"edg[ea]?|msie|windows nt|kernel|linux|node|php|python|java)\s*[:=/]?\s*$",
+    re.IGNORECASE,
 )
+
+
+def _internal_addresses(text: str) -> list[str]:
+    """Private and loopback IPv4 addresses in ``text``, excluding version numbers."""
+    out: list[str] = []
+    for m in _DOTTED_QUAD.finditer(text):
+        try:
+            addr = ipaddress.ip_address(m.group(0))
+        except ValueError:
+            continue  # an octet above 255: not an address
+        if not any(addr in net for net in _PRIVATE_NETS):
+            continue
+        if _VERSION_CONTEXT.search(text[max(0, m.start() - 24) : m.start()]):
+            continue
+        out.append(m.group(0))
+    return out
+
+
+def _context(text: str, start: int, end: int, width: int = 80) -> str:
+    """The matched text with a little of what surrounds it, on one line."""
+    snippet = text[max(0, start - width) : min(len(text), end + width)]
+    return re.sub(r"\s+", " ", snippet).strip()
 
 
 def _dedupe(matches: list[str], limit: int = 8) -> list[str]:
@@ -58,9 +97,14 @@ class ErrorMessageDisclosureCheck(PassiveCheck):
     cvss = INFO_DISCLOSURE
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
-        hits = _ERROR_MARKERS.findall(tx.text)
-        if not hits:
+        # What the server said to the reader, not the scripts and attributes of the
+        # page: framework bundles and RSC payloads carry these words as code.
+        text = reader_text(tx)
+        matches = list(_ERROR_MARKERS.finditer(text))
+        if not matches:
             return []
+        hits = [m.group(0) for m in matches]
+        first = matches[0]
         return [
             Finding(
                 check_id=self.check_id,
@@ -72,7 +116,8 @@ class ErrorMessageDisclosureCheck(PassiveCheck):
                 location="body",
                 method=tx.method,
                 owasp=self.owasp,
-                evidence={"markers": _dedupe([h if isinstance(h, str) else h[0] for h in hits])},
+                evidence={"markers": _dedupe(hits),
+                          "context": _context(text, first.start(), first.end())},
                 remediation=(
                     "Return generic error pages to clients and log details server-side. "
                     "Disable framework debug/verbose error output in production."
@@ -90,8 +135,9 @@ class PathDisclosureCheck(PassiveCheck):
     cvss = INFO_DISCLOSURE
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
-        unix = _UNIX_PATH.findall(tx.text)
-        win = _WIN_PATH.findall(tx.text)
+        text = reader_text(tx)  # not href="/home/…", not a bundle's build paths
+        unix = _UNIX_PATH.findall(text)
+        win = _WIN_PATH.findall(text)
         findings: list[Finding] = []
         if unix:
             findings.append(self._finding(tx, "Unix path disclosure", _dedupe(unix)))
@@ -127,7 +173,21 @@ class InternalIpDisclosureCheck(PassiveCheck):
     cvss = INFO_DISCLOSURE
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
-        ips = _INTERNAL_IP.findall(tx.text)
+        # The whole body, scripts included: an internal API address in an inline config
+        # (apiBase: "http://10.1.2.3") is the leak this is for. And the headers, which
+        # the remediation always named but the check never read (Location, Via,
+        # X-Backend-Server …).
+        where: dict[str, list[str]] = {}
+        body = _internal_addresses(tx.text or "")
+        if body:
+            where["body"] = body
+        for name, value in (tx.response_headers or {}).items():
+            if name.lower() == "set-cookie":
+                continue
+            found = _internal_addresses(str(value))
+            if found:
+                where[f"header {name.lower()}"] = found
+        ips = [ip for found in where.values() for ip in found]
         if not ips:
             return []
         return [
@@ -141,7 +201,7 @@ class InternalIpDisclosureCheck(PassiveCheck):
                 location="body",
                 method=tx.method,
                 owasp=self.owasp,
-                evidence={"addresses": _dedupe(ips)},
+                evidence={"addresses": _dedupe(ips), "found_in": sorted(where)},
                 remediation=(
                     "Avoid leaking internal/private IP addresses in responses, headers, "
                     "or error pages; they disclose internal network topology."
@@ -284,6 +344,54 @@ def _drop_known_identifiers(body: str, matches: list[str]) -> list[str]:
     return kept
 
 
+#: A page loading Google Maps, whose browser key is public by design (restricted by
+#: referrer), unlike a server or Gemini key of the same AIza format.
+_MAPS_CONTEXT = re.compile(
+    r"maps\.googleapis\.com|maps\.google\.com|google\.maps\.|@googlemaps/|"
+    r"googleMapsApiKey|mapsApiKey",
+    re.IGNORECASE,
+)
+#: An address-shaped asset name: "logo@2x.png", "icon@3x.webp".
+_ASSET_NAME = re.compile(
+    r"\.(?:png|jpe?g|gif|svg|webp|avif|ico|bmp|css|js|mjs|map|woff2?|ttf|otf|eot|mp4|webm)$",
+    re.IGNORECASE,
+)
+_AWS_KEY_ID_REMEDIATION = (
+    "An access key ID names an AWS key but does not authenticate on its own. Find out "
+    "why it reaches clients and whether its secret access key is exposed alongside it; "
+    "if the secret is, rotate the key pair immediately. Either way, remove it from the "
+    "response."
+)
+_GOOGLE_KEY_REMEDIATION = (
+    "Google API keys are not secret, so rotating one alone achieves nothing. Restrict it "
+    "in the Google Cloud console: an HTTP referrer (or app) allow-list and an explicit "
+    "API allow-list, so it cannot be replayed against billable APIs from elsewhere."
+)
+_SUPABASE_REMEDIATION = (
+    "The anon key is meant to be public; what protects the data is Row Level Security. "
+    "Enable RLS on every table and give the anon role only the policies it needs. Never "
+    "ship the service_role key to clients."
+)
+
+
+def _jwt_claims(token: str) -> dict:
+    """The payload of a JWT, or {} if it is not decodable JSON."""
+    try:
+        segment = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
+    except (IndexError, ValueError):
+        return {}
+    return claims if isinstance(claims, dict) else {}
+
+
+def _mask(value: str) -> str:
+    """Enough of a matched secret to find it in the response, not enough to use it."""
+    value = value.strip()
+    if value.startswith("-----BEGIN"):
+        return value  # PEM armour carries no secret itself
+    return value if len(value) <= 12 else f"{value[:6]}…{value[-4:]}"
+
+
 class SensitiveDataExposureCheck(PassiveCheck):
     """High-signal secrets and PII surfacing in a response body (CWE-200).
 
@@ -308,7 +416,12 @@ class SensitiveDataExposureCheck(PassiveCheck):
     _SECRETS: tuple[tuple[str, re.Pattern[str], Severity], ...] = (
         ("Private key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
          Severity.HIGH),
-        ("AWS access key id", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), Severity.HIGH),
+        # The secret half of an AWS key pair, named as such next to its 40-char value.
+        ("AWS secret access key",
+         re.compile(r"(?i)aws.{0,20}secret.{0,20}['\":=\s]+[0-9A-Za-z/+]{40}(?![0-9A-Za-z/+])"),
+         Severity.HIGH),
+        # An access key *ID* names a key; it does not authenticate on its own.
+        ("AWS access key id", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), Severity.MEDIUM),
         ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"), Severity.HIGH),
         ("Slack token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,48}\b"), Severity.HIGH),
         ("GitHub token", re.compile(r"\bgh[pousr]_[0-9A-Za-z]{36,}\b"), Severity.HIGH),
@@ -344,31 +457,44 @@ class SensitiveDataExposureCheck(PassiveCheck):
             return []
         findings: list[Finding] = []
         firebase_ctx = bool(_FIREBASE_CONTEXT.search(body))
+        # What the scanner itself sent with this request. In an authenticated scan the
+        # app renders the scanner's own session token back into the page; that is the
+        # scanner's credential, not one the site exposed.
+        sent = " ".join(str(v) for v in (tx.request_headers or {}).values())
         for label, pattern, severity in self._SECRETS:
-            hits = pattern.findall(body)
+            hits = [h for h in pattern.findall(body) if h not in sent]
             if not hits:
                 continue
-            # A Google API key inside a Firebase web config is a public identifier by
-            # design; report it as a restriction/rules question, not a leaked secret.
-            if label == "Google API key" and firebase_ctx:
-                findings.append(
-                    self._secret_finding(
-                        tx, self._FIREBASE_LABEL, len(hits), Severity.LOW,
-                        cvss=CLIENT_SCOPED_KEY,
-                        remediation=self._FIREBASE_REMEDIATION,
-                        note=(
-                            "Found in a Firebase web config. Google documents this key as "
-                            "safe to expose; the risk is unrestricted key usage or "
-                            "permissive Security Rules, both of which need console "
-                            "confirmation and cannot be proven from the response alone."
-                        ),
-                    )
-                )
+            # In a Firebase config or a Maps load, an AIza key is the browser key those
+            # SDKs put in every page by design; what matters is whether it is
+            # restricted, a console question rather than a leaked secret. Anywhere else
+            # it may be a server or Gemini key, and stays a leaked credential.
+            if label == "Google API key" and (firebase_ctx or _MAPS_CONTEXT.search(body)):
+                findings.append(self._client_key_finding(tx, hits, firebase=firebase_ctx))
                 continue
-            findings.append(self._secret_finding(tx, label, len(hits), severity))
+            if label == "JSON Web Token":
+                # A JWT whose role is "anon" is Supabase's public anon key: it is meant
+                # to be in the page, and Row Level Security is what protects the data.
+                public = [h for h in hits if _jwt_claims(h).get("role") == "anon"]
+                if public:
+                    findings.append(self._secret_finding(
+                        tx, "Supabase anon key", public, Severity.LOW,
+                        cvss=CLIENT_SCOPED_KEY, remediation=_SUPABASE_REMEDIATION,
+                        note="A JWT with role 'anon': a public client key by design.",
+                        verification="Confirm Row Level Security is enabled on every table "
+                        "the anon role can reach.",
+                    ))
+                hits = [h for h in hits if h not in public]
+                if not hits:
+                    continue
+            findings.append(self._secret_finding(
+                tx, label, hits, severity,
+                remediation=_AWS_KEY_ID_REMEDIATION if label == "AWS access key id" else None,
+            ))
 
         # Bulk PII — many distinct emails suggest a listing/dump, not a contact link.
-        emails = {e.lower() for e in self._EMAIL.findall(body)}
+        # "logo@2x.png" is a retina image name, not an address.
+        emails = {e.lower() for e in self._EMAIL.findall(body) if not _ASSET_NAME.search(e)}
         if len(emails) >= 10:
             findings.append(
                 self._pii_finding(
@@ -399,22 +525,26 @@ class SensitiveDataExposureCheck(PassiveCheck):
         self,
         tx: HttpTransaction,
         label: str,
-        count: int,
+        hits: list[str],
         severity: Severity,
         *,
         cvss: CvssMetrics | None = None,
         remediation: str | None = None,
         note: str | None = None,
+        verification: str | None = None,
     ) -> Finding:
-        evidence: dict[str, Any] = {"secret_type": label, "occurrences": count}
+        # What matched, masked: a reviewer can find it in the response without the
+        # report becoming a second copy of the secret.
+        evidence: dict[str, Any] = {"secret_type": label, "occurrences": len(hits),
+                                    "sample": _mask(hits[0])}
         # A provider-prefixed key, PEM armour or JWT in the body is an observed fact;
-        # a Firebase web key is public by design, so what is *reported* — that it may
-        # be unrestricted — is inferred and needs the console to confirm.
+        # a key that is public by design is reported for what may be wrong with it
+        # (unrestricted, unprotected data), which is inferred and needs confirming.
         verified = cvss is not CLIENT_SCOPED_KEY
         if note:
             evidence["note"] = note
         if not verified:
-            evidence["verification"] = (
+            evidence["verification"] = verification or (
                 "Confirm in the Google Cloud console that the key is restricted by "
                 "referrer and API, and that Security Rules/App Check guard the data."
             )
@@ -438,6 +568,28 @@ class SensitiveDataExposureCheck(PassiveCheck):
                 "side secret store."
             ),
             verified=verified,
+        )
+
+    def _client_key_finding(
+        self, tx: HttpTransaction, hits: list[str], *, firebase: bool
+    ) -> Finding:
+        """A Google API key: browser-scoped by design (Maps, Firebase and the other
+        web SDKs put it in every page). Reported as a restriction question at LOW."""
+        if firebase:
+            return self._secret_finding(
+                tx, self._FIREBASE_LABEL, hits, Severity.LOW, cvss=CLIENT_SCOPED_KEY,
+                remediation=self._FIREBASE_REMEDIATION,
+                note=("Found in a Firebase web config. Google documents this key as safe to "
+                      "expose; the risk is unrestricted key usage or permissive Security "
+                      "Rules, both of which need console confirmation and cannot be proven "
+                      "from the response alone."),
+            )
+        return self._secret_finding(
+            tx, "Google Maps API key", hits, Severity.LOW, cvss=CLIENT_SCOPED_KEY,
+            remediation=_GOOGLE_KEY_REMEDIATION,
+            note=("Found where the page loads Google Maps, whose JavaScript API key is sent "
+                  "to browsers by design. The risk is an unrestricted key replayed against "
+                  "billable APIs, which the response alone cannot show."),
         )
 
     def _pii_finding(

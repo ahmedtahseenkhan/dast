@@ -14,14 +14,57 @@ from scanner.transport import HttpTransaction
 
 from ..cvss import INFO_DISCLOSURE, PASSIVE_INTERCEPTION
 from ..engine import Finding, Severity
+from ._reader_text import page_markup
 from .base import PassiveCheck
 
 _HTTP_FORM_ACTION = re.compile(
     r"""<form\b[^>]*\baction\s*=\s*['"]?(http://[^'"\s>]+)""", re.IGNORECASE
 )
-_HTTP_RESOURCE = re.compile(
-    r"""\b(?:src|href)\s*=\s*['"]?(http://[^'"\s>]+)""", re.IGNORECASE
+# Mixed content is a *sub-resource* the page loads over HTTP. A navigation link
+# (<a href="http://…">) or a canonical/alternate <link> loads nothing, so only
+# elements that fetch are read: src/srcset on media, frames, scripts and image inputs,
+# <object data>, and <link> whose rel loads a resource.
+_SRC_ELEMENTS = re.compile(
+    r"<(?:script|img|iframe|frame|audio|video|source|track|embed|input)\b([^>]*)>",
+    re.IGNORECASE,
 )
+_OBJECT_ELEMENT = re.compile(r"<object\b([^>]*)>", re.IGNORECASE)
+_LINK_ELEMENT = re.compile(r"<link\b([^>]*)>", re.IGNORECASE)
+_HTTP_ATTR = {
+    name: re.compile(rf"""\b{name}\s*=\s*['"]?([^'">]*)""", re.IGNORECASE)
+    for name in ("src", "srcset", "data", "href", "rel")
+}
+_LOADING_RELS = frozenset({"stylesheet", "icon", "shortcut", "apple-touch-icon", "mask-icon",
+                           "preload", "modulepreload", "prefetch", "manifest"})
+
+
+def _attr(attrs: str, name: str) -> str:
+    m = _HTTP_ATTR[name].search(attrs)
+    return m.group(1).strip() if m else ""
+
+
+def _http_urls(value: str) -> list[str]:
+    return [u.rstrip(",") for u in value.split() if u.lower().startswith("http://")]
+
+
+def _mixed_resources(markup: str) -> list[str]:
+    found: list[str] = []
+    for m in _SRC_ELEMENTS.finditer(markup):
+        found += _http_urls(_attr(m.group(1), "src")) + _http_urls(_attr(m.group(1), "srcset"))
+    for m in _OBJECT_ELEMENT.finditer(markup):
+        found += _http_urls(_attr(m.group(1), "data"))
+    for m in _LINK_ELEMENT.finditer(markup):
+        if set(_attr(m.group(1), "rel").lower().split()) & _LOADING_RELS:
+            found += _http_urls(_attr(m.group(1), "href"))
+    return list(dict.fromkeys(found))
+
+
+def _redirects_to_https(tx: HttpTransaction) -> bool:
+    if not 300 <= tx.status_code < 400:
+        return False
+    location = next((v for k, v in (tx.response_headers or {}).items()
+                     if k.lower() == "location"), "")
+    return location.lower().startswith("https://")
 _SECRET_PARAMS = {"password", "passwd", "pwd", "pass", "secret", "token", "apikey", "api_key"}
 # Session-identifier parameter names. A session id in the URL leaks the live session
 # via browser history, proxy/server logs, and the Referer header — WSTG-SESS-04.
@@ -43,6 +86,11 @@ class InsecureTransportCheck(PassiveCheck):
         parts = urlsplit(tx.url)
         findings: list[Finding] = []
         if parts.scheme == "http":
+            # An http URL that only redirects to https (Cloudflare "Always Use HTTPS",
+            # a server redirect) serves nothing in the clear. HSTS is security-headers'
+            # question; this one is whether the site is *used* over plaintext.
+            if _redirects_to_https(tx):
+                return []
             findings.append(
                 self._finding(
                     tx,
@@ -53,8 +101,9 @@ class InsecureTransportCheck(PassiveCheck):
                 )
             )
         elif parts.scheme == "https":
-            mixed_forms = _HTTP_FORM_ACTION.findall(tx.text)
-            mixed_res = _HTTP_RESOURCE.findall(tx.text)
+            markup = page_markup(tx)  # the page's elements, not strings inside scripts
+            mixed_forms = _HTTP_FORM_ACTION.findall(markup)
+            mixed_res = _mixed_resources(markup)
             if mixed_forms:
                 findings.append(
                     self._finding(
