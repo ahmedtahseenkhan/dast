@@ -504,6 +504,7 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     api_operations: list[Operation] | None = None,
     anonymous_prober: Prober | None = None,
     graphql_schema: dict | None = None,
+    resolve_cname=None,
 ) -> LocalDetectionEngine:
     """The default check catalog.
 
@@ -522,7 +523,11 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     ``_API_EXCLUDED_CHECK_IDS``). ``api_operations`` + ``anonymous_prober`` — the
     parsed API definition and a credential-free prober — enable
     :class:`ApiAuthNotEnforcedCheck`; without both it is not added, which is the case
-    for every scan that has no definition."""
+    for every scan that has no definition.
+
+    ``resolve_cname`` — an async host -> CNAME-chain lookup — lets the subdomain
+    takeover check confirm that a provider's "unclaimed" page belongs to a record that
+    points at that provider. Without it the page is reported only as unconfirmed."""
     active: list[ActiveCheck] = [
         SqlInjectionCheck(),
         NoSqlInjectionCheck(),
@@ -560,7 +565,7 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         SensitiveFilesCheck(),
         CorsCheck(),
         HostHeaderCheck(),
-        SubdomainTakeoverCheck(),
+        SubdomainTakeoverCheck(resolve_cname=resolve_cname),
         CachePoisoningCheck(),
         GraphqlIntrospectionCheck(),
         GraphqlInjectionCheck(),

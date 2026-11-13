@@ -128,24 +128,28 @@ means unknown: that half is not judged and the report says SPF/DMARC was not
 assessed. The suite stubs the lookup (tests/conftest.py), which also makes
 test_api_siem deterministic: it was the "flaky" test, failing whenever DNS was down.
 
+Subdomain takeover (2026-11-13): it reported High when the home page contained a
+provider's "unclaimed" phrase, and five of the sixteen ("Repository not found", "No
+such app", "project not found", "Help Center Closed", "Sorry, this page is no longer
+available.") are things applications say. Its evidence claimed a dangling DNS record
+it never looked up. It now needs the host's CNAME chain to point at that provider
+(`recon/dns_records.resolve_cname_chain`, passed in as `resolve_cname`): High when it
+does, nothing when the host resolves elsewhere, Low "DNS not checked" when the lookup
+failed. Apex domains dangling through A/ALIAS records are not covered.
+
 Not changed: the scan's own form login still treats "no password field" as logged
 in (scanner/http_engine/auth.py `_judge`). That decides whether a scan is really
 authenticated, a coverage question for phase 5, not a false finding.
 
 ## Still open (in order)
 
-1. subdomain-takeover reports High when the root page contains a provider phrase
-   such as "Repository not found" or "No such app", which an ordinary app or its i18n
-   bundle can carry, and its evidence claims a dangling DNS record it never looked
-   up. Needs the CNAME to point at the provider, and the provider's own response
-   headers, before reporting.
-2. OOB: a callback proves a server-side fetch, not that the input reached a shell or
+1. OOB: a callback proves a server-side fetch, not that the input reached a shell or
    a database (command-injection-oob, sql-injection-oob, RFI), and one fetching sink
    is reported once per check. Disambiguate and deduplicate.
-3. Login-burst checks read throttle phrases on any status, so a login page whose
+2. Login-burst checks read throttle phrases on any status, so a login page whose
    bundle contains "try again later" makes them stand down (safe, but a false
    negative). Compare against the first response instead.
-4. Phase 2 — finding model: kind (vulnerability / hardening / note), provenance,
+3. Phase 2 — finding model: kind (vulnerability / hardening / note), provenance,
    per-branch CVSS with a registry-wide consistency test, site-level aggregation.
-5. Phase 3–5 — remaining oracle fixes, report statements and mappings, scan execution
+4. Phase 3–5 — remaining oracle fixes, report statements and mappings, scan execution
    (pass order under a deadline, coverage comparability, attestation snapshot).

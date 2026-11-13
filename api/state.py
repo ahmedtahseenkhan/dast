@@ -37,6 +37,7 @@ from detection.signed_in import signed_in_view, views_differ
 from integrations import NotificationRule, Notifier, finding_to_dict
 from oast import DbCollaborator
 from recon.cloud_storage import probe_cloud_storage
+from recon.dns_records import resolve_cname_chain
 from recon.email_security import probe_email_security
 from reports import ScanDiff, compute_diff
 from scanner.crawler import CrawlConfig, Crawler, DynamicCrawler
@@ -3317,6 +3318,7 @@ class AppState(IdentityMixin):
                             api_operations=record.imported_operations,
                             anonymous_prober=anonymous_prober,
                             graphql_schema=record.graphql_schema,
+                            resolve_cname=resolve_cname_chain,
                         )
                         if record.active
                         else LocalDetectionEngine(

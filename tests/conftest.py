@@ -56,7 +56,7 @@ def _no_live_dns(request, monkeypatch):  # type: ignore[no-untyped-def]
     one depended on the network: with DNS up, example.com's strong records gave no
     finding, and with DNS down (or a slow resolver) the result changed. That made
     test_api_siem flaky. Every test now sees what example.com really publishes, an
-    enforcing SPF and a p=reject DMARC, without a lookup. Tests of the resolver
+    enforcing SPF and a p=reject DMARC, and no CNAME, without a lookup. Tests of the resolver
     itself opt out with ``@pytest.mark.live_dns_stub_off``."""
     if request.node.get_closest_marker("live_dns_stub_off"):
         return
@@ -65,4 +65,9 @@ def _no_live_dns(request, monkeypatch):  # type: ignore[no-untyped-def]
         del timeout
         return ["v=DMARC1; p=reject"] if name.startswith("_dmarc.") else ["v=spf1 -all"]
 
+    async def _no_cname(host: str, *, timeout: float = 5.0) -> list[str]:
+        del host, timeout
+        return []  # the suite's hosts resolve directly; no third-party CNAME
+
     monkeypatch.setattr("recon.email_security._resolve_txt", _strong)
+    monkeypatch.setattr("api.state.resolve_cname_chain", _no_cname)
