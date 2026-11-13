@@ -129,12 +129,17 @@ _INJECTION = (
     "CWE-94",  # code injection (PHP / JavaScript eval)
     "CWE-98",  # remote file inclusion
     "CWE-235",  # improper handling of duplicate parameters (HPP)
+    "CWE-93",  # CRLF into mail headers
+    "CWE-1427",  # prompt injection into an LLM
 )
 # IDOR/BOLA, CSRF, path traversal, mass assignment, excessive data exposure (BOPLA),
 # business-logic errors, single-use action not enforced (coupon reuse).
-_ACCESS_CONTROL = ("CWE-639", "CWE-352", "CWE-22", "CWE-915", "CWE-213", "CWE-840", "CWE-837")
+# Authorization bypass and vertical privilege escalation (CWE-284 / CWE-269) mapped to
+# no control at all, so every framework read "no issues" beside them.
+_ACCESS_CONTROL = ("CWE-639", "CWE-352", "CWE-22", "CWE-915", "CWE-213", "CWE-840", "CWE-837",
+                   "CWE-284", "CWE-269")
 # cleartext transport, insecure cookie, weak TLS protocol/cipher.
-_CRYPTO_TRANSIT = ("CWE-319", "CWE-614", "CWE-327")
+_CRYPTO_TRANSIT = ("CWE-319", "CWE-614", "CWE-327", "CWE-295")  # + untrusted certificate
 _MISCONFIG = (
     "CWE-16",  # configuration
     "CWE-693",  # protection mechanism failure (missing security headers)
@@ -143,6 +148,10 @@ _MISCONFIG = (
     "CWE-353",  # missing integrity check (SRI)
     "CWE-350",  # reliance on reverse DNS / host-header trust
     "CWE-346",  # origin validation error (Cross-Site WebSocket Hijacking)
+    "CWE-345",  # data authenticity not verified (postMessage origin)
+    "CWE-388",  # unhandled errors (malformed input, API 5xx)
+    "CWE-650",  # write methods trusted at the server
+    "CWE-1059",  # an old API version left reachable (inventory)
 )
 _INFO_EXPOSURE = (
     "CWE-200",  # exposure of sensitive information
@@ -151,6 +160,9 @@ _INFO_EXPOSURE = (
     "CWE-548",  # directory listing / autoindex
     "CWE-598",  # information exposure through query string
     "CWE-615",  # information exposure through comments
+    "CWE-525",  # sensitive response cacheable by the browser
+    "CWE-922",  # secrets in client-side storage
+    "CWE-668",  # a service exposed to the wrong network
 )
 _SSRF_REDIRECT = ("CWE-918", "CWE-601")  # SSRF, open redirect
 _COMPONENTS = ("CWE-1035",)  # vulnerable/outdated components
@@ -158,7 +170,8 @@ _UPLOAD = ("CWE-434",)  # unrestricted file upload
 _DESERIALIZE = ("CWE-502",)  # insecure deserialization / serialized object exposure
 # JWT bypass, weak token expiry, user enumeration, default creds, missing lockout,
 # session fixation.
-_AUTH = ("CWE-347", "CWE-613", "CWE-204", "CWE-1392", "CWE-307", "CWE-384", "CWE-306")
+_AUTH = ("CWE-347", "CWE-613", "CWE-204", "CWE-1392", "CWE-307", "CWE-384", "CWE-306",
+         "CWE-330", "CWE-521", "CWE-640")  # + token randomness, password policy, reset
 
 # CWEs that are only ever found by sending payloads (active checks).
 _ACTIVE_CWES = frozenset(
@@ -294,25 +307,44 @@ OWASP_TOP10 = Standard(
         "testing. A clean table is not a OWASP Top 10 compliance determination — policy, "
         "process and organisational controls are out of scope of a scan."
     ),
+    # Each emitted CWE is filed where OWASP's Top 10:2021 CWE lists put it.
+    # tests/test_mapping_coverage.py fails if the scanner emits a CWE none lists.
+    # Two choices go by the category's text rather than its list, and say so below.
     controls=(
         _c("A01", "Broken Access Control",
            "CWE-639", "CWE-352", "CWE-22", "CWE-601", "CWE-538", "CWE-598",
-           "CWE-942", "CWE-350",
+           "CWE-942", "CWE-350", "CWE-284", "CWE-200", "CWE-548", "CWE-668", "CWE-922",
+           # OWASP's list files CWE-269 under A04, but A01 names "elevation of
+           # privilege", which is what vertical-privilege-escalation found. Without it
+           # A01 read "No issues observed" beside that finding.
+           "CWE-269",
            requires=_ACT_AUTH),
-        _c("A02", "Cryptographic Failures", "CWE-319", "CWE-614", "CWE-347", "CWE-327"),
+        _c("A02", "Cryptographic Failures",
+           "CWE-319", "CWE-614", "CWE-347", "CWE-327", "CWE-330"),
         _c("A03", "Injection",
            "CWE-89", "CWE-79", "CWE-78", "CWE-90", "CWE-643", "CWE-943",
-           "CWE-1336", "CWE-113", "CWE-611",
+           "CWE-1336", "CWE-113", "CWE-611", "CWE-93", "CWE-94", "CWE-98",
+           # Not in the 2021 list (LLMs post-date it); prompt injection is an injection.
+           "CWE-1427",
            requires=_ACT),
-        _c("A04", "Insecure Design", "CWE-434",
+        _c("A04", "Insecure Design",
+           "CWE-434", "CWE-213", "CWE-235", "CWE-525", "CWE-650", "CWE-840",
+           # Not in the 2021 list: missing resource limits and a single-use action
+           # not enforced are design flaws, like business logic (CWE-840).
+           "CWE-770", "CWE-837",
            requires=_ACT),
         _c("A05", "Security Misconfiguration",
-           "CWE-16", "CWE-693", "CWE-1021", "CWE-209", "CWE-444", "CWE-1004", "CWE-1275"),
+           "CWE-16", "CWE-693", "CWE-1021", "CWE-209", "CWE-444", "CWE-1004", "CWE-1275",
+           # Unhandled errors, comments left in markup and an old API version left
+           # reachable are configuration of what is deployed.
+           "CWE-388", "CWE-615", "CWE-1059"),
         _c("A06", "Vulnerable and Outdated Components", "CWE-1035"),
         _c("A07", "Identification and Authentication Failures",
            "CWE-613", "CWE-204", "CWE-1392", "CWE-307", "CWE-384",
+           "CWE-295", "CWE-306", "CWE-346", "CWE-521", "CWE-640",
            requires=_ACT_AUTH),
         _c("A08", "Software and Data Integrity Failures", "CWE-353", *_DESERIALIZE,
+           "CWE-345", "CWE-915",
            requires=_ACT),
         _c("A10", "Server-Side Request Forgery", "CWE-918",
            requires=_ACT),

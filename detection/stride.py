@@ -126,6 +126,17 @@ _CWE_TO_STRIDE: dict[str, tuple[Stride, ...]] = {
     "614": (Stride.INFORMATION_DISCLOSURE,),         # Cookie without Secure flag
     "1004": (Stride.INFORMATION_DISCLOSURE, Stride.SPOOFING),  # Cookie without HttpOnly
     "1275": (Stride.SPOOFING, Stride.TAMPERING),     # Cookie without SameSite
+    # --- Emitted CWEs that read "Not determined" (report-claims R28) ---------------
+    "295": (Stride.SPOOFING, Stride.INFORMATION_DISCLOSURE),  # Untrusted certificate
+    "306": (Stride.SPOOFING, Stride.ELEVATION_OF_PRIVILEGE),  # Missing authentication
+    "327": (Stride.INFORMATION_DISCLOSURE, Stride.TAMPERING),  # Weak crypto (TLS)
+    "330": (Stride.SPOOFING,),                       # Predictable token values
+    "346": (Stride.SPOOFING, Stride.TAMPERING),      # Origin validation error
+    "384": (Stride.SPOOFING,),                       # Session fixation
+    "444": (Stride.TAMPERING, Stride.SPOOFING),      # Request smuggling / desync
+    "837": (Stride.TAMPERING,),                      # Single-use action reused
+    "1059": (Stride.INFORMATION_DISCLOSURE,),        # Old API version left reachable
+    "1427": (Stride.TAMPERING, Stride.INFORMATION_DISCLOSURE),  # Prompt injection
     "615": (Stride.INFORMATION_DISCLOSURE,),         # Information in comments
     "922": (Stride.INFORMATION_DISCLOSURE,),         # Insecure storage of sensitive info
     "942": (Stride.INFORMATION_DISCLOSURE,),         # Permissive CORS

@@ -2911,12 +2911,16 @@ class AppState(IdentityMixin):
                 title="Authenticated scan reached surface an unauthenticated scan cannot",
                 severity=Severity.INFO,
                 confidence=0.9,
-                cwe="CWE-200",
-                cvss=cvss.INFO_DISCLOSURE,
+                # A note about coverage: the login protected these pages, which is
+                # access control working. As CWE-200 / A01 / 5.3 it became a PCI, SOC2
+                # and GDPR gap, an "A01" item and a priority lead (report-claims R17,
+                # R29, R9). No weakness, so no CWE, no OWASP category, no CVSS impact.
+                cwe="",
+                cvss=cvss.NO_IMPACT,
                 target_url=record.seed_url,
                 location="coverage",
                 method="GET",
-                owasp="A01:2021 Broken Access Control",
+                owasp="",
                 evidence={
                     "endpoints_sampled": len(sample),
                     "required_authentication": len(protected),

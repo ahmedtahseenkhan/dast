@@ -51,7 +51,9 @@ class MassAssignmentCheck(FlowCheck):
     check_id = "mass-assignment"
     name = "Mass assignment / over-permissive binding"
     cwe = "CWE-915"
-    owasp = "API6:2023 Mass Assignment"
+    # API6 was "Mass Assignment" in the 2019 list; in 2023 it is "Unrestricted Access to
+    # Sensitive Business Flows". Mass assignment is part of API3:2023.
+    owasp = "API3:2023 Broken Object Property Level Authorization"
     severity = Severity.HIGH
     cvss = BROKEN_ACCESS_CONTROL
 
