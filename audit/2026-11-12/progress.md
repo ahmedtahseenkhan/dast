@@ -272,6 +272,20 @@ not already fixed in phases 1–2c are grouped by shared cause and fixed class b
   e-mail and dashboard count "not re-tested" and "severity up" — never "Nothing
   changed" over them. `tests/test_scan_completeness.py`, plus exit-code tests in
   test_cli, test_cli_remote and test_ci_client (all fail against HEAD).
+- *4f — triage applied everywhere (R12, R13, R41).* One rule, `reports/triage.py`
+  `closed_status`: false_positive and accepted_risk close a finding; fixed closes it
+  only when the verdict post-dates the scan (fixed before, still observed = regressed,
+  open). `ScanReport.summary()` / `findings_sorted()` / compliance now read open
+  findings only; `closed_findings` / `triaged_out()` keep the rest visible. HTML: totals,
+  posture and charts exclude them, a "Closed by triage" panel lists them with the
+  note; brief and HTML totals now agree; compliance maps them to no control and says
+  how many; SARIF carries them with `suppressions` (external/accepted + verdict);
+  JUnit `<skipped>` (an all-closed scan passes); JSON lists all with
+  `excluded_by_triage` and a `triaged_out` count; the e-mail counts the attached
+  report's totals (was the scan-time count). Trend: a false positive is `dismissed`,
+  never `fixed`. Campaign roll-ups read partial when a member scan did not complete
+  (4e's rule had missed them: status was "completed" whenever none was running).
+  `tests/test_triage_in_reports.py` (13; 12 fail against HEAD) + an e-mail test.
 
 ## Still open (in order)
 
@@ -285,7 +299,7 @@ not already fixed in phases 1–2c are grouped by shared cause and fixed class b
    timing cohorts sampled in sequence, claims about tests never run (postMessage,
    secret-in-url query branch, cloud bucket names), edge-vs-app attribution
    (observed_at), mobile. Class 3 still needs its own regression tests.
-3. Phase 4 — rest: triage ignored by totals/compliance/SARIF/JUnit (R13, R41); MITRE
-   by check_id substring (R27); mobile CWEs in the STRIDE/MASVS tables.
+3. Phase 4 — rest: MITRE by check_id substring (R27); mobile CWEs in the STRIDE/MASVS
+   tables.
 4. Phase 5 — scan execution (pass order under a deadline, coverage comparability,
    end-of-scan OAST sweep).

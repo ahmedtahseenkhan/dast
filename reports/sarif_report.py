@@ -6,11 +6,12 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-from detection import Severity
+from detection import Finding, Severity
 
 from .model import SECURITY_SEVERITY, ScanReport
 from .references import cve_ids, cwe_url, finding_references
 from .reproduction import curl_command, reproduction_notes
+from .triage import LABELS as TRIAGE_LABELS
 
 # SARIF has only error/warning/note/none.
 _LEVEL = {
@@ -73,8 +74,20 @@ def _invocation(report: ScanReport) -> dict[str, Any]:
     return inv
 
 
+def _suppressions(report: ScanReport, f: Finding) -> list[dict[str, str]] | None:
+    """A finding triage closed (false positive, accepted risk, fixed since the scan)
+    is carried as suppressed with the verdict, so a SARIF consumer does not treat it
+    as an open alert (report-claims R13) and the decision stays visible."""
+    status = report.closed_status(f)
+    if status is None:
+        return None
+    note = str(((report.triage or {}).get(f.fingerprint) or {}).get("note") or "")
+    why = f"Triaged as {TRIAGE_LABELS[status]}" + (f": {note}" if note else ".")
+    return [{"kind": "external", "status": "accepted", "justification": why}]
+
+
 def to_sarif(report: ScanReport) -> dict[str, Any]:
-    findings = report.findings_sorted()
+    findings = report.findings_sorted(include_closed=True)
 
     rules: dict[str, dict] = {}
     for f in findings:
@@ -133,6 +146,7 @@ def to_sarif(report: ScanReport) -> dict[str, Any]:
                     {"physicalLocation": {"artifactLocation": {"uri": f.target_url}}}
                 ],
                 "properties": props,
+                **({"suppressions": sup} if (sup := _suppressions(report, f)) else {}),
             }
         )
 

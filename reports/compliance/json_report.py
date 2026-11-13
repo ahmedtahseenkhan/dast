@@ -24,6 +24,8 @@ def to_compliance_json(report: ComplianceReport) -> dict[str, Any]:
             "seed_url": scan.seed_url,
             "status": scan.status,
             "completeness": scan.completeness.to_dict(),
+            # Findings triage closed, by verdict: mapped to no control.
+            "triaged_out": scan.triaged_out(),
             "started_at": _iso(scan.started_at),
             "finished_at": _iso(scan.finished_at),
             "generated_at": _iso(scan.generated_at),

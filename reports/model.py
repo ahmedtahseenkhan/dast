@@ -14,6 +14,7 @@ from detection import Finding, Severity
 
 from .completeness import Completeness, scan_completeness
 from .diff import ScanDiff
+from .triage import closed_status
 
 _SEVERITY_ORDER = [
     Severity.CRITICAL,
@@ -76,17 +77,50 @@ class ScanReport:
     #: last scan" panel in the HTML report and a ``diff`` block in the JSON.
     diff: ScanDiff | None = None
 
-    def summary(self) -> dict[str, int]:
-        counts = {str(s): 0 for s in _SEVERITY_ORDER}
-        for f in self.findings:
-            counts[str(f.severity)] = counts.get(str(f.severity), 0) + 1
-        counts["total"] = len(self.findings)
+    # ---- triage: one rule (reports/triage.py) for every count, gap and gate.
+    def closed_status(self, f: Finding) -> str | None:
+        """The triage verdict that takes ``f`` out of this report's counts
+        (false_positive, accepted_risk, or fixed after this scan), or None if open."""
+        return closed_status((self.triage or {}).get(f.fingerprint), self.started_at)
+
+    @property
+    def open_findings(self) -> list[Finding]:
+        """What the report counts: every finding no verdict has closed."""
+        return [f for f in self.findings if self.closed_status(f) is None]
+
+    @property
+    def closed_findings(self) -> list[tuple[Finding, str]]:
+        """Findings triage has closed, with the verdict — listed, never counted."""
+        out = []
+        for f in self.findings_sorted(include_closed=True):
+            status = self.closed_status(f)
+            if status is not None:
+                out.append((f, status))
+        return out
+
+    def triaged_out(self) -> dict[str, int]:
+        """How many findings each closing verdict took out of the counts."""
+        counts: dict[str, int] = {}
+        for _, status in self.closed_findings:
+            counts[status] = counts.get(status, 0) + 1
         return counts
 
-    def findings_sorted(self) -> list[Finding]:
+    def summary(self) -> dict[str, int]:
+        """Open findings by severity: what every total, posture and gate reads."""
+        counts = {str(s): 0 for s in _SEVERITY_ORDER}
+        open_findings = self.open_findings
+        for f in open_findings:
+            counts[str(f.severity)] = counts.get(str(f.severity), 0) + 1
+        counts["total"] = len(open_findings)
+        return counts
+
+    def findings_sorted(self, *, include_closed: bool = False) -> list[Finding]:
+        """Open findings, worst first. ``include_closed`` adds the ones triage closed,
+        for the formats that carry them marked (JSON, SARIF, JUnit)."""
         order = {s: i for i, s in enumerate(_SEVERITY_ORDER)}
+        pool = self.findings if include_closed else self.open_findings
         return sorted(
-            self.findings,
+            pool,
             key=lambda f: (order.get(f.severity, 9), -f.confidence),
         )
 

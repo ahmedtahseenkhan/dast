@@ -35,7 +35,8 @@ Call surface::
         -> list[TrendPoint]                        # oldest day first, len == days
     TrendPoint.to_dict() -> {"date": "YYYY-MM-DD",
                              "open": {critical, high, medium, low, info},
-                             "new": int, "fixed": int, "accepted": int}
+                             "new": int, "fixed": int, "accepted": int,
+                             "dismissed": int}
     mttr_days(history, issues, *, now: datetime) -> dict[severity, float | None]
 """
 
@@ -49,8 +50,11 @@ from typing import Any
 
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 OPEN_STATUSES = frozenset({"new", "confirmed"})
-FIXED_STATUSES = frozenset({"fixed", "false_positive"})
+#: Remediation. A false positive closes an issue but fixes nothing, so it is counted
+#: as ``dismissed``, never as fixed (report-claims R41).
+FIXED_STATUSES = frozenset({"fixed"})
 ACCEPTED_STATUS = "accepted_risk"
+DISMISSED_STATUS = "false_positive"
 
 _MAX_DAYS = 3660
 
@@ -64,6 +68,7 @@ class TrendPoint:
     new: int = 0
     fixed: int = 0
     accepted: int = 0
+    dismissed: int = 0
 
     @property
     def open_total(self) -> int:
@@ -76,6 +81,7 @@ class TrendPoint:
             "new": self.new,
             "fixed": self.fixed,
             "accepted": self.accepted,
+            "dismissed": self.dismissed,
         }
 
 
@@ -154,9 +160,11 @@ def compute_trend(
     * ``open[sev]`` — issues with ``first_seen`` <= end of day whose reconstructed
       status at end of day is ``new``/``confirmed``;
     * ``new`` — issues whose ``first_seen`` falls on the day;
-    * ``fixed`` — history transitions *into* ``fixed``/``false_positive`` from a
-      status outside that pair, on the day (a reopen then re-fix counts twice);
-    * ``accepted`` — transitions into ``accepted_risk`` on the day.
+    * ``fixed`` — history transitions *into* ``fixed`` from another status, on the
+      day (a reopen then re-fix counts twice);
+    * ``accepted`` — transitions into ``accepted_risk`` on the day;
+    * ``dismissed`` — transitions into ``false_positive`` on the day (closed, but not a
+      fix).
 
     Transitions dated before the issue's ``first_seen`` day still set its status but
     are not counted as fixed/accepted events. Issues without ``first_seen`` are
@@ -178,6 +186,7 @@ def compute_trend(
     new_counts = [0] * days
     fixed_counts = [0] * days
     accepted_counts = [0] * days
+    dismissed_counts = [0] * days
 
     for issue, first_seen, rows in _timelines(issues, history):
         sev = _severity(issue)
@@ -196,6 +205,9 @@ def compute_trend(
             elif prev != ACCEPTED_STATUS and status == ACCEPTED_STATUS:
                 if fs_day <= d and 0 <= d < days:
                     accepted_counts[d] += 1
+            elif prev != DISMISSED_STATUS and status == DISMISSED_STATUS:
+                if fs_day <= d and 0 <= d < days:
+                    dismissed_counts[d] += 1
             prev = status
             if changes and changes[-1][0] == d:
                 changes[-1] = (d, status)
@@ -231,6 +243,7 @@ def compute_trend(
                 new=new_counts[i],
                 fixed=fixed_counts[i],
                 accepted=accepted_counts[i],
+                dismissed=dismissed_counts[i],
             )
         )
     return out

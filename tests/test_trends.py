@@ -42,7 +42,7 @@ def test_window_shape_and_to_dict() -> None:
     assert d == {
         "date": "2026-09-10",
         "open": {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0},
-        "new": 0, "fixed": 0, "accepted": 0,
+        "new": 0, "fixed": 0, "accepted": 0, "dismissed": 0,
     }
 
 
@@ -77,7 +77,7 @@ def test_same_day_open_and_fix() -> None:
     assert t["2026-09-08"] == {
         "date": "2026-09-08",
         "open": {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0},
-        "new": 1, "fixed": 1, "accepted": 0,
+        "new": 1, "fixed": 1, "accepted": 0, "dismissed": 0,
     }
 
 

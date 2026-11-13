@@ -476,10 +476,9 @@ async def _send(st: Any, row: Mapping, *, now: datetime, actor: str | None) -> d
         if make_share("html") is None:
             notes.append("share link not created (share links disabled or no public URL)")
 
-    by_severity = dict((record.result or {}).get("findings_by_severity") or {})
-    if not by_severity:
-        for f in record.findings:
-            by_severity[str(f.severity)] = by_severity.get(str(f.severity), 0) + 1
+    # The attached report's own totals: open findings, triage applied (a count taken
+    # at scan time would include false positives the report leaves out).
+    by_severity = {k: v for k, v in report.summary().items() if k != "total"}
     since_last = diff.summary() if diff is not None and diff.has_baseline else None
     text, html = render_report_summary(
         {"target": record.target, "seed_url": record.seed_url, "scan_id": record.id,

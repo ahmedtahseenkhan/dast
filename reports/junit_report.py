@@ -7,7 +7,9 @@ scan surfaces in the pipeline UI exactly like a failing test, grouped under one
 reads as green rather than empty. A scan that did not complete (failed, stopped,
 lost its login, never reached the target) never emits that passing case
 (report-claims R36): it adds an ``<error>`` case instead, which fails the build, as
-the CI clients' exit code 3 does.
+the CI clients' exit code 3 does. A finding triage closed (false positive, accepted
+risk, fixed since the scan) is a ``<skipped>`` case carrying the verdict: listed,
+never a failure (report-claims R13).
 
 SECURITY: findings carry live payloads; every value is XML-escaped (text via
 ``escape``, attributes via ``quoteattr``) so the document can never be broken — or
@@ -21,6 +23,7 @@ from xml.sax.saxutils import escape, quoteattr
 from detection import Finding
 
 from .model import ScanReport
+from .triage import LABELS as TRIAGE_LABELS
 
 
 def _classname(f: Finding) -> str:
@@ -85,10 +88,18 @@ def to_junit(report: ScanReport) -> str:
         cases.append(
             '    <testcase name="no-verified-findings" classname="dast.clean"/>'
         )
+    closed = report.closed_findings
+    for f, status in closed:
+        cases.append(
+            f"    <testcase name={quoteattr(_case_name(f))} "
+            f"classname={quoteattr(_classname(f))}>\n"
+            f"      <skipped message={quoteattr('triaged as ' + TRIAGE_LABELS[status])}/>\n"
+            f"    </testcase>"
+        )
     total = len(cases)
 
     body = "\n".join(cases)
-    counts = f'failures="{failures}" errors="{errors}"'
+    counts = f'failures="{failures}" errors="{errors}" skipped="{len(closed)}"'
     return (
         '<?xml version="1.0" encoding="utf-8"?>\n'
         f"<testsuites name={quoteattr(report.tool_name)} tests=\"{total}\" {counts}>\n"

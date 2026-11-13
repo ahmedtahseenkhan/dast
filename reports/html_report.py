@@ -28,6 +28,7 @@ from .fixes import fixes_for
 from .model import ScanReport
 from .references import cve_ids, cve_url, cwe_url, finding_references, owasp_url
 from .reproduction import curl_command, is_out_of_band, reproduction_notes
+from .triage import LABELS as TRIAGE_LABELS
 
 _CRIT, _HIGH, _MED, _LOW, _INFO = (
     Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW, Severity.INFO
@@ -566,6 +567,9 @@ def _stat_tiles(summary: dict[str, int], report: ScanReport, findings: list[Find
          _SEV_COLOR[_HIGH] if summary.get("high") else None),
         ("Verified", vpct, None),
     ]
+    closed = len(report.closed_findings)
+    if closed:
+        tiles.append(("Closed by triage", str(closed), None))
     if stats.get("pages_crawled") is not None:
         tiles.append(("Pages tested", str(stats["pages_crawled"]), None))
     if stats.get("injectable_inputs") is not None:
@@ -1280,8 +1284,38 @@ def _masvs_panel(report: ScanReport) -> str:
         return ""
     from reports.mobile_report import render_masvs_section
 
-    section = render_masvs_section(report.findings, package_ref=report.seed_url)
+    section = render_masvs_section(report.open_findings, package_ref=report.seed_url)
     return f'<div class="panel">{section}</div>'
+
+
+def _triaged_panel(report: ScanReport) -> str:
+    """Findings the scan observed that triage has since closed. They are listed, so a
+    verdict is never invisible, and counted nowhere above (report-claims R13)."""
+    closed = report.closed_findings
+    if not closed:
+        return ""
+    rows = []
+    for f, status in closed:
+        note = str(((report.triage or {}).get(f.fingerprint) or {}).get("note") or "")
+        where = f.target_url + (f" [{f.param}]" if f.param else "")
+        rows.append(
+            f"<tr><td>{escape(TRIAGE_LABELS[status])}</td>"
+            f"<td>{escape(str(f.severity).capitalize())}</td><td>{escape(f.title)}</td>"
+            f'<td class="mono" style="word-break:break-all">{escape(where)}</td>'
+            f"<td>{escape(note)}</td></tr>"
+        )
+    return f"""
+  <div class="panel">
+    <h2 class="sec">Closed by triage ({len(closed)})</h2>
+    <p class="muted" style="margin-top:0; font-size:13px">The scan observed these, and they
+      have since been triaged. They are not counted in the totals, posture, compliance
+      status or CI gate above.</p>
+    <table style="width:100%; border-collapse:collapse; font-size:13px">
+      <tr><th align="left">Verdict</th><th align="left">Severity</th>
+        <th align="left">Finding</th><th align="left">Location</th><th align="left">Note</th></tr>
+      {"".join(rows)}
+    </table>
+  </div>"""
 
 
 def render_html(report: ScanReport) -> str:
@@ -1295,6 +1329,8 @@ def render_html(report: ScanReport) -> str:
 
     findings_html = (
         _findings_by_section(groups, report.detected_stack()) if findings
+        else '<p class="none">No open findings: every finding the scan observed has been '
+             'closed by triage (listed below).</p>' if report.closed_findings
         else '<p class="none">No verified findings.</p>' if complete
         else '<p class="none">No findings were observed, but the scan did not complete '
              '(see the notice above), so this is not a clean result.</p>'
@@ -1380,6 +1416,7 @@ def render_html(report: ScanReport) -> str:
 
   {_masvs_panel(report)}
   {findings_html}
+  {_triaged_panel(report)}
   {_metadata_panel(report)}
 
   <div class="panel">

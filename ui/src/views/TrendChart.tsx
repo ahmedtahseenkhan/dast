@@ -386,6 +386,7 @@ function FlowChart({ days }: { days: TrendDay[] }) {
           <Tooltip day={days[idx]} left={x(idx)} width={width} rows={[
             ...series.map((s) => ({ key: s.key, cls: s.cls, label: s.label, value: s.get(days[idx]) })),
             { key: 'accepted', cls: 'total', label: 'Accepted risk', value: days[idx].accepted },
+            { key: 'dismissed', cls: 'total', label: 'False positive', value: days[idx].dismissed ?? 0 },
           ]} />
         )}
       </div>

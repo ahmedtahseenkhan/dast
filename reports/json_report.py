@@ -68,7 +68,10 @@ def to_json(report: ScanReport) -> dict[str, Any]:
         "stack": stack,
         # The management summary (reports/executive.py), as data.
         "executive": build_brief(report).to_dict(),
+        # Open findings only: false positives, accepted risks and findings fixed since
+        # the scan are counted under triaged_out and still listed below.
         "summary": report.summary(),
+        "triaged_out": report.triaged_out(),
         "findings": [
             {
                 "check_id": f.check_id,
@@ -97,6 +100,8 @@ def to_json(report: ScanReport) -> dict[str, Any]:
                 "verified": f.verified,
                 # Null when the report carries no triage entry for this finding.
                 "triage": _triage_entry(report, f),
+                # The verdict that keeps it out of the summary, or null if counted.
+                "excluded_by_triage": report.closed_status(f),
                 # The sanitised request/response pair that proved this finding.
                 # Null for blind findings, whose proof is an out-of-band callback.
                 "transaction": tx_to_dict(f.transaction),
@@ -105,7 +110,7 @@ def to_json(report: ScanReport) -> dict[str, Any]:
                     "notes": reproduction_notes(f),
                 },
             }
-            for f in report.findings_sorted()
+            for f in report.findings_sorted(include_closed=True)
         ],
     }
     if report.diff is not None:

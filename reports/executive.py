@@ -38,7 +38,6 @@ from .prioritize import prioritize
 
 _SEV_ORDER = ("critical", "high", "medium", "low", "info")
 _SEV_RANK = {s: i for i, s in enumerate(_SEV_ORDER)}
-_CLOSED = frozenset({"false_positive", "accepted_risk", "fixed"})
 
 
 # ------------------------------------------------------------- categories
@@ -308,12 +307,12 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
     target = report.target or report.seed_url
     triage = report.triage or {}
 
-    # One representative per fingerprint; drop what a person has already closed.
+    # One representative per fingerprint; drop what triage has closed, by the same
+    # rule as the technical report (reports/triage.py), so the two totals agree.
     by_fp: dict[str, Finding] = {}
     for f in report.findings:
         by_fp.setdefault(f.fingerprint, f)
-    closed = {fp for fp, f in by_fp.items()
-              if str((triage.get(fp) or {}).get("status", "new")) in _CLOSED}
+    closed = {fp for fp, f in by_fp.items() if report.closed_status(f) is not None}
     open_findings = [f for fp, f in by_fp.items() if fp not in closed]
     sev_counts = Counter(str(f.severity) for f in open_findings)
     total = len(open_findings)

@@ -69,7 +69,7 @@ def test_trend_shape_totals_and_mttr(env: Env) -> None:
     body = r.json()
     assert len(body["days"]) == 30
     last = body["days"][-1]
-    assert set(last) == {"date", "open", "new", "fixed", "accepted"}
+    assert set(last) == {"date", "open", "new", "fixed", "accepted", "dismissed"}
     assert last["open"] == {"critical": 0, "high": 0, "medium": 1, "low": 1, "info": 0}
     ten_days_ago = body["days"][-11]
     assert ten_days_ago["new"] == 3

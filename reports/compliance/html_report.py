@@ -19,6 +19,7 @@ from datetime import datetime
 from html import escape
 
 from detection import Finding, Severity
+from reports.triage import LABELS as TRIAGE_LABELS
 
 from .model import ComplianceReport, ControlResult, ControlStatus, StandardResult
 
@@ -307,6 +308,12 @@ def _analysis(report: ComplianceReport) -> str:
         "and are marked “not assessed” rather than clean."
         if total_na else ""
     )
+    closed = report.scan.triaged_out()
+    triage_note = (
+        f" {sum(closed.values())} finding(s) closed by triage ("
+        + ", ".join(f"{n} {TRIAGE_LABELS[s]}" for s, n in sorted(closed.items()))
+        + ") count against no control; the technical report lists them." if closed else ""
+    )
     stopped = report.coverage.incomplete
     stopped_note = (
         f" <b>This scan did not complete.</b> {escape(stopped)} Controls without findings "
@@ -316,13 +323,13 @@ def _analysis(report: ComplianceReport) -> str:
         return (
             f"This scan of <b>{seed}</b> <b>did not complete</b>, so it cannot show that "
             f"the {frameworks} framework(s) below are free of gaps. {escape(stopped)} "
-            "Every control without findings is marked “not assessed”."
+            f"Every control without findings is marked “not assessed”.{triage_note}"
         )
     if not total_gaps:
         return (
             f"Across {frameworks} framework(s), this scan of <b>{seed}</b> observed "
             "<b>no control gaps</b>. That is not proof of compliance — it means nothing "
-            f"the scan tests mapped to a failing control.{na_note}"
+            f"the scan tests mapped to a failing control.{na_note}{triage_note}"
         )
     worst = max(report.standards, key=lambda sr: sr.gap_count)
     return (
@@ -330,7 +337,7 @@ def _analysis(report: ComplianceReport) -> str:
         f"surfaced <b>{total_gaps}</b> control gap(s). <b>{escape(worst.standard.name)}</b> "
         f"has the most ({worst.gap_count}). Each gap below expands to the findings "
         "evidencing it; clean controls are marked “no issues observed”, not compliant."
-        f"{stopped_note or na_note}"
+        f"{stopped_note or na_note}{triage_note}"
     )
 
 

@@ -166,6 +166,19 @@ def test_send_now_with_share_link(env: Env) -> None:
     assert "smtp-pass" not in str([e.detail for e in env.state.audit.events()])
 
 
+def test_the_email_counts_what_the_attached_report_counts(env: Env) -> None:
+    # A High triaged false positive is left out of the report, so out of the e-mail
+    # too (it used the scan-time count, which included it: report-claims R13).
+    dismissed, kept = _finding("sqli"), _finding("xss", Severity.LOW)
+    env.scan("s1", [dismissed, kept])
+    env.state.set_triage(dismissed.fingerprint, "false_positive", note="unused parameter")
+    sched = env.create()
+    assert env.send_now(sched["id"])["last_status"] == "sent"
+    body = _text(env.sent[-1])
+    assert "found 1 issue(s), none critical or high" in body
+    assert "(1 finding(s))" in env.sent[-1]["Subject"]
+
+
 def test_skips_without_a_scan_and_only_if_changed(env: Env) -> None:
     sched = env.create(only_if_changed=True)
     out = env.send_now(sched["id"])

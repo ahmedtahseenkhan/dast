@@ -73,6 +73,7 @@ from detection.aggregation import find_fingerprint
 from licensing import check_license, licensing_active
 from recon import DEFAULT_PORTS, ReconGuard, discover, findings_for, scan_hosts
 from reports import ScanReport, render_html, to_json, to_sarif
+from reports.completeness import scan_completeness
 from scanner.crawler.dom_probe import available as dom_available
 from scanner.http_engine import FormLoginConfig
 from scanner.importers import (
@@ -2375,6 +2376,11 @@ def _build_campaign_report(campaign_id: str) -> ScanReport:
     starts = [r.started_at for r in scans if r.started_at]
     ends = [r.finished_at for r in scans if r.finished_at]
     attestation = state.report_attestation(scans)
+    # A member scan that failed, stopped or lost its session makes the engagement
+    # partial: carried as a stop reason so the report's completeness reads it.
+    short = [r.target or host_of(r.seed_url) or r.id for r in scans
+             if r.status not in {"queued", "running", "cancelling"}
+             and not scan_completeness(r.status, r.result).complete]
     return ScanReport(
         scan_id=campaign["id"],
         target=campaign["client"] or campaign["name"],
@@ -2409,6 +2415,10 @@ def _build_campaign_report(campaign_id: str) -> ScanReport:
                     for r in scans
                     for w in ((r.result or {}).get("coverage_warnings") or [])
                 )
+            ),
+            "stop_reason": (
+                f"{len(short)} of {len(scans)} scans did not complete: {', '.join(short)}"
+                if short else None
             ),
         },
     )

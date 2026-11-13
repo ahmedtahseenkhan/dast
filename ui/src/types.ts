@@ -1150,6 +1150,8 @@ export interface TrendDay {
   new: number
   fixed: number
   accepted: number
+  /** Closed as false positive that day: not a fix, so not counted in `fixed`. */
+  dismissed?: number
 }
 
 export interface Trend {
