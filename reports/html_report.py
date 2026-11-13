@@ -528,17 +528,19 @@ def _risk_gauge(summary: dict[str, int], posture_word: str) -> str:
         f'<div class="k-lab">{escape(str(s).capitalize())}</div></div>'
         for s in _SEV_SEQ
     )
-    pos = {"Critical": 95, "High": 74, "Elevated": 50, "Low": 22, "Clean": 4}.get(
-        posture_word, 50)
+    pos = {"Critical": 95, "High": 74, "Elevated": 50, "Low": 22, "Clean": 4}.get(posture_word)
+    # "Incomplete" is not a point between Clean and Critical: no mark at all.
+    mark = (f'<div class="mark" style="left:calc({pos}% - 2px)"></div>'
+            if pos is not None else "")
     return f"""
       <div>
         <div class="kpis">{kpis}</div>
-        <div class="meter"><div class="mark" style="left:calc({pos}% - 2px)"></div></div>
+        <div class="meter">{mark}</div>
         <div class="risk-word">Aggregated risk posture: <b>{escape(posture_word)}</b></div>
       </div>"""
 
 
-def _risk_posture(summary: dict[str, int]) -> tuple[str, str]:
+def _risk_posture(summary: dict[str, int], complete: bool = True) -> tuple[str, str]:
     if summary.get("critical", 0):
         return "Critical", _SEV_COLOR[_CRIT]
     if summary.get("high", 0):
@@ -547,13 +549,14 @@ def _risk_posture(summary: dict[str, int]) -> tuple[str, str]:
         return "Elevated", _SEV_COLOR[_MED]
     if summary.get("low", 0) or summary.get("info", 0):
         return "Low", _SEV_COLOR[_LOW]
-    return "Clean", "#0ca30c"
+    # Nothing found by a scan that did not finish is not a clean result.
+    return ("Clean", "#0ca30c") if complete else ("Incomplete", "#8a8a94")
 
 
 def _stat_tiles(summary: dict[str, int], report: ScanReport, findings: list[Finding]) -> str:
     total = summary.get("total", 0)
     verified = sum(1 for f in findings if f.verified)
-    vpct = round(verified / total * 100) if total else 100
+    vpct = f"{round(verified / total * 100)}%" if total else "—"
     stats = report.stats or {}
     tiles: list[tuple[str, str, str | None]] = [
         ("Total findings", str(total), None),
@@ -561,7 +564,7 @@ def _stat_tiles(summary: dict[str, int], report: ScanReport, findings: list[Find
          _SEV_COLOR[_CRIT] if summary.get("critical") else None),
         ("High", str(summary.get("high", 0)),
          _SEV_COLOR[_HIGH] if summary.get("high") else None),
-        ("Verified", f"{vpct}%", None),
+        ("Verified", vpct, None),
     ]
     if stats.get("pages_crawled") is not None:
         tiles.append(("Pages tested", str(stats["pages_crawled"]), None))
@@ -576,7 +579,7 @@ def _stat_tiles(summary: dict[str, int], report: ScanReport, findings: list[Find
     return f'<div class="tiles">{"".join(_tile(*t) for t in tiles)}</div>'
 
 
-def _compliance(summary: dict[str, int], findings: list[Finding]) -> str:
+def _compliance(summary: dict[str, int], findings: list[Finding], complete: bool = True) -> str:
     """PCI DSS / GDPR / OWASP ASVS posture, derived from the findings.
 
     A DAST can evidence a weakness; it cannot prove a control is met. So a framework
@@ -593,10 +596,17 @@ def _compliance(summary: dict[str, int], findings: list[Finding]) -> str:
         ("GDPR", not (has_high or exposes_data), "Art. 5(1)(f), 32 — integrity & confidentiality"),
         ("OWASP ASVS L1", not has_real, "Verification requirements"),
     ]
+    def verdict(ok: bool) -> tuple[str, str]:
+        if not ok:
+            return "c-fail", "✖ Gaps found"
+        # A scan that did not finish observed nothing about the rest of the target.
+        if complete:
+            return "c-pass", "No issues observed"
+        return "", "Not assessed (scan incomplete)"
+
     cards = "".join(
         f'<div class="comp-item"><div class="c-name">{escape(name)}</div>'
-        f'<div class="c-stat {"c-pass" if ok else "c-fail"}">'
-        f'{"No issues observed" if ok else "✖ Gaps found"}</div>'
+        f'<div class="c-stat {verdict(ok)[0]}">{verdict(ok)[1]}</div>'
         f'<div class="muted" style="font-size:11.5px;margin-top:4px">{escape(note)}</div></div>'
         for name, ok, note in items
     )
@@ -681,11 +691,19 @@ def _coverage_panel(report: ScanReport) -> str:
 def _analysis(report: ScanReport, findings: list[Finding], summary: dict[str, int]) -> str:
     total = summary.get("total", 0)
     seed = escape(report.target or report.seed_url)
+    done = report.completeness
+    if not total and not done.complete:
+        return (f"The scan of <b>{seed}</b> <b>did not complete</b>. {escape(done.reason)} "
+                "It reported no findings, which is not evidence that there are none: only "
+                "that nothing was observed in what it reached.")
     if not total:
         return (f"The scan of <b>{seed}</b> completed with <b>no verified vulnerabilities</b> "
                 "in the tested surface. Configuration hygiene and coverage are still worth "
                 "reviewing, but nothing exploitable was confirmed.")
     parts = [f"The scan of <b>{seed}</b> surfaced <b>{total}</b> finding(s)."]
+    if not done.complete:
+        parts.append(f"It <b>did not complete</b>: {escape(done.reason)} These findings are "
+                     "real, but they are not the whole picture.")
     sev_bits = [f"{summary[str(s)]} {str(s)}" for s in _SEV_SEQ if summary.get(str(s), 0)]
     if sev_bits:
         parts.append("By severity: " + ", ".join(sev_bits) + ".")
@@ -1101,19 +1119,25 @@ def _findings_by_section(
     return "".join(out)
 
 
+_BANNER_HEAD = {
+    "partial": "Partial results.",
+    "failed": "Scan did not complete.",
+    "unfinished": "Scan still running.",
+}
+
+
 def _partial_banner(report: ScanReport) -> str:
-    """Loud, above-the-fold notice when the scan did not run to completion. A
-    truncated scan's findings are real, but its *absence* of findings is not."""
-    stats = report.stats or {}
-    reason = stats.get("stop_reason")
-    if not reason:
+    """Loud, above-the-fold notice when the scan did not run to completion: failed,
+    stopped, lost its session or never reached the target. Its findings were
+    observed, but its *absence* of findings is not evidence (report-claims R36)."""
+    done = report.completeness
+    if done.complete:
         return ""
     return (
-        '<div class="partial" role="alert"><b>Partial results.</b> This scan stopped '
-        f"before completing (<b>{escape(str(reason))}</b>). Findings below are genuine, "
-        "but anything not yet tested when the scan stopped is absent — a clean section "
-        "here does not mean a clean target. Re-run with a larger budget or deadline for "
-        "full coverage.</div>"
+        f'<div class="partial" role="alert"><b>{_BANNER_HEAD[done.state]}</b> '
+        f"{escape(done.reason)} Findings below were observed before that, but anything "
+        "not tested is absent: a clean section here does not mean a clean target. "
+        "Re-run the scan for full coverage.</div>"
     )
 
 
@@ -1265,12 +1289,15 @@ def render_html(report: ScanReport) -> str:
     total = summary.get("total", 0)
     findings = report.findings_sorted()
     groups = _group_findings(findings)
-    posture_word, posture_color = _risk_posture(summary)
+    complete = report.completeness.complete
+    posture_word, posture_color = _risk_posture(summary, complete)
     strip, legend = _severity_strip(summary)
 
     findings_html = (
         _findings_by_section(groups, report.detected_stack()) if findings
-        else '<p class="none">No verified findings.</p>'
+        else '<p class="none">No verified findings.</p>' if complete
+        else '<p class="none">No findings were observed, but the scan did not complete '
+             '(see the notice above), so this is not a clean result.</p>'
     )
 
     breakdowns_html = (f"""
@@ -1289,7 +1316,7 @@ def render_html(report: ScanReport) -> str:
     compliance_html = (f"""
   <div class="panel">
     <h2 class="sec">Compliance &amp; standards status</h2>
-    {_compliance(summary, findings)}
+    {_compliance(summary, findings, complete)}
   </div>""" if findings else "")
 
     sev_checks = "".join(

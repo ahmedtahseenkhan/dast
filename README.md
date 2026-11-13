@@ -264,7 +264,9 @@ dast-scan https://staging.example.com/ \
   --authorized-by "you@example.com" \   # required: the authorization attestation
   --fail-on high \                       # exit 1 if any High+ finding
   --sarif results.sarif --json results.json
-# exit 0 = clean, 1 = gate tripped, 2 = usage/authorization error, 3 = scan failed
+# exit 0 = clean, 1 = gate tripped, 2 = usage/authorization error,
+#      3 = scan failed or did not complete (stopped early, lost its login); its reports
+#          are still written. --allow-partial gates a partial scan as 0/1 instead.
 ```
 
 Drop [ci/github-action/](ci/github-action/) into a workflow to run it on every PR
@@ -288,7 +290,9 @@ python3 novascan-ci.py --saved-target orders-api \
   --api-definition openapi.yaml \      # optional: test the spec from this commit
   --fail-on-new high \                  # fail only on new/regressed High+ findings
   --sarif novascan.sarif --junit novascan.xml
-# exit 0 = clean, 1 = gate tripped, 2 = usage/token error, 3 = scan failed, 130 = interrupted
+# exit 0 = clean, 1 = gate tripped, 2 = usage/token error, 130 = interrupted,
+#      3 = scan failed or did not complete (stopped early, lost its login, never reached
+#          the target); reports are still downloaded. --allow-partial: gate it as 0/1.
 ```
 
 - `--fail-on-new` trips only on findings the server diff marks new or regressed since

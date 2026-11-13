@@ -6,7 +6,7 @@ import re
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, Field, model_validator
+from pydantic import AfterValidator, BaseModel, Field, computed_field, model_validator
 
 
 def _compiles(pattern: str) -> str:
@@ -599,6 +599,16 @@ class ScanOut(BaseModel):
     # Summary of the imported API definition: format, filename, endpoints, inputs.
     api_definition: dict | None = None
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def completeness(self) -> dict:
+        """``{complete, state, reason}``: whether an empty result from this scan means
+        anything. The dashboard reads it rather than re-deriving the rule, so a failed
+        or stopped scan is never shown as clean (report-claims R36)."""
+        from reports.completeness import scan_completeness
+
+        return scan_completeness(self.status, self.result).to_dict()
+
 
 class TargetIn(BaseModel):
     """Register an application or API to scan repeatedly — from the dashboard, a
@@ -677,6 +687,8 @@ class TargetLastScanOut(BaseModel):
     # so instead of a bare status pill. Null for a scan that completed.
     error: str | None = None
     stop_reason: str | None = None
+    #: ``{complete, state, reason}`` — see ``ScanOut.completeness``.
+    completeness: dict = Field(default_factory=dict)
 
 
 class TargetOut(BaseModel):

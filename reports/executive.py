@@ -32,6 +32,7 @@ from typing import Any
 
 from detection import Finding
 
+from .completeness import SESSION_LOST_MARKER, SESSION_LOST_REASON
 from .model import ScanReport
 from .prioritize import prioritize
 
@@ -212,7 +213,8 @@ class ExecutiveBrief:
     target: str
     scan_id: str
     generated_at: str
-    #: critical | high | medium | low | clean
+    #: critical | high | medium | low | clean | incomplete (nothing open, but the scan
+    #: did not finish, so that is not a clean result)
     posture: str
     posture_label: str
     headline: str
@@ -291,6 +293,7 @@ def _aware(dt: Any) -> datetime | None:
 _POSTURE_LABEL = {
     "critical": "Critical risk", "high": "High risk", "medium": "Moderate risk",
     "low": "Low risk", "clean": "No issues confirmed",
+    "incomplete": "Incomplete scan",
 }
 
 
@@ -315,7 +318,8 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
     sev_counts = Counter(str(f.severity) for f in open_findings)
     total = len(open_findings)
     worst = next((s for s in _SEV_ORDER[:4] if sev_counts.get(s)), None)
-    posture = worst or "clean"
+    done = report.completeness
+    posture = worst or ("clean" if done.complete else "incomplete")
 
     # ---- categories
     grouped: dict[str, list[Finding]] = {}
@@ -368,7 +372,10 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
 
     # ---- headline
     serious = sev_counts.get("critical", 0) + sev_counts.get("high", 0)
-    if total == 0:
+    if total == 0 and not done.complete:
+        headline = (f"The scan of {target} did not complete, so finding nothing does not mean "
+                    "there is nothing to find.")
+    elif total == 0:
         headline = (f"No exploitable weaknesses were confirmed on {target} in the areas this "
                     "scan tested.")
     elif serious:
@@ -409,8 +416,11 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
                 f"{'needs' if rest == 1 else 'need'} a short manual check before anyone acts "
                 f"on {'it' if rest == 1 else 'them'}."
             )
-    else:
+    elif done.complete:
         overview.append(f"The scan{tested_txt} found no open issues.")
+    else:
+        overview.append(f"The scan{tested_txt} found no open issues in what it reached "
+                        "before it ended.")
     if closed:
         overview.append(
             f"{_n(len(closed), 'further finding')} already triaged as false positive, accepted "
@@ -428,14 +438,20 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
             bits.append(f"{len(diff.new)} new")
         if diff.regressed:
             bits.append(f"{len(diff.regressed)} came back after being closed")
+        if diff.severity_increased:
+            bits.append(f"{len(diff.severity_increased)} rated more severe")
+        if diff.not_retested:
+            # Absent now, but this scan stopped before it could check them: neither
+            # fixed nor unchanged (report-claims R34).
+            bits.append(f"{len(diff.not_retested)} not re-tested because this scan did not "
+                        "finish")
         change = ("Since the previous scan: " + _join(bits) + ".") if bits else (
             "Nothing changed since the previous scan.")
 
     # ---- what was not covered
     not_covered: list[str] = []
-    if stats.get("stop_reason"):
-        not_covered.append(f"The scan stopped early ({stats['stop_reason']}); results are "
-                           "partial.")
+    if not done.complete:
+        not_covered.append(done.reason)
     if stats.get("waf_challenge"):
         not_covered.append(f"A {stats['waf_challenge']} bot challenge blocked the scanner; the "
                            "application behind it was not tested.")
@@ -443,6 +459,9 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
         not_covered.append("Only the logged-out part of the site was tested; pages behind a "
                            "login were not.")
     warnings = [str(w) for w in stats.get("coverage_warnings") or []]
+    # The completeness line already says it when the session was lost.
+    said_lost = done.reason.startswith(SESSION_LOST_REASON)
+    warnings = [w for w in warnings if not (said_lost and SESSION_LOST_MARKER in w.lower())]
     not_covered.extend(_first_sentence(w, 200) for w in warnings[:3])
     if len(warnings) > 3:
         not_covered.append(f"…and {_n(len(warnings) - 3, 'further coverage limit')}, listed "
@@ -463,7 +482,7 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
 
 # ------------------------------------------------------------------- html
 _POSTURE_COLOR = {"critical": "#b42318", "high": "#c4320a", "medium": "#a15c07",
-                  "low": "#175cd3", "clean": "#067647"}
+                  "low": "#175cd3", "clean": "#067647", "incomplete": "#5d5d68"}
 
 _CSS = """
 :root{--ink:#17171c; --ink-2:#4a4a55; --muted:#6b6b76; --line:#e4e4ea; --bg:#ffffff;

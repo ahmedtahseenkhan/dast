@@ -76,6 +76,12 @@ _GENERIC_REASON: dict[Requirement, str] = {
 }
 
 
+_LIGHT_REASON = (
+    "This was a light scan (recon, configuration and passive checks only), so this "
+    "control's concern was not probed."
+)
+
+
 @dataclass(frozen=True)
 class ScanCoverage:
     """What this scan was able to test — the input to the not-assessed verdicts.
@@ -92,9 +98,18 @@ class ScanCoverage:
     dynamic: bool | None = None
     profile: str = ""
     warnings: tuple[str, ...] = ()
+    #: Why the scan did not finish (failed, stopped, lost its session, never reached
+    #: the target), or "" when it did. A control with no findings in such a scan was
+    #: not assessed: nothing observed is not "no issues observed" (report-claims R18).
+    incomplete: str = ""
 
     @classmethod
-    def from_stats(cls, stats: dict[str, Any] | None) -> ScanCoverage:
+    def from_stats(
+        cls, stats: dict[str, Any] | None, *, status: str | None = None
+    ) -> ScanCoverage:
+        """``status`` is the scan's; without it only the stats decide completeness."""
+        from reports.completeness import scan_completeness
+
         stats = stats or {}
 
         def flag(key: str) -> bool | None:
@@ -107,6 +122,7 @@ class ScanCoverage:
             dynamic=flag("dynamic"),
             profile=str(stats.get("profile") or ""),
             warnings=tuple(str(w) for w in (stats.get("coverage_warnings") or [])),
+            incomplete=scan_completeness(status, stats).reason,
         )
 
     def reason_unmet(self, requirement: Requirement) -> str | None:
@@ -130,6 +146,10 @@ class ScanCoverage:
         }[requirement]
         if flag is False:
             return _GENERIC_REASON[requirement]
+        # A light scan leaves ``active`` on but runs only the cheap allowlist: the
+        # injection sweeps an active control is about never ran (report-claims R18).
+        if requirement is Requirement.ACTIVE and self.profile == "light":
+            return _LIGHT_REASON
         return None
 
     def unmet(self, requirements: frozenset[Requirement]) -> list[str]:
@@ -237,11 +257,12 @@ def _build_standard(
         for c in controls:
             by_control[c.id].append(f)
 
+    stopped = [coverage.incomplete] if coverage.incomplete else []
     results = [
         ControlResult(
             control=c,
             findings=list(by_control[c.id]),
-            not_assessed_reasons=coverage.unmet(c.requires),
+            not_assessed_reasons=stopped + coverage.unmet(c.requires),
             coverage_caveats=coverage.unmet(c.partial),
         )
         for c in standard.controls
@@ -273,7 +294,8 @@ def build_compliance_report(
             f"Unknown compliance standard(s): {', '.join(unknown)}. "
             f"Supported: {', '.join(STANDARDS)}"
         )
-    cov = coverage if coverage is not None else ScanCoverage.from_stats(scan.stats)
+    cov = (coverage if coverage is not None
+           else ScanCoverage.from_stats(scan.stats, status=scan.status))
     findings = scan.findings_sorted()
     return ComplianceReport(
         scan=scan,

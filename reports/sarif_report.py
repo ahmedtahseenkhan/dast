@@ -47,10 +47,12 @@ def _target_host(report: ScanReport) -> str:
 
 def _invocation(report: ScanReport) -> dict[str, Any]:
     stats = report.stats or {}
+    done = report.completeness
     inv: dict[str, Any] = {
-        # A scan that stopped early (budget, deadline, cancel) did not run to
-        # completion — say so, rather than letting a partial scan read as a full one.
-        "executionSuccessful": report.status == "completed",
+        # A scan that failed, stopped early (budget, deadline, cancel), lost its session
+        # or never reached the target did not run to completion — say so, rather than
+        # letting a partial scan read as a full one.
+        "executionSuccessful": done.complete,
     }
     start = _utc(stats.get("started_at")) or _utc(report.started_at)
     end = _utc(stats.get("finished_at")) or _utc(report.finished_at)
@@ -58,13 +60,13 @@ def _invocation(report: ScanReport) -> dict[str, Any]:
         inv["startTimeUtc"] = start
     if end:
         inv["endTimeUtc"] = end
-    if stats.get("stop_reason"):
-        inv["exitCodeDescription"] = str(stats["stop_reason"])
-    warnings = stats.get("coverage_warnings") or []
-    if warnings:
-        inv["toolExecutionNotifications"] = [
-            {"level": "warning", "message": {"text": str(w)}} for w in warnings
-        ]
+    if not done.complete:
+        inv["exitCodeDescription"] = done.reason
+    notes = [{"level": "error", "message": {"text": done.reason}}] if not done.complete else []
+    notes += [{"level": "warning", "message": {"text": str(w)}}
+              for w in stats.get("coverage_warnings") or []]
+    if notes:
+        inv["toolExecutionNotifications"] = notes
     props = {k: stats[k] for k in ("profile", "requests_sent", "authenticated") if k in stats}
     if props:
         inv["properties"] = props

@@ -215,6 +215,33 @@ def test_failed_scan_exits_3(server, monkeypatch, capsys) -> None:  # type: igno
     assert "authentication_failed" in capsys.readouterr().err
 
 
+def test_completed_scan_that_lost_its_session_warns_partial(server, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
+    # End to end: the server's ScanOut.completeness reaches the client.
+    _save_target(server["http"])
+
+    def lost(record):  # type: ignore[no-untyped-def]
+        apimain.state.repo.update_scan(record.id, status="completed",
+                                       result={"findings": 0, "session_lost": True})
+
+    monkeypatch.setattr(apimain.state, "launch", lost)
+    assert ci.main(["--saved-target", "orders-api"]) == 3
+    err = capsys.readouterr().err
+    assert "session was lost" in err and "PARTIAL results" in err
+    assert ci.main(["--saved-target", "orders-api", "--allow-partial"]) == 0
+
+
+def test_stopped_scan_fails_the_build(server, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
+    _save_target(server["http"])
+
+    def stopped(record):  # type: ignore[no-untyped-def]
+        apimain.state.repo.update_scan(record.id, status="stopped",
+                                       result={"findings": 0, "stop_reason": "deadline"})
+
+    monkeypatch.setattr(apimain.state, "launch", stopped)
+    assert ci.main(["--saved-target", "orders-api", "--fail-on", "high"]) == 3
+    assert "(deadline)" in capsys.readouterr().err
+
+
 def test_timeout_cancels_the_scan(server, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     _save_target(server["http"])
     monkeypatch.setattr(apimain.state, "launch", lambda record: None)  # stays queued

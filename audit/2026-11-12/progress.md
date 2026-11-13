@@ -247,6 +247,31 @@ not already fixed in phases 1–2c are grouped by shared cause and fixed class b
   compliance, JSON and CLI reports print that record and when it was taken. A scan
   from before says "Not recorded at scan time". The CLI no longer lists every
   target's grants.
+- *4e — incomplete scans never read clean (R18, R34, R36, R6, R37).* One rule,
+  `reports/completeness.py` `scan_completeness(status, result)`: failed, refused,
+  running, stopped/cancelled or any stop_reason, session lost, target unreachable →
+  not complete, with a one-sentence reason. The result now records `session_lost` and
+  `unreachable` as fields (older records are read from the warning / note text). Every
+  surface that decided "clean" reads it: HTML posture "Incomplete" (no meter mark),
+  banner on every shortfall (was stop_reason only; no longer vouches "findings are
+  genuine"), analysis text, empty report "Verified —" (was 100%), HTML compliance cards
+  "Not assessed"; executive posture "incomplete" / headline / not-covered line; the
+  compliance report marks every control without findings "not assessed" and reads
+  "Scan incomplete", and a light profile no longer counts as an active assessment;
+  JUnit drops the passing case and adds an `<error>` case; SARIF
+  executionSuccessful + an error notification; JSON and compliance JSON carry
+  `completeness`; the e-mail summary and subject; Slack/Teams/webhook "ended before
+  completing"; the API's ScanOut and target last-scan carry `completeness`, so the
+  dashboard shows "incomplete" not "clean" and the scan page warns on every shortfall.
+  CI (decided 2026-11-13: a partial scan fails the build): `dast-scan` (local and
+  remote) and novascan_ci.py exit 3 for an incomplete scan when the gate did not trip
+  (1 still wins), after writing/downloading its reports; `--allow-partial` restores
+  0/1 with a warning. Local `dast-scan` now writes a stopped scan's reports (it exited
+  before writing them).
+  The diff uses the same rule (a session-lost scan marks nothing fixed), and the brief,
+  e-mail and dashboard count "not re-tested" and "severity up" — never "Nothing
+  changed" over them. `tests/test_scan_completeness.py`, plus exit-code tests in
+  test_cli, test_cli_remote and test_ci_client (all fail against HEAD).
 
 ## Still open (in order)
 
@@ -260,8 +285,7 @@ not already fixed in phases 1–2c are grouped by shared cause and fixed class b
    timing cohorts sampled in sequence, claims about tests never run (postMessage,
    secret-in-url query branch, cloud bucket names), edge-vs-app attribution
    (observed_at), mobile. Class 3 still needs its own regression tests.
-3. Phase 4 — rest: MITRE by check_id substring (R27); partial/failed scans read
-   "Clean" (R18, R34, R36); triage ignored by totals/compliance/SARIF/JUnit (R13, R41);
-   mobile CWEs in the STRIDE/MASVS tables.
+3. Phase 4 — rest: triage ignored by totals/compliance/SARIF/JUnit (R13, R41); MITRE
+   by check_id substring (R27); mobile CWEs in the STRIDE/MASVS tables.
 4. Phase 5 — scan execution (pass order under a deadline, coverage comparability,
    end-of-scan OAST sweep).

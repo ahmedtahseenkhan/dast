@@ -12,6 +12,7 @@ from datetime import datetime
 
 from detection import Finding, Severity
 
+from .completeness import Completeness, scan_completeness
 from .diff import ScanDiff
 
 _SEVERITY_ORDER = [
@@ -97,6 +98,12 @@ class ScanReport:
 
         stored = (self.stats or {}).get("stack")
         return stored if isinstance(stored, list) else stack_from_findings(self.findings)
+
+    @property
+    def completeness(self) -> Completeness:
+        """Whether this scan finished testing what it set out to: an empty result from
+        one that did not is not a clean result (report-claims R18, R34, R36)."""
+        return scan_completeness(self.status, self.stats)
 
     @property
     def brand_name(self) -> str:

@@ -57,6 +57,16 @@ export interface ScanResult {
   reverified?: { attempted: number; confirmed: number }
 }
 
+/** Whether an empty result from a scan means anything. Computed server-side with
+ *  the rule every report uses: a failed, stopped, session-lost or unreachable scan
+ *  is not complete, so it never reads as clean. */
+export interface Completeness {
+  complete: boolean
+  state: 'complete' | 'partial' | 'failed' | 'unfinished'
+  /** One sentence; empty when complete. */
+  reason: string
+}
+
 export interface Scan {
   id: string
   target: string | null
@@ -83,6 +93,7 @@ export interface Scan {
   saved_target_id?: string | null
   /** Summary of the API definition the scan imported (never the document). */
   api_definition?: ApiDefinitionSummary | null
+  completeness?: Completeness
 }
 
 export type ApiDefinitionFormat =
@@ -274,6 +285,7 @@ export interface Target {
     /** Why a failed / stopped scan ended; null when it completed. */
     error?: string | null
     stop_reason?: string | null
+    completeness?: Completeness
   } | null
   schedule_ids: string[]
   created_at: string | null
@@ -416,12 +428,14 @@ export interface ScanDiff {
   current_scan_id: string
   baseline_scan_id: string | null
   has_baseline: boolean
-  summary: { new: number; fixed: number; unchanged: number; regressed: number; severity_increased: number; total_current: number }
+  summary: { new: number; fixed: number; unchanged: number; regressed: number; severity_increased: number; not_retested: number; total_current: number }
   new: DiffRow[]
   regressed: DiffRow[]
   fixed: DiffRow[]
   unchanged: DiffRow[]
   severity_increased: DiffRow[]
+  /** In the previous scan, absent now, but this scan did not finish: not fixed. */
+  not_retested: DiffRow[]
 }
 
 export type Role = 'viewer' | 'operator' | 'admin'

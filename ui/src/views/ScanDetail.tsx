@@ -181,8 +181,11 @@ export function ScanDetail() {
       )}
       <Notice error={actionErr} />
       {scan.error && <Notice error={friendlyError(scan.error)} />}
-      {!running && r?.stop_reason && (
-        <Notice error={`Scan ended early — ${r.stop_reason}. Results are partial.`} />
+      {/* Every way a scan can fall short (failed, stopped, lost its session, never
+          reached the target), from the server's completeness rule — not stop_reason
+          alone, which left a failed or logged-out scan with no warning at all. */}
+      {!running && scan.completeness && !scan.completeness.complete && (
+        <Notice error={`${scan.completeness.reason} Results are partial: no findings here does not mean none exist.`} />
       )}
       {!running && r?.note && <Notice error={r.note} />}
 
@@ -583,11 +586,12 @@ function ScanHealth({ scan }: { scan: Scan }) {
   )
 }
 
-const DIFF_GROUPS: { key: 'regressed' | 'new' | 'severity_increased' | 'fixed'; label: string; hint: string }[] = [
+const DIFF_GROUPS: { key: 'regressed' | 'new' | 'severity_increased' | 'fixed' | 'not_retested'; label: string; hint: string }[] = [
   { key: 'regressed', label: 'Regressed', hint: 'was fixed, or seen in an earlier scan, and is back' },
   { key: 'new', label: 'New', hint: 'first time seen on this target' },
   { key: 'severity_increased', label: 'Severity up', hint: 'present before, now rated higher' },
   { key: 'fixed', label: 'Fixed', hint: 'in the previous scan, not in this one' },
+  { key: 'not_retested', label: 'Not re-tested', hint: 'in the previous scan; this scan did not finish, so it never checked' },
 ]
 
 /** This scan against the previous scan of the same target: what changed. Hidden
@@ -609,7 +613,8 @@ function DiffPanel({ scanId }: { scanId: string }) {
   if (!diff || !diff.has_baseline) return null
 
   const s = diff.summary
-  const changed = s.new + s.regressed + s.fixed + s.severity_increased
+  // Not re-tested is a change in what is known: never "No change" (report-claims R34).
+  const changed = s.new + s.regressed + s.fixed + s.severity_increased + (s.not_retested ?? 0)
   return (
     <>
       <Card title="Since last scan" right={

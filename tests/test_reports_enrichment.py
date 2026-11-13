@@ -243,7 +243,8 @@ def test_sarif_stopped_scan_is_not_successful_and_id_without_scan_id() -> None:
                            stats={"stop_reason": "budget"}))["runs"][0]
     (inv,) = run["invocations"]
     assert inv["executionSuccessful"] is False
-    assert inv["exitCodeDescription"] == "budget"
+    assert "(budget)" in inv["exitCodeDescription"]
+    assert inv["toolExecutionNotifications"][0]["level"] == "error"
     assert run["automationDetails"]["id"] == "novascan/app.example.com"
 
 

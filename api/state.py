@@ -41,6 +41,7 @@ from recon.cloud_storage import probe_cloud_storage
 from recon.dns_records import resolve_cname_chain
 from recon.email_security import probe_email_security
 from reports import ScanDiff, compute_diff
+from reports.completeness import scan_completeness
 from scanner.crawler import CrawlConfig, Crawler, DynamicCrawler
 from scanner.crawler.dom_probe import PlaywrightDomRenderer
 from scanner.crawler.dom_probe import available as dom_available
@@ -2060,12 +2061,10 @@ class AppState(IdentityMixin):
             # In the current shape: an older scan listed host-wide conditions once per
             # page, under fingerprints no current finding has.
             known.update(f.fingerprint for f in normalize(self.repo.get_findings(s["id"])))
-        # A scan that stopped early (time limit, a stop, a budget) can't say a baseline
-        # finding is fixed — only that it didn't get to it. Same test the report's
-        # "Partial results" banner uses.
-        complete = current.get("status") == "completed" and not (
-            (current.get("result") or {}).get("stop_reason")
-        )
+        # A scan that did not finish (time limit, a stop, a budget, a lost session)
+        # can't say a baseline finding is fixed — only that it didn't get to it. The
+        # same test every report's completeness reads.
+        complete = scan_completeness(current.get("status"), current.get("result")).complete
         return compute_diff(
             baseline_findings,
             current_findings,
@@ -3524,6 +3523,10 @@ class AppState(IdentityMixin):
                 "links_found": record.links_found,
                 "requests_sent": governed.requests_sent,
                 "stop_reason": stop_reason,
+                # Structured, so completeness never has to be read off warning text:
+                # either one means an empty result is not a clean one.
+                "session_lost": record.session_lost,
+                "unreachable": unreachable,
                 # The scan profile and seed-page signals travel with the result so a
                 # report can say what kind of scan this was and why a crawl was short.
                 "profile": record.profile,

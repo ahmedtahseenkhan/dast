@@ -65,6 +65,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--fail-on", choices=list(_SEV_RANK), default=None,
                    help="Exit 1 if any finding is at or above this severity.")
+    p.add_argument("--allow-partial", action="store_true",
+                   help="Gate a scan that did not complete (stopped early, lost its login, "
+                        "never reached the target) like a complete one, instead of exiting "
+                        "3. Its reports are written either way.")
     # Defaults are filled in after parsing (see _fill_defaults) so a --saved-target
     # scan only overrides the settings the caller actually passed.
     p.add_argument("--max-depth", type=int, default=None, help="Crawl depth (default 2).")
@@ -536,7 +540,9 @@ async def _run(opts: argparse.Namespace) -> int:
         print(f"scanning {opts.target} (scope: {host}) ...", file=sys.stderr)
     await state.run_scan(record)
 
-    if record.status not in {"completed"}:
+    # A stopped scan still writes its reports (they say they are partial); one that
+    # failed, was refused or cancelled has nothing to report.
+    if record.status not in {"completed", "stopped"}:
         print(f"scan {record.status}: {record.error}", file=sys.stderr)
         return 3
 
@@ -545,6 +551,9 @@ async def _run(opts: argparse.Namespace) -> int:
         print(f"authenticated session: {authed}", file=sys.stderr)
 
     report = _build_report(state, record)
+    done = report.completeness
+    if not done.complete:
+        print(f"warning: {done.reason} These are PARTIAL results", file=sys.stderr)
     if opts.json_path:
         _write(opts.json_path, json.dumps(to_json(report), indent=2))
     if opts.sarif_path:
@@ -594,7 +603,14 @@ async def _run(opts: argparse.Namespace) -> int:
             _write(opts.compliance_json_path, json.dumps(to_compliance_json(compliance), indent=2))
 
     _print_summary(report, quiet=opts.quiet)
-    return 1 if _gate_tripped(record.findings, opts.fail_on) else 0
+    if _gate_tripped(record.findings, opts.fail_on):
+        return 1
+    # Finding nothing in part of the target is not a pass.
+    if not done.complete and not opts.allow_partial:
+        print("gate: FAILED: the scan did not complete (--allow-partial gates partial "
+              "results anyway)", file=sys.stderr)
+        return 3
+    return 0
 
 
 def _write(path: str, content: str) -> None:

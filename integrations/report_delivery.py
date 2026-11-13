@@ -234,8 +234,13 @@ def render_report_summary(
     scan_url: str | None,
     share_url: str | None,
     since_last: Mapping | None,
+    incomplete: str = "",
 ) -> tuple[str, str]:
     """Short plain-language email body for a report. Returns ``(text, html)``.
+
+    ``incomplete``: why the scan did not finish (``ScanReport.completeness.reason``),
+    or "" when it did. A scan that did not finish is never summarised as having
+    found no vulnerabilities (report-claims R36).
 
     ``report_stats`` (all optional): ``target``, ``seed_url``, ``scan_id``, ``status``,
     ``finished_at`` (datetime or str), ``requests``, ``endpoints``.
@@ -254,7 +259,10 @@ def render_report_summary(
     total = sum(counts.values())
     urgent = counts["critical"] + counts["high"]
 
-    if total == 0:
+    if total == 0 and incomplete:
+        headline = (f"The scan of {target} did not complete, so finding nothing does not "
+                    "mean there is nothing to find.")
+    elif total == 0:
         headline = f"The scan of {target} found no vulnerabilities."
     elif urgent:
         headline = (
@@ -271,12 +279,17 @@ def render_report_summary(
         bits = [f"{new} new", f"{fixed} fixed"]
         if regressed:
             bits.append(f"{regressed} came back")
+        not_retested = _int(since_last.get("not_retested"))
+        if not_retested:
+            bits.append(f"{not_retested} not re-tested")
         change = "Since the last scan: " + ", ".join(bits) + "."
 
     scan_link = _safe_link(scan_url)
     share_link = _safe_link(share_url)
 
     lines = [headline]
+    if incomplete:
+        lines.append(incomplete)
     if breakdown:
         lines.append("By severity: " + ", ".join(breakdown) + ".")
     if change:
@@ -300,8 +313,10 @@ def render_report_summary(
     html_parts = [
         "<html><body style='font-family:sans-serif;color:#1a1a19'>",
         f"<p style='font-size:16px'>{escape(headline)}</p>",
-        f"<table role='presentation'><tr>{cells}</tr></table>",
     ]
+    if incomplete:
+        html_parts.append(f"<p style='color:#8a4b00'>{escape(incomplete)}</p>")
+    html_parts.append(f"<table role='presentation'><tr>{cells}</tr></table>")
     if change:
         html_parts.append(f"<p>{escape(change)}</p>")
     if finished_txt:

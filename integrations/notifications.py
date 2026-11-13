@@ -170,6 +170,21 @@ def payload_max_severity(payload: Mapping) -> str | None:
 
 
 # ============================================================ payload builders
+def _completeness(scan: Mapping):  # type: ignore[no-untyped-def]
+    """Whether the scan finished, read with the same rule as every report: a stopped
+    scan with no findings is announced as incomplete, never as clean."""
+    from reports.completeness import scan_completeness
+
+    return scan_completeness(scan.get("status"), scan.get("result"))
+
+
+def _breakdown(counts: Mapping, done) -> str:  # type: ignore[no-untyped-def]
+    parts = [f"{counts[s]} {s}" for s in _SEVERITY_ORDER if counts.get(s)]
+    if parts:
+        return ", ".join(parts)
+    return "no findings" if done.complete else "no findings in what it reached"
+
+
 def build_webhook_payload(scan: dict, findings: list[Finding] | list[dict]) -> dict[str, Any]:
     return {
         "event": "scan.completed",
@@ -178,6 +193,7 @@ def build_webhook_payload(scan: dict, findings: list[Finding] | list[dict]) -> d
             "target": scan.get("target"),
             "seed_url": scan.get("seed_url"),
             "status": scan.get("status"),
+            "completeness": _completeness(scan).to_dict(),
             "finished_at": _iso(scan.get("finished_at")),
         },
         "summary": severity_counts(findings),
@@ -196,14 +212,15 @@ def build_webhook_payload(scan: dict, findings: list[Finding] | list[dict]) -> d
 def build_slack_payload(scan: dict, findings: list[Finding] | list[dict]) -> dict[str, Any]:
     counts = severity_counts(findings)
     target = scan.get("target") or scan.get("seed_url") or "target"
-    parts = [f"{counts[s]} {s}" for s in _SEVERITY_ORDER if counts.get(s)]
-    breakdown = ", ".join(parts) if parts else "no findings"
+    done = _completeness(scan)
+    breakdown = _breakdown(counts, done)
     top = _top_findings(findings, limit=3)
     top_txt = "".join(f"\n• {_get(f, 'title')} ({_sev(f)})" for f in top)
     status = scan.get("status", "completed")
+    caveat = "" if done.complete else f" {done.reason}"
     text = (
         f":shield: DAST scan of *{target}* {status} — {breakdown} "
-        f"({counts['total']} total).{top_txt}"
+        f"({counts['total']} total).{caveat}{top_txt}"
     )
     return {"text": text}
 
@@ -252,14 +269,17 @@ def summarise_event(event: str, payload: Mapping) -> EventSummary:
     if event == "scan.completed":
         findings = list(payload.get("findings") or [])
         counts = severity_counts(findings)
-        parts = [f"{counts[s]} {s}" for s in _SEVERITY_ORDER if counts.get(s)]
-        breakdown = ", ".join(parts) if parts else "no findings"
+        done = _completeness(scan)
+        breakdown = _breakdown(counts, done)
         facts = [("Target", str(target)), ("Findings", f"{breakdown} ({counts['total']} total)")]
+        if not done.complete:
+            facts.append(("Coverage", done.reason))
         for f in _top_findings(findings, limit=3):
             facts.append((_sev(f).capitalize(), str(_get(f, "title"))))
+        title = (f"Scan of {target} completed" if done.complete
+                 else f"Scan of {target} ended before completing")
         return EventSummary(
-            f"Scan of {target} completed", f"{breakdown} ({counts['total']} total)",
-            tuple(facts), color, scan_url,
+            title, f"{breakdown} ({counts['total']} total)", tuple(facts), color, scan_url,
         )
     if event == "scan.failed":
         error = str(payload.get("error") or "unknown error")

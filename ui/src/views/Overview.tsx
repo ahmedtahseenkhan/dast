@@ -38,6 +38,8 @@ interface Surface {
     id: string; status: string; at: string | null; finishedAt: string | null; counts: Record<string, number>
     /** Why it failed or stopped, when it did. */
     reason: string | null
+    /** False when the scan did not finish: no findings is then not "clean". */
+    complete: boolean
   } | null
   scans30: number
   schedules: number
@@ -135,7 +137,7 @@ export function Overview() {
     const recent = (at: string | null) => (ageDays(at) ?? 99) < 30
     const reasonOf = (s: Scan) => friendlyError(s.error) || friendlyError(s.result?.stop_reason) || null
     const fromScan = (s: Scan): Surface['last'] =>
-      ({ id: s.id, status: s.status, at: s.started_at, finishedAt: s.finished_at, counts: s.result?.findings_by_severity ?? {}, reason: reasonOf(s) })
+      ({ id: s.id, status: s.status, at: s.started_at, finishedAt: s.finished_at, counts: s.result?.findings_by_severity ?? {}, reason: reasonOf(s), complete: s.completeness?.complete ?? s.status === 'completed' })
     if (targets.length) {
       return targets.map((t) => {
         // A scan belongs to this target when it was launched from it, or when it is
@@ -155,6 +157,7 @@ export function Overview() {
               id: server.id, status: server.status, at: server.created_at, finishedAt: server.finished_at,
               counts: server.findings_by_severity,
               reason: friendlyError(server.error) || friendlyError(server.stop_reason) || null,
+              complete: server.completeness?.complete ?? server.status === 'completed',
             } : null
         return {
           id: t.id, name: t.name, url: t.seed_url, kind: t.kind, targetId: t.id,
@@ -422,7 +425,7 @@ export function Overview() {
                       )}
                     </td>
                     <td>
-                      {s.last && !lastRunning ? <FindingCounts counts={s.last.counts} /> : <span className="muted">—</span>}
+                      {s.last && !lastRunning ? <FindingCounts counts={s.last.counts} complete={s.last.complete} /> : <span className="muted">—</span>}
                     </td>
                     <td className="num muted">{lastRunning ? '…' : fmtDuration(s.last?.at, s.last?.finishedAt)}</td>
                     <td className="num">{s.scans30 ? `${s.scans30} scan${s.scans30 === 1 ? '' : 's'}` : <span className="muted">—</span>}</td>
@@ -484,7 +487,7 @@ export function Overview() {
                       {FAILED.has(s.status) && (friendlyError(s.error) || friendlyError(s.result?.stop_reason)) ? ` · ${friendlyError(s.error) || friendlyError(s.result?.stop_reason)}` : ''}
                     </div>
                   </span>
-                  {s.result?.findings_by_severity && !RUNNING.has(s.status) ? <FindingCounts counts={s.result.findings_by_severity} bar={false} /> : null}
+                  {s.result?.findings_by_severity && !RUNNING.has(s.status) ? <FindingCounts counts={s.result.findings_by_severity} bar={false} complete={s.completeness?.complete ?? s.status === 'completed'} /> : null}
                   {RUNNING.has(s.status) ? <span className="pill running"><span className="spinner" /></span> : <StatusPill status={s.status} />}
                 </div>
               ))}
@@ -514,9 +517,10 @@ function SegBar({ parts }: { parts: { key: string; cls: string; label: string; v
 }
 
 /** Findings by severity for one scan: a mini bar plus lettered counts. */
-function FindingCounts({ counts, bar = true }: { counts: Record<string, number>; bar?: boolean }) {
+function FindingCounts({ counts, bar = true, complete = true }: { counts: Record<string, number>; bar?: boolean; complete?: boolean }) {
   const shown = SEVERITIES.filter((s) => counts[s])
-  if (!shown.length) return <span className="muted">clean</span>
+  // Nothing found by a scan that did not finish is not a clean result.
+  if (!shown.length) return <span className="muted">{complete ? 'clean' : 'incomplete'}</span>
   const text = shown.map((s) => `${counts[s]} ${s}`).join(', ')
   return (
     <span aria-label={text}>

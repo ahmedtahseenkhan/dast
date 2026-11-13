@@ -16,7 +16,10 @@ the reports and exits with a code the pipeline can branch on:
   1    scan finished; the gate tripped — a finding at/above --fail-on, a check the
        policy marks "fail", or API coverage below the policy's minimum
   2    usage error, bad token/role (401/403), or the server refused the request
-  3    connection/TLS error, server error, scan failed/refused/cancelled, or timeout
+  3    connection/TLS error, server error, scan failed/refused/cancelled, or timeout;
+       or the scan did not complete (stopped early, lost its login, never reached the
+       target) and the gate did not trip: finding nothing in part of the target is not
+       a pass. Reports are still written. ``--allow-partial`` gates it as 0/1 instead.
   130  interrupted (the scan this run started is cancelled first)
 
 A ``--policy`` file (JSON) refines the gate per check: "fail" breaks the build,
@@ -216,6 +219,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Print a commented example policy file and exit.")
     gate.add_argument("--include-triaged", action="store_true",
                       help="Count findings triaged false_positive/accepted_risk too.")
+    gate.add_argument("--allow-partial", action="store_true",
+                      help="Gate a scan that did not complete (stopped early, lost its "
+                           "login) like a complete one, instead of exiting 3.")
 
     out = p.add_argument_group("reports")
     for fmt in REPORTS:
@@ -526,9 +532,9 @@ def conclude(
     if status not in ("completed", "stopped"):
         _log(f"scan {status}: {scan.get('error')}")
         return 3
-    if status == "stopped":
-        reason = (scan.get("result") or {}).get("stop_reason") or scan.get("error") or "budget"
-        _log(f"warning: the scan stopped early ({reason}); these are PARTIAL results")
+    partial = _partial_reason(scan)
+    if partial:
+        _log(f"warning: {partial} These are PARTIAL results")
 
     for fmt, name in REPORTS.items():
         dest = getattr(opts, f"{fmt}_path")
@@ -589,7 +595,25 @@ def conclude(
         tripped = tripped or _tripped(gated(changed), opts.fail_on_new)
     if tripped:
         _log("gate: FAILED")
-    return 1 if tripped else 0
+        return 1
+    if partial and not getattr(opts, "allow_partial", False):
+        _log("gate: FAILED: the scan did not complete, so finding nothing in the rest of "
+             "the target is not a pass (--allow-partial gates partial results anyway)")
+        return 3
+    return 0
+
+
+def _partial_reason(scan: dict) -> str:
+    """Why the scan did not complete, or "" when it did. The server's completeness
+    field covers every case (stopped, lost session, unreachable); an older server
+    without it is judged on status alone."""
+    done = scan.get("completeness")
+    if isinstance(done, dict) and "complete" in done:
+        return "" if done["complete"] else str(done.get("reason") or "The scan did not complete.")
+    if scan.get("status") == "stopped":
+        reason = (scan.get("result") or {}).get("stop_reason") or scan.get("error") or "budget"
+        return f"The scan stopped early ({reason})."
+    return ""
 
 
 def _cancel(client: Client, scan_id: str) -> None:

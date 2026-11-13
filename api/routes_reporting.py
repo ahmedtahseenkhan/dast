@@ -485,11 +485,13 @@ async def _send(st: Any, row: Mapping, *, now: datetime, actor: str | None) -> d
         {"target": record.target, "seed_url": record.seed_url, "scan_id": record.id,
          "status": record.status, "finished_at": record.finished_at},
         by_severity, scan_url=public_scan_url(scan_id), share_url=share_link,
-        since_last=since_last,
+        since_last=since_last, incomplete=report.completeness.reason,
     )
     org = m._branding(st).get("org_name") or "NovaScan"
     total = sum(int(v or 0) for k, v in by_severity.items() if k != "total")
-    subject = f"{org} security report: {record.target or record.seed_url} ({total} finding(s))"
+    found = f"{total} finding(s)" if report.completeness.complete else (
+        f"incomplete scan, {total} finding(s)")
+    subject = f"{org} security report: {record.target or record.seed_url} ({found})"
     try:
         message = build_report_email(
             subject=subject, recipients=list(row.get("recipients") or []),

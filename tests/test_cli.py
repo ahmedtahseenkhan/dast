@@ -260,3 +260,35 @@ def test_empty_server_flag_forces_local_mode(monkeypatch) -> None:  # type: igno
         respx.route(host="app.example.com").mock(side_effect=_safe)
         code = main(["--server", "", TARGET, "--authorized-by", "t", "--quiet", "--passive"])
     assert code == 0
+
+
+# -------------------------------------------------- a scan that did not complete
+def _ended(status: str, result: dict):  # type: ignore[no-untyped-def]
+    async def run_scan(self, record):  # type: ignore[no-untyped-def]
+        record.status, record.result, record.findings = status, dict(result), []
+    return run_scan
+
+
+@pytest.mark.parametrize("status, result", [
+    ("stopped", {"stop_reason": "deadline reached"}),
+    ("completed", {"session_lost": True}),
+])
+def test_an_incomplete_scan_exits_3_but_writes_its_reports(  # type: ignore[no-untyped-def]
+        status, result, tmp_path, monkeypatch, capsys) -> None:
+    from api.state import AppState
+
+    monkeypatch.setattr(AppState, "run_scan", _ended(status, result))
+    out = tmp_path / "report.json"
+    code = main([TARGET, "--authorized-by", "tester@corp", "--fail-on", "high",
+                 "--json", str(out), "--quiet"])
+    assert code == 3  # finding nothing in part of the target is not a pass
+    assert json.loads(out.read_text())["scan"]["completeness"]["complete"] is False
+    assert "PARTIAL results" in capsys.readouterr().err
+
+
+def test_allow_partial_gates_an_incomplete_scan_like_a_complete_one(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    from api.state import AppState
+
+    monkeypatch.setattr(AppState, "run_scan", _ended("stopped", {"stop_reason": "deadline"}))
+    assert main([TARGET, "--authorized-by", "tester@corp", "--fail-on", "high", "--quiet",
+                 "--allow-partial"]) == 0

@@ -4,7 +4,10 @@ CI systems (Jenkins, GitLab, Azure DevOps, GitHub) render JUnit XML as a test re
 and can fail a build on failures. We map each finding to a failing ``<testcase>`` so a
 scan surfaces in the pipeline UI exactly like a failing test, grouped under one
 ``<testsuite>`` per target. A clean scan emits a single passing testcase so the suite
-reads as green rather than empty.
+reads as green rather than empty. A scan that did not complete (failed, stopped,
+lost its login, never reached the target) never emits that passing case
+(report-claims R36): it adds an ``<error>`` case instead, which fails the build, as
+the CI clients' exit code 3 does.
 
 SECURITY: findings carry live payloads; every value is XML-escaped (text via
 ``escape``, attributes via ``quoteattr``) so the document can never be broken — or
@@ -46,13 +49,26 @@ def _failure_body(f: Finding) -> str:
     return "\n".join(line for line in lines if line)
 
 
+def _completeness_case(report: ScanReport) -> str:
+    """The failing testcase standing for a scan that did not complete; "" for one
+    that did."""
+    done = report.completeness
+    if done.complete:
+        return ""
+    msg, body = quoteattr(done.reason), escape(done.reason)
+    return (f'    <testcase name="scan-did-not-complete" classname="dast.completeness">\n'
+            f'      <error message={msg} type={quoteattr(done.state)}>{body}</error>\n'
+            f"    </testcase>")
+
+
 def to_junit(report: ScanReport) -> str:
     findings = report.findings_sorted()
     suite_name = report.target or report.seed_url
-    total = len(findings) or 1  # a clean scan still has one (passing) testcase
     failures = len(findings)
+    incomplete = _completeness_case(report)
+    errors = 1 if incomplete else 0
 
-    cases: list[str] = []
+    cases: list[str] = [incomplete] if incomplete else []
     if findings:
         for f in findings:
             body = escape(_failure_body(f))
@@ -64,18 +80,19 @@ def to_junit(report: ScanReport) -> str:
                 f"{body}</failure>\n"
                 f"    </testcase>"
             )
-    else:
+    elif not incomplete:
+        # Only a scan that finished can pass on the strength of finding nothing.
         cases.append(
             '    <testcase name="no-verified-findings" classname="dast.clean"/>'
         )
+    total = len(cases)
 
     body = "\n".join(cases)
+    counts = f'failures="{failures}" errors="{errors}"'
     return (
         '<?xml version="1.0" encoding="utf-8"?>\n'
-        f"<testsuites name={quoteattr(report.tool_name)} tests=\"{total}\" "
-        f'failures="{failures}" errors="0">\n'
-        f"  <testsuite name={quoteattr(suite_name)} tests=\"{total}\" "
-        f'failures="{failures}" errors="0">\n'
+        f"<testsuites name={quoteattr(report.tool_name)} tests=\"{total}\" {counts}>\n"
+        f"  <testsuite name={quoteattr(suite_name)} tests=\"{total}\" {counts}>\n"
         f"{body}\n"
         f"  </testsuite>\n"
         f"</testsuites>\n"

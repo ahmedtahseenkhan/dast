@@ -268,7 +268,10 @@ def _standard_section(sr: StandardResult, main_report_href: str = "") -> str:
 
 def _posture(report: ComplianceReport) -> tuple[str, str]:
     total_gaps = sum(sr.gap_count for sr in report.standards)
-    return ("Gaps found", _GAP) if total_gaps else ("No gaps observed", _OK)
+    if total_gaps:
+        return "Gaps found", _GAP
+    # A scan that did not finish observed nothing about the rest: not "no gaps".
+    return ("Scan incomplete", _NA) if report.coverage.incomplete else ("No gaps observed", _OK)
 
 
 def _tiles(report: ComplianceReport) -> str:
@@ -304,6 +307,17 @@ def _analysis(report: ComplianceReport) -> str:
         "and are marked “not assessed” rather than clean."
         if total_na else ""
     )
+    stopped = report.coverage.incomplete
+    stopped_note = (
+        f" <b>This scan did not complete.</b> {escape(stopped)} Controls without findings "
+        "are therefore “not assessed”, not clean." if stopped else ""
+    )
+    if not total_gaps and stopped:
+        return (
+            f"This scan of <b>{seed}</b> <b>did not complete</b>, so it cannot show that "
+            f"the {frameworks} framework(s) below are free of gaps. {escape(stopped)} "
+            "Every control without findings is marked “not assessed”."
+        )
     if not total_gaps:
         return (
             f"Across {frameworks} framework(s), this scan of <b>{seed}</b> observed "
@@ -316,7 +330,7 @@ def _analysis(report: ComplianceReport) -> str:
         f"surfaced <b>{total_gaps}</b> control gap(s). <b>{escape(worst.standard.name)}</b> "
         f"has the most ({worst.gap_count}). Each gap below expands to the findings "
         "evidencing it; clean controls are marked “no issues observed”, not compliant."
-        f"{na_note}"
+        f"{stopped_note or na_note}"
     )
 
 

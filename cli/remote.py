@@ -11,8 +11,10 @@ that already exists.
 Exit codes match local mode, with these remote-specific mappings:
   2    HTTP 401/403 (token or role), 422/400/404 (the server's detail, verbatim),
        bad flags, a local-only flag in remote mode
-  3    connection/TLS errors, server 5xx, scan status failed/refused/cancelled, --timeout
-  0/1  status completed or stopped (stopped prints a "partial results" warning)
+  3    connection/TLS errors, server 5xx, scan status failed/refused/cancelled, --timeout;
+       or the scan did not complete (stopped early, lost its login, never reached the
+       target) and the gate did not trip. Reports are still downloaded first.
+  0/1  status completed (or, with --allow-partial, a partial scan with a warning)
   130  interrupted (Ctrl-C); a scan this command started is cancelled first
 """
 
@@ -515,15 +517,19 @@ def conclude(
     quiet: bool,
     include_triaged: bool = False,
     downloads: list[tuple[str, str, dict | None]] | None = None,
+    allow_partial: bool = False,
 ) -> int:
-    """Map a terminal scan onto an exit code: status, reports, summary, gates."""
+    """Map a terminal scan onto an exit code: status, reports, summary, gates.
+
+    A scan that did not complete exits 3 unless the gate tripped (1) or
+    ``allow_partial`` is set: finding nothing in part of the target is not a pass."""
     scan_id, status = scan["id"], scan.get("status")
     if status not in {"completed", "stopped"}:
         _err(f"scan {status}: {scan.get('error')}")
         return 3
-    if status == "stopped":
-        reason = (scan.get("result") or {}).get("stop_reason") or scan.get("error") or "budget"
-        _err(f"warning: scan stopped before finishing ({reason}); these are PARTIAL results")
+    partial = partial_reason(scan)
+    if partial:
+        _err(f"warning: {partial} These are PARTIAL results")
 
     for dest, suffix, params in downloads or []:
         client.download(scan_id, suffix, dest, params)
@@ -560,7 +566,26 @@ def conclude(
         noun = "finding" if len(excluded) == 1 else "findings"
         _err(f"{len(excluded)} {noun} excluded from the gate by triage "
              "(false_positive/accepted_risk); use --include-triaged to count them")
-    return 1 if tripped else 0
+    if tripped:
+        return 1
+    if partial and not allow_partial:
+        _err("gate: FAILED: the scan did not complete, so finding nothing in the rest of "
+             "the target is not a pass (--allow-partial gates partial results anyway)")
+        return 3
+    return 0
+
+
+def partial_reason(scan: dict) -> str:
+    """Why the scan did not complete, or "" when it did. The server's completeness
+    field covers every case (stopped, lost session, unreachable); an older server
+    without it is judged on status alone."""
+    done = scan.get("completeness")
+    if isinstance(done, dict) and "complete" in done:
+        return "" if done["complete"] else str(done.get("reason") or "The scan did not complete.")
+    if scan.get("status") == "stopped":
+        reason = (scan.get("result") or {}).get("stop_reason") or scan.get("error") or "budget"
+        return f"The scan stopped before finishing ({reason})."
+    return ""
 
 
 # ------------------------------------------------------------------ scan mode
@@ -612,6 +637,7 @@ def run_remote_scan(opts: argparse.Namespace, server: str) -> int:
                 client, scan, fail_on=opts.fail_on, fail_on_new=opts.fail_on_new,
                 quiet=opts.quiet, include_triaged=opts.include_triaged,
                 downloads=planned_downloads(opts),
+                allow_partial=getattr(opts, "allow_partial", False),
             )
         except _Timeout:
             _err(f"error: remote scan {scan_id} did not finish within {timeout:g}s")
@@ -667,6 +693,9 @@ def build_remote_parser() -> argparse.ArgumentParser:
                    help="Exit 1 if a new or regressed finding is at or above this severity.")
     w.add_argument("--include-triaged", action="store_true",
                    help="Count findings triaged false_positive/accepted_risk in the gates.")
+    w.add_argument("--allow-partial", action="store_true",
+                   help="Gate a scan that did not complete like a complete one, instead "
+                        "of exiting 3.")
 
     r = sub.add_parser("report", parents=[common], help="Download a report file.")
     r.add_argument("scan_id")
@@ -712,7 +741,8 @@ def remote_main(argv: list[str]) -> int:
             scan = poll(client, opts.scan_id, timeout=opts.timeout, quiet=opts.quiet)
             return conclude(client, scan, fail_on=opts.fail_on,
                             fail_on_new=opts.fail_on_new, quiet=opts.quiet,
-                            include_triaged=opts.include_triaged)
+                            include_triaged=opts.include_triaged,
+                            allow_partial=opts.allow_partial)
         except _Timeout:
             _err(f"error: scan {opts.scan_id} did not finish within {opts.timeout:g}s "
                  "(left running)")

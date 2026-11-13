@@ -392,15 +392,31 @@ def test_unsuccessful_status_exits_3(status, clock, capsys) -> None:  # type: ig
     assert f"scan {status}: boom" in capsys.readouterr().err
 
 
-def test_stopped_scan_gates_with_partial_warning(clock, capsys) -> None:  # type: ignore[no-untyped-def]
+def test_stopped_scan_fails_unless_partial_results_are_allowed(clock, capsys) -> None:  # type: ignore[no-untyped-def]
     stopped = _scan("stopped", result={"stop_reason": "request budget exhausted"})
     with respx.mock(assert_all_called=False) as mock:
         _server(mock, [stopped], [_finding("high")])
-        assert main([*BASE, "--quiet", "--fail-on", "high"]) == 1
+        assert main([*BASE, "--quiet", "--fail-on", "high"]) == 1  # the gate still wins
     assert "PARTIAL results" in capsys.readouterr().err
     with respx.mock(assert_all_called=False) as mock:
         _server(mock, [stopped], [_finding("low")])
-        assert main([*BASE, "--quiet", "--fail-on", "high"]) == 0
+        # Finding nothing at the gate in part of the target is not a pass.
+        assert main([*BASE, "--quiet", "--fail-on", "high"]) == 3
+    with respx.mock(assert_all_called=False) as mock:
+        _server(mock, [stopped], [_finding("low")])
+        assert main([*BASE, "--quiet", "--fail-on", "high", "--allow-partial"]) == 0
+
+
+def test_completed_scan_that_was_not_complete_warns(clock, capsys) -> None:  # type: ignore[no-untyped-def]
+    # "completed" with the session lost: the server's completeness field says partial.
+    lost = {**_scan("completed", result={"session_lost": True}),
+            "completeness": {"complete": False, "state": "partial",
+                             "reason": "The authenticated session was lost."}}
+    with respx.mock(assert_all_called=False) as mock:
+        _server(mock, [lost], [_finding("low")])
+        assert main([*BASE, "--quiet", "--fail-on", "high"]) == 3
+    err = capsys.readouterr().err
+    assert "session was lost" in err and "PARTIAL results" in err
 
 
 # ------------------------------------------------------------------ polling

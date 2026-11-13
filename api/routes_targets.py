@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
+from reports.completeness import scan_completeness
 from scanner.importers import DefinitionError
 from scanner.scope import host_of
 
@@ -184,6 +185,7 @@ def _target_out(
             findings_by_severity=dict((d.get("result") or {}).get("findings_by_severity") or {}),
             error=d.get("error"),
             stop_reason=(d.get("result") or {}).get("stop_reason"),
+            completeness=scan_completeness(d["status"], d.get("result")).to_dict(),
         )
     return TargetOut(
         id=target["id"],

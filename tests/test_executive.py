@@ -126,7 +126,7 @@ def test_coverage_gaps() -> None:
     stats = {"stop_reason": "time limit reached", "waf_challenge": "Cloudflare",
              "coverage_warnings": [f"Gap number {i}. Details follow." for i in range(5)]}
     gaps = build_brief(_report([], stats=stats)).not_covered
-    assert gaps[0].startswith("The scan stopped early (time limit reached)")
+    assert gaps[0].startswith("The scan stopped before it finished (time limit reached)")
     assert "Cloudflare bot challenge" in gaps[1]
     assert gaps[2:5] == ["Gap number 0.", "Gap number 1.", "Gap number 2."]
     assert gaps[5] == "…and 2 further coverage limits, listed in the technical report."

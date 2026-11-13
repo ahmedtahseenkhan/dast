@@ -48,6 +48,9 @@ def to_json(report: ScanReport) -> dict[str, Any]:
             "target": report.target,
             "seed_url": report.seed_url,
             "status": report.status,
+            # Whether an empty result here means anything: false for a scan that
+            # failed, stopped, lost its session or never reached the target.
+            "completeness": report.completeness.to_dict(),
             "started_at": _iso(report.started_at),
             "finished_at": _iso(report.finished_at),
             "generated_at": _iso(report.generated_at),

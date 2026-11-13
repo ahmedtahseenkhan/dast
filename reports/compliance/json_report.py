@@ -23,6 +23,7 @@ def to_compliance_json(report: ComplianceReport) -> dict[str, Any]:
             "target": scan.target,
             "seed_url": scan.seed_url,
             "status": scan.status,
+            "completeness": scan.completeness.to_dict(),
             "started_at": _iso(scan.started_at),
             "finished_at": _iso(scan.finished_at),
             "generated_at": _iso(scan.generated_at),
@@ -38,6 +39,7 @@ def to_compliance_json(report: ComplianceReport) -> dict[str, Any]:
             "dynamic": cov.dynamic,
             "profile": cov.profile,
             "warnings": list(cov.warnings),
+            "incomplete": cov.incomplete or None,
         },
         "attestation": {
             "scope_rules": scan.scope_rules,
