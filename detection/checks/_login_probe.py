@@ -22,7 +22,7 @@ from bs4 import BeautifulSoup
 from scanner.inputs import canonical_endpoint
 from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
-from ..responder import is_refusal, throttle_phrase
+from ..responder import is_refusal, throttle_phrases
 
 _PASSWORD_FIELD = re.compile(r"""<input[^>]*type=['"]?password""", re.IGNORECASE)
 _USERNAME_HINT = re.compile(r"user|email|login|name|account|ident", re.IGNORECASE)
@@ -37,15 +37,11 @@ _LOCKOUT_PHRASES = re.compile(
 )
 
 
-def is_lockout_or_throttle(tx: HttpTransaction | None) -> bool:
-    """True when the response is the target refusing the attempt (lockout, rate limit,
-    throttle, CDN/WAF block) rather than answering it.
-
-    The login-burst checks (default credentials, user enumeration, weak lockout, OTP)
-    must stop as soon as this is true: continuing sends more failed logins against a
-    target that is already pushing back — the account may be locking — and a refusal
-    page must never be read as a login signal, a "no lockout" result, or an
-    enumeration difference.
+def is_refusal_response(tx: HttpTransaction | None) -> bool:
+    """True when the target refused the attempt by *status, header or intermediary*: a
+    423/429/503, a ``Retry-After``, a bot challenge, a WAF block, or a 403 whose body
+    says the account is locked. These are never a login page's ordinary furniture, so
+    they count on their own — from the very first response of a burst.
     """
     if tx is None:
         return False
@@ -53,15 +49,75 @@ def is_lockout_or_throttle(tx: HttpTransaction | None) -> bool:
     # phrases on a refusal status), bot challenges and WAF blocks for every check alike.
     if is_refusal(tx):
         return True
-    # A login form typically re-renders with 200 and "too many attempts". The shared
-    # classifier ignores throttle phrases on a 2xx (SPA bundles carry them as
-    # furniture); for a login response they are the signal to stop.
-    if throttle_phrase(tx.text):
-        return True
     # Login-specific extra: a 403 whose body says the account is denied/locked. A bare
     # 403 is also an ordinary "wrong credentials" answer on some apps, so the status
     # alone is not enough.
     return tx.status_code == 403 and bool(_LOCKOUT_PHRASES.search(tx.text or ""))
+
+
+def _matched_phrases(pattern: re.Pattern[str], text: str | None) -> set[str]:
+    """The distinct surface phrases ``pattern`` matches in ``text``, normalized.
+    ``group(0)`` so a pattern with inner capture groups still yields the whole match."""
+    return {re.sub(r"\s+", " ", m.group(0).strip().lower())
+            for m in pattern.finditer(text or "")}
+
+
+def throttle_text_emerged(
+    tx: HttpTransaction | None, baseline: HttpTransaction | None
+) -> bool:
+    """A throttle/lockout *phrase* in ``tx``'s body (on any status) that ``baseline``
+    did not already carry.
+
+    A login form often re-renders with 200 and "too many attempts" when a limiter
+    trips — a real signal to stop. But a normal login page can also inline "try again
+    later" or "rate limit" in its own markup or bundled strings: present from the first
+    response, that is furniture, not a reaction to the burst, and reading it as a
+    lockout makes the burst checks stand down and miss a genuinely missing control.
+    So a phrase counts only when it is *new* relative to the first response — compared
+    as a set of surface phrases, since the page's own phrase and a freshly emerged one
+    can both match the same coarse pattern. With no baseline it counts on any status.
+    """
+    if tx is None:
+        return False
+    now = throttle_phrases(tx.text)
+    if not now:
+        return False
+    return baseline is None or bool(now - throttle_phrases(baseline.text))
+
+
+def body_phrase_emerged(
+    pattern: re.Pattern[str], tx: HttpTransaction | None, baseline: HttpTransaction | None
+) -> bool:
+    """A phrase ``pattern`` matches in ``tx``'s body that the ``baseline`` did not
+    already carry — a sign that appeared after the first response rather than page
+    furniture present from the start. Compared as a set of surface phrases, so a page's
+    own "attempts remaining" does not mask a "locked" that only shows up mid-burst. For
+    a check that carries its own lockout-sign regex (weak lockout, OTP)."""
+    if tx is None:
+        return False
+    now = _matched_phrases(pattern, tx.text)
+    if not now:
+        return False
+    return baseline is None or bool(now - _matched_phrases(pattern, baseline.text))
+
+
+def is_lockout_or_throttle(
+    tx: HttpTransaction | None, baseline: HttpTransaction | None = None
+) -> bool:
+    """True when ``tx`` is the target refusing the attempt rather than answering it.
+
+    The login-burst checks (default credentials, user enumeration, weak lockout, OTP)
+    must stop as soon as this is true: continuing sends more failed logins against a
+    target that is already pushing back — the account may be locking — and a refusal
+    page must never be read as a login signal, a "no lockout" result, or an
+    enumeration difference.
+
+    ``baseline`` is the first response of the burst. Given it, a throttle/lockout
+    *phrase* counts only when it emerged after the baseline, so a phrase inlined in the
+    login page's own markup is not misread as a lockout. Without it the phrase counts
+    on any status (the legacy, baseline-free reading).
+    """
+    return is_refusal_response(tx) or throttle_text_emerged(tx, baseline)
 
 
 @dataclass(frozen=True)

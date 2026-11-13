@@ -30,6 +30,7 @@ from ._login_probe import (
     LoginForm,
     find_login_form,
     is_lockout_or_throttle,
+    is_refusal_response,
     response_shows_login_form,
     submit,
 )
@@ -81,11 +82,15 @@ class DefaultCredentialsCheck(SiteCheck):
         if form is None:
             return []
         baseline = await submit(form, _FAIL_USER, _FAIL_PASS, prober)
-        if baseline is None or is_lockout_or_throttle(baseline):
+        # Reject the baseline only on a real refusal (a 429/WAF). A throttle *phrase*
+        # inlined in the login page's own markup is not a refusal — rejecting on it
+        # would make the whole check stand down against a page that merely mentions
+        # "try again later", and never test for default credentials at all.
+        if baseline is None or is_refusal_response(baseline):
             return []  # can't establish a clean "failed login" baseline
         for username, password in _DEFAULT_PAIRS:
             tx = await submit(form, username, password, prober)
-            if is_lockout_or_throttle(tx):
+            if is_lockout_or_throttle(tx, baseline):
                 # The target is now locking or throttling us. Stop: more attempts risk
                 # locking the account, and this response is not a login signal.
                 break
@@ -96,7 +101,7 @@ class DefaultCredentialsCheck(SiteCheck):
     def _looks_logged_in(
         self, tx: HttpTransaction | None, baseline: HttpTransaction
     ) -> bool:
-        if tx is None or is_lockout_or_throttle(tx) or response_shows_login_form(tx):
+        if tx is None or is_lockout_or_throttle(tx, baseline) or response_shows_login_form(tx):
             return False  # still being shown the login form → not authenticated
         # Strongest signal: the failed attempt re-showed the form, this one didn't.
         if response_shows_login_form(baseline):

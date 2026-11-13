@@ -23,7 +23,13 @@ from scanner.transport import HttpTransaction, Prober
 
 from ..cvss import CREDENTIAL_ATTACK_ENABLER
 from ..engine import Finding, RiskClass, Severity
-from ._login_probe import LoginForm, find_login_form, is_lockout_or_throttle, submit
+from ._login_probe import (
+    LoginForm,
+    body_phrase_emerged,
+    find_login_form,
+    is_refusal_response,
+    submit,
+)
 from .base import SiteCheck
 
 _CANDIDATE_USER = "admin"
@@ -67,8 +73,14 @@ class WeakLockoutCheck(SiteCheck):
             tx = await submit(form, _CANDIDATE_USER, password, prober)
             if tx is None:
                 return []  # transport trouble — inconclusive
-            if is_lockout_or_throttle(tx) or _LOCKOUT_SIGNS.search(tx.text or ""):
-                return []  # a lockout/throttle kicked in → control present, stop
+            if is_refusal_response(tx):
+                return []  # a real lockout/throttle (status/header) → control present
+            # A lockout *word* counts only if it emerged after the first response. A
+            # login page can ship "attempts remaining", "captcha" or "rate limit" in
+            # its own markup; present from the start, that is furniture, and reading it
+            # as a lockout would hide a form that in fact never throttles.
+            if responses and body_phrase_emerged(_LOCKOUT_SIGNS, tx, responses[0]):
+                return []  # the control emerged mid-burst → present, stop
             responses.append(tx)
 
         if not self._all_similar(responses):

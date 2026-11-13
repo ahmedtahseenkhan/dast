@@ -163,13 +163,26 @@ Not changed: the poll window is still about 0.5 s and late callbacks are not
 attributed (scan-reproducibility V20, a phase 5 item). Severity of the fetch-only
 RFI finding is left to phase 2's per-branch CVSS.
 
+Login-burst furniture (2026-11-13, `detection/checks/_login_probe.py`). The four
+burst checks (default credentials, user enumeration, weak lockout, OTP) stopped on a
+throttle/lockout *phrase* ("too many attempts", "try again later") on any status. A
+normal login or OTP page that inlines those phrases in its own help text or bundle
+then looked throttled from the first response, so every check aborted and reported
+nothing — a false negative that hid a genuinely missing control on exactly the pages
+that mention rate limiting. Now a phrase counts only when it is **new** relative to
+the first (baseline) response, compared as a set of surface phrases (`throttle_phrases`
+in responder, `body_phrase_emerged` for a check's own regex) so a page's own
+"attempts remaining" does not mask a "locked" that shows up mid-burst. Status/header
+refusals (429/503/Retry-After, WAF, bot challenge, 403+lockout) still stop the burst
+on their own, from any point — `is_refusal_response`. Default-credentials rejects its
+baseline only on a real refusal, not on a furniture phrase. Tests:
+tests/test_login_burst_furniture.py (four furniture FNs that fail against HEAD, plus
+emerging-throttle cases that still stop).
+
 ## Still open (in order)
 
-1. Login-burst checks read throttle phrases on any status, so a login page whose
-   bundle contains "try again later" makes them stand down (safe, but a false
-   negative). Compare against the first response instead.
-2. Phase 2 — finding model: kind (vulnerability / hardening / note), provenance,
+1. Phase 2 — finding model: kind (vulnerability / hardening / note), provenance,
    per-branch CVSS with a registry-wide consistency test, site-level aggregation.
-3. Phase 3–5 — remaining oracle fixes, report statements and mappings, scan execution
+2. Phase 3–5 — remaining oracle fixes, report statements and mappings, scan execution
    (pass order under a deadline, coverage comparability, attestation snapshot,
    end-of-scan OAST sweep).

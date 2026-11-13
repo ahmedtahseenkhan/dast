@@ -19,11 +19,11 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 
 from scanner.inputs import canonical_endpoint
-from scanner.transport import Prober, ProbeRequest
+from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
 from ..cvss import AUTH_BYPASS
 from ..engine import Finding, Severity
-from ._login_probe import is_lockout_or_throttle
+from ._login_probe import body_phrase_emerged, is_refusal_response
 from .base import SiteCheck
 
 #: Names of a field a person types a one-time code into. Deliberately not bare
@@ -87,15 +87,24 @@ class OtpBruteForceCheck(SiteCheck):
         action, method, field, others = form
         throttled = False
         sent = 0
+        baseline: HttpTransaction | None = None
         for i in range(_BURST):
             data = {**others, field: f"{100000 + i}"}  # always-wrong 6-digit codes
             r = await prober.send(ProbeRequest(method, action, data=data))
             if not r.ok or r.transaction is None:
                 continue
             tx = r.transaction
-            if is_lockout_or_throttle(tx) or _THROTTLE.search(tx.text or ""):
+            # A real refusal (status/header) stops the burst from any point. A throttle
+            # *word* counts only once it emerged after the first response: an OTP page
+            # can carry "captcha" or "too many" in its own markup from the start, and
+            # reading that as a limiter would hide a form that in fact never throttles.
+            if is_refusal_response(tx) or (
+                baseline is not None and body_phrase_emerged(_THROTTLE, tx, baseline)
+            ):
                 throttled = True
                 break
+            if baseline is None:
+                baseline = tx
             sent += 1
         if throttled or sent < _BURST:
             return None

@@ -99,6 +99,14 @@ def throttle_phrase(text: str | None) -> bool:
     return bool(_THROTTLE_BODY.search(text or ""))
 
 
+def throttle_phrases(text: str | None) -> set[str]:
+    """The distinct throttle/lockout phrases ``text`` carries, normalized. Lets a
+    caller tell a phrase present from the first response (page furniture) from one
+    that emerged later (the limiter tripping): compare the two sets."""
+    return {re.sub(r"\s+", " ", m.group(0).strip().lower())
+            for m in _THROTTLE_BODY.finditer(text or "")}
+
+
 def _headers(tx: HttpTransaction) -> dict[str, str]:
     return {str(k).lower(): str(v) for k, v in (tx.response_headers or {}).items()}
 

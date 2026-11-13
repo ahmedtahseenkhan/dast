@@ -81,9 +81,16 @@ class UserEnumerationCheck(SiteCheck):
         return (tx.status_code, body)
 
     async def _probe_enumeration(self, form: LoginForm, prober: Prober) -> list[Finding]:
+        # The first real response is the throttle baseline: a throttle *phrase* already
+        # in it is the login page's furniture, not a limiter, and must not read as
+        # "throttled" (which would abort before a real enumeration could be seen).
+        first: list[HttpTransaction] = []
+
         async def observe(username: str) -> tuple[int, str] | None:
             tx = await self._attempt(form, username, prober)
-            if is_lockout_or_throttle(tx):
+            if tx is not None and not first:
+                first.append(tx)
+            if is_lockout_or_throttle(tx, first[0] if first else None):
                 # A lockout/throttle/block answers everyone the same way and says
                 # nothing about which accounts exist. Signal "stop" with a sentinel.
                 return _THROTTLED
