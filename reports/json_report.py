@@ -55,6 +55,10 @@ def to_json(report: ScanReport) -> dict[str, Any]:
         "authorization": {
             "scope_rules": report.scope_rules,
             "authorizations": report.authorizations,
+            # When these were recorded (the scan's start); null = not recorded then,
+            # i.e. what was on file at render time (see ScanReport).
+            "recorded_at": report.attestation_recorded_at,
+            "statement": report.attestation_statement,
         },
         "stats": report.stats,
         # Technologies the scan detected, each with the evidence it rests on.

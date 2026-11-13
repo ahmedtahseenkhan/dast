@@ -1308,6 +1308,7 @@ class Repository:
             "api_definition": dict(r.api_definition) if r.api_definition else None,
             "site_type": r.site_type,
             "endpoint_filter": list(r.endpoint_filter) if r.endpoint_filter else None,
+            "attestation": dict(r.attestation) if r.attestation else None,
         }
 
     # ---------------------------------------------------------- workspaces

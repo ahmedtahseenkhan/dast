@@ -49,6 +49,11 @@ class ScanReport:
     findings: list[Finding]
     scope_rules: list[str] = field(default_factory=list)
     authorizations: list[dict] = field(default_factory=list)
+    #: When ``scope_rules`` / ``authorizations`` were recorded: the scan's start (ISO).
+    #: None means they were not recorded then (a scan from before attestations were
+    #: kept), and are what was on file when the report was generated. Renderers say
+    #: which, because a re-grant after the scan would otherwise read as its authority.
+    attestation_recorded_at: str | None = None
     stats: dict = field(default_factory=dict)
     tool_name: str = "NovaScan"
     tool_version: str = "0.1.0"
@@ -109,3 +114,20 @@ class ScanReport:
             "report_title": self.report_title,
             "prepared_for": self.prepared_for,
         }
+
+    @property
+    def attestation_statement(self) -> str:
+        """When the authorization and scope shown were recorded, in a sentence. Without
+        it a reader cannot tell a grant that authorized the test from one made after
+        it (report-claims R32)."""
+        if self.attestation_recorded_at:
+            try:
+                when = datetime.fromisoformat(self.attestation_recorded_at)
+                stamp = when.strftime("%Y-%m-%d %H:%M UTC")
+            except ValueError:
+                stamp = self.attestation_recorded_at
+            return (f"Recorded when the scan started ({stamp}). Later changes to scope or "
+                    "authorization do not alter it.")
+        return ("Not recorded at scan time: this scan predates attestation records, so "
+                "these are the authorization and scope rules on file when this report "
+                "was generated, which may post-date the test.")

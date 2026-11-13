@@ -138,6 +138,7 @@ from .schemas import (
     UserOut,
 )
 from .state import SCAN_CONFIG_KEY, AppState, ScanRecord, _env_int
+from .state import covers as _covers
 
 # Identifies this process as a scheduler-lease holder. Unique per process so two
 # replicas (or two workers of one replica) never believe they share the lease.
@@ -455,24 +456,6 @@ def _rule_from_in(r) -> ScopeRule:  # type: ignore[no-untyped-def]
     )
 
 
-def _scope_rule_str(rule: ScopeRule) -> str:
-    schemes = "/".join(sorted(rule.schemes))
-    ports = ",".join(str(p) for p in sorted(rule.effective_ports()))
-    s = f"{schemes}://{rule.host} (ports: {ports})"
-    if rule.exclude_paths:
-        s += f" excluding {list(rule.exclude_paths)}"
-    return s
-
-
-def _covers(pattern: str, host: str) -> bool:
-    """Does a scope/authorization host pattern apply to this scan's host?"""
-    if not pattern or not host:
-        return False
-    if pattern == host:
-        return True
-    return pattern.startswith("*.") and (host == pattern[2:] or host.endswith(pattern[1:]))
-
-
 def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt is not None else None
 
@@ -519,7 +502,7 @@ def _build_report(
         diff = None
     # A report attests only to THIS scan's target — never the whole (shared) scope
     # or every other target's authorization records.
-    host = record.target or host_of(record.seed_url) or ""
+    attestation = st.report_attestation([record])
     return ScanReport(
         scan_id=record.id,
         target=record.target,
@@ -529,19 +512,10 @@ def _build_report(
         finished_at=record.finished_at,
         generated_at=datetime.now(UTC),
         findings=record.findings,
-        scope_rules=[
-            _scope_rule_str(r) for r in st.scope.config.rules if _covers(r.host, host)
-        ],
-        authorizations=[
-            {
-                "target": a.target,
-                "authorized_by": a.authorized_by,
-                "authorized_at": a.authorized_at.isoformat(),
-                "method": a.method,
-            }
-            for a in st.scope.authorizations()
-            if _covers(a.target, host)
-        ],
+        # What authorized the test when it started, not what is on file now.
+        scope_rules=attestation[0],
+        authorizations=attestation[1],
+        attestation_recorded_at=attestation[2],
         stats=stats,
         triage=st.triage_for(list({f.fingerprint for f in record.findings})),
         diff=diff,
@@ -2400,6 +2374,7 @@ def _build_campaign_report(campaign_id: str) -> ScanReport:
     hosts = [r.target or host_of(r.seed_url) or "" for r in scans]
     starts = [r.started_at for r in scans if r.started_at]
     ends = [r.finished_at for r in scans if r.finished_at]
+    attestation = state.report_attestation(scans)
     return ScanReport(
         scan_id=campaign["id"],
         target=campaign["client"] or campaign["name"],
@@ -2409,21 +2384,10 @@ def _build_campaign_report(campaign_id: str) -> ScanReport:
         finished_at=max(ends) if ends and not rollup["running"] else None,
         generated_at=datetime.now(UTC),
         findings=findings,
-        scope_rules=[
-            _scope_rule_str(r)
-            for r in state.scope.config.rules
-            if any(_covers(r.host, h) for h in hosts)
-        ],
-        authorizations=[
-            {
-                "target": a.target,
-                "authorized_by": a.authorized_by,
-                "authorized_at": a.authorized_at.isoformat(),
-                "method": a.method,
-            }
-            for a in state.scope.authorizations()
-            if any(_covers(a.target, h) for h in hosts)
-        ],
+        # Each scan's record from when it started (see AppState.report_attestation).
+        scope_rules=attestation[0],
+        authorizations=attestation[1],
+        attestation_recorded_at=attestation[2],
         triage=state.triage_for(list({f.fingerprint for f in findings})),
         prepared_for=campaign["client"] or _prepared_for_default(),
         **_branding(),

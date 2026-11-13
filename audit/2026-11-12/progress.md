@@ -232,12 +232,36 @@ not already fixed in phases 1–2c are grouped by shared cause and fixed class b
   twice by the assistant's safety filter); the existing 159 tests for these checks
   and the full suite pass.
 
+**Phase 4 — reports** (2026-11-13).
+- *4c — mappings (R16, R28, R29).* Every emitted web CWE has an OWASP Top 10
+  category (from OWASP's 2021 lists; deviations commented: CWE-269 in A01), the shared
+  groups carry the same CWEs into PCI DSS / SOC 2 / HIPAA / GDPR / API Top 10, and
+  STRIDE covers the eleven that read "Not determined". The audit's #1 case is
+  tested: authorization bypass + vertical privilege escalation make A01 a gap, not
+  "No issues observed". Mass assignment is API3:2023 (was API6). The coverage note has
+  no CWE, OWASP category or CVSS impact (it was CWE-200 / A01 / 5.3: PCI, SOC2 and
+  GDPR gaps). `tests/_emitted.py` reads every emitted CWE and id from the source;
+  `tests/test_mapping_coverage.py` fails on an unmapped one or a dead control CWE.
+- *4d — attestation snapshot (R32, R19).* The scope rules and authorizations covering
+  the target are recorded when the scan starts (`scans.attestation`); the HTML,
+  compliance, JSON and CLI reports print that record and when it was taken. A scan
+  from before says "Not recorded at scan time". The CLI no longer lists every
+  target's grants.
+
 ## Still open (in order)
 
 1. Phase 2 (rest) — finding model: kind (vulnerability / hardening / note),
    provenance and `observed_at`; per-branch CVSS with a registry-wide consistency
    test. Waiting on the per-finding classification of kind and provenance, to be
-   supplied by the product owner.
-2. Phase 3–5 — remaining oracle fixes, report statements and mappings, scan execution
-   (pass order under a deadline, coverage comparability, attestation snapshot,
+   supplied by the product owner. Report fixes that need it: notes out of posture,
+   compliance and the priority lead (R9, R14, R15, R17), "confirmed"/"observed"
+   wording from provenance (R5, R23-R25), the coverage note's executive category (R10).
+2. Phase 3 — remaining check classes: session/token fields picked by name substring,
+   timing cohorts sampled in sequence, claims about tests never run (postMessage,
+   secret-in-url query branch, cloud bucket names), edge-vs-app attribution
+   (observed_at), mobile. Class 3 still needs its own regression tests.
+3. Phase 4 — rest: MITRE by check_id substring (R27); partial/failed scans read
+   "Clean" (R18, R34, R36); triage ignored by totals/compliance/SARIF/JUnit (R13, R41);
+   mobile CWEs in the STRIDE/MASVS tables.
+4. Phase 5 — scan execution (pass order under a deadline, coverage comparability,
    end-of-scan OAST sweep).

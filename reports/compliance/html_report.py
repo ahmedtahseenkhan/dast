@@ -418,6 +418,7 @@ def render_compliance_html(report: ComplianceReport, *, main_report_href: str = 
 
   <div class="panel">
     <h2 class="sec">Proof of testing — authorization &amp; scope (audit attestation)</h2>
+    <p class="attest-when">{escape(scan.attestation_statement)}</p>
     <table style="width:100%; border-collapse:collapse">{auth_rows}</table>
     <ul style="margin:10px 0 0; padding-left:18px">{scope_html}</ul>
   </div>

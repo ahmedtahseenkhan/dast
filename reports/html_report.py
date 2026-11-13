@@ -1357,6 +1357,7 @@ def render_html(report: ScanReport) -> str:
 
   <div class="panel">
     <h2 class="sec">Authorization &amp; scope (audit attestation)</h2>
+    <p class="attest-when">{escape(report.attestation_statement)}</p>
     <table style="width:100%; border-collapse:collapse">{auth_rows}</table>
     <ul style="margin:10px 0 0; padding-left:18px">{scope_html}</ul>
   </div>

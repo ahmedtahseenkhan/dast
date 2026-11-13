@@ -89,6 +89,11 @@ class ScanRow(Base):
     # means every operation the definition declares — which is what a scan created
     # before endpoint selection existed did.
     endpoint_filter: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # The scope rules and authorizations in force when the scan started:
+    # {"recorded_at", "scope_rules", "authorizations"}. Written once, at the start, so
+    # a report's audit attestation shows what authorized the test, not a later grant.
+    # Null for scans from before it existed; reports then say so.
+    attestation: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 class ScanApiDefinitionRow(Base):

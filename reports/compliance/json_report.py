@@ -42,6 +42,8 @@ def to_compliance_json(report: ComplianceReport) -> dict[str, Any]:
         "attestation": {
             "scope_rules": scan.scope_rules,
             "authorizations": scan.authorizations,
+            "recorded_at": scan.attestation_recorded_at,
+            "statement": scan.attestation_statement,
         },
         "standards": [
             {

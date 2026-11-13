@@ -381,6 +381,7 @@ def _build_report(state: AppState, record) -> ScanReport:  # type: ignore[no-unt
     stats.setdefault("dynamic", record.dynamic)
     stats["started_at"] = record.started_at.isoformat() if record.started_at else None
     stats["finished_at"] = record.finished_at.isoformat() if record.finished_at else None
+    attestation = state.report_attestation([record])
     return ScanReport(
         scan_id=record.id,
         target=record.target,
@@ -390,16 +391,12 @@ def _build_report(state: AppState, record) -> ScanReport:  # type: ignore[no-unt
         finished_at=record.finished_at,
         generated_at=datetime.now(UTC),
         findings=record.findings,
-        scope_rules=[f"{'/'.join(sorted(r.schemes))}://{r.host}" for r in state.scope.config.rules],
-        authorizations=[
-            {
-                "target": a.target,
-                "authorized_by": a.authorized_by,
-                "authorized_at": a.authorized_at.isoformat(),
-                "method": a.method,
-            }
-            for a in state.scope.authorizations()
-        ],
+        # This scan's own target, as authorized when it started, the same as the
+        # API's reports. It listed every rule and every target's grants, as they stood
+        # when the report was written.
+        scope_rules=attestation[0],
+        authorizations=attestation[1],
+        attestation_recorded_at=attestation[2],
         stats=stats,
         # Same white-label env vars as the API's reports.
         org_name=os.environ.get("DAST_REPORT_ORG_NAME", "").strip(),

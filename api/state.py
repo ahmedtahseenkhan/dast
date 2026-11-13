@@ -171,6 +171,25 @@ def stale_scan_age_seconds() -> float:
 _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
+def scope_rule_str(rule: ScopeRule) -> str:
+    """One scope rule as a report prints it."""
+    schemes = "/".join(sorted(rule.schemes))
+    ports = ",".join(str(p) for p in sorted(rule.effective_ports()))
+    s = f"{schemes}://{rule.host} (ports: {ports})"
+    if rule.exclude_paths:
+        s += f" excluding {list(rule.exclude_paths)}"
+    return s
+
+
+def covers(pattern: str, host: str) -> bool:
+    """Does a scope/authorization host pattern apply to this scan's host?"""
+    if not pattern or not host:
+        return False
+    if pattern == host:
+        return True
+    return pattern.startswith("*.") and (host == pattern[2:] or host.endswith(pattern[1:]))
+
+
 def _verdict_from(rows: list[dict]) -> dict:
     """The triage state of an issue that has no row of its own, read from the rows of
     the fingerprints it replaces (detection/aggregation.py). The same rule as the
@@ -360,6 +379,12 @@ class ScanRecord:
     started_at: datetime | None = None
     finished_at: datetime | None = None
     result: dict[str, Any] | None = None
+    #: The scope rules and authorizations in force when the scan started, recorded
+    #: then. A report's "audit attestation" prints these, not whatever is on file when
+    #: the report is rendered: a later re-grant overwrites the record, and printed
+    #: live it could post-date the test (report-claims R32). None for a scan from
+    #: before this was recorded.
+    attestation: dict[str, Any] | None = None
     inputs: list[InjectableInput] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
     error: str | None = None
@@ -540,10 +565,55 @@ class AppState(IdentityMixin):
             started_at=d["started_at"],
             finished_at=d["finished_at"],
             result=d["result"],
+            attestation=d.get("attestation"),
             error=d["error"],
             inputs=self.repo.get_inputs(d["id"]),
             findings=self.repo.get_findings(d["id"]),
         )
+
+    # ------------------------------------------------------------ attestation
+    def attestation_for(self, hosts: list[str]) -> dict[str, list]:
+        """The scope rules and authorizations that cover any of ``hosts``, as they
+        stand now. A report attests only to its own targets, never the whole shared
+        scope or every other target's grants."""
+        return {
+            "scope_rules": [
+                scope_rule_str(r) for r in self.scope.config.rules
+                if any(covers(r.host, h) for h in hosts)
+            ],
+            "authorizations": [
+                {
+                    "target": a.target,
+                    "authorized_by": a.authorized_by,
+                    "authorized_at": a.authorized_at.isoformat(),
+                    "method": a.method,
+                }
+                for a in self.scope.authorizations()
+                if any(covers(a.target, h) for h in hosts)
+            ],
+        }
+
+    def report_attestation(
+        self, records: list[ScanRecord]
+    ) -> tuple[list[str], list[dict], str | None]:
+        """``(scope_rules, authorizations, recorded_at)`` for a report over
+        ``records``: each scan's own record from when it started. A scan from before
+        that was recorded contributes what is on file now, and ``recorded_at`` is then
+        None so the report says the attestation was not recorded at scan time."""
+        rules: list[str] = []
+        grants: list[dict] = []
+        times: list[str] = []
+        complete = True
+        for r in records:
+            att = r.attestation
+            if not att:
+                complete = False
+                att = self.attestation_for([r.target or host_of(r.seed_url) or ""])
+            elif att.get("recorded_at"):
+                times.append(str(att["recorded_at"]))
+            rules += [x for x in att.get("scope_rules", []) if x not in rules]
+            grants += [g for g in att.get("authorizations", []) if g not in grants]
+        return rules, grants, (min(times) if complete and times else None)
 
     def _hydrate_scans(self) -> None:
         for d in self.repo.list_scans():
@@ -3034,7 +3104,13 @@ class AppState(IdentityMixin):
         pre_triage: dict[str, dict] | None = None
         record.status = "running"
         record.started_at = _utcnow()
-        self.repo.update_scan(record.id, status="running", started_at=record.started_at)
+        # What authorized this test, as it stands now, when the test starts.
+        record.attestation = {
+            "recorded_at": record.started_at.isoformat(),
+            **self.attestation_for([record.target or host_of(record.seed_url) or ""]),
+        }
+        self.repo.update_scan(record.id, status="running", started_at=record.started_at,
+                              attestation=record.attestation)
         self.audit.record("scan.started", target=record.target, scan_id=record.id,
                            seed_url=record.seed_url, allow_destructive=record.allow_destructive)
         try:
