@@ -121,7 +121,7 @@ for _key, _checks in {
                   "ldap-injection", "xpath-injection"),
     "access": ("idor-bola", "authorization-bypass", "vertical-privilege-escalation",
                "mass-assignment", "api-auth-not-enforced", "api-read-only-field-writable",
-               "auth-coverage-differential", "access-by-ip", "api-version-sibling-reachable"),
+               "auth-coverage-differential", "api-version-sibling-reachable"),
     "auth": ("default-credentials", "weak-lockout", "otp-no-rate-limit", "password-reset-abuse",
              "password-reset-enumeration", "password-reset-host-header",
              "password-reset-rate-limit", "password-reset-timing",
@@ -155,10 +155,14 @@ for _key, _checks in {
     "availability": ("missing-rate-limiting", "unbounded-page-size", "malformed-input-handling",
                      "graphql-no-depth-limit"),
     "network": ("exposed-service",),
-    "hardening": ("security-headers", "insecure-cookie", "csp-weak-directive", "legacy-headers",
-                  "missing-sri", "server-config", "dangerous-http-methods",
-                  "cors-misconfiguration", "flash-content-present", "missing-x-xss-protection",
-                  "missing-feature-policy", "permissive-cross-domain-policy",
+    # The ids findings carry, not the classes that emit them: CSP and SRI findings
+    # are csp-unsafe-inline / missing-sri-script etc., which fell into "other".
+    "hardening": ("security-headers", "insecure-cookie", "csp-unsafe-inline",
+                  "csp-unsafe-eval", "csp-arbitrary-source", "csp-base-uri",
+                  "csp-frame-ancestors", "missing-sri-script", "missing-sri-stylesheet",
+                  "server-config", "dangerous-http-methods",
+                  "cors-misconfiguration", "flash-content-present",
+                  "permissive-cross-domain-policy",
                   "http-trace-enabled", "security-txt-missing", "mobile-weak-crypto"),
 }.items():
     for _check in _checks:

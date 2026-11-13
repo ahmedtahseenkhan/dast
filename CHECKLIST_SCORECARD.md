@@ -14,7 +14,7 @@
 | # | Test | Result | Check / evidence |
 |---|------|--------|------------------|
 | 1 | Fingerprint web server | Pass | `server-version-disclosure`, `known-components`, nmap `-sV` |
-| 2 | HTTP headers misconfig | Pass | `security-headers`, `csp-analysis`, `legacy-headers` |
+| 2 | HTTP headers misconfig | Pass | `security-headers`, `csp-analysis` |
 | 3 | Cookie security | Pass | `security-headers` (Secure/HttpOnly/SameSite) |
 | 4 | SSL/TLS certificate | Pass | `tls-untrusted-certificate`, `tls-configuration` |
 | 5 | Known-CVE server software | Pass | `known-components` (NVD/OSV intel feed) |

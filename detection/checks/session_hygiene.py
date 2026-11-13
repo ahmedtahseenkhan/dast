@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 
-from scanner.transport import HttpTransaction
+from scanner.transport import HttpTransaction, cookie_parts, set_cookies
 
 from ..cvss import INFO_DISCLOSURE, WEAK_HARDENING
 from ..engine import Finding, Severity
@@ -39,17 +39,7 @@ _NO_STORE = re.compile(r"no-store|private", re.IGNORECASE)
 
 def _session_setcookies(tx: HttpTransaction) -> list[str]:
     """Set-Cookie values (one per header) whose name is a session identifier."""
-    out: list[str] = []
-    for name, value in tx.response_headers.items():
-        if name.lower() != "set-cookie":
-            continue
-        # httpx flattens multiple Set-Cookie into one comma-joined value; split safely
-        # on the cookie-pair boundary (", name=") rather than every comma.
-        for part in re.split(r",(?=\s*[\w.\-]+=)", value):
-            cookie_name = part.split("=", 1)[0].strip()
-            if _SESSION_COOKIE.match(cookie_name):
-                out.append(part.strip())
-    return out
+    return [c for c in set_cookies(tx) if _SESSION_COOKIE.match(cookie_parts(c)[0])]
 
 
 class SessionHygieneCheck(PassiveCheck):

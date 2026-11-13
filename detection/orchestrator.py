@@ -76,7 +76,6 @@ from .checks import (
     JwtFlawsCheck,
     KnownComponentsCheck,
     LdapInjectionCheck,
-    LegacyHeadersCheck,
     LlmAppCheck,
     MailHeaderInjectionCheck,
     MalformedInputCheck,
@@ -182,7 +181,7 @@ _SEVERITY_ORDER = {
 #: every id here is real.
 _LIGHT_CHECK_IDS: frozenset[str] = frozenset({
     # passive (cheap header/body inspection)
-    "security-headers", "csp-weak-directive", "missing-sri", "legacy-headers",
+    "security-headers", "csp-weak-directive", "missing-sri",
     "error-message-disclosure", "path-disclosure", "internal-ip-disclosure",
     "server-version-disclosure", "phpinfo-disclosure", "html-comment-disclosure",
     "sensitive-data-exposure", "excessive-data-exposure", "insecure-transport",
@@ -641,7 +640,6 @@ def build_default_engine(  # type: ignore[no-untyped-def]
             CsrfCheck(),
             JwtFlawsCheck(),
             DeserializationCheck(),
-            LegacyHeadersCheck(),
             KnownComponentsCheck(),
             FlashContentCheck(),
         ],

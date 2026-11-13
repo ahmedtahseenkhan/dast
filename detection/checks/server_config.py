@@ -28,7 +28,7 @@ from urllib.parse import urljoin, urlsplit
 
 from scanner.transport import Prober, ProbeRequest
 
-from ..cvss import CORS_MISCONFIG, INFO_DISCLOSURE, WEAK_HARDENING
+from ..cvss import INFO_DISCLOSURE, NO_IMPACT, WEAK_HARDENING
 from ..engine import Finding, Severity
 from ..responder import is_application
 from .base import SiteCheck
@@ -132,10 +132,14 @@ class ServerConfigCheck(SiteCheck):
                 Finding(
                     check_id="permissive-cross-domain-policy",
                     title=f"Wildcard {label}",
-                    severity=Severity.MEDIUM,
+                    # Only Flash and Silverlight honour these files, and no current
+                    # browser runs either; flash-content-present rates the plugin the
+                    # same way. A MEDIUM "any origin can read your responses" claimed
+                    # an exposure that needs a plugin nobody's browser has.
+                    severity=Severity.INFO,
                     confidence=0.9,
                     cwe="CWE-942",
-                    cvss=CORS_MISCONFIG,
+                    cvss=NO_IMPACT,
                     target_url=url,
                     location="path",
                     method="GET",
@@ -143,8 +147,10 @@ class ServerConfigCheck(SiteCheck):
                     evidence={
                         "path": path,
                         "snippet": tx.text[:200],
-                        "note": "A wildcard grant lets any origin read authenticated "
-                        "responses via a legacy plugin.",
+                        "note": "A wildcard grant would let any origin read responses "
+                        "through the Flash or Silverlight plugin. Neither runs in a "
+                        "current browser, so this matters only to a legacy plugin client "
+                        "still in use.",
                     },
                     remediation=(
                         "Restrict the policy to specific trusted domains, or remove the "

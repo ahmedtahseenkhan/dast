@@ -26,7 +26,6 @@ Passive (inspect one crawled response; no verification pass):
   * csrf.CsrfCheck                           — CWE-352  (state-changing form w/o token)
   * jwt_flaws.JwtFlawsCheck                  — CWE-347/613 (alg=none, weak secret, no exp)
   * deserialization.DeserializationCheck     — CWE-502 (serialized object exposed to client)
-  * legacy_headers.LegacyHeadersCheck        — CWE-693  (deprecated headers, INFO only)
   * known_components.KnownComponentsCheck    — CWE-1035 (known-CVE version fingerprints)
 
 Active (site-level, once per host):
@@ -101,7 +100,6 @@ from .jwt_active import JwtActiveVerificationCheck
 from .jwt_flaws import JwtFlawsCheck
 from .known_components import KnownComponentsCheck
 from .ldap_injection import LdapInjectionCheck
-from .legacy_headers import LegacyHeadersCheck
 from .llm_app import LlmAppCheck
 from .mail_injection import MailHeaderInjectionCheck
 from .malformed_input import MalformedInputCheck
@@ -185,7 +183,6 @@ __all__ = [
     "JwtFlawsCheck",
     "KnownComponentsCheck",
     "LdapInjectionCheck",
-    "LegacyHeadersCheck",
     "LlmAppCheck",
     "MassAssignmentCheck",
     "NoSqlInjectionCheck",

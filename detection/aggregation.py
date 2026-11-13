@@ -37,7 +37,11 @@ from .engine import Finding
 #: say which thing a finding is about.
 _SUBJECT_FROM_EVIDENCE: dict[str, tuple[str, ...]] = {
     "cors-misconfiguration": ("detail",),
-    "csp-arbitrary-source": ("directive",),
+    # The resource the directive governs (script / style), not the directive's name:
+    # default-src and script-src governing scripts are the same weakness.
+    "csp-arbitrary-source": ("resource",),
+    "csp-base-uri": ("issue",),
+    "csp-unsafe-inline": ("resource",),
     "insecure-cookie": ("missing_attributes",),
     "known-vulnerable-component": ("product", "version"),
     "sensitive-data-in-client-storage": ("matched",),
@@ -72,10 +76,8 @@ HOST_LEVEL = frozenset({
     "insecure-transport",
     "jwt-weakness",
     "known-vulnerable-component",
-    "missing-feature-policy",
     "missing-sri-script",
     "missing-sri-stylesheet",
-    "missing-x-xss-protection",
     "persistent-session-cookie",
     "postmessage-no-origin-validation",
     "security-headers",

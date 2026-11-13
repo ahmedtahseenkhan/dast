@@ -1,14 +1,15 @@
 """Passive check: missing / weak security headers and insecure cookies.
 
-Deterministic → confidence 1.0, no verification pass needed. Emits at most two
-findings per endpoint (one for headers, one for cookies) to stay low-noise.
+Deterministic → confidence 1.0, no verification pass needed. Emits one headers
+finding per endpoint and one per cookie set without its security attributes; the
+orchestrator reports each once per host (detection/aggregation.py).
 """
 
 from __future__ import annotations
 
 from urllib.parse import urlsplit
 
-from scanner.transport import HttpTransaction
+from scanner.transport import HttpTransaction, cookie_parts, set_cookies
 
 from ..cvss import WEAK_HARDENING
 from ..engine import Finding, Severity
@@ -78,35 +79,38 @@ class SecurityHeadersCheck(PassiveCheck):
                 )
             )
 
-        cookie_issue = self._cookie_issue(h.get("set-cookie", ""))
-        if cookie_issue:
+        # One judgement per cookie. The executor hands over every Set-Cookie of the
+        # response merged into one value; judged as a whole, one cookie's flags
+        # covered all the others (``sid=…; Secure; HttpOnly; SameSite=Lax`` hid a
+        # ``tracking`` cookie with none of them).
+        for set_cookie in set_cookies(tx):
+            name, _, attrs = cookie_parts(set_cookie)
+            missing_attrs = [a for a, key in _COOKIE_ATTRS if key not in attrs]
+            if not name or not missing_attrs:
+                continue
             findings.append(
                 Finding(
                     check_id="insecure-cookie",
-                    title="Cookie set without recommended security attributes",
+                    title=f"Cookie {name!r} set without {', '.join(missing_attrs)}",
                     severity=Severity.LOW,
                     confidence=1.0,
-                    cwe="CWE-614",
+                    # The weakness the most important missing attribute names: Secure
+                    # (plaintext transport), else HttpOnly (script access), else
+                    # SameSite (cross-site sending).
+                    cwe=_COOKIE_CWE[missing_attrs[0]],
                     target_url=tx.url,
+                    param=name,
                     location="cookie",
                     method=tx.method,
                     owasp=self.owasp,
-                    evidence={"missing_attributes": cookie_issue},
+                    evidence={"cookie": name, "missing_attributes": missing_attrs},
                     remediation=_COOKIE_REMEDIATION,
                     verified=True,
                 )
             )
         return findings
 
-    def _cookie_issue(self, set_cookie: str) -> list[str]:
-        if not set_cookie:
-            return []
-        low = set_cookie.lower()
-        missing = []
-        if "secure" not in low:
-            missing.append("Secure")
-        if "httponly" not in low:
-            missing.append("HttpOnly")
-        if "samesite" not in low:
-            missing.append("SameSite")
-        return missing
+
+#: Cookie attributes, in order of importance, and their parsed (lower-case) name.
+_COOKIE_ATTRS = (("Secure", "secure"), ("HttpOnly", "httponly"), ("SameSite", "samesite"))
+_COOKIE_CWE = {"Secure": "CWE-614", "HttpOnly": "CWE-1004", "SameSite": "CWE-1275"}

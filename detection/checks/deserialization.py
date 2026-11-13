@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from scanner.transport import HttpTransaction
+from scanner.transport import HttpTransaction, cookie_parts, set_cookies
 
 from ..cvss import DESERIALIZATION_SURFACE
 from ..engine import Finding, Severity
@@ -71,11 +71,10 @@ class DeserializationCheck(PassiveCheck):
         """(value, location) pairs the client controls: cookies and URL params."""
         out: list[tuple[str, str]] = []
         # Cookies the server set (round-tripped back on the next request).
-        set_cookie = tx.response_headers.get("set-cookie", "")
-        for part in set_cookie.split(","):
-            name, _, val = part.split(";")[0].partition("=")
-            if val.strip():
-                out.append((val.strip(), f"Set-Cookie {name.strip()}"))
+        for cookie in set_cookies(tx):
+            name, val, _ = cookie_parts(cookie)
+            if val:
+                out.append((val, f"Set-Cookie {name}"))
         # Cookies the client is already sending.
         req = {k.lower(): v for k, v in tx.request_headers.items()}
         for pair in req.get("cookie", "").split(";"):

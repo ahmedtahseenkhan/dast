@@ -26,7 +26,7 @@ SECURE = {
     "x-frame-options": "DENY",
     "referrer-policy": "no-referrer",
     "permissions-policy": "geolocation=()",
-    "x-xss-protection": "0",  # OWASP-recommended value; keeps legacy-header check quiet
+    "x-xss-protection": "0",  # the OWASP-recommended value
 }
 
 

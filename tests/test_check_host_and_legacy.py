@@ -1,8 +1,9 @@
-"""DNS rebinding / access-by-IP site check, and legacy-header INFO check."""
+"""DNS rebinding site check; and the findings removed for reporting correct
+configuration (access by IP, absent X-XSS-Protection / Feature-Policy)."""
 
 from __future__ import annotations
 
-from detection.checks import HostHeaderCheck, LegacyHeadersCheck
+from detection.checks import HostHeaderCheck
 from scanner.transport import HttpTransaction, ProbeRequest, ProbeResult
 
 
@@ -60,43 +61,28 @@ async def test_no_rebinding_on_catch_all_host() -> None:
     assert not any(f.check_id == "dns-rebinding" for f in findings)
 
 
-async def test_access_by_ip_flagged_for_ip_target() -> None:
+async def test_scanning_by_ip_is_not_itself_a_finding() -> None:
+    """access-by-ip fired whenever the operator typed an IP: a fact about the scan's
+    input. It never tested whether a hostname target also answers by IP."""
     findings = await HostHeaderCheck().scan(
         "http://127.0.0.1:8888/", [], _Server(validates_host=False)
     )
     ids = {f.check_id for f in findings}
-    assert "access-by-ip" in ids  # target addressed by IP
-    assert "dns-rebinding" in ids
+    assert "access-by-ip" not in ids
+    assert "dns-rebinding" in ids  # the real host-header test still runs
 
 
-async def test_access_by_ip_not_flagged_for_hostname() -> None:
-    findings = await HostHeaderCheck().scan(
-        "http://app.example.com/", [], _Server(validates_host=True)
-    )
-    assert not any(f.check_id == "access-by-ip" for f in findings)
+# --------------------------------------------- correct configuration is not a finding
+def test_absent_x_xss_protection_and_feature_policy_are_not_findings() -> None:
+    """Absent X-XSS-Protection is the recommended state (the filter it enabled is gone
+    from browsers and could be abused); Feature-Policy is superseded by
+    Permissions-Policy, which security-headers already reports. No check may report
+    either as missing."""
+    from detection.orchestrator import build_default_engine
 
-
-# --------------------------------------------------------------- legacy headers
-def test_legacy_headers_flagged_at_info_when_absent() -> None:
     tx = _tx("https://x/", headers={"content-type": "text/html"})
-    findings = LegacyHeadersCheck().inspect(tx)
-    titles = {f.title for f in findings}
-    assert "No X-XSS-Protection header" in titles
-    assert "No Feature-Policy header" in titles
-    assert all(f.severity == "info" for f in findings)
-
-
-def test_legacy_feature_policy_quiet_when_permissions_policy_present() -> None:
-    findings = LegacyHeadersCheck().inspect(
-        _tx("https://x/", headers={"content-type": "text/html",
-                                   "permissions-policy": "geolocation=()",
-                                   "x-xss-protection": "0"})
-    )
-    assert findings == []
-
-
-def test_legacy_headers_skip_non_html() -> None:
-    findings = LegacyHeadersCheck().inspect(
-        _tx("https://x/data.json", headers={"content-type": "application/json"})
-    )
-    assert findings == []
+    findings = [f for c in build_default_engine().passive_checks for f in c.inspect(tx)]
+    titles = " ".join(f.title.lower() for f in findings)
+    assert "x-xss-protection" not in titles and "feature-policy" not in titles
+    assert not {f.check_id for f in findings} & {
+        "missing-x-xss-protection", "missing-feature-policy"}

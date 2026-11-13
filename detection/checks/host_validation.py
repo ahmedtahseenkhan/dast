@@ -1,13 +1,9 @@
-"""Site check: Host-header validation weaknesses (CWE-16 / CWE-350).
+"""Site check: Host-header validation weakness (CWE-350).
 
-Both findings come from one idea — the server does not tie responses to an expected
-hostname:
-
-  * **DNS rebinding** — the server returns the app for a *forged* Host header. An
-    attacker who rebinds a DNS name to the target's IP can then drive the app from a
-    page they control, bypassing same-origin assumptions.
-  * **Access by IP address** — the site is reachable directly by IP (no virtual-host
-    / hostname enforcement), which aids reconnaissance and rebinding.
+**DNS rebinding** — the server returns the app for a *forged* Host header, i.e. it
+does not tie responses to an expected hostname. An attacker who rebinds a DNS name to
+the target's IP can then drive the app from a page they control, bypassing same-origin
+assumptions.
 
 Safe and minimal: we only vary the Host *header* on requests to the already
 in-scope, authorized URL — the connection still goes to the authorized target.
@@ -15,9 +11,6 @@ Runs once per host.
 """
 
 from __future__ import annotations
-
-import ipaddress
-from urllib.parse import urlsplit
 
 from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
@@ -27,14 +20,6 @@ from ..responder import is_application, serves_catch_all
 from .base import SiteCheck
 
 _FORGED_HOST = "dast-rebind-probe.invalid"
-
-
-def _is_ip(host: str) -> bool:
-    try:
-        ipaddress.ip_address(host)
-        return True
-    except ValueError:
-        return False
 
 
 def _similar(a: HttpTransaction, b: HttpTransaction) -> bool:
@@ -106,29 +91,8 @@ class HostHeaderCheck(SiteCheck):
                     verified=True,
                 )
             )
-
-        host = urlsplit(base_url).hostname or ""
-        if _is_ip(host):
-            findings.append(
-                Finding(
-                    check_id="access-by-ip",
-                    title="Access by IP address",
-                    severity=Severity.LOW,
-                    confidence=0.9,
-                    cwe="CWE-16",
-                    target_url=base_url,
-                    location="transport",
-                    method="GET",
-                    owasp=self.owasp,
-                    evidence={
-                        "ip": host,
-                        "note": "Site responds when addressed directly by IP.",
-                    },
-                    remediation=(
-                        "Serve the application only for expected hostnames; return an "
-                        "error for direct-by-IP requests to hinder recon and rebinding."
-                    ),
-                    verified=True,
-                )
-            )
+        # No "access by IP address" finding. It fired when the operator *scanned* by
+        # IP, a fact about the scan's input, and never tested whether a hostname
+        # target also answers by IP. Testing that would mean requesting an address
+        # the operator has not authorized, so the check does not claim it.
         return findings

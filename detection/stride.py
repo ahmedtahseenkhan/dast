@@ -124,6 +124,8 @@ _CWE_TO_STRIDE: dict[str, tuple[Stride, ...]] = {
     "548": (Stride.INFORMATION_DISCLOSURE,),         # Directory listing
     "598": (Stride.INFORMATION_DISCLOSURE,),         # Sensitive data in query string
     "614": (Stride.INFORMATION_DISCLOSURE,),         # Cookie without Secure flag
+    "1004": (Stride.INFORMATION_DISCLOSURE, Stride.SPOOFING),  # Cookie without HttpOnly
+    "1275": (Stride.SPOOFING, Stride.TAMPERING),     # Cookie without SameSite
     "615": (Stride.INFORMATION_DISCLOSURE,),         # Information in comments
     "922": (Stride.INFORMATION_DISCLOSURE,),         # Insecure storage of sensitive info
     "942": (Stride.INFORMATION_DISCLOSURE,),         # Permissive CORS

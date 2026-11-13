@@ -12,6 +12,7 @@ sends it and returns the result).
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
@@ -44,6 +45,36 @@ class HttpTransaction:
     elapsed_ms: float
     request_headers: dict[str, str] = field(default_factory=dict)
     request_body: str | None = None
+
+
+#: The boundary between two cookies in a merged ``Set-Cookie`` value: a comma followed
+#: by the next ``name=``. A comma inside an ``Expires`` date ("Wed, 21 Oct 2026 …") is
+#: followed by a day number and a space, never by ``name=``, so it does not split.
+_SET_COOKIE_BOUNDARY = re.compile(r",(?=\s*[^;,=\s]+=)")
+
+
+def set_cookies(tx: HttpTransaction) -> list[str]:
+    """Each ``Set-Cookie`` the response sent, one string per cookie.
+
+    The executor stores response headers as a dict, and httpx joins repeated headers
+    with ", ", so a response that set ``sid`` and ``tracking`` arrives as one value.
+    Judged as one string, ``sid``'s ``Secure``/``HttpOnly`` covered ``tracking`` too.
+    Every check that reads ``Set-Cookie`` splits it here, the same way."""
+    out: list[str] = []
+    for name, value in (tx.response_headers or {}).items():
+        if name.lower() == "set-cookie" and value:
+            out += [p.strip() for p in _SET_COOKIE_BOUNDARY.split(value) if p.strip()]
+    return out
+
+
+def cookie_parts(set_cookie: str) -> tuple[str, str, set[str]]:
+    """``(name, value, attribute names lower-cased)`` of one ``Set-Cookie``. The
+    attributes are parsed, not searched for: a cookie named ``secure_pref`` is not a
+    ``Secure`` flag."""
+    pair, _, rest = set_cookie.partition(";")
+    name, _, value = pair.partition("=")
+    attrs = {a.split("=", 1)[0].strip().lower() for a in rest.split(";") if a.strip()}
+    return name.strip(), value.strip(), attrs
 
 
 @dataclass(frozen=True)

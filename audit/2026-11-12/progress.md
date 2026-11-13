@@ -201,6 +201,23 @@ directives kept one).
   only if every affected page matches. Issue list, drill-down, rules and tickets find a
   fingerprint in either shape.
 
+**Phase 3 — per-check defects, by class** (2026-11-13). Of 58 defective ids, those
+not already fixed in phases 1–2c are grouped by shared cause and fixed class by class.
+- *Class 1 — correct configuration reported as a finding.* missing-x-xss-protection
+  and missing-feature-policy removed with the legacy-headers check (the clean-app
+  fixtures set `x-xss-protection: 0` only to keep it quiet). access-by-ip removed:
+  it fired on scanning by IP. insecure-cookie judged the merged Set-Cookie header, so
+  one cookie's flags covered the others; now per cookie, named, CWE 614/1004/1275 by
+  what is missing (`scanner.transport.set_cookies` / `cookie_parts` for every check).
+  dangerous-http-methods: app 2xx only, verbs both OPTIONS answers list, "advertised",
+  LOW 3.7. permissive-cross-domain-policy: INFO, like flash-content-present.
+- *Class 2 — CSP read without the browser's rules.* Governing directive with
+  default-src fallback; 'unsafe-inline' ignored beside a nonce, hash or (scripts)
+  'strict-dynamic'; host/scheme sources ignored under 'strict-dynamic'; several
+  policies must all allow; inline styles titled apart; data: in style-src not "any
+  origin". New: missing base-uri, only where scripts are trusted by nonce or
+  'strict-dynamic'. Google's recommended strict CSP is no longer flagged.
+
 ## Still open (in order)
 
 1. Phase 2 (rest) — finding model: kind (vulnerability / hardening / note),

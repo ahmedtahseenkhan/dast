@@ -18,15 +18,20 @@ from urllib.parse import urlsplit
 
 from scanner.transport import Prober, ProbeRequest
 
-from ..cvss import CvssMetrics, Impact
+from ..cvss import AttackComplexity, CvssMetrics, Impact
 from ..engine import Finding, Severity
+from ..responder import is_application
 from .base import SiteCheck
 
 # Methods that mutate server state or aid attacks when exposed on a web host.
 _DANGEROUS = ("PUT", "DELETE", "PATCH", "CONNECT", "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE")
 
-# Write access to the server's content: attacker uploads or deletes resources.
-_WRITE_METHODS = CvssMetrics(confidentiality=Impact.LOW, integrity=Impact.HIGH)
+# What reading an Allow header shows: the server *advertises* write verbs. Whether they
+# work, and without authentication, is not shown, so the score is not write access
+# (C:L/I:H, 8.2) but the possibility of it: hard to exploit, limited integrity impact.
+_ADVERTISED_WRITE_METHODS = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH, integrity=Impact.LOW
+)
 
 _REMEDIATION = (
     "Disable HTTP methods the application does not use. A static or read-only host "
@@ -38,11 +43,11 @@ _REMEDIATION = (
 
 class HttpMethodsCheck(SiteCheck):
     check_id = "dangerous-http-methods"
-    name = "Dangerous HTTP methods enabled"
+    name = "Dangerous HTTP methods advertised"
     cwe = "CWE-650"
     owasp = "A05:2021 Security Misconfiguration"
-    severity = Severity.MEDIUM
-    cvss = _WRITE_METHODS
+    severity = Severity.LOW
+    cvss = _ADVERTISED_WRITE_METHODS
 
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober
@@ -54,18 +59,19 @@ class HttpMethodsCheck(SiteCheck):
         allowed = await self._allowed_methods(prober, root)
         if allowed is None:
             return []
-        dangerous = sorted(m for m in _DANGEROUS if m in allowed)
-        if not dangerous:
-            return []
-        # Verify: a second OPTIONS must report the same dangerous methods.
+        # Verify: a second OPTIONS must advertise them again. Only the verbs both
+        # answers name are reported, not the whole first list.
         again = await self._allowed_methods(prober, root)
-        if again is None or not {m for m in dangerous if m in again}:
+        if again is None:
+            return []
+        dangerous = sorted(m for m in _DANGEROUS if m in allowed and m in again)
+        if not dangerous:
             return []
 
         return [
             Finding(
                 check_id=self.check_id,
-                title=f"Dangerous HTTP methods enabled: {', '.join(dangerous)}",
+                title=f"Dangerous HTTP methods advertised: {', '.join(dangerous)}",
                 severity=self.severity,
                 confidence=0.9,
                 cwe=self.cwe,
@@ -92,6 +98,11 @@ class HttpMethodsCheck(SiteCheck):
     async def _allowed_methods(prober: Prober, root: str) -> set[str] | None:
         res = await prober.send(ProbeRequest("OPTIONS", root))
         if not res.ok or res.transaction is None:
+            return None
+        # The application's own successful answer to OPTIONS. An Allow header on a 405,
+        # a 403 or a WAF page says what that refusal lists, not what the app accepts.
+        tx = res.transaction
+        if not 200 <= tx.status_code < 300 or not is_application(tx):
             return None
         allow = ""
         for name, value in res.transaction.response_headers.items():
