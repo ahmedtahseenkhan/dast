@@ -9,14 +9,13 @@ cloud-metadata endpoints (that's an opt-in, higher-risk mode for later).
 
 from __future__ import annotations
 
-import asyncio
-
 from oast import Oast
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
 from ..cvss import SSRF
 from ..engine import Severity
+from ._oob import PROOF_BARE_FETCH, await_callback
 from .base import ActiveCheck, Finding, finding_for_input
 
 _REMEDIATION = (
@@ -59,7 +58,9 @@ class SsrfCheck(ActiveCheck):
         token, url = self._oast.new_probe()
         await prober.send(mutate(inp, url))
 
-        interactions = await self._await_callback(token)
+        interactions = await await_callback(
+            self._oast, token, attempts=self._attempts, delay=self._delay
+        )
         if not interactions:
             return []
 
@@ -80,6 +81,9 @@ class SsrfCheck(ActiveCheck):
                     },
                     "note": "The server made an HTTP request to a unique URL only the "
                     "scanner knew — out-of-band proof of SSRF.",
+                    # A fetch is exactly what SSRF claims, so this is the family's
+                    # least-assumptive reading (detection/checks/_oob.reconcile_oob).
+                    "oob": {"sink": "ssrf", "proof": PROOF_BARE_FETCH},
                 },
                 remediation=_REMEDIATION,
                 # No in-band transaction, but a callback only the scanner could
@@ -92,12 +96,3 @@ class SsrfCheck(ActiveCheck):
                 # callback detail above is the honest evidence.
             )
         ]
-
-    async def _await_callback(self, token: str):  # type: ignore[no-untyped-def]
-        for attempt in range(self._attempts):
-            hits = self._oast.poll(token)
-            if hits:
-                return hits
-            if attempt < self._attempts - 1:
-                await asyncio.sleep(self._delay)
-        return self._oast.poll(token)

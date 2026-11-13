@@ -32,15 +32,37 @@ def _probe_value(probe) -> str:
 
 # --------------------------------------------------------------------- OOB SQLi
 class _OobDb:
-    """A DB that makes the injected callback (Oracle UTL_HTTP style)."""
+    """A DB that executes the payload (Oracle UTL_HTTP style): it evaluates the SQL
+    string concatenation ``'…/' || 'token'`` and fetches the assembled URL."""
 
     def __init__(self, collab: InMemoryCollaborator) -> None:
         self._c = collab
 
     async def send(self, probe) -> ProbeResult:
-        m = re.search(re.escape(BASE) + r"/(\w+)", _probe_value(probe))
+        # SQL `||` joins adjacent string literals; the assembled URL only exists after
+        # this step. A database executing the payload does it; the raw value does not.
+        assembled = re.sub(r"'\s*\|\|\s*'", "", _probe_value(probe))
+        m = re.search(re.escape(BASE) + r"/(\w+)", assembled)
         if m:
             self._c.record(m.group(1), remote_addr="203.0.113.9")
+        return ProbeResult(probe, _tx())
+
+
+class _UrlScraper:
+    """A server-side URL fetcher (SSRF): it lifts a contiguous URL out of the value
+    and fetches it, never executing the SQL. The token is only reachable by SQL
+    concatenation, so the scraper hits the base with no token — no SQLi callback."""
+
+    def __init__(self, collab: InMemoryCollaborator) -> None:
+        self._c = collab
+
+    async def send(self, probe) -> ProbeResult:
+        m = re.search(r"http://\S+", _probe_value(probe))
+        if m:
+            fetched = m.group(0)
+            tok = re.search(re.escape(BASE) + r"/(\w+)", fetched)
+            if tok:
+                self._c.record(tok.group(1), remote_addr="203.0.113.9")
         return ProbeResult(probe, _tx())
 
 
@@ -51,6 +73,20 @@ async def test_oob_sqli_detected_via_callback() -> None:
     findings = await OobSqlInjectionCheck(collab, poll_delay=0).run(inp, _OobDb(collab))
     assert findings and findings[0].check_id == "sql-injection-oob"
     assert findings[0].severity == "critical"
+    # The claim no longer asserts the database engine specifically — a callback
+    # cannot tell the engine from a SQL-adjacent component.
+    assert "database" not in findings[0].title.lower()
+
+
+async def test_a_url_fetcher_is_not_read_as_blind_sqli() -> None:
+    # The audit's ambiguity: an SSRF sink that fetches a URL found in the parameter
+    # would, with the old whole-URL payload, call back and be minted as CRITICAL
+    # SQLi. The concatenated token defeats that — the scraper never gets the token.
+    collab = InMemoryCollaborator(BASE)
+    inp = InjectableInput(url="https://app/item", method="GET",
+                          location=InputLocation.QUERY, name="id", example_value="1")
+    findings = await OobSqlInjectionCheck(collab, poll_delay=0).run(inp, _UrlScraper(collab))
+    assert findings == []
 
 
 async def test_oob_sqli_quiet_without_callback() -> None:

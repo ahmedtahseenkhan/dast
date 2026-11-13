@@ -56,10 +56,14 @@ async def test_oob_command_injection_detected(manager: ScopeManager, tmp_path) -
     collab = DbCollaborator(BASE, _repo(tmp_path))
 
     def vulnerable(request: httpx.Request) -> httpx.Response:
-        # Simulate the shell running `curl <oob>`: record the callback for the token.
-        m = re.search(rf"{re.escape(BASE)}/(\w+)", _val(request))
-        if m:
-            collab.record(m.group(1), method="GET", remote_addr="10.1.2.3")
+        # A shell running our `curl -A <nonce> <oob>` / `wget -U <nonce> <oob>`:
+        # curl sets the User-Agent to the nonce the command carried.
+        value = _val(request)
+        m = re.search(rf"{re.escape(BASE)}/(\w+)", value)
+        nonce = re.search(r"OOBPROOF\w+", value)
+        if m and nonce:
+            collab.record(m.group(1), method="GET", remote_addr="10.1.2.3",
+                          headers={"user-agent": nonce.group(0)})
         return httpx.Response(200, text="pong", headers={"content-type": "text/html"})
 
     respx.route(host="app.example.com").mock(side_effect=vulnerable)
@@ -80,6 +84,30 @@ async def test_oob_command_injection_no_callback(manager: ScopeManager, tmp_path
     respx.route(host="app.example.com").mock(
         return_value=httpx.Response(200, text="pong", headers={"content-type": "text/html"})
     )
+    async with GuardedHttpEngine(manager) as engine:
+        check = OobCommandInjectionCheck(collab, poll_delay=0.01)
+        findings = await check.run(_inp(), Executor(engine))
+    assert findings == []
+
+
+@respx.mock
+async def test_a_bare_fetch_without_the_nonce_is_not_command_injection(  # type: ignore[no-untyped-def]
+    manager: ScopeManager, tmp_path
+) -> None:
+    """A URL fetcher (an SSRF sink, a link unfurler) extracts the collaborator URL
+    from the payload and fetches it with its OWN User-Agent. The nonce the shell
+    command set never appears, so this is a fetch, not a proven command execution."""
+    manager.authorize("app.example.com", authorized_by="tester@corp")
+    collab = DbCollaborator(BASE, _repo(tmp_path))
+
+    def url_fetcher(request: httpx.Request) -> httpx.Response:
+        m = re.search(rf"{re.escape(BASE)}/(\w+)", _val(request))
+        if m:  # fetched the URL, but as itself — a library User-Agent, no nonce.
+            collab.record(m.group(1), method="GET", remote_addr="10.1.2.3",
+                          headers={"user-agent": "python-httpx/0.27"})
+        return httpx.Response(200, text="pong", headers={"content-type": "text/html"})
+
+    respx.route(host="app.example.com").mock(side_effect=url_fetcher)
     async with GuardedHttpEngine(manager) as engine:
         check = OobCommandInjectionCheck(collab, poll_delay=0.01)
         findings = await check.run(_inp(), Executor(engine))

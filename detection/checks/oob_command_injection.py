@@ -1,17 +1,21 @@
 """Active check: out-of-band OS command injection / blind RCE (CWE-78).
 
 The in-band command-injection check needs the command's output reflected back. Many
-real RCEs are *blind* — no output — so this variant proves execution differently:
-it injects payloads that make the server fetch a unique collaborator URL
-(``;curl <oob>``, ``$(wget <oob>)``, ...). A callback to that URL is proof the shell
-ran our command, even with no visible output.
+real RCEs are *blind* — no output — so this variant proves execution differently: it
+injects a shell fetch of a unique collaborator URL.
+
+A callback alone is not that proof. An application that extracts a URL from its input
+and fetches it (link previews, webhooks, importers) calls back too, and that is SSRF,
+not a shell. So the fetch command also sets a per-probe nonce as its User-Agent
+(``curl -A``, ``wget -U``). Only a shell executing *our command* puts that nonce on the
+wire; an app fetching the URL it found sends its own client's User-Agent. Command
+injection is reported only when a callback carries the nonce. A bare callback is left
+to :class:`~detection.checks.ssrf.SsrfCheck`, which reports the fetch for what it is.
 
 Only ever calls back to our own collaborator; the fetched URL is harmless.
 """
 
 from __future__ import annotations
-
-import asyncio
 
 from oast import Oast
 from scanner.inputs import InjectableInput, InputLocation
@@ -19,6 +23,7 @@ from scanner.transport import Prober, mutate
 
 from ..cvss import FULL_COMPROMISE
 from ..engine import Severity
+from ._oob import PROOF_SHELL_NONCE, await_callback, probe_nonce, shell_execution
 from .base import ActiveCheck, Finding, finding_for_input
 
 _REMEDIATION = (
@@ -28,15 +33,18 @@ _REMEDIATION = (
 )
 
 
-def _payloads(url: str) -> list[str]:
+def _payloads(url: str, nonce: str) -> list[str]:
+    """Shell fetches of ``url`` whose User-Agent is ``nonce``. The nonce is a flag to
+    the tool, not part of the URL, so a plain URL fetch cannot reproduce it."""
+    curl = f"curl -A {nonce} {url}"
     return [
-        f";curl {url}",
-        f"|curl {url}",
-        f"`curl {url}`",
-        f"$(curl {url})",
-        f"& curl {url}",
-        f";wget -qO- {url}",
-        f"\n curl {url}\n",
+        f";{curl}",
+        f"|{curl}",
+        f"`{curl}`",
+        f"$({curl})",
+        f"& {curl}",
+        f";wget -U {nonce} -qO- {url}",
+        f"\n {curl}\n",
     ]
 
 
@@ -55,10 +63,10 @@ class OobCommandInjectionCheck(ActiveCheck):
 
     def applies_to(self, inp: InjectableInput) -> bool:
         """Out-of-band command injection accepts query/body, path segments, JSON
-        fields, cookies AND headers. It keys on an external DNS/HTTP callback rather
-        than an in-band echo, so it works for blind sinks reached from a logged
-        header (User-Agent, X-Forwarded-For) as well as from body/path/cookie
-        values — the header case the in-band variant deliberately skips."""
+        fields, cookies AND headers. It keys on an external callback rather than an
+        in-band echo, so it works for blind sinks reached from a logged header
+        (User-Agent, X-Forwarded-For) as well as from body/path/cookie values — the
+        header case the in-band variant deliberately skips."""
         return inp.location in {
             InputLocation.QUERY,
             InputLocation.BODY,
@@ -70,30 +78,42 @@ class OobCommandInjectionCheck(ActiveCheck):
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         token, url = self._oast.new_probe()
-        for payload in _payloads(url):
+        nonce = probe_nonce()
+        for payload in _payloads(url, nonce):
             await prober.send(mutate(inp, payload))
 
-        interactions = await self._await_callback(token)
-        if not interactions:
+        interactions = await await_callback(
+            self._oast, token, attempts=self._attempts, delay=self._delay
+        )
+        executed = shell_execution(interactions, nonce)
+        if executed is None:
+            # No callback, or only a fetch without our nonce: the URL was fetched by
+            # something other than our command. That is SSRF's to report, not ours.
             return []
 
-        first = interactions[0]
         return [
             finding_for_input(
                 self,
                 inp,
-                title="Blind OS command injection — server executed an injected command",
+                title="Blind OS command injection — the server ran an injected command",
                 confidence=0.97,
                 evidence={
                     "oob_url": url,
                     "interactions": len(interactions),
-                    "first_callback": {"method": first.method, "remote_addr": first.remote_addr},
-                    "note": "Injected shell command fetched a unique collaborator URL "
-                    "(out-of-band proof of command execution).",
+                    "first_callback": {
+                        "method": executed.method,
+                        "remote_addr": executed.remote_addr,
+                    },
+                    "user_agent_nonce": nonce,
+                    "note": "An injected shell fetch reached a unique collaborator URL "
+                    "with the per-probe User-Agent our command set. A server merely "
+                    "fetching the URL would send its own User-Agent, so the nonce shows "
+                    "a shell executed the command.",
+                    "oob": {"sink": "shell", "proof": PROOF_SHELL_NONCE},
                 },
                 remediation=_REMEDIATION,
-                # No in-band transaction, but a callback only the scanner could
-                # have triggered is a positive signal — verified by construction.
+                # No in-band transaction, but the nonce-bearing callback could only
+                # come from our command running: verified by construction.
                 verified=True,
                 # Deliberately no transaction: this is a blind finding. The proof is
                 # the collaborator callback, not any response the target returned,
@@ -103,12 +123,3 @@ class OobCommandInjectionCheck(ActiveCheck):
                 # honest evidence.
             )
         ]
-
-    async def _await_callback(self, token: str):  # type: ignore[no-untyped-def]
-        for attempt in range(self._attempts):
-            hits = self._oast.poll(token)
-            if hits:
-                return hits
-            if attempt < self._attempts - 1:
-                await asyncio.sleep(self._delay)
-        return self._oast.poll(token)

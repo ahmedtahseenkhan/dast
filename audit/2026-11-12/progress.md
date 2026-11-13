@@ -141,15 +141,35 @@ Not changed: the scan's own form login still treats "no password field" as logge
 in (scanner/http_engine/auth.py `_judge`). That decides whether a scan is really
 authenticated, a coverage question for phase 5, not a false finding.
 
+Out-of-band attribution (2026-11-13, `detection/checks/_oob.py`). A callback proves
+a server-side fetch and nothing more, but four checks each read their own callback as
+proof of a specific sink. One URL-fetching sink, run through the four checks, gave
+**four** findings: SSRF plus three Criticals (remote file inclusion, command injection,
+SQL injection). Now it gives one SSRF.
+- Command injection: the fetch command sets a per-probe nonce as its User-Agent
+  (`curl -A`, `wget -U`). Only a callback carrying the nonce counts; an app fetching
+  the URL sends its own client's User-Agent.
+- SQL injection (OOB): the token is joined to the collaborator base by SQL
+  concatenation (or the shell in `COPY…TO PROGRAM`), never written as one URL, so a
+  URL fetcher lifting a URL from the parameter reaches the base without the token.
+  The title says "a SQL context", not "the database".
+- Remote file inclusion: an HTTP callback cannot separate inclusion from a fetch, so
+  the finding claims the fetch.
+- `reconcile_oob` (called from the orchestrator's `_finalize`): per injection point,
+  findings with sink-specific proof are kept; bare fetches collapse to one, SSRF
+  first.
+- The four copies of the poll loop (five with XXE) are one `await_callback`.
+Not changed: the poll window is still about 0.5 s and late callbacks are not
+attributed (scan-reproducibility V20, a phase 5 item). Severity of the fetch-only
+RFI finding is left to phase 2's per-branch CVSS.
+
 ## Still open (in order)
 
-1. OOB: a callback proves a server-side fetch, not that the input reached a shell or
-   a database (command-injection-oob, sql-injection-oob, RFI), and one fetching sink
-   is reported once per check. Disambiguate and deduplicate.
-2. Login-burst checks read throttle phrases on any status, so a login page whose
+1. Login-burst checks read throttle phrases on any status, so a login page whose
    bundle contains "try again later" makes them stand down (safe, but a false
    negative). Compare against the first response instead.
-3. Phase 2 — finding model: kind (vulnerability / hardening / note), provenance,
+2. Phase 2 — finding model: kind (vulnerability / hardening / note), provenance,
    per-branch CVSS with a registry-wide consistency test, site-level aggregation.
-4. Phase 3–5 — remaining oracle fixes, report statements and mappings, scan execution
-   (pass order under a deadline, coverage comparability, attestation snapshot).
+3. Phase 3–5 — remaining oracle fixes, report statements and mappings, scan execution
+   (pass order under a deadline, coverage comparability, attestation snapshot,
+   end-of-scan OAST sweep).

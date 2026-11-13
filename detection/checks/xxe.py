@@ -15,8 +15,6 @@ whether the crawler modelled the body as XML.
 
 from __future__ import annotations
 
-import asyncio
-
 from oast import Oast
 from scanner.inputs import InjectableInput, canonical_endpoint
 from scanner.transport import Prober, ProbeRequest
@@ -25,6 +23,7 @@ from ..cvss import XXE
 from ..engine import Finding, Severity
 from ..payloads.traversal import PASSWD_SIG
 from ..payloads.xxe import inband_file_read, oob_external_entity, oob_parameter_entity
+from ._oob import await_callback
 from .base import FlowCheck
 
 _MAX_ENDPOINTS = 40
@@ -94,7 +93,10 @@ class XxeCheck(FlowCheck):
             await prober.send(
                 ProbeRequest("POST", url, headers=_XML_HEADERS, content=make(oob))
             )
-        if await self._await_callback(token):
+        interactions = await await_callback(
+            self._oast, token, attempts=self._attempts, delay=self._delay
+        )
+        if interactions:
             return self._finding(
                 url,
                 title="Blind XXE — parser made an out-of-band callback",
@@ -103,14 +105,6 @@ class XxeCheck(FlowCheck):
                 evidence={"technique": "out-of-band", "oob_url": oob},
             )
         return None
-
-    async def _await_callback(self, token: str) -> bool:
-        for attempt in range(self._attempts):
-            if self._oast and self._oast.poll(token):
-                return True
-            if attempt < self._attempts - 1:
-                await asyncio.sleep(self._delay)
-        return bool(self._oast and self._oast.poll(token))
 
     def _finding(
         self, url: str, *, title: str, severity: Severity, confidence: float, evidence: dict

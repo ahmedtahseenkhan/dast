@@ -117,6 +117,7 @@ from .checks import (
     XPathInjectionCheck,
     XxeCheck,
 )
+from .checks._oob import reconcile_oob
 from .engine import Finding, Severity
 from .responder import is_application
 from .retry import RetryingProber, ThrottleStats
@@ -488,8 +489,12 @@ class LocalDetectionEngine:
             existing = deduped.get(key)
             if existing is None or f.confidence > existing.confidence:
                 deduped[key] = f
+        # One out-of-band fetch can satisfy several OOB checks (a URL fetcher trips
+        # both ssrf and rfi). Collapse the family per injection point so one fetch is
+        # one finding, keeping only sinks the callback actually proved.
+        reconciled = reconcile_oob(list(deduped.values()))
         return sorted(
-            deduped.values(),
+            reconciled,
             key=lambda f: (_SEVERITY_ORDER.get(f.severity, 9), -f.confidence),
         )
 

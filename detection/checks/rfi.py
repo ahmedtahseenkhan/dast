@@ -6,15 +6,18 @@ Like SSRF, the proof is out-of-band — we inject a unique collaborator URL and 
 the server to fetch it. A callback means the include target was dereferenced over the
 network, which is RFI. The payload only ever points at our own collaborator.
 
-Distinct from :class:`SsrfCheck`: the collaborator path carries an include-style
-extension and the payloads use include wrappers, so a hit is attributable to a
-file-inclusion sink rather than a generic URL fetch — but both being blind and
-OOB-proven, they share the callback mechanism.
+What a callback actually proves is that the server fetched our URL — the same thing
+:class:`SsrfCheck` proves. Over an HTTP-only collaborator there is no signal that
+separates "included a remote file and executed it" from "made an outbound request":
+the include-style path and wrappers are payload shape, not evidence the callback
+carries. So this check no longer asserts confirmed remote code inclusion from a bare
+fetch; it records the fetch of a remote include-style URL, and
+``_oob.reconcile_oob`` drops it when SSRF already reports the same fetch, so one
+injection point is not reported as both SSRF and RFI. Proving execution waits on a
+second-stage/DNS collaborator (PLAN §5).
 """
 
 from __future__ import annotations
-
-import asyncio
 
 from oast import Oast
 from scanner.inputs import InjectableInput, InputLocation
@@ -22,6 +25,7 @@ from scanner.transport import Prober, mutate
 
 from ..cvss import FULL_COMPROMISE
 from ..engine import Finding, Severity
+from ._oob import PROOF_BARE_FETCH, await_callback
 from .base import ActiveCheck, finding_for_input
 
 _REMEDIATION = (
@@ -67,7 +71,9 @@ class RemoteFileInclusionCheck(ActiveCheck):
         for payload in (url, f"{url}/shell.php", f"{url}?.php"):
             await prober.send(mutate(inp, payload))
 
-        interactions = await self._await_callback(token)
+        interactions = await await_callback(
+            self._oast, token, attempts=self._attempts, delay=self._delay
+        )
         if not interactions:
             return []
 
@@ -76,7 +82,7 @@ class RemoteFileInclusionCheck(ActiveCheck):
             finding_for_input(
                 self,
                 inp,
-                title="Remote file inclusion — target fetched our OOB include URL",
+                title="Remote file inclusion — server fetched a remote include URL",
                 confidence=0.97,
                 evidence={
                     "oob_url": url,
@@ -86,8 +92,13 @@ class RemoteFileInclusionCheck(ActiveCheck):
                         "path": first.path,
                         "remote_addr": first.remote_addr,
                     },
-                    "note": "The server dereferenced a remote include URL only the scanner "
-                    "knew — out-of-band proof of remote file inclusion.",
+                    "note": "The server dereferenced a remote include-style URL only the "
+                    "scanner knew. The callback proves an outbound fetch; over an "
+                    "HTTP-only collaborator it does not prove the fetched content was "
+                    "included and executed, which is why the fetch is the claim.",
+                    # A bare fetch: reconcile_oob collapses this under SSRF when both
+                    # report the same injection point, so one fetch is one finding.
+                    "oob": {"sink": "rfi", "proof": PROOF_BARE_FETCH},
                 },
                 remediation=_REMEDIATION,
                 # No in-band transaction, but a callback only the scanner could
@@ -95,12 +106,3 @@ class RemoteFileInclusionCheck(ActiveCheck):
                 verified=True,
             )
         ]
-
-    async def _await_callback(self, token: str):  # type: ignore[no-untyped-def]
-        for attempt in range(self._attempts):
-            hits = self._oast.poll(token)
-            if hits:
-                return hits
-            if attempt < self._attempts - 1:
-                await asyncio.sleep(self._delay)
-        return self._oast.poll(token)

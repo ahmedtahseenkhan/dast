@@ -3,7 +3,14 @@
 When SQLi is blind — no error, no differential, no measurable delay — the last
 resort is to make the *database* call home. These payloads (Oracle ``UTL_HTTP``,
 PostgreSQL ``COPY…TO PROGRAM``, MySQL/MSSQL UNC path lookups) cause the DB server to
-reach our collaborator; a callback with the right token is near-definitive proof.
+reach our collaborator.
+
+A callback alone would not prove SQL: an application that fetches a URL found in its
+input (SSRF) calls back too. So the token is never written next to the collaborator
+base as one URL; it is joined on by SQL concatenation (or the shell inside
+``COPY…TO PROGRAM``), and only a SQL context that executes the expression reaches
+the token's URL (see ``payloads.sqli.oob_payloads``). The finding claims "a SQL
+context issued the request", not "the database engine", which a callback cannot show.
 
 HTTP-only collaborator caveat: today's OAST records HTTP callbacks, so the
 HTTP-capable payloads (Oracle) fire directly; the UNC/DNS ones need the DNS-based
@@ -12,7 +19,6 @@ collaborator (PLAN §5). Everything points only at our own infrastructure.
 
 from __future__ import annotations
 
-import asyncio
 from urllib.parse import urlsplit
 
 from oast import Oast
@@ -22,6 +28,7 @@ from scanner.transport import Prober, mutate
 from ..cvss import FULL_COMPROMISE
 from ..engine import Severity
 from ..payloads.sqli import oob_payloads
+from ._oob import PROOF_SQL_CONCAT, await_callback
 from .base import ActiveCheck, Finding, finding_for_input
 
 _REMEDIATION = (
@@ -60,11 +67,14 @@ class OobSqlInjectionCheck(ActiveCheck):
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         token, url = self._oast.new_probe()
+        base = url.rsplit("/", 1)[0]
         host = urlsplit(url).netloc
-        for payload in oob_payloads(url, host):
+        for payload in oob_payloads(base, token, host):
             await prober.send(mutate(inp, payload))
 
-        interactions = await self._await_callback(token)
+        interactions = await await_callback(
+            self._oast, token, attempts=self._attempts, delay=self._delay
+        )
         if not interactions:
             return []
         first = interactions[0]
@@ -72,33 +82,28 @@ class OobSqlInjectionCheck(ActiveCheck):
             finding_for_input(
                 self,
                 inp,
-                title="Blind SQL injection — database made an out-of-band callback",
+                title="Blind SQL injection — a SQL context issued an out-of-band request",
                 confidence=0.97,
                 evidence={
                     "oob_url": url,
                     "interactions": len(interactions),
                     "first_callback": {"method": first.method, "remote_addr": first.remote_addr},
-                    "note": "An injected SQL payload made the database contact a unique "
-                    "collaborator URL — out-of-band proof of SQL injection.",
+                    "note": "The collaborator URL was assembled by SQL string "
+                    "concatenation and never appears whole in the parameter, so only a "
+                    "server-side SQL context that executed the expression could have "
+                    "reached it — out-of-band proof of SQL injection. A callback alone "
+                    "cannot show whether the database engine or a SQL-adjacent component "
+                    "made the request, so the finding does not assert the engine.",
+                    "oob": {"sink": "sql", "proof": PROOF_SQL_CONCAT},
                 },
                 remediation=_REMEDIATION,
                 # No in-band transaction, but a callback only the scanner could
                 # have triggered is a positive signal — verified by construction.
                 verified=True,
                 # Deliberately no transaction: this is a blind finding. The proof is
-                # the collaborator callback made by the database, not any response the
-                # target returned, and we sent several payloads without knowing which
-                # one fired. A request that may not be the triggering one would
-                # mislead a reviewer trying to reproduce it — the callback detail
-                # above is the honest evidence.
+                # the collaborator callback, not any response the target returned, and
+                # we sent several payloads without knowing which one fired. A request
+                # that may not be the triggering one would mislead a reviewer trying to
+                # reproduce it — the callback detail above is the honest evidence.
             )
         ]
-
-    async def _await_callback(self, token: str):  # type: ignore[no-untyped-def]
-        for attempt in range(self._attempts):
-            hits = self._oast.poll(token)
-            if hits:
-                return hits
-            if attempt < self._attempts - 1:
-                await asyncio.sleep(self._delay)
-        return self._oast.poll(token)
