@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from scanner.transport import HttpTransaction
 
-from ..cvss import INFO_DISCLOSURE
+from ..cvss import MINOR_EXPOSURE
 from ..engine import Finding, Severity
 from .base import PassiveCheck
 
@@ -40,7 +40,7 @@ class ApiServerErrorCheck(PassiveCheck):
     cwe = "CWE-388"
     owasp = "API8:2023 Security Misconfiguration"
     severity = Severity.LOW
-    cvss = INFO_DISCLOSURE
+    cvss = MINOR_EXPOSURE
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         if not 500 <= tx.status_code < 600:

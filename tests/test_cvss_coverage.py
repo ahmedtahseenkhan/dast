@@ -84,7 +84,7 @@ def test_metrics_reach_the_finding_not_just_the_class(check) -> None:  # type: i
     unscored = Finding(
         check_id=check.check_id,
         title="synthetic",
-        severity=Severity.MEDIUM,
+        severity=check.severity,
         confidence=0.9,
         cwe=check.cwe,
         target_url="https://app.example.com/",

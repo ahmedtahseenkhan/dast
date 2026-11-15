@@ -55,7 +55,8 @@ async def test_timing_enumeration_flagged_on_clean_separation() -> None:
     f = findings[0]
     assert f.check_id == "password-reset-timing"
     assert f.cwe == "CWE-640"
-    assert f.verified is True
+    # Timing is an inference, never a single response that shows it.
+    assert f.verified is False and f.provenance == "inferred"
     assert f.evidence["existing_email_probed"] == "admin@app.example.com"
     assert f.evidence["delta_ms"] >= 120.0
 
@@ -79,6 +80,38 @@ async def test_timing_not_flagged_on_overlapping_jitter() -> None:
         return 200, "sent", {}, 90.0 + (calls["n"] % 3) * 50  # 90..190 — overlaps
 
     assert _by_subtype(await _run(responder), "timing") == []
+
+
+async def test_latency_that_rises_during_the_run_is_not_an_account_signal() -> None:
+    # Every request is 100 ms slower than the last, whatever the address: the
+    # engine's backoff or a tiring target. Sampled one group after the other, the
+    # groups never overlapped and this was reported, verified (checks-auth-session.md).
+    calls = {"n": 0}
+
+    def responder(_email, _headers):
+        calls["n"] += 1
+        return 200, "sent", {}, 20.0 + 100.0 * calls["n"]
+
+    assert _by_subtype(await _run(responder), "timing") == []
+
+
+async def test_the_two_groups_are_sampled_alternately_in_swapped_order() -> None:
+    import detection.checks._timing as timing
+
+    order: list[str] = []
+
+    def sampler(name: str, ms: float):  # type: ignore[no-untyped-def]
+        async def take() -> float:
+            order.append(name)
+            return ms
+        return take
+
+    a, b = await timing.interleaved(sampler("a", 300.0), sampler("b", 20.0), 4)
+    assert order == ["a", "b", "b", "a", "a", "b", "b", "a"]
+    assert (a, b) == ([300.0] * 4, [20.0] * 4)
+    assert timing.separated(a, b, 120.0)
+    # A ramp that shifts both members of each pair together is no separation.
+    assert not timing.separated([0, 300, 400, 700], [100, 200, 500, 600], 120.0)
 
 
 # -------------------------------------------------------------- token quality

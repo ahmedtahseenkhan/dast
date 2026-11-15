@@ -65,7 +65,7 @@ class SqlInjectionCheck(ActiveCheck):
     name = "SQL Injection"
     cwe = "CWE-89"
     owasp = "A03:2021 Injection"
-    severity = Severity.HIGH
+    severity = Severity.CRITICAL
     cvss = FULL_COMPROMISE
 
     def applies_to(self, inp: InjectableInput) -> bool:

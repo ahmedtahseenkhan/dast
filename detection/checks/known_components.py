@@ -14,7 +14,7 @@ import re
 from detection.intel import default_feed, parse_version
 from scanner.transport import HttpTransaction
 
-from ..cvss import INFO_DISCLOSURE
+from ..cvss import MINOR_EXPOSURE
 from ..engine import Finding
 from ._components import (
     CVE_VERIFICATION_NOTE,
@@ -65,7 +65,7 @@ class KnownComponentsCheck(PassiveCheck):
     name = "Known-vulnerable component"
     cwe = "CWE-1035"
     owasp = "A06:2021 Vulnerable and Outdated Components"
-    cvss = INFO_DISCLOSURE
+    cvss = MINOR_EXPOSURE
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         detected: list[tuple[str, str]] = list(header_components(tx.response_headers))

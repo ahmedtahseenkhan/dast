@@ -44,7 +44,7 @@ from scanner.importers import Operation
 from scanner.inputs import InjectableInput
 from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
-from ..cvss import AUTH_BYPASS
+from ..cvss import UNAUTHENTICATED_OPERATION
 from ..engine import Finding, Severity
 from ..responder import catch_all_page, is_application, same_page
 from ..signed_in import shows_login_form
@@ -122,7 +122,7 @@ class ApiAuthNotEnforcedCheck(FlowCheck):
     cwe = "CWE-306"
     owasp = "API2:2023 Broken Authentication"
     severity = Severity.HIGH
-    cvss = AUTH_BYPASS
+    cvss = UNAUTHENTICATED_OPERATION
 
     def __init__(
         self,

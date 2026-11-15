@@ -15,7 +15,7 @@ from urllib.parse import urljoin, urlsplit
 
 from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
-from ..cvss import CONFIG_FILE_READ, REMOTE_FILE_READ, CvssMetrics
+from ..cvss import CONFIG_FILE_READ, MINOR_EXPOSURE, REMOTE_FILE_READ, CvssMetrics
 from ..engine import Finding, Severity
 from ..responder import is_application, same_page
 from .base import SiteCheck
@@ -37,7 +37,8 @@ class SensitivePath:
         finding was published with a 7.5/High vector, which reads as a contradiction
         to anyone who checks the arithmetic — and clients do check.
         """
-        return REMOTE_FILE_READ if self.severity is Severity.HIGH else CONFIG_FILE_READ
+        return {Severity.HIGH: REMOTE_FILE_READ,
+                Severity.LOW: MINOR_EXPOSURE}.get(self.severity, CONFIG_FILE_READ)
 
 
 def _sig(pattern: str) -> re.Pattern:
@@ -115,7 +116,7 @@ class SensitiveFilesCheck(SiteCheck):
     cwe = "CWE-538"
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.MEDIUM
-    cvss = REMOTE_FILE_READ
+    cvss = CONFIG_FILE_READ
 
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober

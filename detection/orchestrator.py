@@ -102,6 +102,7 @@ from .checks import (
     ReflectedXssCheck,
     RegistrationWeaknessCheck,
     RemoteFileInclusionCheck,
+    SecretInLinkCheck,
     SecretInUrlCheck,
     SecurityHeadersCheck,
     SensitiveDataExposureCheck,
@@ -767,6 +768,7 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         DomXssCheck(dom_renderer),
         ClientStorageCheck(dom_renderer),
         PostMessageCheck(dom_renderer),
+        SecretInLinkCheck(),
         MassAssignmentCheck(),
         ApiPaginationLimitCheck(),
     ]

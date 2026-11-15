@@ -12,9 +12,14 @@ actually runs. ``available()`` lets callers skip DOM XSS gracefully when it's ab
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 from scanner.scope import ScopeManager
+
+#: The origin the postMessage probe sends from. ``.invalid`` never resolves (RFC 6761);
+#: the browser is answered from a route, so nothing is ever sent there.
+FOREIGN_ORIGIN = "https://dast-postmessage-origin.invalid"
 
 if TYPE_CHECKING:
     from scanner.crawler.dynamic import SessionSeed
@@ -124,8 +129,15 @@ class PlaywrightDomRenderer:
         return out
 
     async def probe_postmessage(self, url: str, sentinel: str) -> bool:
-        """Load ``url``, dispatch a cross-origin postMessage whose payload calls the
-        sentinel binding, and report whether the page's handler fired it (#76)."""
+        """Load ``url``, post it a message from another origin whose payload calls the
+        sentinel binding, and report whether the page's handler fired it (#76).
+
+        The message comes from a hidden frame on :data:`FOREIGN_ORIGIN`, which the
+        browser serves from here and never requests. It used to be posted by the page
+        itself, so ``event.origin`` was the page's own origin and a handler that checks
+        it correctly still fired: the finding described a cross-origin test that was
+        never run (checks-config-passive-recon.md). A page whose policy forbids the
+        frame is simply not flagged."""
         if not self._in_scope(url):
             return False
         await self._ensure()
@@ -139,18 +151,26 @@ class PlaywrightDomRenderer:
 
         await page.expose_function("__dastpm", _record)
         await page.route("**/*", self._scope_guard)
+        # A handler that writes message data into a sink without an origin check runs
+        # this; one that validates origin ignores the foreign frame's message.
+        payload = f"<img src=x onerror=\"window.__dastpm&&window.__dastpm('{sentinel}')\">"
+        sender = (f"<!doctype html><script>parent.postMessage({json.dumps(payload)}, '*')"
+                  "</script>")
+
+        async def _foreign(route):  # type: ignore[no-untyped-def]
+            await route.fulfill(status=200, content_type="text/html", body=sender)
+
+        # Registered after the scope guard, so it answers first: no request leaves.
+        await page.route(f"{FOREIGN_ORIGIN}/**", _foreign)
         try:
             # An app registers its message listener once it has booted.
             await self._load(page, url, stable=True)
-            # A handler that writes message data into a sink without an origin check
-            # will execute this; one that validates origin ignores our foreign message.
-            payload = (
-                f"<img src=x onerror=\"window.__dastpm&&window.__dastpm('{sentinel}')\">"
-            )
             await page.evaluate(
-                "(p) => window.postMessage(p, '*')", payload
+                "(src) => { const f = document.createElement('iframe');"
+                " f.style.display = 'none'; f.src = src; document.body.appendChild(f); }",
+                f"{FOREIGN_ORIGIN}/sender",
             )
-            await page.wait_for_timeout(300)
+            await page.wait_for_timeout(800)
         except Exception:  # noqa: BLE001
             pass
         finally:

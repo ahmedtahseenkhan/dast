@@ -23,6 +23,7 @@ from html import escape
 from urllib.parse import urlsplit
 
 from detection import Finding, Severity, Stride
+from detection.attribution import EDGE
 from detection.provenance import CONFIRMED, INFERRED, OBSERVED
 
 from .diff import render_diff_html
@@ -820,6 +821,19 @@ def _place(f: Finding) -> str:
     return f'{where} <code>{escape(f.method)} {escape(f.target_url)}</code>'
 
 
+def _edge_name(f: Finding) -> str:
+    return str((f.evidence or {}).get("edge") or "CDN")
+
+
+def _observed_at_row(f: Finding) -> str:
+    """A row only for findings observed at a CDN edge: an application finding needs no
+    caveat, and saying "application" on every card is noise."""
+    if f.observed_at != EDGE:
+        return ""
+    return (f'<tr><th>Observed at</th><td>The {escape(_edge_name(f))} edge in front of the '
+            "application; the origin server behind it was not tested directly.</td></tr>")
+
+
 def _description(f: Finding) -> str:
     """A human-readable description — the check's own detail/note if present, else a
     templated sentence from the classification."""
@@ -828,6 +842,11 @@ def _description(f: Finding) -> str:
     noun = "note" if f.kind == "note" else "weakness"
     lead = (f'{article} <b>{escape(f.title)}</b> ({escape(f.cwe)}) {noun} '
             f'{_ESTABLISHED[f.provenance]}{_place(f)}.')
+    if f.observed_at == EDGE:
+        edge = escape(_edge_name(f))
+        lead += (f" It was observed at the {edge} edge in front of the application, not "
+                 f"the application itself: change it where {edge} is configured, and test "
+                 "the origin by its own address to see its settings.")
     if f.provenance == INFERRED:
         lead += (f" The scanner inferred it from {inference_basis(f)}, not from a "
                  "demonstrated exploit; confirm it by hand before acting on it.")
@@ -977,11 +996,11 @@ def _cvss_cell(rep: Finding, sev: Severity) -> str:
     Empty when the finding carries no metrics — an unscored finding says so rather
     than borrowing a number from its severity band, which is what this replaced.
 
-    Where the CVSS band and our Risk Level disagree, say so in place. The two answer
-    different questions: CVSS scores the vulnerability class in the abstract, while
-    Risk Level is what this engagement gates and triages on. Printing "Low" beside
-    "5.3 (Medium)" with no explanation reads as an arithmetic error to a reviewer or
-    an auditor, and that costs more credibility than the gap itself is worth.
+    The score is calibrated to the finding's own severity (detection/scoring.py), so
+    the two agree except for the ids rated apart on purpose, where the recorded
+    reason is printed. Any other gap would be a calibration miss the guard tests
+    exist to catch; it is still explained in place rather than shown bare, because
+    "Low" beside "5.3 (Medium)" reads as an arithmetic error to a reviewer.
     """
     if rep.cvss is None:
         return '<span class="muted">Not scored</span>'
@@ -992,6 +1011,11 @@ def _cvss_cell(rep: Finding, sev: Severity) -> str:
     sev_band = _SEV_ORDER.get(sev)
     cvss_band = _CVSS_BAND_ORDER.get(rep.cvss.rating.lower())
     if sev_band is not None and cvss_band is not None and sev_band != cvss_band:
+        from detection.scoring import RATED_APART
+
+        reason = RATED_APART.get(rep.check_id)
+        if reason:
+            return cell + f'<br><span class="muted" style="font-size:11px">{escape(reason)}</span>'
         cell += (
             '<br><span class="muted" style="font-size:11px">CVSS rates this class '
             f'<b>{escape(rep.cvss.rating)}</b> in the abstract; the assessed Risk Level '
@@ -1050,6 +1074,7 @@ def _meta_table(vid: int, rep: Finding, sev: Severity) -> str:
         <tr><th>Vulnerability ID</th><td>{vid}</td></tr>
         <tr><th>Affected URL</th>
           <td><code>{escape(rep.method)} {escape(rep.target_url)}</code></td></tr>
+        {_observed_at_row(rep)}
         <tr><th>Parameter</th>
           <td><code>{escape(rep.param or "—")}</code> ({escape(rep.location or "—")})</td></tr>
         <tr><th>Vulnerability CWE-ID</th><td>{_cwe_cell(rep.cwe)}</td></tr>

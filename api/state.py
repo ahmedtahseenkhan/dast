@@ -27,6 +27,7 @@ from detection import Finding, cvss, reverify
 from detection.aggregation import find_fingerprint, normalize
 from detection.api_coverage import API_COVERAGE_LABELS, ApiCoverage
 from detection.api_coverage import measure as measure_api_coverage
+from detection.attribution import attribute
 from detection.engine import Severity
 from detection.intel import load_feed_from_repository, set_feed_provider
 from detection.intel.feed import default_feed
@@ -91,7 +92,9 @@ from scanner.scope import (
     ScopeRule,
     host_of,
 )
+from scanner.session_cookie import is_session_cookie
 from scanner.smuggling import probe_smuggling
+from scanner.storage_refs import bucket_refs
 from scanner.tls_probe import probe_tls
 from scanner.tls_probe import weaknesses as tls_weaknesses
 from scanner.transport import HttpTransaction, Prober, ProbeRequest, ScanStopped
@@ -286,11 +289,6 @@ def public_scan_url(scan_id: str) -> str | None:
 def url_host(url: str | None) -> str | None:
     return urlsplit(url).hostname if url else None
 
-# Cookie names that denote a session identifier — used by the session-fixation probe.
-_SESSION_COOKIE_NAMES = re.compile(
-    r"sess|sid|jsessionid|phpsessid|asp\.?net.?sessionid|connect\.sid|auth|token",
-    re.IGNORECASE,
-)
 # A password field in a response marks a login page — used by the auth-coverage probe
 # to tell "bounced to login" from "genuinely public".
 _PASSWORD_FIELD_HTML = re.compile(r"""<input[^>]*type=['"]?password""", re.IGNORECASE)
@@ -442,6 +440,8 @@ class ScanRecord:
     # WebSocket endpoints the dynamic crawler observed the app open. Runtime only;
     # feeds the WebSocket security findings. Empty unless dynamic mode ran.
     discovered_websockets: list[str] = field(default_factory=list)
+    #: Cloud buckets the crawled pages and scripts refer to (``provider:bucket``).
+    storage_refs: list[str] = field(default_factory=list)
     # Seed-page signals from the crawl (runtime only): the target looked like a
     # client-rendered SPA fetched without a browser, and/or a WAF served its bot
     # challenge instead of the application. Both make a one-page crawl explainable.
@@ -1519,6 +1519,7 @@ class AppState(IdentityMixin):
                 "severity": str(f.severity),
                 "kind": f.kind,
                 "provenance": f.provenance,
+                "observed_at": f.observed_at,
                 "cvss_score": f.cvss_score,
                 "verified": f.verified,
                 "requires_auth": not entry["any_anonymous"],
@@ -2576,7 +2577,7 @@ class AppState(IdentityMixin):
             severity=Severity.LOW,
             confidence=0.95,
             cwe="CWE-295",
-            cvss=cvss.WEAK_TRANSPORT,
+            cvss=cvss.PASSIVE_INTERCEPTION,
             target_url=url,
             location="transport",
             method="GET",
@@ -2591,12 +2592,9 @@ class AppState(IdentityMixin):
 
     @staticmethod
     def _session_cookie_values(cookies: Any) -> dict[str, str]:
-        """Names→values of the jar's cookies that look like session identifiers."""
-        return {
-            c.name: c.value
-            for c in cookies.jar
-            if c.value and _SESSION_COOKIE_NAMES.search(c.name or "")
-        }
+        """Names→values of the jar's session cookies (scanner/session_cookie.py: a CSRF,
+        CDN or analytics cookie is not one, whatever its name contains)."""
+        return {c.name: c.value for c in cookies.jar if c.value and is_session_cookie(c.name)}
 
     async def _logout_invalidation_finding(self, record: ScanRecord) -> Finding | None:
         """Logout does not invalidate the session server-side (CWE-613, WSTG-SESS-06).
@@ -2664,7 +2662,7 @@ class AppState(IdentityMixin):
             severity=Severity.MEDIUM,
             confidence=0.85,
             cwe="CWE-613",
-            cvss=cvss.BROKEN_ACCESS_CONTROL,
+            cvss=cvss.STOLEN_SESSION_REUSE,
             target_url=login.verify_url,
             location="session",
             method="GET",
@@ -2765,7 +2763,7 @@ class AppState(IdentityMixin):
             severity=Severity.MEDIUM,
             confidence=0.7,
             cwe="CWE-384",
-            cvss=cvss.AUTH_BYPASS,
+            cvss=cvss.STOLEN_SESSION_REUSE,
             target_url=login.login_url,
             location="cookie",
             method="POST",
@@ -2816,8 +2814,7 @@ class AppState(IdentityMixin):
                     severity=Severity.HIGH if w.severity == "high" else Severity.MEDIUM,
                     confidence=0.9,
                     cwe="CWE-327",
-                    cvss=(cvss.WEAK_TRANSPORT if w.severity == "high" or w.kind != "weak-protocol"
-                          else cvss.DEPRECATED_TLS),
+                    cvss=cvss.WEAK_TRANSPORT if w.severity == "high" else cvss.DEPRECATED_TLS,
                     target_url=f"https://{parts.hostname}:{parts.port or 443}/",
                     location="transport",
                     method="GET",
@@ -2911,7 +2908,7 @@ class AppState(IdentityMixin):
                     severity=Severity.LOW,
                     confidence=0.9,
                     cwe="CWE-16",
-                    cvss=cvss.REDIRECT_PHISHING,
+                    cvss=cvss.MAIL_SPOOFING,
                     target_url=record.seed_url,
                     location="dns",
                     method="GET",
@@ -2926,38 +2923,54 @@ class AppState(IdentityMixin):
             )
         return findings
 
-    async def _cloud_storage_findings(self, record: ScanRecord) -> list[Finding]:
-        """Publicly-exposed cloud storage buckets (CWE-16) named after the target.
+    async def _cloud_storage_findings(self, record: ScanRecord,
+                                      findings: list[Finding] | None = None) -> list[Finding]:
+        """Publicly-exposed cloud storage buckets (CWE-16) the target uses.
 
         Buckets live on provider hosts, not the target, so this uses the recon-layer
-        prober (like CT/DNS discovery) rather than the web scope-guard. Candidate names
-        derive only from the target's own domain label, so we probe the client's
-        likely-owned buckets. Read-only and never fatal (see ``_post_pass``)."""
+        prober (like CT/DNS discovery) rather than the web scope-guard. It probes the
+        buckets the crawled pages, scripts and proving responses refer to, and names
+        derived from the target's own domain label. Bucket names are global: a public
+        bucket with a derived name nothing on the target refers to may be anyone's, so
+        it is a note to confirm, not a High against the target. Read-only and never
+        fatal (see ``_post_pass``)."""
         host = host_of(record.seed_url) or ""
         if not host:
             return []
-        buckets = await probe_cloud_storage(host)
-        findings: list[Finding] = []
+        refs = set(record.storage_refs)
+        for f in findings or ():
+            if f.transaction is not None:
+                refs |= bucket_refs(f.transaction.text)
+        buckets = await probe_cloud_storage(host, referenced=refs)
+        out: list[Finding] = []
         for b in buckets:
             public = b.status == "public"
-            findings.append(
+            owned = public and b.referenced
+            out.append(
                 Finding(
                     check_id="cloud-storage-exposure",
                     title=(
-                        "Publicly listable cloud storage bucket"
-                        if public
+                        "Publicly listable cloud storage bucket" if owned
+                        else "Publicly listable bucket with the organisation's name; "
+                        "ownership not established" if public
                         else "Cloud storage bucket exists (access-controlled)"
                     ),
-                    severity=Severity.HIGH if public else Severity.INFO,
-                    confidence=0.9 if public else 0.5,
+                    severity=Severity.HIGH if owned else Severity.INFO,
+                    confidence=0.9 if owned else 0.5,
                     cwe="CWE-16",
-                    cvss=cvss.REMOTE_FILE_READ if public else cvss.INFO_DISCLOSURE,
+                    cvss=cvss.REMOTE_FILE_READ if owned else cvss.INFO_DISCLOSURE,
                     target_url=b.url,
                     location="cloud",
                     method="GET",
                     owasp="A05:2021 Security Misconfiguration",
                     evidence={"provider": b.provider, "bucket": b.bucket,
-                              "status": b.status, "detail": b.detail},
+                              "status": b.status, "detail": b.detail,
+                              "referenced_by_target": b.referenced,
+                              **({} if b.referenced else {"verification": (
+                                  "Nothing the scan saw on the target refers to this "
+                                  "bucket and bucket names are global, so it may belong "
+                                  "to anyone: confirm the organisation owns it before "
+                                  "acting on it.")})},
                     remediation=(
                         "Disable public access on the bucket (block public ACLs and "
                         "policies), enable 'Block Public Access', and serve assets through "
@@ -2965,7 +2978,7 @@ class AppState(IdentityMixin):
                     ),
                 )
             )
-        return findings
+        return out
 
     async def _websocket_findings(self, record: ScanRecord) -> list[Finding]:
         """WebSocket security (CWE-319 / CWE-346) over endpoints the dynamic crawler
@@ -2984,7 +2997,7 @@ class AppState(IdentityMixin):
                     severity=Severity.MEDIUM,
                     confidence=0.95,
                     cwe="CWE-319",
-                    cvss=cvss.WEAK_TRANSPORT,
+                    cvss=cvss.CLEARTEXT_CHANNEL,
                     target_url=w.url,
                     location="websocket",
                     method="GET",
@@ -3480,6 +3493,7 @@ class AppState(IdentityMixin):
                     scan_endpoints = crawl.urls_visited
                     pages_seen, skipped = crawl.pages_crawled, crawl.skipped_out_of_scope
                     record.discovered_websockets = list(getattr(crawl, "websockets", []))
+                    record.storage_refs = list(getattr(crawl, "storage_refs", None) or [])
                     record.spa_suspected = bool(getattr(crawl, "spa_suspected", False))
                     record.waf_challenge = getattr(crawl, "challenge", None)
                     record.links_found = int(getattr(crawl, "links_found", 0))
@@ -3680,7 +3694,7 @@ class AppState(IdentityMixin):
                     lambda: self._email_security_findings(record), []), *findings]
                 findings = [*await self._post_pass(
                     record, post, "cloud storage",
-                    lambda: self._cloud_storage_findings(record), []), *findings]
+                    lambda: self._cloud_storage_findings(record, findings), []), *findings]
                 findings = [*await self._post_pass(
                     record, post, "WebSocket security",
                     lambda: self._websocket_findings(record), []), *findings]
@@ -3694,6 +3708,9 @@ class AppState(IdentityMixin):
                 # crawl's signals, the session's cookie names, and the proving
                 # responses (the only source for an API scan, which does not crawl).
                 record.stack = self._detect_stack(record.stack, engine, findings)
+                # Behind a CDN, TLS, smuggling and cache findings measure the edge, not
+                # the application: say which (detection/attribution.py).
+                record.findings = findings = attribute(findings, record.stack, record.seed_url)
                 # If the authenticated session was lost mid-pass and could not be
                 # restored, everything probed after that point tested a logged-out
                 # app. Record it so the report warns instead of reading as clean.

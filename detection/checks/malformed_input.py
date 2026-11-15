@@ -34,7 +34,7 @@ import re
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
-from ..cvss import INFO_DISCLOSURE
+from ..cvss import MINOR_EXPOSURE
 from ..engine import Finding, Severity
 from ..responder import is_application
 from .base import ActiveCheck, finding_for_input
@@ -88,7 +88,7 @@ class MalformedInputCheck(ActiveCheck):
     cwe = "CWE-388"
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.LOW
-    cvss = INFO_DISCLOSURE
+    cvss = MINOR_EXPOSURE
 
     def applies_to(self, inp: InjectableInput) -> bool:
         return inp.location in {InputLocation.QUERY, InputLocation.BODY}

@@ -28,7 +28,7 @@ from urllib.parse import urljoin, urlsplit
 
 from scanner.transport import Prober, ProbeRequest
 
-from ..cvss import INFO_DISCLOSURE, NO_IMPACT, WEAK_HARDENING
+from ..cvss import INFO_DISCLOSURE, MINOR_EXPOSURE, NO_IMPACT, WEAK_HARDENING
 from ..engine import Finding, Severity
 from ..responder import is_application
 from .base import SiteCheck
@@ -61,7 +61,7 @@ class ServerConfigCheck(SiteCheck):
     cwe = "CWE-16"
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.LOW
-    cvss = INFO_DISCLOSURE
+    cvss = MINOR_EXPOSURE
 
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober
@@ -183,7 +183,7 @@ class ServerConfigCheck(SiteCheck):
                     severity=Severity.LOW,
                     confidence=0.9,
                     cwe="CWE-548",
-                    cvss=INFO_DISCLOSURE,
+                    cvss=MINOR_EXPOSURE,
                     target_url=url,
                     location="path",
                     method="GET",

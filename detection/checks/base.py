@@ -123,6 +123,10 @@ def finding_for_input(
     severity: Severity | None = None,
     transaction: HttpTransaction | None = None,
     verified: bool | None = None,
+    check_id: str | None = None,
+    cwe: str | None = None,
+    owasp: str | None = None,
+    cvss: CvssMetrics | None = None,
 ) -> Finding:
     """Build a Finding for an injectable input.
 
@@ -137,23 +141,27 @@ def finding_for_input(
     default is wrong for what it proved — ``True`` for an out-of-band callback that
     has no in-band transaction, ``False`` for a heuristic that happens to carry a
     transaction (e.g. a *potential* mail-header injection).
+
+    ``check_id``, ``cwe``, ``owasp`` and ``cvss`` default to the check's own; a check
+    that reports a second kind of finding passes them, so the finding is built as
+    what it is rather than relabelled afterwards.
     """
     if verified is None:
         verified = transaction is not None
     return Finding(
-        check_id=check.check_id,
+        check_id=check_id or check.check_id,
         title=title,
         severity=severity or check.severity,
         confidence=confidence,
-        cwe=check.cwe,
+        cwe=cwe or check.cwe,
         target_url=inp.url,
         param=inp.name,
         location=str(inp.location),
         method=(inp.method or "GET").upper(),
-        owasp=check.owasp,
+        owasp=owasp or check.owasp,
         evidence=evidence,
         remediation=remediation,
         verified=verified,
         transaction=transaction,
-        cvss=check.cvss,
+        cvss=cvss or check.cvss,
     )

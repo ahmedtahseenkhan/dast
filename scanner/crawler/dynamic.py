@@ -50,6 +50,7 @@ from scanner.inputs import (
 from scanner.scope import ScopeManager
 from scanner.scope.egress import egress_refusal
 from scanner.stack import StackObserver
+from scanner.storage_refs import bucket_refs
 
 from . import discovery
 from .crawler import _TEMPLATE_SAMPLES, CrawlConfig, CrawlResult
@@ -331,6 +332,7 @@ class DynamicCrawler:
             if urldefrag(extra).url != urldefrag(seed_url).url:
                 queue.append((urldefrag(extra).url, 0))
         stack = StackObserver()  # technology signals from the pages the browser loads
+        storage: set[str] = set()  # cloud buckets the rendered pages refer to
         template_fetches: dict[str, int] = {}
         collapsed: set[str] = set()
         self._last_status: int | None = None
@@ -431,6 +433,7 @@ class DynamicCrawler:
                         except Exception:  # noqa: BLE001
                             body = ""
                         stack.observe(headers, body)
+                        storage |= bucket_refs(body)
                         if result.pages_crawled == 0:
                             # The browser shows a WAF's challenge page like any other,
                             # so the static crawler's check runs here too: it was never
@@ -468,6 +471,7 @@ class DynamicCrawler:
             finally:
                 await browser.close()
         result.stack = [d.to_dict() for d in stack.detected()]
+        result.storage_refs = sorted(storage)
 
         if self._config.emit_header_and_cookie_inputs:
             # Same synthesized header inputs as the static crawler, so a dynamic scan

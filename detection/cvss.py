@@ -289,26 +289,161 @@ CONFIG_FILE_READ = CvssMetrics(confidentiality=Impact.LOW)
 #: A browser-scoped API identifier that the vendor documents as safe to ship to
 #: clients (a Firebase Web API key, a publishable Stripe key). The exposure itself is
 #: not the vulnerability — missing key restrictions or backend rules would be — so
-#: this scores as disclosure, not as leaked key material.
-CLIENT_SCOPED_KEY = CvssMetrics(confidentiality=Impact.LOW)
+#: this scores as disclosure that needs that second flaw (AC:H), not as leaked key
+#: material. 3.7 Low, the severity the checks report it at.
+CLIENT_SCOPED_KEY = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH, confidentiality=Impact.LOW
+)
 
 #: Absent rate limiting demonstrated by a burst that was never throttled. We prove
 #: the control is missing, not that the service fell over, so availability impact is
 #: Low — ``RESOURCE_EXHAUSTION`` (A:H) claims an outage we did not observe.
 MISSING_THROTTLING = CvssMetrics(availability=Impact.LOW)
 
-#: Plaintext HTTP and mixed content: an attacker must already hold a network
-#: position (AC:H) to read or tamper with the unprotected leg.
+#: Plaintext HTTP, mixed content, an untrusted certificate: an attacker must already
+#: hold a network position (AC:H) and a victim must use the page (UI:R) to read the
+#: unprotected leg. The shape of FIRST's own POODLE example (CVE-2014-3566), 3.1 Low.
 PASSIVE_INTERCEPTION = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH,
+    user_interaction=UserInteraction.REQUIRED,
+    confidentiality=Impact.LOW,
+)
+
+#: Missing hardening that enables an attack rather than being one — absent security
+#: headers, weak cookie flags, missing SRI. It matters only once another flaw exists
+#: (AC:H), needs a victim (UI:R), and costs integrity Low. 3.1 Low: it was 4.3, so
+#: every Low hardening finding carried a Medium score.
+WEAK_HARDENING = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH,
+    user_interaction=UserInteraction.REQUIRED,
+    integrity=Impact.LOW,
+)
+
+#: Disclosure that only helps an attacker orient — a version banner, an HTML comment,
+#: an internal address or path, a token without an expiry. Using it needs another flaw
+#: or condition first (AC:H). 3.7 Low; ``INFO_DISCLOSURE`` (5.3) is for data that is
+#: itself sensitive.
+MINOR_EXPOSURE = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH, confidentiality=Impact.LOW
+)
+
+#: A channel that carries application data in clear (ws://): an on-path attacker
+#: (AC:H) reads and alters it. 4.8 Medium.
+CLEARTEXT_CHANNEL = CvssMetrics(
     attack_complexity=AttackComplexity.HIGH,
     confidentiality=Impact.LOW,
     integrity=Impact.LOW,
 )
 
-#: Missing hardening that enables an attack rather than being one — absent security
-#: headers, weak cookie flags, missing SRI. Low integrity impact, needs a victim.
-WEAK_HARDENING = CvssMetrics(
-    user_interaction=UserInteraction.REQUIRED, integrity=Impact.LOW
+#: Mail spoofing the domain allows (SPF/DMARC missing or weak): a recipient has to
+#: trust the message (UI:R), receiving servers' own checks may still stop it (AC:H),
+#: and the harm lands on recipients, not the web target (S:C). 3.4 Low.
+MAIL_SPOOFING = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH,
+    user_interaction=UserInteraction.REQUIRED,
+    scope=Scope.CHANGED,
+    integrity=Impact.LOW,
+)
+
+#: A form with no anti-CSRF token the scan could see. SameSite cookies or a header
+#: check may still stop the forged request (AC:H). 3.4 Low; ``CSRF`` (4.7) is for a
+#: token shown to be static.
+UNCONFIRMED_CSRF = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH,
+    user_interaction=UserInteraction.REQUIRED,
+    scope=Scope.CHANGED,
+    integrity=Impact.LOW,
+)
+
+#: Wildcard ``Access-Control-Allow-Origin`` without credentials: only what is public
+#: anyway is readable unless the response is gated by network position (AC:H). 3.4 Low.
+CORS_WILDCARD = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH,
+    user_interaction=UserInteraction.REQUIRED,
+    scope=Scope.CHANGED,
+    confidentiality=Impact.LOW,
+)
+
+#: An arbitrary origin is trusted but credentials are not sent (or the browser refuses
+#: them with a wildcard): an attacker page reads responses the victim can reach, not
+#: their signed-in data. 4.7 Medium; ``CORS_MISCONFIG`` (7.4) is the credentialed case.
+CORS_UNCREDENTIALED = CvssMetrics(
+    user_interaction=UserInteraction.REQUIRED,
+    scope=Scope.CHANGED,
+    confidentiality=Impact.LOW,
+)
+
+#: A burst that drew no throttling, where nothing more was shown: the absent limit is
+#: an enabler (AC:H) with Low availability impact. 3.7 Low.
+MISSING_RATE_LIMIT = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH, availability=Impact.LOW
+)
+
+#: Sensitive values in browser storage: only script running in the origin reads them,
+#: so another flaw is needed first (AC:H); what it reads may be a session (C:H).
+#: 5.9 Medium.
+SCRIPT_READABLE_SECRET = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH, confidentiality=Impact.HIGH
+)
+
+#: A price, quantity or balance the server accepted as tampered: an account is needed
+#: (PR:L) and the transaction's integrity is lost (I:H), not other users' data.
+#: 6.5 Medium.
+TRANSACTION_TAMPERING = CvssMetrics(
+    privileges_required=PrivilegesRequired.LOW, integrity=Impact.HIGH
+)
+
+#: A serialized object seen in a client-controlled place, with no gadget chain shown:
+#: exploitation needs one in the target's dependencies (AC:H) and its impact is not
+#: shown, so Low across the board. 5.6 Medium; ``DESERIALIZATION_SURFACE`` (8.1) is
+#: for the active check that saw the object being deserialized.
+DESERIALIZATION_EXPOSURE = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH,
+    confidentiality=Impact.LOW,
+    integrity=Impact.LOW,
+    availability=Impact.LOW,
+)
+
+#: A session that outlives the logout that should end it, or survives the login that
+#: should replace it: harm needs the identifier stolen or planted first (AC:H). 4.8
+#: Medium.
+STOLEN_SESSION_REUSE = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH,
+    confidentiality=Impact.LOW,
+    integrity=Impact.LOW,
+)
+
+#: A reset link built from the request's Host header: a victim has to follow the
+#: poisoned link (UI:R) and the mail has to carry it (AC:H), then the account is
+#: taken. 6.8 Medium — it was scored as a 9.8 authentication bypass.
+RESET_LINK_POISONING = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH,
+    user_interaction=UserInteraction.REQUIRED,
+    confidentiality=Impact.HIGH,
+    integrity=Impact.HIGH,
+)
+
+#: An account takeover that needs a condition the scan did not prove: a one-time code
+#: with no attempt limit still has to be guessed in its window, a predictable token
+#: still has to be predicted, an unsigned token still has to be accepted. AC:H,
+#: C:H/I:H, 7.4 High.
+CONDITIONAL_TAKEOVER = CvssMetrics(
+    attack_complexity=AttackComplexity.HIGH,
+    confidentiality=Impact.HIGH,
+    integrity=Impact.HIGH,
+)
+
+#: An operation documented as protected that answered without credentials: its data
+#: is readable (C:H); a write is shown only where the operation is one. 8.2 High.
+UNAUTHENTICATED_OPERATION = CvssMetrics(
+    confidentiality=Impact.HIGH, integrity=Impact.LOW
+)
+
+#: A template expression the server evaluated: server-side data is reachable through
+#: it (C:H); code execution is not shown, so integrity Low and no availability
+#: impact. 8.2 High; ``FULL_COMPROMISE`` is for checks that show code running.
+TEMPLATE_EVALUATION = CvssMetrics(
+    confidentiality=Impact.HIGH, integrity=Impact.LOW
 )
 
 #: Transport weaknesses — deprecated TLS, untrusted certificate. A network position
@@ -319,9 +454,10 @@ WEAK_TRANSPORT = CvssMetrics(
     integrity=Impact.HIGH,
 )
 
-#: TLS 1.0 / 1.1 still accepted next to modern versions: a client must be downgraded
-#: and a CBC-mode attack landed, and what leaks is partial (a cookie, a byte at a
-#: time) — Low impact both ways, not WEAK_TRANSPORT's High. Scores 4.8 (Medium).
+#: TLS 1.0 / 1.1 still accepted next to modern versions, or a weak cipher the check
+#: rates Medium: a client must be downgraded and a CBC-mode attack landed, and what
+#: leaks is partial (a cookie, a byte at a time) — Low impact both ways, not
+#: WEAK_TRANSPORT's High. Scores 4.8 (Medium).
 DEPRECATED_TLS = CvssMetrics(
     attack_complexity=AttackComplexity.HIGH,
     confidentiality=Impact.LOW,
@@ -348,10 +484,12 @@ CSRF = CvssMetrics(
 #: Denial-of-service-shaped issues — unbounded query batching, missing rate limits.
 RESOURCE_EXHAUSTION = CvssMetrics(availability=Impact.HIGH)
 
-#: Injection that reaches the data store but not the OS — LDAP, XPath, NoSQL. Reads
-#: and writes application data; no availability impact proven.
+#: Injection that reaches the data store but not the OS — LDAP, XPath, NoSQL, GraphQL
+#: arguments. Reads data the query should not return (C:H); writes are limited to
+#: what the query language allows and are not shown (I:L); no availability impact.
+#: 8.2 High: it was 9.1, a Critical score on findings the checks rate High.
 INJECTION_DATA_ACCESS = CvssMetrics(
-    confidentiality=Impact.HIGH, integrity=Impact.HIGH
+    confidentiality=Impact.HIGH, integrity=Impact.LOW
 )
 
 #: XXE and equivalent parser abuse: reads server-side files *and* reaches internal
@@ -409,12 +547,15 @@ SUBDOMAIN_TAKEOVER = CvssMetrics(
 )
 
 #: Weaknesses that make credential attacks practical rather than being a compromise
-#: themselves — absent lockout, user enumeration feeding a spray. High complexity:
-#: the attacker still has to win the guess.
+#: themselves — absent lockout, a weak password policy, a reset flow without limits.
+#: High complexity: the attacker still has to win the guess, and what one guess wins
+#: is one account (Low, Low). 4.8 Medium: it was C:H/I:H (7.4), scoring a policy gap
+#: as the takeover it might enable. ``CONDITIONAL_TAKEOVER`` is for the cases where
+#: the guess itself was shown to be practical.
 CREDENTIAL_ATTACK_ENABLER = CvssMetrics(
     attack_complexity=AttackComplexity.HIGH,
-    confidentiality=Impact.HIGH,
-    integrity=Impact.HIGH,
+    confidentiality=Impact.LOW,
+    integrity=Impact.LOW,
 )
 
 #: Purely informational observations that carry no exploitable impact. Scores 0.0,

@@ -21,7 +21,7 @@ from bs4 import BeautifulSoup
 from scanner.inputs import canonical_endpoint
 from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
-from ..cvss import AUTH_BYPASS
+from ..cvss import CONDITIONAL_TAKEOVER
 from ..engine import Finding, Severity
 from ._login_probe import body_phrase_emerged, is_refusal_response
 from .base import SiteCheck
@@ -59,7 +59,7 @@ class OtpBruteForceCheck(SiteCheck):
     cwe = "CWE-307"
     owasp = "A07:2021 Identification and Authentication Failures"
     severity = Severity.HIGH
-    cvss = AUTH_BYPASS
+    cvss = CONDITIONAL_TAKEOVER
     observes_throttling = True  # its finding is that a burst of codes drew no throttle
 
     async def scan(
@@ -114,7 +114,7 @@ class OtpBruteForceCheck(SiteCheck):
             severity=Severity.HIGH,
             confidence=0.7,
             cwe=self.cwe,
-            cvss=AUTH_BYPASS,
+            cvss=CONDITIONAL_TAKEOVER,
             target_url=action,
             location="form",
             method=method,

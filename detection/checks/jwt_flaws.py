@@ -28,7 +28,7 @@ import re
 
 from scanner.transport import HttpTransaction
 
-from ..cvss import AUTH_BYPASS
+from ..cvss import CONDITIONAL_TAKEOVER
 from ..engine import Finding, Severity
 from .base import PassiveCheck
 
@@ -113,7 +113,7 @@ class JwtFlawsCheck(PassiveCheck):
     cwe = "CWE-347"
     owasp = "A02:2021 Cryptographic Failures"
     severity = Severity.HIGH
-    cvss = AUTH_BYPASS
+    cvss = CONDITIONAL_TAKEOVER
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         findings: list[Finding] = []
@@ -172,7 +172,7 @@ class JwtFlawsCheck(PassiveCheck):
             if secret is not None:
                 findings.append(
                     self._finding(
-                        tx, "JWT signed with a weak, guessable secret", Severity.HIGH,
+                        tx, "JWT signed with a weak, guessable secret", Severity.CRITICAL,
                         "CWE-347",
                         {**base_ev, "recovered_secret": secret,
                          "issue": "HMAC signing key recovered from a common-secret wordlist"},

@@ -15,7 +15,13 @@ from typing import Any
 
 from scanner.transport import HttpTransaction
 
-from ..cvss import CLIENT_SCOPED_KEY, INFO_DISCLOSURE, REMOTE_FILE_READ, CvssMetrics
+from ..cvss import (
+    CLIENT_SCOPED_KEY,
+    INFO_DISCLOSURE,
+    MINOR_EXPOSURE,
+    REMOTE_FILE_READ,
+    CvssMetrics,
+)
 from ..engine import Finding, Severity
 from ._components import CVE_VERIFICATION_NOTE, cve_evidence, cve_matches, header_components
 from ._reader_text import reader_text
@@ -94,7 +100,7 @@ class ErrorMessageDisclosureCheck(PassiveCheck):
     name = "Error message data disclosure"
     cwe = "CWE-209"
     owasp = "A05:2021 Security Misconfiguration"
-    cvss = INFO_DISCLOSURE
+    cvss = MINOR_EXPOSURE
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         # What the server said to the reader, not the scripts and attributes of the
@@ -132,7 +138,7 @@ class PathDisclosureCheck(PassiveCheck):
     name = "Filesystem path disclosure"
     cwe = "CWE-200"
     owasp = "A05:2021 Security Misconfiguration"
-    cvss = INFO_DISCLOSURE
+    cvss = MINOR_EXPOSURE
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         text = reader_text(tx)  # not href="/home/…", not a bundle's build paths
@@ -170,7 +176,7 @@ class InternalIpDisclosureCheck(PassiveCheck):
     name = "Internal IP address disclosure"
     cwe = "CWE-200"
     owasp = "A05:2021 Security Misconfiguration"
-    cvss = INFO_DISCLOSURE
+    cvss = MINOR_EXPOSURE
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         # The whole body, scripts included: an internal API address in an inline config
@@ -220,7 +226,7 @@ class HtmlCommentDisclosureCheck(PassiveCheck):
     name = "Sensitive data in HTML comments"
     cwe = "CWE-615"
     owasp = "A05:2021 Security Misconfiguration"
-    cvss = INFO_DISCLOSURE
+    cvss = MINOR_EXPOSURE
 
     _COMMENT = re.compile(r"<!--(.*?)-->", re.DOTALL)
     _SUSPICIOUS = re.compile(
@@ -599,7 +605,9 @@ class SensitiveDataExposureCheck(PassiveCheck):
             check_id=self.check_id,
             title=title,
             severity=Severity.MEDIUM,
-            cvss=REMOTE_FILE_READ,  # PII reaching an unauthenticated client
+            # Personal data reaching an unauthenticated client: a partial loss, the
+            # check's Medium (it was scored 7.5, a High).
+            cvss=INFO_DISCLOSURE,
             confidence=0.6,
             cwe=self.cwe,
             target_url=tx.url,
@@ -630,7 +638,7 @@ class ServerBannerCheck(PassiveCheck):
     name = "Server / technology version disclosure"
     cwe = "CWE-200"
     owasp = "A05:2021 Security Misconfiguration"
-    cvss = INFO_DISCLOSURE
+    cvss = MINOR_EXPOSURE
 
     _HEADERS = ("server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version", "x-generator")
     _HAS_VERSION = re.compile(r"\d+\.\d+")
@@ -692,7 +700,7 @@ class PhpInfoDisclosureCheck(PassiveCheck):
     name = "PHP information disclosure (phpinfo)"
     cwe = "CWE-200"
     owasp = "A05:2021 Security Misconfiguration"
-    cvss = INFO_DISCLOSURE
+    cvss = MINOR_EXPOSURE
 
     # phpinfo renders each directive as <td class="e">name</td><td class="v">local</td>…
     _ROW = re.compile(

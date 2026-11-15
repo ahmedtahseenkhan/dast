@@ -385,13 +385,85 @@ the brief counts what needs a person instead of the `verified` share (R5). JSON,
 the findings API and the issue list carry `provenance`.
 `tests/test_finding_provenance.py` (10; 6 fail against HEAD, 4 registry guards).
 
+**Phase 2c — CVSS agrees with severity, per finding** (2026-11-15; ratings by market
+standard on the product owner's instruction). Severity stays the operative rating
+(`--fail-on`, triage); CVSS is scored per finding in the same NVD band.
+`detection/scoring.py` calibrates in `Finding.__post_init__`, so every path is covered,
+stored findings included: a vector that fits the severity is kept; a branch at another
+severity takes `_BY_BRANCH[(id, severity)]`; `RATED_APART` lists the only ids whose Risk
+Level differs on purpose, with the reason the report prints (cross-site scripting,
+including AI output written as HTML: FIRST scores reflected XSS 6.1, Burp/ZAP/Invicti
+rate it High). Class vectors corrected to their severity with new presets in
+`detection/cvss.py` (each records its rationale): disclosure Low 3.7
+(`MINOR_EXPOSURE`), hardening 3.1 (`WEAK_HARDENING` now AC:H), credential-attack
+enablers 4.8 (lockout, password policy, registration, reset abuse; they were C:H/I:H
+7.4), data-store injection 8.2 (LDAP/XPath/NoSQL/GraphQL), SSTI 8.2 (evaluation, not
+execution), OTP without a limit 7.4 with no availability impact, reset-link poisoning
+6.8 (was a 9.8 bypass), CORS by branch (credentialed 7.4, uncredentialed 4.7, wildcard
+3.4), cleartext WebSocket 4.8, untrusted certificate 3.1, mail spoofing 3.4, session
+fixation/logout reuse 4.8. One weakness, one rating: in-band SQL injection is Critical
+like the out-of-band route, and a cracked JWT secret is Critical like an unverified
+signature. The HTML cell prints the recorded reason for a rated-apart id; the
+"CVSS rates this class … in the abstract" sentence no longer appears for calibrated
+findings. The GraphQL check's positional ids (`graphql-field-suggestion`,
+`graphql-batching`) were invisible to the id extractor and so missing from every
+registry; `tests/_emitted.py` now reads ids passed positionally to a helper's
+`check_id` parameter, and both are classified (kind, provenance, MITRE, executive) with
+vectors of their own. The AI-feature branches are built under their own id instead of
+relabelled afterwards. Guards: `tests/test_cvss_calibration.py` (every registered
+check, every literal branch read from the source by `emitted_branches()`, every branch
+vector in band, no dead entries, exceptions only where the bands differ; 48 of 90 fail
+against HEAD), the class test in test_severity_cvss_consistency tightened from "one band
+apart" to the same band, and an autouse guard in tests/conftest.py that fails any test
+in which the scanner produced a finding whose score contradicts its severity.
+
+**Phase 2d — observed at the edge or the application (RC8)** (2026-11-15).
+`detection/attribution.py`: when the stack detector (or the finding's own response
+headers) finds a CDN in front of the host, TLS, untrusted-certificate, smuggling and
+cache-poisoning findings record `observed_at: edge` and the CDN's name; a finding read
+from a response is `application` (edge-written responses were already refused by the
+responder classifier); DNS/mail and request-sequence findings stay unstated. Only the
+evidence changes, so titles, targets and fingerprints are unchanged. Applied once in
+run_scan after stack detection; the HTML lead says the edge was observed and the origin
+was not tested, with an "Observed at" row; JSON, the findings API and the issue list
+carry `observed_at`. `tests/test_observed_at.py` (8; 7 fail against HEAD, one an
+end-to-end scan behind a Cloudflare-fronted seed).
+
+**Phase 3 (rest)** (2026-11-15).
+- *Class 4 — session cookies by name substring.* `scanner/session_cookie.py`: framework
+  names exactly (and their prefixes), otherwise a session word as a whole word and none
+  that marks another purpose (CSRF, OAuth flow state, CDN/bot, load balancer,
+  analytics). The fixation and logout probes matched `auth|token|sess|sid` anywhere, so
+  a CSRF cookie surviving login was fixation; the hygiene checks' exact list missed
+  `_app_session` and next-auth. `tests/test_session_cookie_names.py`; the fixation test
+  that asserted `csrf_token` counts was correcting the wrong way and now asserts it
+  does not.
+- *Class 5 — timing cohorts sampled in sequence.* `detection/checks/_timing.py`:
+  samples in alternating pairs with the order swapped each pair, and the gap must hold
+  inside every pair. Password-reset timing used to sample one address's group after
+  the other's, so latency rising during the run separated them; it is also no longer
+  `verified` (timing is inferred). Tests in test_check_password_reset_quality.
+- *Class 6 — claims about tests never run.* postMessage: the message now comes from a
+  hidden frame on a separate origin (`https://dast-postmessage-origin.invalid`, served
+  by the browser, never requested); it was posted by the page itself, so a handler that
+  checks `event.origin` still fired (`tests/test_postmessage_origin.py`, real
+  Chromium). secret-in-url: the passive pass fetches canonical endpoints, so its query
+  branch never ran; `SecretInLinkCheck` reads the crawler's query inputs and the values
+  the app's own links carried, value masked (`tests/test_secret_in_link.py`). Cloud
+  buckets: the crawlers collect the buckets pages and scripts refer to
+  (`scanner/storage_refs.py`), the bucket step probes those too, and only a referenced
+  public bucket is High; a public bucket with a guessed name is a note saying ownership
+  is not established (`tests/test_bucket_ownership.py`).
+- *Class 3 regression tests* — `tests/test_body_patterns.py` (11 cases: error markers,
+  PHP's tail, paths, version numbers and octets, header addresses, loading elements,
+  the https redirect, the scanner's own credential, the AWS key id, the Maps key, image
+  names). Writing them found a miss the class-3 change had introduced: `page_markup`
+  dropped `<script>` blocks with their opening tag, so a plain-HTTP `<script src>` was
+  never reported as mixed content; the opening tag is now kept.
+
 ## Still open (in order)
 
-1. Phase 2 (rest) — `observed_at` (edge vs app); per-branch CVSS with a registry-wide
-   severity/CVSS consistency test (severity-calibration.md). Stopped by the
-   assistant's safety filter while reading the CVSS stamping code; to be done with
-   the product owner reviewing.
-2. Phase 3 — remaining check classes: session/token fields picked by name substring,
-   timing cohorts sampled in sequence, claims about tests never run (postMessage,
-   secret-in-url query branch, cloud bucket names), edge-vs-app attribution
-   (observed_at). Class 3 still needs its own regression tests. (Mobile deferred.)
+1. Proof run (README step 6): the NexusLine-like fixture SPA run repeatedly for an
+   identical finding set; DVWA and Juice Shop twice each; NexusLine only with the
+   product owner's go-ahead.
+2. Mobile (deferred by the product owner, 2026-11-15).

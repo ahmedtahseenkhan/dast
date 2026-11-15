@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
 from scanner.transport import HttpTransaction, Prober, mutate
 
-from ..cvss import BROKEN_ACCESS_CONTROL, SINGLE_USE_BYPASS
+from ..cvss import SINGLE_USE_BYPASS, TRANSACTION_TAMPERING
 from ..engine import Finding, RiskClass, Severity
 from ..responder import all_application, is_application
 from ._diff import normalize, ratio
@@ -59,7 +59,7 @@ class BusinessLogicNumericCheck(ActiveCheck):
     cwe = "CWE-840"
     owasp = "A04:2021 Insecure Design"
     severity = Severity.MEDIUM
-    cvss = BROKEN_ACCESS_CONTROL
+    cvss = TRANSACTION_TAMPERING
 
     def applies_to(self, inp: InjectableInput) -> bool:
         if inp.location not in {InputLocation.QUERY, InputLocation.BODY}:

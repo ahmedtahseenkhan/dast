@@ -16,7 +16,7 @@ from typing import Any
 
 from scanner.transport import HttpTransaction
 
-from ..cvss import REMOTE_FILE_READ
+from ..cvss import INFO_DISCLOSURE
 from ..engine import Finding, Severity
 from .base import PassiveCheck
 
@@ -50,7 +50,7 @@ class ExcessiveDataExposureCheck(PassiveCheck):
     cwe = "CWE-213"
     owasp = "API3:2023 Broken Object Property Level Authorization"
     severity = Severity.MEDIUM
-    cvss = REMOTE_FILE_READ
+    cvss = INFO_DISCLOSURE
 
     def applies_to_endpoint(self, url: str) -> bool:  # noqa: ARG002
         return True

@@ -79,3 +79,38 @@ def _no_live_dns(request, monkeypatch):  # type: ignore[no-untyped-def]
 
     monkeypatch.setattr("recon.email_security._resolve_txt", _strong)
     monkeypatch.setattr("api.state.resolve_cname_chain", _no_cname)
+
+
+@pytest.fixture(autouse=True)
+def _scores_agree_with_severity(monkeypatch):  # type: ignore[no-untyped-def]
+    """Every finding the scanner produces during a test has a CVSS score in its own
+    severity's band (detection/scoring.py). A check that reports a branch at a new
+    severity without a vector for it fails here, in whichever test reaches that
+    branch. Findings a test builds itself are its own business and are not checked."""
+    import sys
+
+    from detection import engine
+    from detection.scoring import agrees
+
+    original = engine.Finding.__post_init__
+    misses: list[str] = []
+
+    def guarded(self):  # type: ignore[no-untyped-def]
+        original(self)
+        if agrees(self.check_id, str(self.severity), self.cvss):
+            return
+        frame = sys._getframe(1)
+        while frame is not None and frame.f_code.co_filename.endswith(
+                ("dataclasses.py", "detection/engine.py", "<string>")):
+            frame = frame.f_back
+        where = frame.f_code.co_filename if frame is not None else ""
+        if "/tests/" in where:
+            return
+        misses.append(f"{self.check_id} at {self.severity} carries CVSS {self.cvss.score} "
+                      f"({self.cvss.rating}), from {where.rsplit('/', 2)[-2:]}:"
+                      f"{frame.f_lineno if frame else 0}")
+
+    monkeypatch.setattr(engine.Finding, "__post_init__", guarded)
+    yield
+    assert not misses, ("findings whose CVSS contradicts their severity; give the branch a "
+                        "vector in detection/scoring.py:\n  " + "\n  ".join(sorted(set(misses))))

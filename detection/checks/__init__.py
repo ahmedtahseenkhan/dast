@@ -125,7 +125,7 @@ from .ssrf import SsrfCheck
 from .ssti import SstiCheck
 from .stored_xss import StoredXssCheck
 from .subdomain_takeover import SubdomainTakeoverCheck
-from .transport_security import InsecureTransportCheck, SecretInUrlCheck
+from .transport_security import InsecureTransportCheck, SecretInLinkCheck, SecretInUrlCheck
 from .user_enumeration import UserEnumerationCheck
 from .weak_lockout import WeakLockoutCheck
 from .xpath_injection import XPathInjectionCheck
@@ -200,6 +200,7 @@ __all__ = [
     "PhpInfoDisclosureCheck",
     "ReflectedXssCheck",
     "RemoteFileInclusionCheck",
+    "SecretInLinkCheck",
     "SecretInUrlCheck",
     "SecurityHeadersCheck",
     "SessionHygieneCheck",

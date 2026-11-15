@@ -20,7 +20,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 from scanner.transport import HttpTransaction, cookie_parts, set_cookies
 
-from ..cvss import DESERIALIZATION_SURFACE
+from ..cvss import DESERIALIZATION_EXPOSURE
 from ..engine import Finding, Severity
 from .base import PassiveCheck
 
@@ -50,7 +50,7 @@ class DeserializationCheck(PassiveCheck):
     cwe = "CWE-502"
     owasp = "A08:2021 Software and Data Integrity Failures"
     severity = Severity.MEDIUM
-    cvss = DESERIALIZATION_SURFACE
+    cvss = DESERIALIZATION_EXPOSURE
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         findings: list[Finding] = []

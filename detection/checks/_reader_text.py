@@ -85,16 +85,24 @@ def reader_text(tx: HttpTransaction) -> str:
     return unescape(text)
 
 
+#: A hidden block's opening tag, kept apart from what it contains.
+_HIDDEN_BLOCK_PARTS = re.compile(
+    r"<(script|style|template|noscript|svg)\b([^>]*)>.*?</\1\s*>", re.IGNORECASE | re.DOTALL
+)
+
+
 def page_markup(tx: HttpTransaction) -> str:
-    """An HTML response's markup without its scripts, styles, templates and comments,
-    for checks that read tags (forms, resource elements). A string such as
-    ``"<img src='http://…'>"`` inside a script is code, not an element of the page.
+    """An HTML response's markup without the contents of its scripts, styles,
+    templates and comments, for checks that read tags (forms, resource elements). A
+    string such as ``"<img src='http://…'>"`` inside a script is code, not an element
+    of the page; the ``<script src=…>`` tag itself is one, and stays — dropping it
+    with its contents hid every plain-HTTP script from the mixed-content check.
     Empty for anything that is not HTML."""
     body = tx.text or ""
     ctype = _content_type(tx)
     if not body or not ("html" in ctype or (not ctype and _looks_like_html(body))):
         return ""
-    return _COMMENTS.sub(" ", _HIDDEN_BLOCKS.sub(" ", body))
+    return _COMMENTS.sub(" ", _HIDDEN_BLOCK_PARTS.sub(r"<\1\2></\1>", body))
 
 
 __all__ = ["page_markup", "reader_text"]

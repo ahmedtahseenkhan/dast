@@ -14,7 +14,7 @@ import re
 from scanner.inputs import canonical_endpoint
 from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
-from ..cvss import CSRF
+from ..cvss import CSRF, UNCONFIRMED_CSRF
 from ..engine import Finding, Severity
 from .base import PassiveCheck, SiteCheck
 
@@ -41,7 +41,7 @@ class CsrfCheck(PassiveCheck):
     cwe = "CWE-352"
     owasp = "A01:2021 Broken Access Control"
     severity = Severity.LOW
-    cvss = CSRF
+    cvss = UNCONFIRMED_CSRF
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         if "html" not in tx.response_headers.get("content-type", "html").lower():

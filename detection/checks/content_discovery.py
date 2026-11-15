@@ -28,7 +28,7 @@ from urllib.parse import urljoin, urlsplit
 
 from scanner.transport import Prober, ProbeRequest
 
-from ..cvss import INFO_DISCLOSURE
+from ..cvss import MINOR_EXPOSURE
 from ..engine import Finding, Severity
 from ..responder import is_application
 from ._login_probe import response_shows_login_form
@@ -74,7 +74,7 @@ class ContentDiscoveryCheck(SiteCheck):
     cwe = "CWE-200"
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.LOW
-    cvss = INFO_DISCLOSURE
+    cvss = MINOR_EXPOSURE
 
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober
@@ -169,7 +169,7 @@ class ContentDiscoveryCheck(SiteCheck):
             severity=Severity.LOW if is_login else Severity.INFO,
             confidence=confidence,
             cwe=self.cwe,
-            cvss=INFO_DISCLOSURE,
+            cvss=MINOR_EXPOSURE,
             target_url=url,
             location="path",
             method="GET",

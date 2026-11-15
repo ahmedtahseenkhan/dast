@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
-from ..cvss import REDIRECT_PHISHING
+from ..cvss import WEAK_HARDENING
 from ..engine import Finding, Severity
 from ..responder import is_application, serves_catch_all
 from .base import SiteCheck
@@ -37,7 +37,7 @@ class HostHeaderCheck(SiteCheck):
     cwe = "CWE-16"
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.LOW
-    cvss = REDIRECT_PHISHING
+    cvss = WEAK_HARDENING
 
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober

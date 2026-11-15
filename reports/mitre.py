@@ -103,7 +103,8 @@ TECHNIQUES: dict[str, tuple[str, ...]] = {
     "server-version-disclosure": _RECON, "html-comment-disclosure": _RECON,
     "error-message-disclosure": _RECON, "path-disclosure": _RECON,
     "internal-ip-disclosure": ("T1590",), "api-docs-exposure": _RECON,
-    "graphql-introspection": _RECON, "server-config": _RECON,
+    "graphql-introspection": _RECON, "graphql-field-suggestion": _RECON,
+    "server-config": _RECON,
     "directory-listing": ("T1083",), "admin-interface-exposure": ("T1190",),
     # Transport, infrastructure and components
     "insecure-transport": _IN_TRANSIT, "tls-configuration": _IN_TRANSIT,
@@ -120,6 +121,7 @@ TECHNIQUES: dict[str, tuple[str, ...]] = {
     "email-dmarc-missing": ("T1566", "T1656"), "email-dmarc-weak": ("T1566", "T1656"),
     # Resource limits
     "unbounded-page-size": ("T1499",), "graphql-no-depth-limit": ("T1499",),
+    "graphql-batching": ("T1499",),
     # Business logic
     "business-logic-numeric-tampering": ("T1565",),
     "business-logic-single-use-reuse": ("T1565",),

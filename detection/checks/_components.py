@@ -19,8 +19,8 @@ from detection.intel import CveRecord, default_feed, parse_version
 from ..cvss import (
     FULL_COMPROMISE,
     INFO_DISCLOSURE,
+    MINOR_EXPOSURE,
     REMOTE_FILE_READ,
-    WEAK_HARDENING,
     CvssMetrics,
 )
 from ..engine import Severity
@@ -95,7 +95,7 @@ def cvss_for_band(severity: Severity) -> CvssMetrics:
         Severity.CRITICAL: FULL_COMPROMISE,
         Severity.HIGH: REMOTE_FILE_READ,
         Severity.MEDIUM: INFO_DISCLOSURE,
-        Severity.LOW: WEAK_HARDENING,
+        Severity.LOW: MINOR_EXPOSURE,
     }.get(severity, INFO_DISCLOSURE)
 
 

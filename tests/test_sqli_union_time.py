@@ -69,7 +69,8 @@ class _SlowButSafeServer:
 async def test_union_based_detected() -> None:
     findings = await SqlInjectionCheck().run(INP, _UnionServer())
     assert findings and findings[0].title == "SQL injection (UNION-based)"
-    assert findings[0].severity == "high"
+    # Critical, as the out-of-band route rates the same flaw (severity-calibration.md).
+    assert findings[0].severity == "critical"
 
 
 async def test_union_not_flagged_on_reflecting_safe_app() -> None:

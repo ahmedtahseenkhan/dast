@@ -147,14 +147,15 @@ for _key, _checks in {
                   "websocket-cleartext", "mobile-cleartext-traffic"),
     "exposure": ("sensitive-file-exposure", "sensitive-data-exposure", "secret-in-url",
                  "phpinfo-disclosure", "api-docs-exposure", "admin-interface-exposure",
-                 "graphql-introspection", "error-message-disclosure", "path-disclosure",
+                 "graphql-introspection", "graphql-field-suggestion", "error-message-disclosure",
+                 "path-disclosure",
                  "internal-ip-disclosure", "html-comment-disclosure",
                  "server-version-disclosure", "sensitive-data-in-client-storage",
                  "excessive-data-exposure", "robots-disclosure", "directory-listing",
                  "api-server-error", "insecure-deserialization-exposure",
                  "mobile-backend-endpoints", "sensitive-response-cacheable"),
     "availability": ("missing-rate-limiting", "unbounded-page-size", "malformed-input-handling",
-                     "graphql-no-depth-limit"),
+                     "graphql-no-depth-limit", "graphql-batching"),
     "network": ("exposed-service",),
     # The ids findings carry, not the classes that emit them: CSP and SRI findings
     # are csp-unsafe-inline / missing-sri-script etc., which fell into "other".

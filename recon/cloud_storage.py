@@ -6,8 +6,13 @@ target's, so — like certificate-transparency discovery and DNS — this is a r
 capability that reaches provider infrastructure directly, not through the web
 scope-guard. It is deliberately conservative:
 
-* Candidate names are derived **only** from the target's own domain label, so we probe
-  the client's likely-owned buckets, not the whole namespace.
+* Candidates are the buckets the target's own pages and scripts refer to (found by the
+  crawl, scanner/storage_refs.py) plus names derived from the target's own domain
+  label — never the whole namespace.
+* Bucket names are one global namespace, so a name derived from the label proves
+  nothing about who owns the bucket: anyone can create ``acme-backup``. Only a bucket
+  the target refers to is ``referenced``; the scan reports a guessed one as a note to
+  confirm, never as the target's exposure.
 * Requests are read-only GETs, bounded in number, with a short timeout.
 * Only a *publicly listable* bucket is a confident finding; a private-but-present
   bucket is reported at INFO for the tester to confirm ownership.
@@ -18,7 +23,8 @@ The pure classifier :func:`classify_bucket` is unit-testable without a network.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 
 import httpx
 
@@ -32,6 +38,8 @@ class BucketFinding:
     url: str
     status: str  # "public" | "present"
     detail: str
+    #: The target's own pages or scripts refer to this bucket — the ownership link.
+    referenced: bool = False
 
 
 _SUFFIXES = (
@@ -102,14 +110,23 @@ async def _probe_one(
     return classify_bucket(provider, bucket, url, resp.status_code, resp.text)
 
 
+#: At most this many referenced buckets are probed per scan.
+MAX_REFERENCED = 10
+
+
 async def probe_cloud_storage(
-    host: str, *, timeout: float = 5.0, concurrency: int = 8
+    host: str, *, referenced: Iterable[str] = (), timeout: float = 5.0, concurrency: int = 8
 ) -> list[BucketFinding]:
-    """Enumerate likely-owned buckets for ``host``. Never raises."""
-    candidates = _candidate_names(host)
-    if not candidates:
+    """Probe the buckets the target refers to (``provider:bucket``, from the crawl) and
+    the names derived from ``host``. Never raises."""
+    refs = sorted({r.lower() for r in referenced if ":" in r})[:MAX_REFERENCED]
+    targets = [(p, name, url) for name in _candidate_names(host) for (p, url) in _endpoints(name)]
+    for ref in refs:
+        provider, name = ref.split(":", 1)
+        targets += [(p, name, url) for (p, url) in _endpoints(name) if p == provider]
+    targets = list(dict.fromkeys(targets))
+    if not targets:
         return []
-    targets = [(p, name, url) for name in candidates for (p, url) in _endpoints(name)]
     sem = asyncio.Semaphore(concurrency)
     findings: list[BucketFinding] = []
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
@@ -120,6 +137,7 @@ async def probe_cloud_storage(
                 findings.append(hit)
 
         await asyncio.gather(*(_guarded(p, n, u) for (p, n, u) in targets))
+    findings = [replace(f, referenced=f"{f.provider}:{f.bucket}" in refs) for f in findings]
     # Public first, then present; stable by bucket name.
     return sorted(findings, key=lambda f: (f.status != "public", f.bucket, f.provider))
 

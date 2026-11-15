@@ -49,6 +49,7 @@ from scanner.inputs import (
     template_url,
 )
 from scanner.stack import StackObserver
+from scanner.storage_refs import bucket_refs
 from scanner.transport import RATE_LIMIT_STATUSES
 
 from . import discovery
@@ -125,6 +126,9 @@ class CrawlResult:
     # The technology stack the crawled responses revealed (``DetectedTech.to_dict``
     # rows), so findings can carry fixes written for it. See ``scanner.stack``.
     stack: list[dict] = field(default_factory=list)
+    # Cloud storage buckets the pages and scripts refer to (``provider:bucket``): the
+    # ownership link the bucket check needs (scanner/storage_refs.py).
+    storage_refs: list[str] = field(default_factory=list)
     # What a browser crawl's session ended as: the cookies the browser held at the
     # end (a session the app refreshed mid-crawl) and the auth-relevant headers the
     # app sent to its own API. A browser-session scan hands both to the active pass.
@@ -154,6 +158,7 @@ class _CrawlState:
     cookies_set: dict[str, str] = field(default_factory=dict)
     fetched_endpoints: list[str] = field(default_factory=list)
     stack: StackObserver = field(default_factory=StackObserver)
+    storage_refs: set[str] = field(default_factory=set)
 
     def add_input(self, inp: InjectableInput) -> None:
         if inp.key not in self.seen_inputs:
@@ -228,6 +233,7 @@ class Crawler:
         result.endpoints_from_js = sorted(state.endpoints_from_js)
         result.templates_collapsed = len(state.collapsed_templates)
         result.stack = [d.to_dict() for d in state.stack.detected()]
+        result.storage_refs = sorted(state.storage_refs)
         return result
 
     # ------------------------------------------------------------ one page
@@ -286,6 +292,8 @@ class Crawler:
         except Exception:  # noqa: BLE001 — a malformed header must not cost the page
             cookie_names = {}
         state.stack.observe(resp.headers, resp.text if is_html else "", cookie_names)
+        if is_html or "json" in content_type or "javascript" in content_type:
+            state.storage_refs |= bucket_refs(resp.text)
         if result.pages_crawled == 1:
             # The seed decides whether the rest of the crawl can exist at all.
             result.seed_status = resp.status_code
@@ -359,6 +367,7 @@ class Crawler:
             if resp.status_code != 200:
                 continue
             body = resp.content[: discovery.MAX_SCRIPT_BYTES].decode("utf-8", errors="replace")
+            state.storage_refs |= bucket_refs(body)
             for endpoint in discovery.mine_js_endpoints(body, page_url):
                 if self._consider(endpoint, depth, state):
                     state.endpoints_from_js.add(urldefrag(endpoint).url)

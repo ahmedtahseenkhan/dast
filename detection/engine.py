@@ -145,6 +145,14 @@ class Finding:
         # security.txt note was 5.3). Here so stored findings read the same way.
         if self.cvss is not None and self.kind == "note" and self.cvss != NO_IMPACT:
             object.__setattr__(self, "cvss", NO_IMPACT)
+        # The score agrees with this finding's own severity, not the class's default
+        # branch (a Low "no exp" JWT carried the class's 9.8) — see detection/scoring.py.
+        if self.cvss is not None:
+            from .scoring import calibrated
+
+            scored = calibrated(self.check_id, str(self.severity), self.cvss)
+            if scored is not self.cvss:
+                object.__setattr__(self, "cvss", scored)
 
     @property
     def kind(self) -> str:
@@ -163,6 +171,14 @@ class Finding:
 
         return provenance_for(self.check_id, kind=self.kind, title=self.title or "",
                               evidence=self.evidence)
+
+    @property
+    def observed_at(self) -> str:
+        """``edge``, ``application`` or "" — where the evidence was observed: at a CDN
+        in front of the application, or the application itself (see
+        :mod:`detection.attribution`). Recorded in the evidence so it is stored with
+        the finding."""
+        return str((self.evidence or {}).get("observed_at") or "")
 
     @property
     def references(self) -> list[str]:

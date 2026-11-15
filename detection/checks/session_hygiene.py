@@ -21,25 +21,21 @@ from __future__ import annotations
 
 import re
 
+from scanner.session_cookie import is_session_cookie
 from scanner.transport import HttpTransaction, cookie_parts, set_cookies
 
-from ..cvss import INFO_DISCLOSURE, WEAK_HARDENING
+from ..cvss import MINOR_EXPOSURE, WEAK_HARDENING
 from ..engine import Finding, Severity
 from .base import PassiveCheck
 
-# Session-identifier cookie names (aligns with transport_security._SESSION_PARAMS).
-_SESSION_COOKIE = re.compile(
-    r"^(?:jsessionid|phpsessid|asp\.?net_sessionid|sessionid|session_id|sessid|sid|"
-    r"connect\.sid|session|_session_id|ci_session|laravel_session)$",
-    re.IGNORECASE,
-)
 _PERSIST_ATTR = re.compile(r";\s*(max-age|expires)\s*=", re.IGNORECASE)
 _NO_STORE = re.compile(r"no-store|private", re.IGNORECASE)
 
 
 def _session_setcookies(tx: HttpTransaction) -> list[str]:
-    """Set-Cookie values (one per header) whose name is a session identifier."""
-    return [c for c in set_cookies(tx) if _SESSION_COOKIE.match(cookie_parts(c)[0])]
+    """Set-Cookie values (one per header) whose name is a session identifier
+    (scanner/session_cookie.py, shared with the fixation and logout probes)."""
+    return [c for c in set_cookies(tx) if is_session_cookie(cookie_parts(c)[0])]
 
 
 class SessionHygieneCheck(PassiveCheck):
@@ -98,7 +94,7 @@ class SessionHygieneCheck(PassiveCheck):
                     severity=Severity.LOW,
                     confidence=0.8,
                     cwe="CWE-525",
-                    cvss=INFO_DISCLOSURE,
+                    cvss=MINOR_EXPOSURE,
                     target_url=tx.url,
                     location="header",
                     method=tx.method,

@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from scanner.transport import Prober, ProbeRequest
 
-from ..cvss import MISSING_THROTTLING
+from ..cvss import MISSING_RATE_LIMIT
 from ..engine import Finding, Severity
 from .base import SiteCheck
 
@@ -31,7 +31,7 @@ class ApiRateLimitCheck(SiteCheck):
     cwe = "CWE-770"
     owasp = "API4:2023 Unrestricted Resource Consumption"
     severity = Severity.LOW
-    cvss = MISSING_THROTTLING
+    cvss = MISSING_RATE_LIMIT
     observes_throttling = True  # its finding is that a burst drew no 429
 
     async def scan(
@@ -60,7 +60,7 @@ class ApiRateLimitCheck(SiteCheck):
                 severity=Severity.LOW,
                 confidence=0.6,
                 cwe=self.cwe,
-                cvss=MISSING_THROTTLING,
+                cvss=MISSING_RATE_LIMIT,
                 target_url=target,
                 location="endpoint",
                 method="GET",

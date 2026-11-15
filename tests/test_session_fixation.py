@@ -58,7 +58,20 @@ def test_session_cookie_values_picks_only_session_names() -> None:
     vals = AppState._session_cookie_values(c)
     assert vals["session"] == "abc"
     assert "theme" not in vals  # not a session identifier
-    assert "csrf_token" in vals  # 'token' counts
+    # A CSRF cookie that survives login is correct behaviour, not fixation: matching
+    # "token" anywhere in the name reported it as one (checks-auth-session.md).
+    assert "csrf_token" not in vals
+
+
+def test_a_pre_login_csrf_or_cdn_cookie_is_never_reported_as_fixation() -> None:
+    c = httpx.Cookies()
+    for name in ("XSRF-TOKEN", "next-auth.csrf-token", "next-auth.callback-url", "__cf_bm",
+                 "_hjSessionUser_1", "AWSALB"):
+        c.set(name, "v", domain="app.example.com")
+    c.set("next-auth.session-token", "s", domain="app.example.com")
+    c.set("_shop_session", "r", domain="app.example.com")
+    assert set(AppState._session_cookie_values(c)) == {"next-auth.session-token",
+                                                       "_shop_session"}
 
 
 # ----------------------------------------------------------- probe behaviour

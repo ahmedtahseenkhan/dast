@@ -10,12 +10,13 @@ from __future__ import annotations
 import re
 from urllib.parse import parse_qsl, urlsplit
 
-from scanner.transport import HttpTransaction
+from scanner.inputs import InjectableInput, InputLocation
+from scanner.transport import HttpTransaction, Prober
 
-from ..cvss import INFO_DISCLOSURE, PASSIVE_INTERCEPTION
-from ..engine import Finding, Severity
+from ..cvss import MINOR_EXPOSURE, PASSIVE_INTERCEPTION
+from ..engine import Finding, RiskClass, Severity
 from ._reader_text import page_markup
-from .base import PassiveCheck
+from .base import FlowCheck, PassiveCheck
 
 _HTTP_FORM_ACTION = re.compile(
     r"""<form\b[^>]*\baction\s*=\s*['"]?(http://[^'"\s>]+)""", re.IGNORECASE
@@ -73,6 +74,13 @@ _SESSION_PARAMS = {
     "aspsessionid", "asp.net_sessionid", "auth", "authtoken", "auth_token",
     "access_token", "sessiontoken", "session_token",
 }
+
+
+_SECRET_URL_REMEDIATION = (
+    "Never place credentials or secrets in URLs — they land in browser history, proxy "
+    "and server logs, and Referer headers. Use POST bodies or Authorization headers "
+    "over HTTPS."
+)
 
 
 class InsecureTransportCheck(PassiveCheck):
@@ -150,7 +158,7 @@ class SecretInUrlCheck(PassiveCheck):
     name = "Sensitive data in URL"
     cwe = "CWE-598"
     owasp = "A04:2021 Insecure Design"
-    cvss = INFO_DISCLOSURE
+    cvss = MINOR_EXPOSURE
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
         parts = urlsplit(tx.url)
@@ -183,11 +191,66 @@ class SecretInUrlCheck(PassiveCheck):
                 method=tx.method,
                 owasp=self.owasp,
                 evidence=reasons,
-                remediation=(
-                    "Never place credentials or secrets in URLs — they land in browser "
-                    "history, proxy and server logs, and Referer headers. Use POST "
-                    "bodies or Authorization headers over HTTPS."
-                ),
+                remediation=_SECRET_URL_REMEDIATION,
                 verified=True,  # the parameter is in the URL
             )
         ]
+
+
+def _masked(value: str) -> str:
+    """Enough of the value to find it in the link, not enough to use it."""
+    value = value.strip()
+    return f"{value[:3]}…" if len(value) > 4 else "…"
+
+
+class SecretInLinkCheck(FlowCheck):
+    """Credentials and session ids in the query strings the application links to.
+
+    :class:`SecretInUrlCheck` reads the URL it fetched, and the passive pass fetches
+    each page by its canonical endpoint, without the query string: its query branch
+    never ran in a real scan (checks-config-passive-recon.md). The crawler records
+    every query parameter of the app's own links and GET forms as an input, with the
+    value it carried. A secret there is in the URL whoever follows it, so this reads
+    the inputs and sends nothing.
+    """
+
+    check_id = SecretInUrlCheck.check_id
+    name = "Sensitive data in the application's links"
+    cwe = SecretInUrlCheck.cwe
+    owasp = SecretInUrlCheck.owasp
+    severity = Severity.LOW
+    risk_class = RiskClass.PASSIVE
+    cvss = MINOR_EXPOSURE
+
+    async def run(self, inputs: list[InjectableInput], endpoints: list[str],
+                  prober: Prober) -> list[Finding]:
+        del endpoints, prober
+        findings: list[Finding] = []
+        seen: set[tuple[str, str]] = set()
+        for inp in inputs:
+            name = inp.name.lower()
+            if inp.location != InputLocation.QUERY or not inp.example_value:
+                continue
+            kind = ("secret_parameters" if name in _SECRET_PARAMS
+                    else "session_parameters" if name in _SESSION_PARAMS else None)
+            if kind is None or (inp.url, name) in seen:
+                continue
+            seen.add((inp.url, name))
+            findings.append(Finding(
+                check_id=self.check_id,
+                title=("URL contains a session identifier" if kind == "session_parameters"
+                       else "URL contains a credential or secret"),
+                severity=self.severity,
+                confidence=0.85,
+                cwe=self.cwe,
+                target_url=inp.url,
+                param=inp.name,
+                location="query",
+                method=inp.method,
+                owasp=self.owasp,
+                evidence={kind: [inp.name], "value_sample": _masked(inp.example_value),
+                          "seen_in": "a link or GET form the application serves"},
+                remediation=_SECRET_URL_REMEDIATION,
+                verified=True,  # the parameter and its value are in the app's own URL
+            ))
+        return findings

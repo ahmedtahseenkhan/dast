@@ -83,6 +83,8 @@ def to_json(report: ScanReport) -> dict[str, Any]:
                 # vulnerability | hardening | note (detection/taxonomy.py).
                 "kind": f.kind,
                 "provenance": f.provenance,
+                "observed_at": f.observed_at,
+                "edge": (f.evidence or {}).get("edge"),
                 # MITRE ATT&CK technique ids (reports/mitre.py); empty when none applies.
                 "mitre_attack": [t for t, _ in techniques_for(f.check_id, f.kind)],
                 "confidence": f.confidence,

@@ -2199,6 +2199,7 @@ def _finding_out(  # type: ignore[no-untyped-def]
         remediation=f.remediation, verified=f.verified, fingerprint=f.fingerprint,
         status=status, cvss_score=f.cvss_score, cvss_vector=f.cvss_vector, kind=f.kind,
         provenance=f.provenance,
+        observed_at=f.observed_at,
         stride=[str(getattr(c, "label", c)) for c in f.stride],
         transaction=_transaction_out(f),
         curl=_curl_out(f),

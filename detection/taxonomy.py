@@ -51,6 +51,7 @@ _HARDENING_IDS = frozenset({
     "weak-password-policy", "weak-lockout", "registration-weaknesses",
     "missing-rate-limiting", "password-reset-rate-limit", "session-token-expiry",
     "unbounded-page-size", "graphql-no-depth-limit", "graphql-introspection",
+    "graphql-field-suggestion", "graphql-batching",
     "malformed-input-handling", "api-server-error", "api-version-sibling-reachable",
     # Methods advertised or enabled; host handling without a proven exploit.
     "dangerous-http-methods", "http-trace-enabled", "host-header-validation",

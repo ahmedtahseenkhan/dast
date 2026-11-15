@@ -792,6 +792,8 @@ class FindingOut(BaseModel):
     kind: str = "vulnerability"
     #: confirmed | observed | inferred (detection/provenance.py).
     provenance: str = "inferred"
+    #: edge | application | "" — where it was observed (detection/attribution.py).
+    observed_at: str = ""
     stride: list[str] = Field(default_factory=list)
     # The sanitised proving request/response (None for blind / out-of-band findings),
     # a pasteable curl reproducing it, and reference links for the weakness class.
@@ -825,6 +827,8 @@ class IssueOut(BaseModel):
     kind: str = "vulnerability"
     #: confirmed | observed | inferred (detection/provenance.py).
     provenance: str = "inferred"
+    #: edge | application | "" — where it was observed (detection/attribution.py).
+    observed_at: str = ""
     cvss_score: float = 0.0
     verified: bool = False
     #: False when at least one scan reached this finding with no authenticated

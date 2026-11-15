@@ -40,8 +40,9 @@ from bs4 import BeautifulSoup
 from scanner.inputs import canonical_endpoint
 from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
-from ..cvss import AUTH_BYPASS, CREDENTIAL_ATTACK_ENABLER, INFO_DISCLOSURE
+from ..cvss import CREDENTIAL_ATTACK_ENABLER, INFO_DISCLOSURE, RESET_LINK_POISONING
 from ..engine import Finding, RiskClass, Severity
+from ._timing import interleaved, separated
 from .base import SiteCheck
 from .jwt_flaws import _decode_json
 
@@ -333,7 +334,7 @@ class PasswordResetAbuseCheck(SiteCheck):
                 severity=Severity.MEDIUM,
                 confidence=0.4,
                 cwe=self.cwe,
-                cvss=AUTH_BYPASS,
+                cvss=RESET_LINK_POISONING,
                 target_url=form.action,
                 param="Host",
                 location="header",
@@ -421,19 +422,22 @@ class PasswordResetAbuseCheck(SiteCheck):
         """User enumeration by response *timing*: an existing account often triggers
         extra work (send an email, hash a token) that a non-existent one skips. Flag
         only on a clean, non-overlapping separation across several samples — timing is
-        noisy and a false positive here is worse than a miss."""
-        existing = await self._sample_times(form, f"admin@{host}", prober)
-        nonexistent = await self._sample_times(form, None, prober)
-        if existing is None or nonexistent is None:
+        noisy and a false positive here is worse than a miss.
+
+        The two addresses are sampled in alternating, order-swapped pairs and the gap
+        must show inside every pair (``_timing``): sampled one group after the other,
+        latency that rose during the run separated them by order alone."""
+        samples = await interleaved(
+            lambda: self._sample_time(form, f"admin@{host}", prober),
+            lambda: self._sample_time(form, None, prober), _TIMING_SAMPLES)
+        if samples is None:
+            return []
+        existing, nonexistent = samples
+        if not separated(existing, nonexistent, _TIMING_MIN_DELTA_MS):
             return []
         ex_med = statistics.median(existing)
         ne_med = statistics.median(nonexistent)
-        slower, faster = (existing, nonexistent) if ex_med >= ne_med else (nonexistent, existing)
         delta = abs(ex_med - ne_med)
-        # Clean separation: every slow sample is slower than every fast sample, and
-        # the median gap clears the noise floor.
-        if not (delta >= _TIMING_MIN_DELTA_MS and min(slower) > max(faster)):
-            return []
         existing_is_slower = ex_med >= ne_med
         return [
             Finding(
@@ -456,35 +460,35 @@ class PasswordResetAbuseCheck(SiteCheck):
                     "nonexistent_median_ms": round(ne_med, 1),
                     "delta_ms": round(delta, 1),
                     "samples_per_address": _TIMING_SAMPLES,
+                    "sampling": "alternating pairs, order swapped each pair",
                     "detail": (
                         "The reset flow takes measurably "
                         f"{'longer' if existing_is_slower else 'less time'} for a common "
                         f"account (admin@{host}) than for random non-existent addresses "
-                        f"(median gap {round(delta, 1)} ms, non-overlapping across "
-                        f"{_TIMING_SAMPLES} samples), so account validity leaks through "
-                        "the response time even when the body is identical."
+                        f"(median gap {round(delta, 1)} ms, non-overlapping and in the "
+                        f"same direction in each of {_TIMING_SAMPLES} alternating pairs), "
+                        "so account validity appears to leak through the response time "
+                        "even when the body is identical."
                     ),
                     "verification": "Re-measure with more samples from a clean network "
                     "position to rule out jitter, then confirm the gap tracks account "
                     "existence.",
                 },
                 remediation=_REMEDIATION_ENUM,
-                verified=True,  # measured, reproducible, non-overlapping separation
+                # Inferred from timing: no single response shows it (Finding's rule).
+                verified=False,
             )
         ]
 
-    async def _sample_times(
+    async def _sample_time(
         self, form: ResetForm, email: str | None, prober: Prober
-    ) -> list[float] | None:
-        """Elapsed-time samples for one address (``email``) or a fresh throwaway each
-        time (``email is None``). None if any request could not be sent."""
-        times: list[float] = []
-        for _ in range(_TIMING_SAMPLES):
-            res = await prober.send(form.build_probe(email or _throwaway_email()))
-            if not res.ok or res.transaction is None:
-                return None
-            times.append(res.transaction.elapsed_ms)
-        return times
+    ) -> float | None:
+        """One elapsed-time sample for ``email``, or a fresh throwaway address when it
+        is None. None if the request could not be sent."""
+        res = await prober.send(form.build_probe(email or _throwaway_email()))
+        if not res.ok or res.transaction is None:
+            return None
+        return res.transaction.elapsed_ms
 
     # ---------------------------------------------------------------- sub-test 5
     async def _test_token_quality(self, form: ResetForm, prober: Prober) -> list[Finding]:

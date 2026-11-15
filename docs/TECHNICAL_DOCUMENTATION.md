@@ -28,7 +28,7 @@ dispute a finding — is covered in the companion document
 | Evidence standard | Every finding carries the **exact request/response pair** that proved it, plus a replayable `curl` command |
 | False-positive control | **Verification pass is mandatory** — an unverified suspicion is never reported |
 | Benchmark result | 100% recall, 0% false-positive rate, **Youden 1.000** on the bundled labelled corpus (216 cases) |
-| Risk scoring | **CVSS v3.1** base metrics declared per vulnerability class; score and vector are derived, never hand-assigned |
+| Risk scoring | **CVSS v3.1** base metrics declared per vulnerability class and per severity branch; each finding's score sits in its own severity's band; score and vector are derived, never hand-assigned |
 | Classification | CWE + OWASP Top 10 + OWASP API Top 10 on every finding |
 | Compliance mapping | PCI DSS, HIPAA, SOC 2, GDPR, OWASP Top 10, OWASP API Top 10 |
 | Output formats | JSON, HTML, PDF, SARIF 2.1.0, JUnit XML, compliance JSON/HTML, scan-to-scan diff |
@@ -149,7 +149,9 @@ confirmation. **A candidate that fails verification is discarded and never surfa
 
 **6. Score.** The check declares CVSS v3.1 base metrics for the vulnerability class it
 proved; score and vector string are computed from those metrics, so they can never
-disagree with each other.
+disagree with each other. A finding reported at another severity than the class's
+default carries that branch's own metrics, so its score falls in the same band as its
+severity.
 
 **7. Report.** Six output formats plus compliance mapping and diff-against-previous-scan.
 
@@ -370,9 +372,29 @@ metrically indistinguishable. A vector is a claim about how a vulnerability beha
 so it is per-class. A guardrail test enumerates the entire engine and fails the build
 if any check ships without declared metrics.
 
+**Severity and score agree on every finding.** Severity is the rating a pipeline gates
+on and triage sorts by; the CVSS score of each finding sits in the same band (NVD's:
+Low 0.1–3.9, Medium 4.0–6.9, High 7.0–8.9, Critical 9.0–10.0). A check that reports a
+weaker branch — a token without an expiry, a wildcard CORS header, a suspected rather
+than demonstrated cache poisoning — scores that branch on what it showed rather than
+inheriting the class's worst case, and disclosure and hardening findings score Low.
+The one stated exception is cross-site scripting: CVSS scores it by its impact in the
+victim's browser (FIRST's own reflected-XSS example is 6.1, Medium), while it is rated
+High, as Burp Suite, ZAP and Invicti rate it; the report gives that reason beside the
+score. Guardrail tests hold every check and every severity branch in the source to the
+rule.
+
+**Observed at the edge or the application.** Behind a CDN, some measurements are of the
+CDN: the TLS handshake and certificate, request smuggling and cache poisoning. When the
+scan detects a CDN in front of the host, those findings say they were observed at the
+CDN's edge and that the origin server behind it was not tested directly, so the fix is
+made where the CDN is configured. Findings read from the application's own responses are
+attributed to the application.
+
 Every finding also carries:
 
 - **Severity band** — `critical` / `high` / `medium` / `low` / `info`
+- **Observed at** — `edge` (with the CDN's name) or `application`, where it applies
 - **Confidence** — 0.0–1.0, populated on every finding
 - **CWE identifier** and **OWASP Top 10** / **OWASP API Top 10** category
 - **Evidence** — the sanitised proving request/response transaction

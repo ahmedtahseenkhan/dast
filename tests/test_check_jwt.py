@@ -57,7 +57,8 @@ def test_weak_hmac_secret_is_cracked_and_flagged() -> None:
     assert weak[0].evidence["recovered_secret"] == "secret"
     assert weak[0].confidence == 1.0
     assert weak[0].cwe == "CWE-347"
-    assert weak[0].severity.value == "high"
+    # A recovered secret forges any token: rated as an unverified signature is.
+    assert weak[0].severity.value == "critical"
 
 
 def test_strong_secret_is_not_flagged() -> None:

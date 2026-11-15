@@ -20,10 +20,11 @@ from __future__ import annotations
 import uuid
 from typing import Protocol, runtime_checkable
 
+from scanner.crawler.dom_probe import FOREIGN_ORIGIN
 from scanner.inputs import canonical_endpoint
 from scanner.transport import HttpTransaction, Prober
 
-from ..cvss import CvssMetrics, Impact, Scope, UserInteraction
+from ..cvss import SCRIPT_READABLE_SECRET, CvssMetrics, Impact, Scope, UserInteraction
 from ..engine import Finding, Severity
 from .base import FlowCheck
 from .info_disclosure import SensitiveDataExposureCheck
@@ -69,7 +70,7 @@ class ClientStorageCheck(FlowCheck):
     cwe = "CWE-922"
     owasp = "A04:2021 Insecure Design"
     severity = Severity.MEDIUM
-    cvss = SensitiveDataExposureCheck.cvss
+    cvss = SCRIPT_READABLE_SECRET
 
     def __init__(self, renderer: ClientRenderer | None = None) -> None:
         self._renderer = renderer
@@ -166,9 +167,11 @@ class PostMessageCheck(FlowCheck):
                     method="GET",
                     owasp=self.owasp,
                     evidence={
-                        "note": "A cross-origin postMessage was acted on by the page's "
-                        "handler (browser-confirmed via a sentinel), so the handler does "
-                        "not check event.origin — a malicious page can drive it.",
+                        "note": "A message posted from another origin (a frame on "
+                        f"{FOREIGN_ORIGIN}) was written into the page by its message "
+                        "handler, which ran the scanner's sentinel in the browser: the "
+                        "handler does not check event.origin, so any page that frames or "
+                        "opens this one can drive it.",
                     },
                     remediation=(
                         "Validate event.origin against an allowlist at the top of every "

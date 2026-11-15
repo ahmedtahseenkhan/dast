@@ -26,7 +26,13 @@ import json
 from scanner.inputs import canonical_endpoint
 from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
-from ..cvss import INFO_DISCLOSURE, INJECTION_DATA_ACCESS
+from ..cvss import (
+    INFO_DISCLOSURE,
+    INJECTION_DATA_ACCESS,
+    MINOR_EXPOSURE,
+    MISSING_THROTTLING,
+    CvssMetrics,
+)
 from ..engine import Finding, Severity
 from ..payloads.injection_misc import NOSQL_ERROR_SIGNATURES
 from ..payloads.sqli import has_sql_error
@@ -132,6 +138,7 @@ class GraphqlIntrospectionCheck(SiteCheck):
                 endpoint, "graphql-field-suggestion", "GraphQL field suggestions are enabled",
                 "CWE-200", Severity.LOW,
                 "A misspelled field drew a 'Did you mean …' hint, leaking schema names.",
+                cvss=MINOR_EXPOSURE,
             ))
         if await self._batching_enabled(endpoint, prober):
             findings.append(self._finding(
@@ -139,6 +146,7 @@ class GraphqlIntrospectionCheck(SiteCheck):
                 "CWE-770", Severity.MEDIUM,
                 "A batched array of queries was executed in one request, enabling "
                 "rate-limit bypass and DoS amplification.",
+                cvss=MISSING_THROTTLING,
             ))
         return findings
 
@@ -178,10 +186,12 @@ class GraphqlIntrospectionCheck(SiteCheck):
         return isinstance(doc, list) and len(doc) >= 2 and all(isinstance(x, dict) for x in doc)
 
     def _finding(
-        self, url: str, check_id: str, title: str, cwe: str, severity: Severity, note: str
+        self, url: str, check_id: str, title: str, cwe: str, severity: Severity, note: str,
+        cvss: CvssMetrics | None = None,
     ) -> Finding:
         return Finding(
             check_id=check_id,
+            cvss=cvss,
             title=title,
             severity=severity,
             confidence=0.9,

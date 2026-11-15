@@ -13,7 +13,7 @@ from __future__ import annotations
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober
 
-from ..cvss import FULL_COMPROMISE
+from ..cvss import TEMPLATE_EVALUATION
 from ..engine import Severity
 from ..payloads.ssti import SSTI_TEMPLATES
 from ._arith import find_evaluation
@@ -31,7 +31,7 @@ class SstiCheck(ActiveCheck):
     cwe = "CWE-1336"
     owasp = "A03:2021 Injection"
     severity = Severity.HIGH
-    cvss = FULL_COMPROMISE
+    cvss = TEMPLATE_EVALUATION
 
     def applies_to(self, inp: InjectableInput) -> bool:
         """SSTI accepts query/body, path segments, JSON fields, cookies AND headers.

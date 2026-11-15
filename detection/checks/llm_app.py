@@ -41,13 +41,12 @@ from __future__ import annotations
 import re
 import secrets
 import string
-from dataclasses import replace
 from urllib.parse import urlsplit
 
 from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
 from scanner.transport import HttpTransaction, Prober, mutate
 
-from ..cvss import INFO_DISCLOSURE, PROMPT_INJECTION, REFLECTED_XSS
+from ..cvss import MINOR_EXPOSURE, PROMPT_INJECTION, REFLECTED_XSS
 from ..engine import Severity
 from .base import ActiveCheck, Finding, finding_for_input
 
@@ -251,8 +250,10 @@ class LlmAppCheck(ActiveCheck):
         m = tag.search(tx.text)
         if m is None:
             return None
-        f = finding_for_input(
+        return finding_for_input(
             self, inp,
+            check_id="llm-output-handling", cwe="CWE-79",
+            owasp="LLM05:2025 Improper Output Handling", cvss=REFLECTED_XSS,
             title="AI output written into the page as HTML without encoding",
             confidence=0.9,
             severity=Severity.HIGH,
@@ -267,8 +268,6 @@ class LlmAppCheck(ActiveCheck):
             remediation=_OUTPUT_REMEDIATION,
             transaction=tx,
         )
-        return replace(f, check_id="llm-output-handling", cwe="CWE-79",
-                       owasp="LLM05:2025 Improper Output Handling", cvss=REFLECTED_XSS)
 
     async def _leak(
         self, inp: InjectableInput, prober: Prober, baseline: HttpTransaction
@@ -285,8 +284,10 @@ class LlmAppCheck(ActiveCheck):
             return None
         first = min(m.start() for _, m in hits)
         excerpt = tx.text[max(0, first - 80): first + 320]
-        f = finding_for_input(
+        return finding_for_input(
             self, inp,
+            check_id="llm-system-prompt-leak", cwe="CWE-200",
+            owasp="LLM07:2025 System Prompt Leakage", cvss=MINOR_EXPOSURE,
             title="Possible system prompt disclosure by the AI feature",
             confidence=0.5,
             severity=Severity.LOW,
@@ -300,5 +301,3 @@ class LlmAppCheck(ActiveCheck):
             transaction=tx,
             verified=False,
         )
-        return replace(f, check_id="llm-system-prompt-leak", cwe="CWE-200",
-                       owasp="LLM07:2025 System Prompt Leakage", cvss=INFO_DISCLOSURE)
