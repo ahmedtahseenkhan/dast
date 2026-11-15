@@ -17,6 +17,7 @@ from detection import Finding, Severity
 from integrations import NotificationRule, Notifier
 from scanner.http_engine import FormLoginConfig
 from scanner.scope import ScopeConfig, ScopeRule
+from tests._fake_engine import FixedFindingsEngine as _FakeEngine
 
 HOOK = "https://hooks.example.com/novascan"
 HTML = {"content-type": "text/html"}
@@ -27,14 +28,6 @@ def _finding(check: str = "sqli", severity: Severity = Severity.HIGH) -> Finding
                    confidence=0.9, cwe="CWE-89", target_url="https://app.example.com/s",
                    param="id", location="query", method="GET", evidence={},
                    remediation="fix")
-
-
-class _FakeEngine:
-    def __init__(self, findings: list[Finding]) -> None:
-        self.findings = findings
-
-    async def run(self, prober, inputs, endpoints, on_progress=None):  # type: ignore[no-untyped-def]
-        return list(self.findings)
 
 
 def _state(events: set[str]) -> AppState:

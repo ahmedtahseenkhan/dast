@@ -19,6 +19,7 @@ from reports.fixes import fixes_for, stack_from_findings, topic_for
 from scanner.scope import ScopeConfig, ScopeRule
 from scanner.stack import StackObserver, detect_stack
 from scanner.transport import HttpTransaction
+from tests._fake_engine import FixedFindingsEngine as _FakeEngine
 
 HOST = "app.example.com"
 
@@ -194,14 +195,6 @@ def test_scan_findings_api_returns_fixes() -> None:
 
 
 # ------------------------------------------------------------- end to end
-class _FakeEngine:
-    def __init__(self, findings: list[Finding]) -> None:
-        self.findings = findings
-
-    async def run(self, prober, inputs, endpoints, on_progress=None):  # type: ignore[no-untyped-def]
-        return list(self.findings)
-
-
 @respx.mock
 async def test_scan_records_the_stack_it_saw(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     monkeypatch.setenv("DAST_REVERIFY", "0")

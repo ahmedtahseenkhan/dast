@@ -54,6 +54,12 @@ class GovernedProber:
         return self._count
 
     @property
+    def deadline(self) -> float | None:
+        """The event-loop clock value this prober stops at, or None. The detection
+        engine plans its passes against it (detection/passes.py)."""
+        return self._deadline
+
+    @property
     def backoff_events(self) -> dict[str, int]:
         """Per-host count of rate-limit backoffs (429/503/Retry-After) the engine
         behind this prober recorded — ``{}`` when no engine-backed prober is found.

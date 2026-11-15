@@ -20,6 +20,7 @@ from detection import Finding, Severity
 from scanner.crawler import CrawlResult
 from scanner.http_engine import DynamicTokenConfig, FormLoginConfig, GuardedHttpEngine, OAuth2Config
 from scanner.scope import ScopeConfig, ScopeRule
+from tests._fake_engine import FixedFindingsEngine as _FakeEngine
 
 HTML = {"content-type": "text/html"}
 
@@ -28,16 +29,6 @@ def _high(url: str = "https://app.example.com/search") -> Finding:
     return Finding(check_id="reflected-xss", title="XSS", severity=Severity.HIGH,
                    confidence=0.9, cwe="CWE-79", target_url=url, param="q",
                    location="query", method="GET", evidence={}, remediation="fix")
-
-
-class _FakeEngine:
-    """Stands in for the detection engine: returns fixed findings, sends nothing."""
-
-    def __init__(self, findings: list[Finding]) -> None:
-        self.findings = findings
-
-    async def run(self, prober, inputs, endpoints, on_progress=None):  # type: ignore[no-untyped-def]
-        return list(self.findings)
 
 
 def _state() -> AppState:

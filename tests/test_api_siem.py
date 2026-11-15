@@ -17,6 +17,7 @@ import api.state as apistate
 from api.state import AppState
 from detection import Finding, Severity
 from scanner.scope import ScopeConfig, ScopeRule
+from tests._fake_engine import FixedFindingsEngine as _FakeEngine
 
 HEC_TOKEN = "hec-0000-1111-2222-SECRETTOKEN"
 COLLECTOR = "https://collector.example.com/ingest"
@@ -123,14 +124,6 @@ def test_test_endpoint_sends_one_synthetic_event(env: Env) -> None:
 
 
 # ------------------------------------------------------------ streaming
-class _FakeEngine:
-    def __init__(self, findings: list[Finding]) -> None:
-        self.findings = findings
-
-    async def run(self, prober, inputs, endpoints, on_progress=None):  # type: ignore[no-untyped-def]
-        return list(self.findings)
-
-
 def _scan_state(rules: dict, url: str = COLLECTOR) -> AppState:
     state = AppState(audit_path=None)
     state.set_scope_config(

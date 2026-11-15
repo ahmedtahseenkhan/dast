@@ -310,6 +310,24 @@ against HEAD). Policy docs now say CI fails a partial scan by default.
   findings is not a passed control. Guardrails: every emitted id has a MITRE entry, no
   dead entries, every technique named; every mobile CWE has STRIDE and MASVS entries.
 
+**Phase 5 — scan execution** (2026-11-15).
+- *5a — passes share the deadline (V3, V7, V9, V10).* `detection/passes.py`. Order is
+  passive → site → flow → active → account (the site checks that burst logins or
+  create accounts, last because they can lock the scan's account or trip a limiter).
+  Passive/site/flow may use 15/10/25 % of the engine's time on their first turn, the
+  active sweep the rest less a 10 % account reserve, and the engine stops 5 % (≤300 s)
+  short of the deadline so re-verification still runs. A pass that used its share
+  resumes from its unit in a catch-up round, so a scan with time to spare finishes
+  everything; a check that swallows the stop is not counted done. Inputs are tested
+  breadth-first in canonical order (shallow endpoints first, headers last), and the
+  header budget picks endpoints canonically, so a deadline or a cap cuts the same
+  subset every run. The result carries `passes` (state, done/total per pass),
+  `inputs_tested`/`inputs_total`/`inputs_capped`; a stopped scan's completeness
+  reason names what it did not finish. A hard stop keeps the findings so far (it set
+  `findings = []`), a queue-level kill saves them (it saved none), and the job timeout
+  covers crawl + probing + hard stop + post-scan (it was scan + 600).
+  `tests/test_pass_schedule.py` (11; 10 fail against HEAD).
+
 ## Still open (in order)
 
 1. Phase 2 (rest) — provenance (confirmed / observed / inferred) and the wording it
@@ -319,5 +337,6 @@ against HEAD). Policy docs now say CI fails a partial scan by default.
    timing cohorts sampled in sequence, claims about tests never run (postMessage,
    secret-in-url query branch, cloud bucket names), edge-vs-app attribution
    (observed_at), mobile. Class 3 still needs its own regression tests.
-3. Phase 5 — scan execution (pass order under a deadline, coverage comparability,
-   end-of-scan OAST sweep).
+3. Phase 5 — scan execution: coverage comparability (V6), silent post-scan errors and
+   crawl truncation (V17-V19), browser mode (V2, V11-V16), OAST sweep and the rest
+   (V20-V24).

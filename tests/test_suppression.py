@@ -18,6 +18,7 @@ from api.state import AppState
 from detection import Finding, Severity
 from reports.suppression import ANY_PATH, describe, matches, path_pattern, shape_for
 from scanner.scope import ScopeConfig, ScopeRule
+from tests._fake_engine import FixedFindingsEngine as _FakeEngine
 
 HOST = "app.example.com"
 HOOK = "https://hooks.example.com/novascan"
@@ -200,14 +201,6 @@ def test_delete_stops_future_matches_but_keeps_verdicts() -> None:
 
 
 # ------------------------------------------------------- end to end through a scan
-class _FakeEngine:
-    def __init__(self, findings: list[Finding]) -> None:
-        self.findings = findings
-
-    async def run(self, prober, inputs, endpoints, on_progress=None):  # type: ignore[no-untyped-def]
-        return list(self.findings)
-
-
 @pytest.fixture
 def _quiet(monkeypatch):  # type: ignore[no-untyped-def]
     monkeypatch.setenv("DAST_REVERIFY", "0")

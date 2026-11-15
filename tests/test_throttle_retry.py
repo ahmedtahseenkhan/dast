@@ -22,6 +22,7 @@ from detection.checks.sqli import SqlInjectionCheck
 from detection.checks.weak_lockout import WeakLockoutCheck
 from detection.engine import Finding, Severity
 from detection.orchestrator import LocalDetectionEngine
+from detection.passes import PassClock
 from detection.retry import GIVE_UP_AFTER, RetryingProber, ThrottleStats
 from detection.verify import reverify
 from scanner.importers import Operation
@@ -156,7 +157,9 @@ async def test_observer_checks_get_the_raw_prober_and_others_the_retrying_one() 
     engine = LocalDetectionEngine([], [], site_checks=[plain, observer])  # type: ignore[list-item]
     await engine.run(server, [], ["https://a.test/"])
     assert isinstance(plain.got, RetryingProber) and plain.got.label == "sensitive-files"
-    assert observer.got is server
+    # No retry layer: only the pass clock (detection/passes.py), straight onto the server.
+    assert not isinstance(observer.got, RetryingProber)
+    assert isinstance(observer.got, PassClock) and observer.got.inner is server
 
 
 # ------------------------------------------- the checks that look for throttling

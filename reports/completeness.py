@@ -40,6 +40,32 @@ SESSION_LOST_REASON = (
 )
 
 
+#: How each detection pass (detection/passes.py) reads in a report.
+_PASS_LABELS = {
+    "passive": "passive checks",
+    "site": "site-wide checks",
+    "flow": "multi-step checks (stored XSS, access control, DOM)",
+    "active": "input tests",
+    "account": "login and account checks",
+}
+
+
+def unfinished_passes(stats: Mapping | None) -> str:
+    """The detection passes a scan did not finish, as one clause, or "" when it
+    finished them all (or the result predates pass accounting)."""
+    parts = []
+    for p in (stats or {}).get("passes") or []:
+        if not isinstance(p, Mapping) or p.get("state") == "done":
+            continue
+        label = _PASS_LABELS.get(str(p.get("pass")), str(p.get("pass")))
+        if p.get("state") == "not_run":
+            parts.append(f"{label} not run")
+        else:
+            parts.append(f"{label} {p.get('done', 0)} of {p.get('total', 0)} "
+                         f"{p.get('unit', '')}".rstrip())
+    return "; ".join(parts)
+
+
 @dataclass(frozen=True)
 class Completeness:
     state: str = COMPLETE
@@ -88,8 +114,12 @@ def scan_completeness(status: str | None, stats: Mapping | None) -> Completeness
                                         "generated.")
     if stop or status in {"stopped", "cancelled"}:
         why = stop or ("it was cancelled" if status == "cancelled" else "it was stopped")
-        return Completeness(PARTIAL, f"The scan stopped before it finished ({why}); "
-                                     "anything it had not reached was not tested.")
+        reason = (f"The scan stopped before it finished ({why}); anything it had not "
+                  "reached was not tested.")
+        detail = unfinished_passes(stats)
+        if detail:
+            reason += f" Not finished: {detail}."
+        return Completeness(PARTIAL, reason)
     if stats.get("unreachable") or _UNREACHABLE_MARKER in str(stats.get("note") or "").lower():
         return Completeness(FAILED, "The target could not be reached (0 pages were "
                                     "crawled), so nothing was tested.")

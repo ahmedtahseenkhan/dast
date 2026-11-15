@@ -1,15 +1,18 @@
 """LocalDetectionEngine — runs the check catalog over discovered inputs/endpoints.
 
 This is the concrete, in-process implementation of the :class:`DetectionEngine`
-facade. It owns the check registry and the pass structure:
+facade. It owns the check registry and the pass structure, in the order they run
+(detection/passes.py has why, and how they share a deadline):
 
   1. **Passive pass** — fetch each unique endpoint once and run passive checks on
      the response (security headers, cookies, disclosure).
-  2. **Active pass** — for each injectable input, run every applicable active check;
-     each check does its own detection + verification via the scope-guarded Prober.
+  2. **Site pass** — per-host checks (sensitive files, CORS, Host-header validation).
   3. **Flow pass** — checks that span inputs and pages at once (stored XSS: inject
      into inputs, then sweep the crawled pages for the payload surfacing).
-  4. **Site pass** — per-host checks (sensitive files, CORS, Host-header validation).
+  4. **Active pass** — for each injectable input, run every applicable active check;
+     each check does its own detection + verification via the scope-guarded Prober.
+  5. **Account pass** — the site checks that send bursts of logins or create
+     accounts, last, because they can lock the scan's account or trip a limiter.
 
 Findings are de-duplicated by (check, endpoint, param, location) and returned
 sorted by severity then confidence. The whole thing is network-free except through
@@ -19,8 +22,10 @@ the Prober, so it can later be lifted out to a remote service unchanged.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from functools import partial
+from typing import Any
 from urllib.parse import urlsplit
 
 from scanner.importers import Operation
@@ -118,7 +123,22 @@ from .checks import (
     XxeCheck,
 )
 from .checks._oob import reconcile_oob
-from .engine import Finding, Severity
+from .engine import Finding, RiskClass, Severity
+from .passes import (
+    ACCOUNT,
+    ACTIVE,
+    FLOW,
+    ORDER,
+    PASSIVE,
+    SITE,
+    PassClock,
+    PassPlan,
+    PassRecord,
+    PassTimeUp,
+    endpoint_order_key,
+    ordered_endpoints,
+    ordered_inputs,
+)
 from .responder import is_application
 from .retry import RetryingProber, ThrottleStats
 
@@ -146,7 +166,9 @@ def _max_header_input_endpoints() -> int:
 
 def _budgeted_inputs(inputs: list[InjectableInput]) -> list[InjectableInput]:
     """``inputs`` with HEADER inputs kept only for the first N distinct endpoints
-    (in discovery order) that carry them; every non-header input is kept as-is.
+    that carry them, in canonical order (shallow paths first, so the same N on every
+    run of the same site, whatever order the browser saw them in); every non-header
+    input is kept as-is.
 
     N is :func:`_max_header_input_endpoints`. This is the single source of truth the
     active pass and :meth:`LocalDetectionEngine.work_units` both apply, so the
@@ -158,7 +180,7 @@ def _budgeted_inputs(inputs: list[InjectableInput]) -> list[InjectableInput]:
             endpoint = canonical_endpoint(inp.url)
             if endpoint not in header_endpoints:
                 header_endpoints.append(endpoint)
-    allowed = set(header_endpoints[:budget])
+    allowed = set(sorted(header_endpoints, key=endpoint_order_key)[:budget])
     return [
         inp
         for inp in inputs
@@ -317,6 +339,13 @@ class LocalDetectionEngine:
         #: Probes a rate limiter refused: retried once, and the ones still refused
         #: counted per check. Reset on every ``run``; read by the scan's report.
         self.throttle_stats = ThrottleStats()
+        #: Why ``run`` ended before every pass finished (the scan's own limit, or
+        #: its time running out), or None. Reset on every ``run``.
+        self.stopped_reason: str | None = None
+        self._collected: list[Finding] = []
+        self._records: dict[str, PassRecord] = {}
+        self._input_last_unit: list[int] = []
+        self._inputs_capped = 0
 
     @property
     def active_checks(self) -> list[ActiveCheck]:
@@ -366,23 +395,163 @@ class LocalDetectionEngine:
         inputs: list[InjectableInput],
         endpoints: list[str],
         on_progress: Callable[[int, int], None] | None = None,
+        *,
+        deadline: float | None = None,
     ) -> list[Finding]:
-        # Passes append to a shared list so a mid-scan stop (ScanStopped from a
-        # governed prober — time limit / budget / cancel) still returns everything
-        # found up to that point.
+        """Run every pass over ``inputs`` and ``endpoints``.
+
+        ``deadline`` is the scan's deadline on the event-loop clock (the one its
+        governed prober stops at). With it, the passes share the time as
+        detection/passes.py describes and the engine leaves a reserve for
+        re-verification; without it they simply run in order. A stop (the scan's
+        deadline, budget or a cancel) returns everything found up to that point, and
+        :meth:`pass_report` says how far each pass got.
+        """
         findings: list[Finding] = []
+        self._collected = findings
+        self.stopped_reason = None
+        self.throttle_stats = ThrottleStats()
+        inputs = ordered_inputs(inputs)
+        endpoints = ordered_endpoints(endpoints)
         total = self.work_units(inputs, endpoints) if on_progress is not None else 0
         tick = _Progress(on_progress, total)
-        self.throttle_stats = ThrottleStats()
-        retrying = RetryingProber(prober, self.throttle_stats)
+        clock = PassClock(prober)
+        retrying = RetryingProber(clock, self.throttle_stats)
+        units = self._units(retrying, inputs, endpoints)
+        self._records = {name: PassRecord(name, len(u)) for name, u in units.items()}
+        plan = PassPlan(deadline, has_account=bool(units[ACCOUNT]))
         try:
-            await self._passive_pass(retrying.for_label("passive"), endpoints, findings, tick)
-            await self._active_pass(retrying, inputs, findings, tick)
-            await self._flow_pass(retrying, inputs, endpoints, findings, tick)
-            await self._site_pass(retrying, endpoints, findings, tick)
-        except ScanStopped:
-            pass
+            for name in ORDER:
+                await self._turn(name, units[name], clock, plan.first_turn(name),
+                                 prober, findings, tick)
+            for name in ORDER:  # catch-up: resume what yielded its share
+                await self._turn(name, units[name], clock, plan.catch_up(),
+                                 prober, findings, tick)
+            await self._turn(ACCOUNT, units[ACCOUNT], clock, plan.account(),
+                             prober, findings, tick)
+        except ScanStopped as exc:  # the scan's own limit: time, budget or cancel
+            self.stopped_reason = exc.reason
+        if self.stopped_reason is None and not all(
+                r.finished for r in self._records.values()):
+            self.stopped_reason = "time limit reached"
         return self._finalize(findings)
+
+    def collected(self) -> list[Finding]:
+        """What the current or last ``run`` has found so far, finalized: for a caller
+        whose wait for ``run`` was cut short (a hard stop, a worker shutdown)."""
+        return self._finalize(list(self._collected))
+
+    def pass_report(self) -> list[dict[str, Any]]:
+        """How far each pass of the last ``run`` got, in run order. The active pass
+        counts inputs (an input is tested once every check that applies to it ran);
+        the others count pages or checks."""
+        out = []
+        for name in (*ORDER, ACCOUNT):
+            record = self._records.get(name)
+            if record is None:
+                continue
+            if name == ACTIVE:
+                tested = sum(1 for last in self._input_last_unit if last < record.done)
+                out.append(record.to_dict(done=tested, total=len(self._input_last_unit)))
+            else:
+                out.append(record.to_dict())
+        return out
+
+    def coverage_report(self) -> dict[str, Any]:
+        """The last ``run``'s pass report and input counts, for the scan's result."""
+        passes = self.pass_report()
+        active = next((p for p in passes if p["pass"] == ACTIVE), None)
+        return {
+            "passes": passes,
+            "inputs_tested": active["done"] if active else 0,
+            "inputs_total": active["total"] if active else 0,
+            "inputs_capped": self._inputs_capped,
+        }
+
+    async def _turn(
+        self, name: str, units: list[Callable[[], Awaitable[list[Finding]]]],
+        clock: PassClock, until: float | None, scan_prober: Prober,
+        findings: list[Finding], tick: _Progress,
+    ) -> None:
+        """Run pass ``name`` from where it left off until it finishes or ``until``.
+
+        A unit that ran into the pass deadline is not counted done (it runs again
+        from the start on the next turn; what it found is kept, and duplicates
+        collapse in :meth:`_finalize`). A check that swallowed the stop still ends
+        the turn, as does a governed prober that refused a send.
+        """
+        record = self._records[name]
+        clock.start(until)
+        try:
+            while record.done < len(units):
+                if clock.expired():
+                    return
+                record.started = True
+                findings.extend(await units[record.done]())
+                if clock.tripped:
+                    return
+                stop = getattr(scan_prober, "stopped_reason", None)
+                if isinstance(stop, str) and stop:
+                    raise ScanStopped(stop)
+                record.done += 1
+                tick.advance()
+        except PassTimeUp:
+            return
+        finally:
+            clock.start(None)
+
+    def _split_site(self) -> tuple[list[SiteCheck], list[SiteCheck]]:
+        """Site checks that may run any time, and the account pass: checks that send
+        bursts of logins or create accounts (they can lock the scan's own account
+        or trip the target's rate limiter for everything after them)."""
+        regular: list[SiteCheck] = []
+        account: list[SiteCheck] = []
+        for check in self._site:
+            touches = (getattr(check, "observes_throttling", False)
+                       or getattr(check, "risk_class", None) == RiskClass.DESTRUCTIVE)
+            (account if touches else regular).append(check)
+        return regular, account
+
+    def _units(
+        self, retrying: RetryingProber, inputs: list[InjectableInput], endpoints: list[str],
+    ) -> dict[str, list[Callable[[], Awaitable[list[Finding]]]]]:
+        """Each pass's work as a list of units, in order. A unit is one endpoint
+        (passive), one check on one host (site, account), one flow check, or one
+        (input, check) pair (active): the same units :meth:`work_units` counts."""
+        units: dict[str, list[Callable[[], Awaitable[list[Finding]]]]] = {
+            name: [] for name in (*ORDER, ACCOUNT)}
+        passive_prober = retrying.for_label("passive")
+        seen: set[str] = set()
+        for url in endpoints:
+            endpoint = canonical_endpoint(url)
+            if endpoint not in seen:
+                seen.add(endpoint)
+                units[PASSIVE].append(partial(self._passive_unit, passive_prober, endpoint))
+        regular, account = self._split_site()
+        by_host: dict[str, list[str]] = {}
+        for url in endpoints:
+            parts = urlsplit(url)
+            by_host.setdefault(f"{parts.scheme}://{parts.netloc}/", []).append(url)
+        for pass_name, checks in ((SITE, regular), (ACCOUNT, account)):
+            for host_root, host_endpoints in by_host.items():
+                for check in checks:
+                    units[pass_name].append(partial(
+                        self._site_unit, check, host_root, host_endpoints,
+                        self._prober_for(check, retrying)))
+        for check in self._flow:
+            units[FLOW].append(partial(self._flow_unit, check, inputs, endpoints,
+                                       self._prober_for(check, retrying)))
+        budgeted = _budgeted_inputs(inputs)
+        self._inputs_capped = len(inputs) - len(budgeted)
+        self._input_last_unit = []
+        for inp in budgeted:
+            applicable = [c for c in self._active if c.applies_to(inp)]
+            for check in applicable:
+                units[ACTIVE].append(partial(self._active_unit, check, inp,
+                                             self._prober_for(check, retrying)))
+            if applicable:
+                self._input_last_unit.append(len(units[ACTIVE]) - 1)
+        return units
 
     def _prober_for(self, check, retrying: Prober) -> Prober:  # type: ignore[no-untyped-def]
         """What ``check`` sends through. Every check gets one retry of a probe the rate
@@ -415,72 +584,33 @@ class LocalDetectionEngine:
             return produced
         return [f if f.cvss is not None else replace(f, cvss=metrics) for f in produced]
 
-    async def _site_pass(
-        self, prober: Prober, endpoints: list[str], findings: list[Finding],
-        tick: _Progress = _NO_PROGRESS,
-    ) -> None:
-        if not self._site:
-            return
-        by_host: dict[str, list[str]] = {}
-        for url in endpoints:
-            parts = urlsplit(url)
-            host_root = f"{parts.scheme}://{parts.netloc}/"
-            by_host.setdefault(host_root, []).append(url)
-        for host_root, host_endpoints in by_host.items():
-            for check in self._site:
-                findings.extend(self._scored(check, await check.scan(
-                    host_root, host_endpoints, self._prober_for(check, prober),
-                )))
-                tick.advance()
+    async def _site_unit(self, check, host_root: str, host_endpoints: list[str],  # type: ignore[no-untyped-def]
+                         prober: Prober) -> list[Finding]:
+        return self._scored(check, await check.scan(host_root, host_endpoints, prober))
 
-    async def _passive_pass(
-        self, prober: Prober, endpoints: list[str], findings: list[Finding],
-        tick: _Progress = _NO_PROGRESS,
-    ) -> None:
-        seen: set[str] = set()
-        for url in endpoints:
-            endpoint = canonical_endpoint(url)
-            if endpoint in seen:
-                continue
-            seen.add(endpoint)
-            result = await prober.send(ProbeRequest("GET", endpoint, marker="passive-baseline"))
-            tick.advance()
-            if not result.ok or result.transaction is None:
-                continue
-            # Passive checks read headers and body as the application's. If a CDN error
-            # page, a throttle, a bot challenge or a WAF block answered instead, none of
-            # that is the app's — inspecting it reports the intermediary's headers as
-            # the target's (missing CSP on a Cloudflare 520, etc.). Skip the endpoint.
-            if not is_application(result.transaction):
-                continue
-            for check in self._passive:
-                if check.applies_to_endpoint(endpoint):
-                    findings.extend(self._scored(check, check.inspect(result.transaction)))
+    async def _passive_unit(self, prober: Prober, endpoint: str) -> list[Finding]:
+        result = await prober.send(ProbeRequest("GET", endpoint, marker="passive-baseline"))
+        if not result.ok or result.transaction is None:
+            return []
+        # Passive checks read headers and body as the application's. If a CDN error
+        # page, a throttle, a bot challenge or a WAF block answered instead, none of
+        # that is the app's — inspecting it reports the intermediary's headers as
+        # the target's (missing CSP on a Cloudflare 520, etc.). Skip the endpoint.
+        if not is_application(result.transaction):
+            return []
+        out: list[Finding] = []
+        for check in self._passive:
+            if check.applies_to_endpoint(endpoint):
+                out.extend(self._scored(check, check.inspect(result.transaction)))
+        return out
 
-    async def _active_pass(
-        self, prober: Prober, inputs: list[InjectableInput], findings: list[Finding],
-        tick: _Progress = _NO_PROGRESS,
-    ) -> None:
-        for inp in _budgeted_inputs(inputs):
-            for check in self._active:
-                if check.applies_to(inp):
-                    findings.extend(self._scored(
-                        check, await check.run(inp, self._prober_for(check, prober))
-                    ))
-                    # One tick per applicable pair — the unit ``work_units`` sizes the
-                    # bar with. Inputs no check accepts advance nothing (and add nothing
-                    # to the total), so the bar tracks real probing work.
-                    tick.advance()
+    async def _active_unit(self, check, inp: InjectableInput,  # type: ignore[no-untyped-def]
+                           prober: Prober) -> list[Finding]:
+        return self._scored(check, await check.run(inp, prober))
 
-    async def _flow_pass(
-        self, prober: Prober, inputs: list[InjectableInput], endpoints: list[str],
-        findings: list[Finding], tick: _Progress = _NO_PROGRESS,
-    ) -> None:
-        for check in self._flow:
-            findings.extend(self._scored(
-                check, await check.run(inputs, endpoints, self._prober_for(check, prober))
-            ))
-            tick.advance()
+    async def _flow_unit(self, check, inputs: list[InjectableInput],  # type: ignore[no-untyped-def]
+                         endpoints: list[str], prober: Prober) -> list[Finding]:
+        return self._scored(check, await check.run(inputs, endpoints, prober))
 
     def _finalize(self, findings: list[Finding]) -> list[Finding]:
         # Deduplicate on the corrected key, keep distinct things one check found at

@@ -138,8 +138,17 @@ def job_timeout_seconds() -> int:
 
     Defined here rather than in the worker so the reaper below and the worker agree
     on one number.
+
+    The scan's own time is the crawl budget (spent before the probing deadline
+    starts) plus the probing budget plus the 120 s hard stop, then the post-scan
+    steps (TLS, DNS, session checks) and report assembly. It used to be scan + 600:
+    a scan that spent its whole crawl budget (scan/3) ran past it, and the queue
+    cancelled the job (scan-reproducibility V9). The default now covers every part.
     """
-    return _env_int("DAST_JOB_TIMEOUT_SECONDS", scan_timeout_seconds() + 600)
+    return _env_int(
+        "DAST_JOB_TIMEOUT_SECONDS",
+        scan_timeout_seconds() + crawl_timeout_seconds() + 120 + 600,
+    )
 
 
 def crawl_timeout_seconds() -> int:
@@ -3100,6 +3109,29 @@ class AppState(IdentityMixin):
                     stats["confirmed"] += 1
         return out, stats
 
+    def _interrupted_findings(self, record: ScanRecord, live: dict[str, Any]) -> list[Finding]:
+        """The findings of a scan the queue killed, saved if they were not yet.
+
+        Best-effort and synchronous: it runs while the task is being cancelled, so it
+        must neither await nor raise."""
+        if live.get("saved"):
+            return list(record.findings or [])
+        engine_det = live.get("engine")
+        partial = list(record.findings or [])
+        if not partial and engine_det is not None:
+            try:
+                partial = engine_det.collected()
+            except Exception:  # noqa: BLE001 — an interrupted scan must still land
+                partial = []
+        if partial:
+            try:
+                self.repo.save_findings(record.id, partial)
+                record.findings = partial
+            except Exception as exc:  # noqa: BLE001
+                self.audit.record("scan.partial_save_failed", scan_id=record.id,
+                                  error=f"{type(exc).__name__}: {exc}")
+        return partial
+
     async def run_scan(self, record: ScanRecord) -> None:
         pre_triage: dict[str, dict] | None = None
         record.status = "running"
@@ -3113,6 +3145,9 @@ class AppState(IdentityMixin):
                               attestation=record.attestation)
         self.audit.record("scan.started", target=record.target, scan_id=record.id,
                            seed_url=record.seed_url, allow_destructive=record.allow_destructive)
+        # The detection engine while it runs: a hard stop or a queue-level kill reads
+        # what it had found so far from it, instead of losing the whole scan.
+        live: dict[str, Any] = {"engine": None, "saved": False}
         try:
             if record.definition_error:
                 record.status = "failed"
@@ -3438,6 +3473,7 @@ class AppState(IdentityMixin):
                             active_checks=[], passive_checks=_passive_only()
                         )
                     )
+                    live["engine"] = engine_det
                     try:
                         # Hard wall-clock backstop in case a single request hangs
                         # longer than the cooperative check can catch.
@@ -3447,12 +3483,18 @@ class AppState(IdentityMixin):
                                 on_progress=self._phase_reporter(
                                     record, "testing", **testing_extra
                                 ),
+                                deadline=governed.deadline,
                             ),
                             timeout=timeout_s + 120,
                         )
                     except TimeoutError:
-                        findings = []
+                        # Keep what the passes found before the stop: an empty list
+                        # here read "time limit reached, 0 findings", like a clean
+                        # partial scan (scan-reproducibility V10).
+                        findings = engine_det.collected()
                         governed.stopped_reason = "time limit reached (hard stop)"
+                    engine_stop = engine_det.stopped_reason
+                    coverage = engine_det.coverage_report()
                     run_stats = getattr(engine_det, "throttle_stats", None)
                     if isinstance(run_stats, ThrottleStats):
                         throttle.merge(run_stats)
@@ -3507,7 +3549,7 @@ class AppState(IdentityMixin):
             # A crawl that hit its deadline or was cancelled truncates the scan just
             # as a probing limit does, so it must surface the same way — otherwise a
             # half-crawled target reports as a clean, complete scan.
-            stop_reason = governed.stopped_reason or crawl_stop["reason"]
+            stop_reason = governed.stopped_reason or engine_stop or crawl_stop["reason"]
             record.backoff_events = governed.backoff_events
             record.edge_error_events = getattr(governed, "edge_error_events", {}) or {}
             unreachable = (
@@ -3524,6 +3566,9 @@ class AppState(IdentityMixin):
                 "links_found": record.links_found,
                 "requests_sent": governed.requests_sent,
                 "stop_reason": stop_reason,
+                # How far each detection pass got, and how many inputs were tested:
+                # a stopped scan says what it did not reach, not just that it stopped.
+                **coverage,
                 # Structured, so completeness never has to be read off warning text:
                 # either one means an empty result is not a clean one.
                 "session_lost": record.session_lost,
@@ -3568,6 +3613,7 @@ class AppState(IdentityMixin):
             fps = list({f.fingerprint for f in record.findings})
             pre_triage = self.repo.get_triage_map(fps) if fps else {}
             self.repo.save_findings(record.id, record.findings)
+            live["saved"] = True
             # Generalised false-positive / accepted-risk verdicts: triage the new
             # findings that match a rule. Best-effort — a rule problem must never
             # fail a scan whose findings are already saved.
@@ -3597,12 +3643,18 @@ class AppState(IdentityMixin):
             # cancellation still unwinds the task as asyncio requires.
             record.status = "stopped"
             record.error = f"interrupted: {type(exc).__name__}"
+            # Save what was found before the kill. Nothing was saved on this path, so
+            # an interrupted scan lost every finding (scan-reproducibility V9).
+            partial = self._interrupted_findings(record, live)
             record.result = {
                 **(record.result or {}),
                 "stop_reason": (
                     "the scan was interrupted before it finished (worker timeout, "
                     "restart or shutdown)"
                 ),
+                **(live["engine"].coverage_report() if live["engine"] is not None else {}),
+                "findings": len(partial),
+                "findings_by_severity": _severity_counts(partial),
             }
             raise
         finally:
