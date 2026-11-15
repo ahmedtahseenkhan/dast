@@ -301,6 +301,14 @@ map to no compliance control (R17), never lead or count as open issues in the br
 findings API and the issue list carry `kind`. Guardrails: every emitted id classified,
 no dead ids, one kind per id. `tests/test_finding_kind.py` (12; the 7 surface tests fail
 against HEAD). Policy docs now say CI fails a partial scan by default.
+- *4g — MITRE and mobile mappings (R27, R43).* `reports/mitre.py`: an explicit ATT&CK
+  entry for every emitted id (from the audit's corrected column, extended to all 122),
+  replacing the first-substring match with its T1595/T1592 fallback; notes and
+  defence-in-depth headers map to none and the report says "None applies"; JSON
+  carries `mitre_attack`. STRIDE covers the six mobile CWEs (250, 489, 530, 732, 798,
+  926); the mobile section is "MASVS findings", stating that a category without
+  findings is not a passed control. Guardrails: every emitted id has a MITRE entry, no
+  dead entries, every technique named; every mobile CWE has STRIDE and MASVS entries.
 
 ## Still open (in order)
 
@@ -311,7 +319,5 @@ against HEAD). Policy docs now say CI fails a partial scan by default.
    timing cohorts sampled in sequence, claims about tests never run (postMessage,
    secret-in-url query branch, cloud bucket names), edge-vs-app attribution
    (observed_at), mobile. Class 3 still needs its own regression tests.
-3. Phase 4 — rest: MITRE by check_id substring (R27); mobile CWEs in the STRIDE/MASVS
-   tables.
-4. Phase 5 — scan execution (pass order under a deadline, coverage comparability,
+3. Phase 5 — scan execution (pass order under a deadline, coverage comparability,
    end-of-scan OAST sweep).

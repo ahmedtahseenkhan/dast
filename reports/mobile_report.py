@@ -127,7 +127,14 @@ def render_masvs_section(result: Any, *, package_ref: str | None = None) -> str:
     ref = package_ref or getattr(result, "package_ref", None) or "mobile package"
     categories = masvs_categories(result)
     parts: list[str] = ['<section class="masvs-report">']
-    parts.append(f"<h2>MASVS coverage — {escape(str(ref))}</h2>")
+    # Findings grouped by MASVS category: it is not a coverage statement. A category
+    # with no findings was not shown to pass; static analysis tests a subset of each
+    # (report-claims R43).
+    parts.append(f"<h2>MASVS findings — {escape(str(ref))}</h2>")
+    parts.append(
+        "<p>Findings grouped by OWASP MASVS category. A category without findings is "
+        "not a passed control: static analysis checks only part of each.</p>"
+    )
 
     if not categories:
         parts.append("<p>No mobile findings to map.</p></section>")

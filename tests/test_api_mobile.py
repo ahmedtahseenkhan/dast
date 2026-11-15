@@ -75,7 +75,8 @@ def test_mobile_scan_persists_findings_and_shows_masvs(client) -> None:  # type:
     # The mobile result view is retrievable, and MASVS appears in the HTML report.
     assert client.get(f"/mobile/scan/{scan_id}").status_code == 200
     html = client.get(f"/scans/{scan_id}/report.html").text
-    assert "MASVS coverage" in html
+    # Findings by category, not a coverage claim (report-claims R43).
+    assert "MASVS findings" in html and "MASVS coverage" not in html
 
 
 def test_mobile_scan_auto_launches_backend_scan(client) -> None:  # type: ignore[no-untyped-def]

@@ -11,6 +11,7 @@ from detection.evidence import to_dict as tx_to_dict
 from .diff import to_diff_json
 from .executive import build_brief
 from .fixes import fixes_for
+from .mitre import techniques_for
 from .model import ScanReport
 from .references import cve_ids, finding_references
 from .reproduction import curl_command, reproduction_notes
@@ -81,6 +82,8 @@ def to_json(report: ScanReport) -> dict[str, Any]:
                 "severity": str(f.severity),
                 # vulnerability | hardening | note (detection/taxonomy.py).
                 "kind": f.kind,
+                # MITRE ATT&CK technique ids (reports/mitre.py); empty when none applies.
+                "mitre_attack": [t for t, _ in techniques_for(f.check_id, f.kind)],
                 "confidence": f.confidence,
                 "cwe": f.cwe,
                 "owasp": f.owasp,

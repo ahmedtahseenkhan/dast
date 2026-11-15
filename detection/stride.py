@@ -147,6 +147,13 @@ _CWE_TO_STRIDE: dict[str, tuple[Stride, ...]] = {
     "235": (Stride.TAMPERING,),                      # Improper handling of extra params
     "693": (Stride.TAMPERING,),                      # Protection-mechanism failure (headers)
     "1035": (Stride.ELEVATION_OF_PRIVILEGE, Stride.TAMPERING), # Known-vulnerable components
+    # --- Mobile (APK/IPA static analysis) ------------------------------------------
+    "250": (Stride.ELEVATION_OF_PRIVILEGE,),         # Execution with unnecessary privileges
+    "489": (Stride.TAMPERING, Stride.INFORMATION_DISCLOSURE),  # Active debug code
+    "530": (Stride.INFORMATION_DISCLOSURE,),         # Exposure of backup file
+    "732": (Stride.INFORMATION_DISCLOSURE, Stride.TAMPERING),  # Incorrect permission assignment
+    "798": (Stride.SPOOFING, Stride.ELEVATION_OF_PRIVILEGE),   # Hard-coded credentials
+    "926": (Stride.ELEVATION_OF_PRIVILEGE, Stride.TAMPERING),  # Exported Android component
 }
 
 

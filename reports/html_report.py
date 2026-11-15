@@ -26,6 +26,7 @@ from detection import Finding, Severity, Stride
 
 from .diff import render_diff_html
 from .fixes import fixes_for
+from .mitre import techniques_for
 from .model import ScanReport
 from .references import cve_ids, cve_url, cwe_url, finding_references, owasp_url
 from .reproduction import curl_command, is_out_of_band, reproduction_notes
@@ -52,49 +53,7 @@ _SEV_BADGE_INK = {_CRIT: "#ffffff", _HIGH: "#1a1a19", _MED: "#1a1a19",
 # stored XSS were metrically indistinguishable. Scores now come from per-check
 # metrics — see detection/cvss.py.
 
-# MITRE ATT&CK® techniques by check family — how the weakness maps to attacker
-# behaviour. Keyed by a substring of the check_id; first match wins.
-_AK = {
-    "pub": ("T1190", "Exploit Public-Facing Application"),
-    "repo": ("T1213", "Data from Information Repositories"),
-    "local": ("T1005", "Data from Local System"),
-    "manip": ("T1565", "Data Manipulation"),
-    "csi": ("T1059", "Command and Scripting Interpreter"),
-    "drive": ("T1189", "Drive-by Compromise"),
-    "cookie": ("T1539", "Steal Web Session Cookie"),
-    "files": ("T1083", "File and Directory Discovery"),
-    "proxy": ("T1090", "Proxy"),
-    "share": ("T1135", "Network Share Discovery"),
-    "user": ("T1204", "User Execution"),
-    "phish": ("T1566", "Phishing"),
-    "host": ("T1592", "Gather Victim Host Information"),
-    "scan": ("T1595", "Active Scanning"),
-    "brute": ("T1110", "Brute Force"),
-    "cred": ("T1212", "Exploitation for Credential Access"),
-    "valid": ("T1078", "Valid Accounts"),
-    "elev": ("T1548", "Abuse Elevation Control Mechanism"),
-}
-_MITRE = {
-    "sqli": [_AK["pub"], _AK["repo"], _AK["local"], _AK["manip"]],
-    "sql": [_AK["pub"], _AK["repo"]],
-    "xss": [_AK["csi"], _AK["drive"], _AK["cookie"]],
-    "command": [_AK["csi"], _AK["pub"]],
-    "ssti": [_AK["csi"], _AK["pub"]],
-    "path": [_AK["files"], _AK["local"]],
-    "traversal": [_AK["files"], _AK["local"]],
-    "ssrf": [_AK["proxy"], _AK["share"]],
-    "redirect": [_AK["user"], _AK["phish"]],
-    "xxe": [_AK["local"], _AK["repo"]],
-    "cors": [_AK["cookie"], _AK["repo"]],
-    "cookie": [_AK["cookie"]],
-    "header": [_AK["host"]],
-    "sensitive-file": [_AK["files"], _AK["host"]],
-    "version": [_AK["host"], _AK["scan"]],
-    "auth": [_AK["brute"], _AK["cred"]],
-    "idor": [_AK["valid"], _AK["repo"]],
-    "access": [_AK["valid"], _AK["elev"]],
-}
-_MITRE_DEFAULT = [_AK["scan"], _AK["host"]]
+# MITRE ATT&CK® techniques: an explicit table per finding id, see reports/mitre.py.
 
 _CSS = """
 :root{
@@ -436,11 +395,7 @@ def _type_options(findings: list[Finding]) -> str:
 
 
 def _mitre(f: Finding) -> list[tuple[str, str]]:
-    cid = f.check_id.lower()
-    for key, techs in _MITRE.items():
-        if key in cid:
-            return techs
-    return _MITRE_DEFAULT
+    return techniques_for(f.check_id, f.kind)
 
 
 # ---------------------------------------------------------------- chart helpers
@@ -1042,7 +997,7 @@ def _references_block(f: Finding) -> str:
 def _meta_table(vid: int, rep: Finding, sev: Severity) -> str:
     mitre = "".join(
         f'<span>{escape(tid)} — {escape(name)}</span><br>' for tid, name in _mitre(rep)
-    )
+    ) or '<span class="muted">None applies</span>'
     verified = " · ✓ verified" if rep.verified else ""
     return f"""
       <table class="mtab">

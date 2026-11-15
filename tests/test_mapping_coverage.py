@@ -47,6 +47,22 @@ def test_every_emitted_cwe_has_a_stride_category() -> None:
     assert not missing, f"emitted CWEs with no STRIDE category: {missing}"
 
 
+def test_every_mobile_cwe_has_a_stride_and_masvs_category() -> None:
+    # The mobile analyser's CWEs (left out of emitted_cwes(), which guards the web
+    # tables) read "Not determined" in STRIDE: hard-coded credentials, exported
+    # components, debug builds.
+    import re
+    from pathlib import Path
+
+    from reports.mobile_report import _CWE_TO_CATEGORY
+
+    root = Path(__file__).resolve().parent.parent / "mobile"
+    cwes = {c for p in root.rglob("*.py") for c in re.findall(r'"(CWE-\d+)"', p.read_text())}
+    assert cwes, "no mobile CWEs found: has the analyser moved?"
+    assert not sorted(c for c in cwes if not stride_for_cwe(c))
+    assert not sorted(cwes - set(_CWE_TO_CATEGORY))
+
+
 def test_every_control_cwe_is_one_the_scanner_emits() -> None:
     # The reverse direction: a control listing a CWE nothing emits can never fail,
     # and reads as "assessed" when it was not.
