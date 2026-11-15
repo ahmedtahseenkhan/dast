@@ -591,7 +591,7 @@ const DIFF_GROUPS: { key: 'regressed' | 'new' | 'severity_increased' | 'fixed' |
   { key: 'new', label: 'New', hint: 'first time seen on this target' },
   { key: 'severity_increased', label: 'Severity up', hint: 'present before, now rated higher' },
   { key: 'fixed', label: 'Fixed', hint: 'in the previous scan, not in this one' },
-  { key: 'not_retested', label: 'Not re-tested', hint: 'in the previous scan; this scan did not finish, so it never checked' },
+  { key: 'not_retested', label: 'Not re-tested', hint: 'in the previous scan; this scan did not finish, tested less, or never reached it, so it never checked' },
 ]
 
 /** This scan against the previous scan of the same target: what changed. Hidden
@@ -615,6 +615,7 @@ function DiffPanel({ scanId }: { scanId: string }) {
   const s = diff.summary
   // Not re-tested is a change in what is known: never "No change" (report-claims R34).
   const changed = s.new + s.regressed + s.fixed + s.severity_increased + (s.not_retested ?? 0)
+  const coverage = [...new Set([...(diff.not_comparable ?? []), ...(diff.coverage_collapsed ?? [])])]
   return (
     <>
       <Card title="Since last scan" right={
@@ -647,6 +648,11 @@ function DiffPanel({ scanId }: { scanId: string }) {
               ))}
             </div>
             <p className="hint" style={{ marginTop: 8 }}>{s.unchanged} unchanged.</p>
+            {coverage.length > 0 && (
+              <p className="hint" style={{ marginTop: 4 }}>
+                This scan tested less than the previous one: {coverage.join('; ')}.
+              </p>
+            )}
             {open && (
               <ul style={{ listStyle: 'none', padding: 0, margin: '10px 0 0', display: 'grid', gap: 6 }}>
                 {(diff[open as (typeof DIFF_GROUPS)[number]['key']] as DiffRow[]).map((row) => (

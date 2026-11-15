@@ -434,8 +434,13 @@ export interface ScanDiff {
   fixed: DiffRow[]
   unchanged: DiffRow[]
   severity_increased: DiffRow[]
-  /** In the previous scan, absent now, but this scan did not finish: not fixed. */
+  /** In the previous scan, absent now, but this scan did not finish, tested less, or
+   *  never reached the finding's page or input: not fixed. */
   not_retested: DiffRow[]
+  /** Why this scan cannot call any previous finding fixed (it tested less). */
+  not_comparable?: string[]
+  /** Where this scan's coverage fell under half the previous scan's. */
+  coverage_collapsed?: string[]
 }
 
 export type Role = 'viewer' | 'operator' | 'admin'

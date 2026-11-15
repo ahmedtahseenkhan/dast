@@ -23,6 +23,7 @@ loads each scan's findings (and, optionally, triage state) and hands them in.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from html import escape
 from urllib.parse import urlsplit, urlunsplit
@@ -99,9 +100,15 @@ class ScanDiff:
     unchanged: list[Finding]
     regressed: list[Finding] = field(default_factory=list)
     severity_increased: list[SeverityChange] = field(default_factory=list)
-    #: In the baseline, absent now, but the current scan stopped before it finished —
+    #: In the baseline, absent now, but the current scan stopped before it finished,
+    #: tested less than the baseline, or never reached the finding's page or input —
     #: so their absence proves nothing. Never counted as fixed.
     not_retested: list[Finding] = field(default_factory=list)
+    #: Why the current scan cannot call any baseline finding fixed (it tested less:
+    #: passive only, a lighter profile, …). See reports/comparability.py.
+    not_comparable: list[str] = field(default_factory=list)
+    #: Where the current scan's coverage fell under half the baseline's.
+    coverage_collapsed: list[str] = field(default_factory=list)
 
     def summary(self) -> dict[str, int]:
         return {
@@ -129,6 +136,9 @@ def compute_diff(
     baseline_triage: dict[str, dict] | None = None,
     known_fingerprints: set[str] | None = None,
     current_complete: bool = True,
+    retested: Callable[[Finding], bool] | None = None,
+    not_comparable: list[str] | None = None,
+    coverage_collapsed: list[str] | None = None,
 ) -> ScanDiff:
     """Classify ``current`` against ``baseline`` by fingerprint.
 
@@ -151,6 +161,11 @@ def compute_diff(
     ``current_complete``: False when the current scan stopped early (time limit,
     page budget, a stop). A baseline finding it did not report then lands in
     ``not_retested`` instead of ``fixed`` — the scan may simply not have got to it.
+
+    ``retested``: whether the current scan tested the place a baseline finding was at
+    (:meth:`reports.comparability.Retest.reached`); a missing finding it did not reach
+    is ``not_retested``. ``not_comparable``: reasons the current scan tested less than
+    the baseline; any reason puts every missing finding in ``not_retested``.
 
     Findings are matched on :func:`diff_key` (the fingerprint's fields with the URL
     normalised), so ``https://host`` and ``https://host/`` are the same place.
@@ -207,7 +222,11 @@ def compute_diff(
         else:
             new.append(f)
     gone = [f for key, f in base.items() if key not in current]
-    fixed, not_retested = (gone, []) if current_complete else ([], gone)
+    if not current_complete or not_comparable:
+        fixed, not_retested = [], gone
+    else:
+        fixed = [f for f in gone if retested is None or retested(f)]
+        not_retested = [f for f in gone if retested is not None and not retested(f)]
 
     return ScanDiff(
         current_scan_id=current_scan_id,
@@ -221,6 +240,8 @@ def compute_diff(
             key=lambda c: (_RANK.get(c.severity, 9), -c.finding.confidence),
         ),
         not_retested=_by_severity(not_retested),
+        not_comparable=list(not_comparable or []),
+        coverage_collapsed=list(coverage_collapsed or []),
     )
 
 
@@ -246,6 +267,8 @@ def to_diff_json(diff: ScanDiff) -> dict:
         "regressed": [_finding_row(f) for f in diff.regressed],
         "fixed": [_finding_row(f) for f in diff.fixed],
         "not_retested": [_finding_row(f) for f in diff.not_retested],
+        "not_comparable": list(diff.not_comparable),
+        "coverage_collapsed": list(diff.coverage_collapsed),
         "unchanged": [_finding_row(f) for f in diff.unchanged],
         "severity_increased": [
             _finding_row(c.finding) | {"previous_severity": str(c.previous_severity)}

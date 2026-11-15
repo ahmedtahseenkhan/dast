@@ -113,6 +113,12 @@ class CrawlResult:
     # 429/503 after one retry. Their links were never seen, so the crawl is short by
     # an unknown amount; the report says so instead of reading as complete.
     pages_refused: int = 0
+    # Pages whose fetch failed outright (timeout, connection reset, a browser
+    # navigation error). Like a refused page, its links were never seen.
+    pages_failed: int = 0
+    # In-scope pages still queued when the page budget (``max_pages``) ran out: the
+    # crawl stopped there by configuration, and nothing beyond it was tested.
+    pages_left_unvisited: int = 0
     # Distinct URL templates (``/users/{id}``) that had at least one concrete instance
     # skipped because enough samples of the route had already been fetched.
     templates_collapsed: int = 0
@@ -214,6 +220,9 @@ class Crawler:
                 if self._config.seed_from_robots_and_sitemaps:
                     await self._seed_from_robots_and_sitemaps(seed, state)
 
+        if result.pages_crawled >= self._config.max_pages:
+            result.pages_left_unvisited = len({
+                u for u, _ in state.queue if u not in state.visited and self._allowed(u)})
         if self._config.emit_header_and_cookie_inputs:
             self._emit_header_and_cookie_inputs(state)
         result.endpoints_from_js = sorted(state.endpoints_from_js)
@@ -256,6 +265,7 @@ class Crawler:
         try:
             resp = await self._get(url, state)
         except Exception:  # noqa: BLE001 — a dead link must not kill the crawl
+            result.pages_failed += 1  # counted: its links were never seen
             return
 
         if templated:

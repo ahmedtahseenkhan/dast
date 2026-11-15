@@ -334,6 +334,7 @@ class DynamicCrawler:
                         continue
                     visited_ok, headers = await self._visit(page, url)
                     if not visited_ok:
+                        result.pages_failed += 1  # counted: its links were never seen
                         continue
                     if result.pages_crawled < 20:
                         try:
@@ -357,6 +358,9 @@ class DynamicCrawler:
                         [u for u in submissions if not self._excluded(u)],
                         visited, discovered, queue, depth, result, add_input,
                     )
+                if result.pages_crawled >= self._config.max_pages:
+                    result.pages_left_unvisited = len({
+                        u for u, _ in queue if u not in visited and self._allowed(u)})
                 try:
                     jar = await context.cookies()
                     stack.observe_cookies(str(c.get("name") or "") for c in jar)

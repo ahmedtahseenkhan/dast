@@ -16,7 +16,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -41,6 +41,7 @@ from recon.cloud_storage import probe_cloud_storage
 from recon.dns_records import resolve_cname_chain
 from recon.email_security import probe_email_security
 from reports import ScanDiff, compute_diff
+from reports.comparability import Retest, comparability
 from reports.completeness import scan_completeness
 from scanner.crawler import CrawlConfig, Crawler, DynamicCrawler
 from scanner.crawler.dom_probe import PlaywrightDomRenderer
@@ -71,7 +72,7 @@ from scanner.importers import (
     select_operations,
     summarize,
 )
-from scanner.inputs import InjectableInput, InputLocation
+from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
 from scanner.scope import (
     AuditLog,
     Authorization,
@@ -141,14 +142,33 @@ def job_timeout_seconds() -> int:
 
     The scan's own time is the crawl budget (spent before the probing deadline
     starts) plus the probing budget plus the 120 s hard stop, then the post-scan
-    steps (TLS, DNS, session checks) and report assembly. It used to be scan + 600:
+    steps' shared budget and 300 s for login, the TLS probe and report assembly.
+    It used to be scan + 600:
     a scan that spent its whole crawl budget (scan/3) ran past it, and the queue
     cancelled the job (scan-reproducibility V9). The default now covers every part.
     """
     return _env_int(
         "DAST_JOB_TIMEOUT_SECONDS",
-        scan_timeout_seconds() + crawl_timeout_seconds() + 120 + 600,
+        scan_timeout_seconds() + crawl_timeout_seconds() + 120
+        + post_pass_timeout_seconds() + 300,
     )
+
+
+def post_pass_timeout_seconds() -> int:
+    """Wall-clock budget shared by the post-scan steps (TLS configuration, smuggling,
+    mail DNS, cloud storage, WebSocket, session fixation, logout, auth coverage).
+    They ran unbounded after the probing deadline."""
+    return _env_int("DAST_POST_PASS_TIMEOUT_SECONDS", 480)
+
+
+class _PostPassBudget:
+    """The post-scan steps' shared deadline (loop clock)."""
+
+    def __init__(self, seconds: int) -> None:
+        self._until = asyncio.get_running_loop().time() + max(0, seconds)
+
+    def remaining(self) -> float:
+        return self._until - asyncio.get_running_loop().time()
 
 
 def crawl_timeout_seconds() -> int:
@@ -417,6 +437,13 @@ class ScanRecord:
     pages_refused: int = 0
     # DNS names whose SPF/DMARC lookup failed, so that policy was not assessed.
     dns_unresolved: list[str] = field(default_factory=list)
+    # Post-scan steps (TLS configuration, smuggling, mail DNS, …) that errored or ran
+    # out of time, as "name: why" (runtime only). Each was not assessed.
+    post_pass_errors: list[str] = field(default_factory=list)
+    # Crawl pages that failed to load, and in-scope pages left queued when the page
+    # budget ran out (runtime only).
+    pages_failed: int = 0
+    pages_left_unvisited: int = 0
     # HTTP-derived findings dropped because the seed was a WAF challenge page.
     withheld_findings: int = 0
     # Tenancy: who created the scan (caller id) and the workspace it belongs to.
@@ -1788,6 +1815,25 @@ class AppState(IdentityMixin):
                 "were never seen, so the crawl, and every check after it, covered less of "
                 "the site than it reached. Lower the scan's rate limit and re-run."
             )
+        if record.pages_failed:
+            warnings.append(
+                f"{record.pages_failed} page(s) failed to load during the crawl (timeout, "
+                "connection error or a navigation failure). Their links were never seen, "
+                "so the crawl covered less of the site than it reached."
+            )
+        if record.pages_left_unvisited:
+            warnings.append(
+                f"The crawl reached its page limit ({record.max_pages}) with "
+                f"{record.pages_left_unvisited} in-scope page(s) still queued. Those pages, "
+                "and anything only they link to, were not tested; raise the page limit "
+                "to cover them."
+            )
+        if record.post_pass_errors:
+            warnings.append(
+                "Not assessed because the step failed or ran out of time: "
+                + "; ".join(record.post_pass_errors)
+                + ". No finding from these steps means 'not tested', not 'secure'."
+            )
         if lost:
             by_check = throttle.get("lost_by_check") or {}
             worst = sorted(by_check.items(), key=lambda kv: (-int(kv[1]), kv[0]))
@@ -2075,6 +2121,13 @@ class AppState(IdentityMixin):
         # can't say a baseline finding is fixed — only that it didn't get to it. The
         # same test every report's completeness reads.
         complete = scan_completeness(current.get("status"), current.get("result")).complete
+        # A scan that finished but tested less than the baseline (a narrower
+        # configuration, or it never reached the finding's page or input) can't call
+        # a baseline finding fixed either (reports/comparability.py).
+        baseline_row = self.repo.get_scan(baseline_id) if baseline_id else None
+        compare = comparability(current, baseline_row)
+        retest = Retest.of(current, self.repo.get_inputs(scan_id),
+                           self.repo.get_inputs(baseline_id) if baseline_id else [])
         return compute_diff(
             baseline_findings,
             current_findings,
@@ -2083,6 +2136,9 @@ class AppState(IdentityMixin):
             previously_fixed=previously_fixed,
             known_fingerprints=known,
             current_complete=complete,
+            retested=retest.reached,
+            not_comparable=compare["not_comparable"],
+            coverage_collapsed=compare["collapsed"],
         )
 
     def api_contract_drift(self, record: ScanRecord) -> dict | None:
@@ -2551,8 +2607,6 @@ class AppState(IdentityMixin):
                     return None  # invalidated, or the replay can't say
         except ScopeError:
             raise
-        except Exception:  # noqa: BLE001 — an auth/transport hiccup must not fail the scan
-            return None
 
         return Finding(
             check_id="logout-not-invalidated",
@@ -2655,8 +2709,6 @@ class AppState(IdentityMixin):
                     return None  # session id rotated on login → correct behaviour
         except ScopeError:
             raise  # a scope/authorization violation must never be swallowed
-        except Exception:  # noqa: BLE001 — an auth/transport hiccup must not fail the scan
-            return None
         return Finding(
             check_id="session-fixation",
             title="Session identifier not rotated after login",
@@ -2689,7 +2741,8 @@ class AppState(IdentityMixin):
         negotiated cipher. Complements ``_tls_finding`` (which classifies cert trust).
 
         Uses the raw-socket TLS probe, which is scope-guarded like everything else.
-        Never fatal — any probe failure yields no findings.
+        Never fatal: a probe failure reaches ``_post_pass``, which reports TLS
+        configuration as not assessed.
         """
         parts = urlsplit(url)
         if parts.scheme != "https" or not parts.hostname:
@@ -2698,8 +2751,6 @@ class AppState(IdentityMixin):
             info = await probe_tls(self.scope, parts.hostname, parts.port or 443)
         except ScopeError:
             raise  # a scope violation must never be swallowed
-        except Exception:  # noqa: BLE001 — a TLS/connect hiccup must not fail the scan
-            return []
         if info is None:
             return []
         findings: list[Finding] = []
@@ -2744,7 +2795,7 @@ class AppState(IdentityMixin):
 
         DESTRUCTIVE — an abnormal request can disturb fragile intermediaries, so it
         runs only when the scan opts into destructive checks (audit-logged upstream).
-        Uses the scope-guarded raw-socket sender. Never fatal.
+        Uses the scope-guarded raw-socket sender. Never fatal (see ``_post_pass``).
         """
         if not record.active or not record.allow_destructive:
             return []
@@ -2759,8 +2810,6 @@ class AppState(IdentityMixin):
             )
         except ScopeError:
             raise  # a scope violation must never be swallowed
-        except Exception:  # noqa: BLE001 — a raw-socket hiccup must not fail the scan
-            return []
         findings: list[Finding] = []
         for technique, reason in verdicts:
             findings.append(
@@ -2796,14 +2845,12 @@ class AppState(IdentityMixin):
     async def _email_security_findings(self, record: ScanRecord) -> list[Finding]:
         """SPF/DMARC posture (CWE-16) for the target's domain — the "verify domain
         sources" checklist item. A DNS-TXT concern, so it lives here in the scanner
-        core, not in the network-free detection layer. Never fatal."""
+        core, not in the network-free detection layer. Never fatal (see
+        ``_post_pass``)."""
         host = host_of(record.seed_url) or ""
         if not host:
             return []
-        try:
-            result = await probe_email_security(host)
-        except Exception:  # noqa: BLE001 — a DNS hiccup must not fail the scan
-            return []
+        result = await probe_email_security(host)
         record.dns_unresolved = list(result.unresolved)
         findings: list[Finding] = []
         for w in result.weaknesses:
@@ -2835,14 +2882,11 @@ class AppState(IdentityMixin):
         Buckets live on provider hosts, not the target, so this uses the recon-layer
         prober (like CT/DNS discovery) rather than the web scope-guard. Candidate names
         derive only from the target's own domain label, so we probe the client's
-        likely-owned buckets. Read-only and never fatal."""
+        likely-owned buckets. Read-only and never fatal (see ``_post_pass``)."""
         host = host_of(record.seed_url) or ""
         if not host:
             return []
-        try:
-            buckets = await probe_cloud_storage(host)
-        except Exception:  # noqa: BLE001 — a cloud-probe hiccup must not fail the scan
-            return []
+        buckets = await probe_cloud_storage(host)
         findings: list[Finding] = []
         for b in buckets:
             public = b.status == "public"
@@ -2980,8 +3024,6 @@ class AppState(IdentityMixin):
                         public += 1
         except ScopeError:
             raise
-        except Exception:  # noqa: BLE001 — coverage probing must not fail the scan
-            return []
         if not protected:
             return []
         return [
@@ -3108,6 +3150,58 @@ class AppState(IdentityMixin):
                 if ev.get("reverified") is True:
                     stats["confirmed"] += 1
         return out, stats
+
+    def _coverage_regression(self, record: ScanRecord) -> str | None:
+        """A warning when this scan tested less than the previous completed scan of
+        the same target: a narrower configuration, or pages/inputs under half. Its
+        diff then lists the earlier findings it did not reach as not re-tested."""
+        try:
+            current = {
+                "id": record.id, "target": record.target, "created_at": record.created_at,
+                "finished_at": None, "active": record.active, "profile": record.profile,
+                "allow_destructive": record.allow_destructive,
+                "site_type": record.site_type, "result": record.result,
+            }
+            baseline_id = self._auto_baseline(current)
+            baseline = self.repo.get_scan(baseline_id) if baseline_id else None
+            compare = comparability(current, baseline)
+        except Exception:  # noqa: BLE001 — a warning must never fail a scan
+            return None
+        reasons = [*compare["not_comparable"], *compare["collapsed"]]
+        if not reasons:
+            return None
+        return (
+            f"This scan tested less than the previous completed scan of this target "
+            f"({baseline_id}): " + "; ".join(dict.fromkeys(reasons)) + ". Findings from "
+            "that scan this one did not reach are listed as not re-tested, not fixed."
+        )
+
+    async def _post_pass(
+        self, record: ScanRecord, budget: _PostPassBudget, name: str,
+        step: Callable[[], Awaitable[Any]], default: Any,
+    ) -> Any:
+        """Run one post-scan step inside the shared budget.
+
+        The steps returned nothing on any exception, so a DNS hiccup or a reset
+        socket made SPF/DMARC or the TLS configuration vanish from a report that
+        then read as if they had been checked (scan-reproducibility V17). Now an
+        error, or running out of time, is recorded in ``record.post_pass_errors`` and
+        becomes a coverage warning. A scope violation is never swallowed."""
+        remaining = budget.remaining()
+        if remaining <= 0:
+            record.post_pass_errors.append(f"{name}: not run, the post-scan time ran out")
+            return default
+        try:
+            return await asyncio.wait_for(step(), timeout=remaining)
+        except ScopeError:
+            raise
+        except TimeoutError:
+            record.post_pass_errors.append(f"{name}: timed out")
+        except Exception as exc:  # noqa: BLE001 — recorded as not assessed, never fatal
+            record.post_pass_errors.append(f"{name}: {type(exc).__name__}")
+            self.audit.record("scan.post_pass_failed", scan_id=record.id, step=name,
+                              error=f"{type(exc).__name__}: {exc}")
+        return default
 
     def _interrupted_findings(self, record: ScanRecord, live: dict[str, Any]) -> list[Finding]:
         """The findings of a scan the queue killed, saved if they were not yet.
@@ -3352,6 +3446,9 @@ class AppState(IdentityMixin):
                     record.links_found = int(getattr(crawl, "links_found", 0))
                     record.pages_crawled = int(pages_seen)
                     record.pages_refused = int(getattr(crawl, "pages_refused", 0) or 0)
+                    record.pages_failed = int(getattr(crawl, "pages_failed", 0) or 0)
+                    record.pages_left_unvisited = int(
+                        getattr(crawl, "pages_left_unvisited", 0) or 0)
                     record.stack = list(getattr(crawl, "stack", None) or [])
                 record.inputs = scan_inputs
 
@@ -3517,24 +3614,41 @@ class AppState(IdentityMixin):
                     findings = []
                 if tls_finding is not None:
                     findings = [tls_finding, *findings]
+                # The post-scan steps share one time budget, and an error in one is
+                # reported as "not assessed" rather than as nothing found (V17).
+                post = _PostPassBudget(post_pass_timeout_seconds())
                 if not record.waf_challenge:
-                    fixation_finding = await self._session_fixation_finding(record)
+                    fixation_finding = await self._post_pass(
+                        record, post, "session fixation",
+                        lambda: self._session_fixation_finding(record), None)
                     if fixation_finding is not None:
                         findings = [fixation_finding, *findings]
-                    logout_finding = await self._logout_invalidation_finding(record)
+                    logout_finding = await self._post_pass(
+                        record, post, "logout invalidation",
+                        lambda: self._logout_invalidation_finding(record), None)
                     if logout_finding is not None:
                         findings = [logout_finding, *findings]
-                findings = [*await self._tls_config_findings(record.seed_url), *findings]
+                findings = [*await self._post_pass(
+                    record, post, "TLS configuration",
+                    lambda: self._tls_config_findings(record.seed_url), []), *findings]
                 if not record.waf_challenge:
-                    findings = [*await self._smuggling_findings(record), *findings]
-                findings = [*await self._email_security_findings(record), *findings]
-                findings = [*await self._cloud_storage_findings(record), *findings]
-                findings = [*await self._websocket_findings(record), *findings]
+                    findings = [*await self._post_pass(
+                        record, post, "HTTP request smuggling",
+                        lambda: self._smuggling_findings(record), []), *findings]
+                findings = [*await self._post_pass(
+                    record, post, "email SPF/DMARC",
+                    lambda: self._email_security_findings(record), []), *findings]
+                findings = [*await self._post_pass(
+                    record, post, "cloud storage",
+                    lambda: self._cloud_storage_findings(record), []), *findings]
+                findings = [*await self._post_pass(
+                    record, post, "WebSocket security",
+                    lambda: self._websocket_findings(record), []), *findings]
                 if not record.waf_challenge:
-                    findings = [
-                        *await self._auth_coverage_finding(record, scan_endpoints),
-                        *findings,
-                    ]
+                    findings = [*await self._post_pass(
+                        record, post, "authenticated-coverage comparison",
+                        lambda: self._auth_coverage_finding(record, scan_endpoints), []),
+                        *findings]
                 record.findings = findings
                 # What the target runs on, for fixes written in its own syntax: the
                 # crawl's signals, the session's cookie names, and the proving
@@ -3596,11 +3710,21 @@ class AppState(IdentityMixin):
                 "edge_error_events": dict(record.edge_error_events),
                 "throttled_probes": dict(record.throttle_stats),
                 "pages_refused": record.pages_refused,
+                "pages_failed": record.pages_failed,
+                "pages_left_unvisited": record.pages_left_unvisited,
+                "post_pass_errors": list(record.post_pass_errors),
+                # The canonical endpoints this scan tested: a later scan's diff reads
+                # them to tell "fixed" from "not reached" (reports/comparability.py).
+                "endpoints_tested": sorted({canonical_endpoint(u) for u in scan_endpoints}),
                 "rate_limited_hosts": sorted(governed.rate_limited_hosts),
                 "stack": record.stack,
                 "findings": len(findings),
                 "findings_by_severity": _severity_counts(findings),
             }
+            regression = self._coverage_regression(record)
+            if regression:
+                record.result["coverage_warnings"] = [
+                    *record.result["coverage_warnings"], regression]
             if stop_reason is None:
                 record.status = "completed"
             elif "cancel" in stop_reason:

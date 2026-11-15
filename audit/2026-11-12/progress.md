@@ -328,6 +328,22 @@ against HEAD). Policy docs now say CI fails a partial scan by default.
   covers crawl + probing + hard stop + post-scan (it was scan + 600).
   `tests/test_pass_schedule.py` (11; 10 fail against HEAD).
 
+- *5b — "fixed" only where the scan re-tested it; silent losses reported (V6,
+  V17-V19).* `reports/comparability.py`. A completed scan that tested less than its
+  baseline can no longer call the missing findings fixed: a narrower configuration
+  (passive only, light profile, no destructive checks, not signed in, the other site
+  type) puts every one in "not re-tested"; otherwise a finding is fixed only if this
+  scan tested its page (the result now keeps `endpoints_tested`) and, when the
+  baseline tested its input, that input; a post-scan finding only if that step ran
+  without error. Pages or inputs under half the baseline's raise a coverage warning
+  on the scan and appear on the diff (and, for a scan from before endpoints were
+  kept, make it not comparable). The post-scan steps (TLS, smuggling, mail DNS, cloud
+  storage, WebSocket, fixation, logout, auth coverage) share a 480 s budget and an
+  error or timeout in one is "not assessed" in the coverage warnings, never silent;
+  a scope violation still propagates. The crawlers count pages that failed to load
+  and in-scope pages left queued at the page limit, both warned about.
+  `tests/test_scan_comparability.py` (13; all fail against HEAD).
+
 ## Still open (in order)
 
 1. Phase 2 (rest) — provenance (confirmed / observed / inferred) and the wording it
@@ -337,6 +353,5 @@ against HEAD). Policy docs now say CI fails a partial scan by default.
    timing cohorts sampled in sequence, claims about tests never run (postMessage,
    secret-in-url query branch, cloud bucket names), edge-vs-app attribution
    (observed_at), mobile. Class 3 still needs its own regression tests.
-3. Phase 5 — scan execution: coverage comparability (V6), silent post-scan errors and
-   crawl truncation (V17-V19), browser mode (V2, V11-V16), OAST sweep and the rest
+3. Phase 5 — scan execution: browser mode (V2, V11-V16), OAST sweep and the rest
    (V20-V24).
