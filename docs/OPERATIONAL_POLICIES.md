@@ -183,6 +183,12 @@ governor terminates the scan cleanly and preserves partial results. **An abort i
 treated as a failure or as grounds for dispute** — the partial report is issued with
 the abort reason and coverage stated.
 
+This is separate from the CI/CD gate. In a pipeline, a scan that did not complete
+(aborted, stopped by its time budget, or one that lost its login) exits with code 3 by
+default and so fails the build: finding nothing in the part that was not tested is not
+a pass. That is a signal to the pipeline, not a judgement on the engagement. Pipelines
+that should accept partial results run the client with `--allow-partial`.
+
 ### 5.5 Phase 4 — Post-scan
 
 | Step | Timing (default) |

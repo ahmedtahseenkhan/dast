@@ -700,7 +700,9 @@
     <div class="chokepoint">
       An abort ends the scan cleanly and <b>preserves partial results</b>. It is never
       treated as a failure and never as grounds for dispute — you receive the partial
-      report with the abort reason and the actual coverage stated. If a scan is ever
+      report with the abort reason and the actual coverage stated. (In a CI/CD pipeline a
+      partial scan still fails the build by default, because nothing found in an untested
+      part is not a pass; <code>--allow-partial</code> accepts it.) If a scan is ever
       suspected of contributing to a disruption, the append-only audit log is the
       authoritative record of every request we sent, and it is preserved unmodified.
     </div>
