@@ -21,6 +21,7 @@ the Prober, so it can later be lifted out to a remote service unchanged.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -122,7 +123,7 @@ from .checks import (
     XPathInjectionCheck,
     XxeCheck,
 )
-from .checks._oob import reconcile_oob
+from .checks._oob import LateCallbacks, reconcile_oob
 from .engine import Finding, RiskClass, Severity
 from .passes import (
     ACCOUNT,
@@ -136,6 +137,7 @@ from .passes import (
     PassRecord,
     PassTimeUp,
     endpoint_order_key,
+    now,
     ordered_endpoints,
     ordered_inputs,
 )
@@ -143,6 +145,15 @@ from .responder import is_application
 from .retry import RetryingProber, ThrottleStats
 
 _DEFAULT_MAX_HEADER_INPUT_ENDPOINTS = 10
+
+
+def _oast_sweep_wait() -> float:
+    """Seconds the end-of-scan sweep waits for late OOB callbacks
+    (``DAST_OAST_SWEEP_WAIT_SECONDS``, default 5)."""
+    try:
+        return max(0.0, float(os.environ.get("DAST_OAST_SWEEP_WAIT_SECONDS", "") or 5))
+    except ValueError:
+        return 5.0
 
 
 def _max_header_input_endpoints() -> int:
@@ -346,6 +357,8 @@ class LocalDetectionEngine:
         self._records: dict[str, PassRecord] = {}
         self._input_last_unit: list[int] = []
         self._inputs_capped = 0
+        #: Findings the end-of-scan OOB sweep attributed (late callbacks).
+        self.late_callbacks = 0
 
     @property
     def active_checks(self) -> list[ActiveCheck]:
@@ -434,7 +447,28 @@ class LocalDetectionEngine:
         if self.stopped_reason is None and not all(
                 r.finished for r in self._records.values()):
             self.stopped_reason = "time limit reached"
+        findings.extend(await self._sweep_late_callbacks(plan))
         return self._finalize(findings)
+
+    async def _sweep_late_callbacks(self, plan: PassPlan) -> list[Finding]:
+        """Poll, once more, every OOB probe whose callback had not arrived when its
+        check stopped waiting (detection/checks/_oob.LateCallbacks). Sends nothing
+        to the target, so it runs even after a stop; it waits only with time left."""
+        checks = [c for c in (*self._active, *self._flow)
+                  if isinstance(getattr(c, "late", None), LateCallbacks) and len(c.late)]
+        self.late_callbacks = 0
+        if not checks:
+            return []
+        wait = _oast_sweep_wait() if self.stopped_reason is None else 0.0
+        if plan.engine_end is not None:
+            wait = max(0.0, min(wait, plan.engine_end - now()))
+        if wait:
+            await asyncio.sleep(wait)
+        out: list[Finding] = []
+        for check in checks:
+            out.extend(self._scored(check, check.late.sweep()))
+        self.late_callbacks = len(out)
+        return out
 
     def collected(self) -> list[Finding]:
         """What the current or last ``run`` has found so far, finalized: for a caller
@@ -466,6 +500,7 @@ class LocalDetectionEngine:
             "inputs_tested": active["done"] if active else 0,
             "inputs_total": active["total"] if active else 0,
             "inputs_capped": self._inputs_capped,
+            "late_callbacks": self.late_callbacks,
         }
 
     async def _turn(

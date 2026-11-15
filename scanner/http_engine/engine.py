@@ -39,8 +39,9 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections import defaultdict
+import weakref
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from types import TracebackType
@@ -132,11 +133,18 @@ class PinnedTransport(httpx.AsyncHTTPTransport):
     respx intercepts.
     """
 
+    #: host -> the address it was last connected to, for the scan's result: which
+    #: edge a scan reached is one of the things that differs between runs.
+    pinned: dict[str, str]
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         host = (request.url.host or "").lower()
         pinned = await self._pin(host)
         if pinned is None:
             return await super().handle_async_request(request)
+        if not hasattr(self, "pinned"):
+            self.pinned = {}
+        self.pinned[host] = pinned
         headers = httpx.Headers(request.headers)
         headers["Host"] = request.url.netloc.decode("ascii")
         extensions = dict(request.extensions)
@@ -177,6 +185,25 @@ def jar_domain(domain: str) -> str:
         return bare + ".local"
     return bare
 
+@dataclass
+class _SharedHost:
+    """Pacing state for one host, shared by every engine on one event loop."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    last_sent: float | None = None
+
+
+#: Per event loop (an asyncio lock belongs to one), per host. Weak, so a finished
+#: loop's state goes with it.
+_SHARED_HOSTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _SharedHost]] = (
+    weakref.WeakKeyDictionary())
+
+
+def _shared_host(host: str) -> _SharedHost:
+    loop = asyncio.get_event_loop()
+    return _SHARED_HOSTS.setdefault(loop, {}).setdefault(host, _SharedHost())
+
+
 class GuardedHttpEngine:
     def __init__(
         self,
@@ -207,7 +234,6 @@ class GuardedHttpEngine:
             self._per_host_interval = max(0.0, float(per_host_interval_seconds))
         else:
             self._per_host_interval = _default_interval()
-        self._host_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._host_last_sent: dict[str, float] = {}
         # Adaptive backoff state, per host: the current extra interval (exponential
         # ladder) and the earliest loop time the next request may be sent.
@@ -373,26 +399,41 @@ class GuardedHttpEngine:
         host = host.lower()
         now = asyncio.get_event_loop().time()
         interval = max(self._per_host_interval, self._host_backoff.get(host, 0.0))
-        paced = interval - (now - self._host_last_sent.get(host, -float("inf")))
+        last = _shared_host(host).last_sent
+        paced = interval - (now - (-float("inf") if last is None else last))
         held = self._host_not_before.get(host, 0.0) - now
         return max(0.0, paced, held)
+
+    @property
+    def pinned_addresses(self) -> dict[str, str]:
+        """host -> the IP address this engine's requests to it connected to."""
+        out: dict[str, str] = {}
+        for client in (self._client, self._verified_client):
+            transport = getattr(client, "_transport", None) if client is not None else None
+            out.update(getattr(transport, "pinned", None) or {})
+        return out
 
     def current_backoff(self, host: str) -> float:
         """The host's current extra interval on the exponential ladder (0 = none)."""
         return self._host_backoff.get(host.lower(), 0.0)
 
     async def _throttle(self, host: str) -> None:
-        # One clock per host so hosts don't interfere with each other's pacing.
-        async with self._host_locks[host]:
+        # One clock per host so hosts don't interfere with each other's pacing, and
+        # one per host *in this process*, not per engine: a worker runs several scans
+        # at once, and two scans of one host, each at its own rate, sent the sum
+        # (scan-reproducibility V22). Each engine still waits its own interval, but
+        # counted from the last request any engine sent to that host.
+        shared = _shared_host(host)
+        async with shared.lock:
             loop = asyncio.get_event_loop()
-            last = self._host_last_sent.get(host)
+            last = shared.last_sent
             interval = max(self._per_host_interval, self._host_backoff.get(host, 0.0))
             wait = 0.0 if last is None else interval - (loop.time() - last)
             wait = max(wait, self._host_not_before.get(host, 0.0) - loop.time())
             if wait > 0:
                 await self._sleep(wait)
             self._host_not_before.pop(host, None)  # the one-shot hold is consumed
-            self._host_last_sent[host] = loop.time()
+            shared.last_sent = self._host_last_sent[host] = loop.time()
 
     def _record_response(self, host: str, response: httpx.Response) -> None:
         # Only an explicit refusal (429 Too Many Requests, 503 Service Unavailable)

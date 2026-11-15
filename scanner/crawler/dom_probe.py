@@ -12,7 +12,12 @@ actually runs. ``available()`` lets callers skip DOM XSS gracefully when it's ab
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from scanner.scope import ScopeManager
+
+if TYPE_CHECKING:
+    from scanner.crawler.dynamic import SessionSeed
 
 
 def available() -> bool:
@@ -24,11 +29,29 @@ def available() -> bool:
 
 
 class PlaywrightDomRenderer:
-    def __init__(self, scope: ScopeManager, timeout_ms: int = 8000) -> None:
+    def __init__(self, scope: ScopeManager, timeout_ms: int = 8000, *,
+                 session: SessionSeed | None = None) -> None:
+        """``session``: the scan's browser session. Every page renders inside it,
+        so an authenticated SPA shows the DOM checks its pages, not its login
+        screen (each probe used a fresh, signed-out context)."""
         self._scope = scope
         self._timeout = timeout_ms
+        self._session = session
         self._pw = None
         self._browser = None
+
+    async def _context(self):  # type: ignore[no-untyped-def]
+        from scanner.crawler.dynamic import SessionSeed, open_session_context
+
+        return await open_session_context(self._browser, self._session or SessionSeed())
+
+    async def _load(self, page, url: str, *, stable: bool = False) -> None:  # type: ignore[no-untyped-def]
+        """Open ``url`` and wait as the crawl does (network idle, capped short for a
+        probe), instead of a fixed 200-300 ms after "load"."""
+        from scanner.crawler.dynamic import _settle
+
+        await page.goto(url, wait_until="load", timeout=self._timeout)
+        await _settle(page, idle_ms=2_000, stable=stable)
 
     async def _ensure(self) -> None:
         if self._browser is None:
@@ -51,7 +74,7 @@ class PlaywrightDomRenderer:
             return False
         await self._ensure()
         fired = {"hit": False}
-        context = await self._browser.new_context()  # type: ignore[union-attr]
+        context = await self._context()
         page = await context.new_page()
 
         async def _record(token: str) -> None:
@@ -68,8 +91,7 @@ class PlaywrightDomRenderer:
 
         await page.route("**/*", _guard)
         try:
-            await page.goto(url, wait_until="load", timeout=self._timeout)
-            await page.wait_for_timeout(300)
+            await self._load(page, url)
         except Exception:  # noqa: BLE001 — a nav error is just "no execution"
             pass
         finally:
@@ -82,13 +104,12 @@ class PlaywrightDomRenderer:
         if not self._in_scope(url):
             return {}
         await self._ensure()
-        context = await self._browser.new_context()  # type: ignore[union-attr]
+        context = await self._context()
         page = await context.new_page()
         await page.route("**/*", self._scope_guard)
         out: dict[str, str] = {}
         try:
-            await page.goto(url, wait_until="load", timeout=self._timeout)
-            await page.wait_for_timeout(200)
+            await self._load(page, url, stable=True)  # storage is written after the app boots
             for kind in ("localStorage", "sessionStorage"):
                 entries = await page.evaluate(
                     f"Object.fromEntries(Object.entries(window.{kind}))"
@@ -109,7 +130,7 @@ class PlaywrightDomRenderer:
             return False
         await self._ensure()
         fired = {"hit": False}
-        context = await self._browser.new_context()  # type: ignore[union-attr]
+        context = await self._context()
         page = await context.new_page()
 
         async def _record(token: str) -> None:
@@ -119,7 +140,8 @@ class PlaywrightDomRenderer:
         await page.expose_function("__dastpm", _record)
         await page.route("**/*", self._scope_guard)
         try:
-            await page.goto(url, wait_until="load", timeout=self._timeout)
+            # An app registers its message listener once it has booted.
+            await self._load(page, url, stable=True)
             # A handler that writes message data into a sink without an origin check
             # will execute this; one that validates origin ignores our foreign message.
             payload = (

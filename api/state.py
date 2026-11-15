@@ -46,7 +46,11 @@ from reports.completeness import scan_completeness
 from scanner.crawler import CrawlConfig, Crawler, DynamicCrawler
 from scanner.crawler.dom_probe import PlaywrightDomRenderer
 from scanner.crawler.dom_probe import available as dom_available
-from scanner.crawler.dynamic import playwright_cookies, storage_seed_from_headers
+from scanner.crawler.dynamic import (
+    SessionSeed,
+    playwright_cookies,
+    storage_seed_from_headers,
+)
 from scanner.executor import Executor
 from scanner.governor import GovernedProber
 from scanner.http_engine import (
@@ -72,7 +76,12 @@ from scanner.importers import (
     select_operations,
     summarize,
 )
-from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
+from scanner.inputs import (
+    InjectableInput,
+    InputLocation,
+    canonical_endpoint,
+    canonical_url,
+)
 from scanner.scope import (
     AuditLog,
     Authorization,
@@ -152,6 +161,13 @@ def job_timeout_seconds() -> int:
         scan_timeout_seconds() + crawl_timeout_seconds() + 120
         + post_pass_timeout_seconds() + 300,
     )
+
+
+def session_refresh_seconds() -> int:
+    """Log in again this often during a form or browser-login scan, before the
+    session expires; 0 turns it off. 25 minutes renews a common 30- or 60-minute
+    session in time."""
+    return _env_int("DAST_SESSION_REFRESH_SECONDS", 1500)
 
 
 def post_pass_timeout_seconds() -> int:
@@ -437,6 +453,10 @@ class ScanRecord:
     pages_refused: int = 0
     # DNS names whose SPF/DMARC lookup failed, so that policy was not assessed.
     dns_unresolved: list[str] = field(default_factory=list)
+    # host -> the IP address the scan's requests connected to (runtime only).
+    pinned_addresses: dict[str, str] = field(default_factory=dict)
+    # How often the session keeper renewed the login (runtime only).
+    session_renewals: dict[str, int] = field(default_factory=dict)
     # Post-scan steps (TLS configuration, smuggling, mail DNS, …) that errored or ran
     # out of time, as "name: why" (runtime only). Each was not assessed.
     post_pass_errors: list[str] = field(default_factory=list)
@@ -780,6 +800,9 @@ class AppState(IdentityMixin):
         therefore cannot validate it, and an unreachable or unusable document fails
         the run with ``definition_error`` instead.
         """
+        # One spelling per target: "https://host" and "https://HOST:443/" gave the
+        # seed's findings different fingerprints, so triage did not carry over (V21).
+        seed_url = canonical_url(seed_url)
         api_summary = None
         endpoint_filter = endpoint_filter or None
         imported_operations = None
@@ -2477,15 +2500,41 @@ class AppState(IdentityMixin):
         return Executor(await stack.enter_async_context(self._engine_for(record)))
 
     async def _dom_renderer(
-        self, record: ScanRecord, stack: AsyncExitStack
+        self, record: ScanRecord, stack: AsyncExitStack,
+        engine: Any = None,
     ) -> PlaywrightDomRenderer | None:
         """A browser renderer for DOM XSS — only in dynamic mode and only when
-        Playwright is installed (otherwise DOM XSS is skipped gracefully)."""
+        Playwright is installed (otherwise DOM XSS is skipped gracefully). It
+        renders inside the scan's session, as the crawl did."""
         if not record.active or not record.dynamic or not dom_available():
             return None
-        renderer = PlaywrightDomRenderer(self.scope)
+        session = self._browser_seed(record, engine) if engine is not None else None
+        renderer = PlaywrightDomRenderer(self.scope, session=session)
         stack.push_async_callback(renderer.aclose)
         return renderer
+
+    @staticmethod
+    def _browser_seed(record: ScanRecord, engine: Any) -> SessionSeed:
+        """The session a browser needs to be as signed in as the engine.
+
+        That session is the cookie jar plus whatever Authorization the login step
+        installed on the engine — a minted dynamic token, an OAuth2 token, a Digest
+        response, or a token a form login got back in JSON — and, for a browser
+        login or a recorded session, the whole browser state. Only the operator's
+        fixed headers lived on the record, so every other mode crawled the SPA
+        logged out. The crawl and the DOM renderer both start from this."""
+        headers = dict(record.auth_headers or {})
+        installed = engine.default_header("Authorization")
+        if installed and not any(k.lower() == "authorization" for k in headers):
+            headers["Authorization"] = installed
+        session = engine.browser_session
+        return SessionSeed(
+            headers=headers or None,
+            cookies=playwright_cookies(engine.cookies.jar, record.seed_url),
+            local_storage=storage_seed_from_headers(headers),
+            storage_state=session.storage_state() if session else None,
+            session_storage=session.session_storage if session else None,
+        )
 
     async def _tls_finding(self, url: str) -> Finding | None:
         """Probe the target's certificate against the system trust store.
@@ -3385,20 +3434,6 @@ class AppState(IdentityMixin):
 
                     on_page = self._phase_reporter(record, "crawling")
                     if record.dynamic:
-                        # Hand the browser the same session the engine holds, or it
-                        # crawls a logged-in app as a stranger and gets one page.
-                        # That session is the cookie jar plus whatever Authorization
-                        # the login step installed on the engine — a minted dynamic
-                        # token, an OAuth2 token, a Digest response, or a token a
-                        # form login got back in JSON. Only the operator's fixed
-                        # headers lived on the record, so every other mode crawled
-                        # the SPA logged out.
-                        browser_headers = dict(record.auth_headers or {})
-                        installed = engine.default_header("Authorization")
-                        if installed and not any(
-                            k.lower() == "authorization" for k in browser_headers
-                        ):
-                            browser_headers["Authorization"] = installed
                         # A browser login, or a session a person recorded, is a whole
                         # browser state: start the crawl inside it, and also from the
                         # page the login landed on — an app that keeps its login form
@@ -3409,14 +3444,15 @@ class AppState(IdentityMixin):
                             starts += [session.landing_url or ""]
                             if record.login is not None and record.login.verify_url:
                                 starts.append(record.login.verify_url)
+                        seed = self._browser_seed(record, engine)
                         crawl = await DynamicCrawler(
                             self.scope,
                             crawl_config,
-                            headers=browser_headers or None,
-                            cookies=playwright_cookies(engine.cookies.jar, record.seed_url),
-                            local_storage=storage_seed_from_headers(browser_headers),
-                            storage_state=session.storage_state() if session else None,
-                            session_storage=session.session_storage if session else None,
+                            headers=seed.headers,
+                            cookies=seed.cookies,
+                            local_storage=seed.local_storage,
+                            storage_state=seed.storage_state,
+                            session_storage=seed.session_storage,
                             start_urls=starts,
                         ).crawl(
                             record.seed_url,
@@ -3429,7 +3465,9 @@ class AppState(IdentityMixin):
                             # active pass gets too, or it tests a session the app has
                             # already moved past.
                             session.cookies = crawl.browser_cookies or session.cookies
-                            session.headers = {**crawl.app_headers, **session.headers}
+                            # The app's latest values win: login-time headers it
+                            # rotated during the crawl were put back (V15).
+                            session.headers = {**session.headers, **crawl.app_headers}
                             session.install(engine, replace_headers=False)
                     else:
                         crawl = await Crawler(engine, crawl_config).crawl(
@@ -3489,7 +3527,8 @@ class AppState(IdentityMixin):
                     session_keeper = SessionKeeper(prober, engine, dynamic_auth)
                 elif record.login is not None:
                     session_keeper = SessionKeeper(
-                        prober, engine, FormLoginReauthenticator(record.login)
+                        prober, engine, FormLoginReauthenticator(
+                            record.login, refresh_after=session_refresh_seconds() or None)
                     )
                 elif record.digest is not None and digest_auth is not None:
                     session_keeper = SessionKeeper(
@@ -3539,7 +3578,7 @@ class AppState(IdentityMixin):
 
                 async with AsyncExitStack() as extra:
                     idor_secondary = await self._secondary_identity(record, extra)
-                    dom_renderer = await self._dom_renderer(record, extra)
+                    dom_renderer = await self._dom_renderer(record, extra, engine)
                     anonymous_prober = await self._anonymous_prober(record, extra)
                     # The second identity and the credential-free caller send through
                     # their own engines; a refusal there loses an IDOR or auth verdict
@@ -3659,6 +3698,10 @@ class AppState(IdentityMixin):
                 # app. Record it so the report warns instead of reading as clean.
                 if session_keeper is not None and session_keeper.session_lost:
                     record.session_lost = True
+                if session_keeper is not None:
+                    record.session_renewals = session_keeper.renewals
+                record.pinned_addresses = dict(
+                    getattr(engine, "pinned_addresses", None) or {})
 
             # A crawl that hit its deadline or was cancelled truncates the scan just
             # as a probing limit does, so it must surface the same way — otherwise a
@@ -3686,6 +3729,8 @@ class AppState(IdentityMixin):
                 # Structured, so completeness never has to be read off warning text:
                 # either one means an empty result is not a clean one.
                 "session_lost": record.session_lost,
+                "session_renewals": dict(record.session_renewals),
+                "pinned_addresses": dict(record.pinned_addresses),
                 "unreachable": unreachable,
                 # The scan profile and seed-page signals travel with the result so a
                 # report can say what kind of scan this was and why a crawl was short.

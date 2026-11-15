@@ -23,7 +23,7 @@ from ..cvss import XXE
 from ..engine import Finding, Severity
 from ..payloads.traversal import PASSWD_SIG
 from ..payloads.xxe import inband_file_read, oob_external_entity, oob_parameter_entity
-from ._oob import await_callback
+from ._oob import LateCallbacks, await_callback
 from .base import FlowCheck
 
 _MAX_ENDPOINTS = 40
@@ -47,6 +47,7 @@ class XxeCheck(FlowCheck):
     def __init__(self, oast: Oast | None = None, poll_attempts: int = 3,
                  poll_delay: float = 0.25) -> None:
         self._oast = oast
+        self.late = LateCallbacks(oast) if oast is not None else None
         self._attempts = poll_attempts
         self._delay = poll_delay
 
@@ -97,14 +98,19 @@ class XxeCheck(FlowCheck):
             self._oast, token, attempts=self._attempts, delay=self._delay
         )
         if interactions:
-            return self._finding(
-                url,
-                title="Blind XXE — parser made an out-of-band callback",
-                severity=Severity.HIGH,
-                confidence=0.97,
-                evidence={"technique": "out-of-band", "oob_url": oob},
-            )
+            return self._oob_finding(url, oob)
+        if self.late is not None:
+            self.late.defer(token, lambda hits: [self._oob_finding(url, oob)])
         return None
+
+    def _oob_finding(self, url: str, oob: str) -> Finding:
+        return self._finding(
+            url,
+            title="Blind XXE — parser made an out-of-band callback",
+            severity=Severity.HIGH,
+            confidence=0.97,
+            evidence={"technique": "out-of-band", "oob_url": oob},
+        )
 
     def _finding(
         self, url: str, *, title: str, severity: Severity, confidence: float, evidence: dict

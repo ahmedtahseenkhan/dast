@@ -36,16 +36,24 @@ from __future__ import annotations
 import json
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
 from urllib.parse import parse_qsl, urldefrag, urlsplit
 
 from scanner import formfill
-from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint, path_inputs
+from scanner.inputs import (
+    InjectableInput,
+    InputLocation,
+    canonical_endpoint,
+    path_inputs,
+    template_url,
+)
 from scanner.scope import ScopeManager
 from scanner.scope.egress import egress_refusal
 from scanner.stack import StackObserver
 
 from . import discovery
-from .crawler import CrawlConfig, CrawlResult
+from .crawler import _TEMPLATE_SAMPLES, CrawlConfig, CrawlResult
+from .page_signals import detect_challenge
 
 _FETCHABLE_SCHEMES = {"http", "https"}
 
@@ -58,20 +66,61 @@ _FETCHABLE_SCHEMES = {"http", "https"}
 _NETWORK_IDLE_TIMEOUT_MS = 6000
 #: After the network settles, React and friends still need a tick to paint.
 _POST_IDLE_MS = 250
+#: Network idle is not rendered: hydration is CPU time with no traffic, so idle can
+#: fire between the bundle loading and the app's first API call, and a client-side
+#: redirect lands after it (scan-reproducibility V2). The page is read once its
+#: links, form fields and text stop changing between two samples and nothing says
+#: "Loading", up to this long.
+_STABLE_SAMPLE_MS = 300
+_STABLE_CAP_MS = 10_000
+
+_STABLE_JS = """() => {
+  const b = document.body;
+  if (!b) return [0, 0, 0, true];
+  const text = b.innerText || '';
+  const busy = !!document.querySelector('[aria-busy="true"]');
+  const loading = busy || (text.length < 400 && /\\bloading\\b|loading…|please wait/i.test(text));
+  return [document.querySelectorAll('a[href]').length,
+          document.querySelectorAll('input,select,textarea').length, text.length, loading];
+}"""
 
 
-async def _settle(page) -> None:  # type: ignore[no-untyped-def]
+async def _settle(page, *, idle_ms: int = _NETWORK_IDLE_TIMEOUT_MS,  # type: ignore[no-untyped-def]
+                  stable: bool = True) -> None:
     """Wait for client-side rendering to finish: the network goes idle (no request
-    for 500 ms, Playwright's definition), bounded by ``_NETWORK_IDLE_TIMEOUT_MS``.
-    Timing out is normal for a polling page and is not an error."""
+    for 500 ms, Playwright's definition), bounded by ``idle_ms``; then, with
+    ``stable``, until the content stops changing (see ``_STABLE_CAP_MS``). Timing
+    out is normal for a polling page and is not an error. The crawl, the browser
+    login and the DOM renderer all wait with this."""
     try:
-        await page.wait_for_load_state("networkidle", timeout=_NETWORK_IDLE_TIMEOUT_MS)
+        await page.wait_for_load_state("networkidle", timeout=idle_ms)
     except Exception:  # noqa: BLE001 — still busy at the cap: read what is there
         pass
     try:
         await page.wait_for_timeout(_POST_IDLE_MS)
     except Exception:  # noqa: BLE001 — the page closed under us
-        pass
+        return
+    if stable:
+        await _until_stable(page)
+
+
+async def _until_stable(page) -> None:  # type: ignore[no-untyped-def]
+    waited = 0
+    previous = None
+    try:
+        while True:
+            sample = await page.evaluate(_STABLE_JS)
+            if not isinstance(sample, list) or len(sample) != 4:
+                return  # not a page this can read; carry on as before
+            if previous is not None and sample[:3] == previous[:3] and not sample[3]:
+                return
+            if waited >= _STABLE_CAP_MS:
+                return
+            previous = sample
+            await page.wait_for_timeout(_STABLE_SAMPLE_MS)
+            waited += _STABLE_SAMPLE_MS
+    except Exception:  # noqa: BLE001 — the page navigated or closed: read what is there
+        return
 
 
 def browser_may_fetch(scope: ScopeManager, url: str) -> bool:
@@ -172,6 +221,59 @@ def playwright_cookies(jar, url: str) -> list[dict[str, str]]:  # type: ignore[n
     return out
 
 
+@dataclass(frozen=True)
+class SessionSeed:
+    """What a browser context needs to be signed in as the scan is (the module
+    docstring has why there are four carriers)."""
+
+    headers: dict[str, str] | None = None
+    cookies: list[dict[str, str]] | None = None
+    local_storage: dict[str, str] | None = None
+    storage_state: dict | None = None
+    session_storage: dict[str, dict[str, str]] | None = None
+
+
+async def open_session_context(browser, seed: SessionSeed):  # type: ignore[no-untyped-def]
+    """A new browser context carrying ``seed``'s session. The crawl and the DOM
+    renderer both open theirs here, so a DOM check renders the page signed in, as
+    the crawl saw it, not the login screen (scan-reproducibility V13)."""
+    context = await browser.new_context(
+        ignore_https_errors=True,
+        extra_http_headers=seed.headers or None,
+        storage_state=seed.storage_state or None,
+    )
+    if seed.cookies:
+        # The browser's own copy of a cookie (from storage_state) keeps its real
+        # flags; the engine's lossy copy of the same name would replace it, and a
+        # ``__Host-`` cookie without Secure is refused outright.
+        native = {c.get("name") for c in (seed.storage_state or {}).get("cookies", [])}
+        for cookie in seed.cookies:
+            if cookie.get("name") in native:
+                continue
+            try:
+                await context.add_cookies([cookie])
+            except Exception:  # noqa: BLE001 — one bad cookie must not end the crawl
+                continue
+    if seed.session_storage:
+        await context.add_init_script(
+            "(() => { try { const all = "
+            + json.dumps(seed.session_storage)
+            + "; const kv = all[location.origin] || {};"
+            + " for (const k in kv) if (sessionStorage.getItem(k) === null)"
+            + " sessionStorage.setItem(k, kv[k]); } catch (e) {} })()"
+        )
+    if seed.local_storage:
+        # Must run *before* the app's own scripts: a SPA router reads the token on
+        # boot and redirects to /login if it isn't already there.
+        await context.add_init_script(
+            "(() => { try { const kv = "
+            + json.dumps(seed.local_storage)
+            + "; for (const k in kv) localStorage.setItem(k, kv[k]); }"
+            + " catch (e) {} })()"
+        )
+    return context
+
+
 class DynamicCrawler:
     def __init__(
         self,
@@ -229,6 +331,9 @@ class DynamicCrawler:
             if urldefrag(extra).url != urldefrag(seed_url).url:
                 queue.append((urldefrag(extra).url, 0))
         stack = StackObserver()  # technology signals from the pages the browser loads
+        template_fetches: dict[str, int] = {}
+        collapsed: set[str] = set()
+        self._last_status: int | None = None
 
         def add_input(inp: InjectableInput) -> None:
             if inp.key not in seen_inputs:
@@ -237,40 +342,11 @@ class DynamicCrawler:
 
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(headless=True)
-            context = await browser.new_context(
-                ignore_https_errors=True,
-                extra_http_headers=self._headers,
-                storage_state=self._storage_state,
-            )
-            if self._cookies:
-                # The browser's own copy of a cookie (from storage_state) keeps its
-                # real flags; the engine's lossy copy of the same name would replace
-                # it, and a ``__Host-`` cookie without Secure is refused outright.
-                native = {c.get("name") for c in (self._storage_state or {}).get("cookies", [])}
-                for cookie in self._cookies:
-                    if cookie.get("name") in native:
-                        continue
-                    try:
-                        await context.add_cookies([cookie])
-                    except Exception:  # noqa: BLE001 — one bad cookie must not end the crawl
-                        continue
-            if self._session_storage:
-                await context.add_init_script(
-                    "(() => { try { const all = "
-                    + json.dumps(self._session_storage)
-                    + "; const kv = all[location.origin] || {};"
-                    + " for (const k in kv) if (sessionStorage.getItem(k) === null)"
-                    + " sessionStorage.setItem(k, kv[k]); } catch (e) {} })()"
-                )
-            if self._local_storage:
-                # Must run *before* the app's own scripts: a SPA router reads the
-                # token on boot and redirects to /login if it isn't already there.
-                await context.add_init_script(
-                    "(() => { try { const kv = "
-                    + json.dumps(self._local_storage)
-                    + "; for (const k in kv) localStorage.setItem(k, kv[k]); }"
-                    + " catch (e) {} })()"
-                )
+            context = await open_session_context(browser, SessionSeed(
+                headers=self._headers, cookies=self._cookies,
+                local_storage=self._local_storage, storage_state=self._storage_state,
+                session_storage=self._session_storage,
+            ))
 
             bodies_seen = [0]
 
@@ -332,6 +408,19 @@ class DynamicCrawler:
                     visited.add(url)
                     if not self._allowed(url):
                         continue
+                    template = template_url(canonical_endpoint(url))
+                    templated = (self._config.collapse_templates
+                                 and template != canonical_endpoint(url))
+                    if templated and template_fetches.get(template, 0) >= _TEMPLATE_SAMPLES:
+                        # Enough records of this route already rendered (/risks/101,
+                        # /risks/102, …): keep its inputs, spend no page budget on it.
+                        collapsed.add(template)
+                        _capture_query_params(url, add_input)
+                        for inp in path_inputs(url, "GET"):
+                            add_input(inp)
+                        continue
+                    if templated:
+                        template_fetches[template] = template_fetches.get(template, 0) + 1
                     visited_ok, headers = await self._visit(page, url)
                     if not visited_ok:
                         result.pages_failed += 1  # counted: its links were never seen
@@ -342,6 +431,14 @@ class DynamicCrawler:
                         except Exception:  # noqa: BLE001
                             body = ""
                         stack.observe(headers, body)
+                        if result.pages_crawled == 0:
+                            # The browser shows a WAF's challenge page like any other,
+                            # so the static crawler's check runs here too: it was never
+                            # set in browser mode, and the scan reported findings about
+                            # the interstitial (scan-reproducibility V11).
+                            result.seed_status = self._last_status
+                            result.challenge = detect_challenge(
+                                self._last_status or 0, headers, body)
 
                     result.pages_crawled += 1
                     result.urls_visited.append(url)
@@ -361,6 +458,7 @@ class DynamicCrawler:
                 if result.pages_crawled >= self._config.max_pages:
                     result.pages_left_unvisited = len({
                         u for u, _ in queue if u not in visited and self._allowed(u)})
+                result.templates_collapsed = len(collapsed)
                 try:
                     jar = await context.cookies()
                     stack.observe_cookies(str(c.get("name") or "") for c in jar)
@@ -387,7 +485,9 @@ class DynamicCrawler:
 
     async def _visit(self, page, url: str) -> tuple[bool, dict[str, str]]:  # type: ignore[no-untyped-def]
         """Load ``url``; returns whether it loaded and the document's response
-        headers (for stack detection — empty when the browser gave none)."""
+        headers (for stack detection — empty when the browser gave none). The
+        document's status is kept in ``self._last_status``."""
+        self._last_status = None
         try:
             response = await page.goto(url, wait_until="domcontentloaded", timeout=15000)
         except Exception:  # noqa: BLE001 — a bad page must not kill the crawl
@@ -395,6 +495,7 @@ class DynamicCrawler:
         await _settle(page)
         try:
             headers = await response.all_headers() if response is not None else {}
+            self._last_status = response.status if response is not None else None
         except Exception:  # noqa: BLE001
             headers = {}
         return True, dict(headers)
@@ -483,6 +584,11 @@ class DynamicCrawler:
             _capture_query_params(target, add_input)
             for inp in path_inputs(target, "GET"):
                 add_input(inp)
+            # A logout-style link is never followed: it applied to form submissions
+            # only, so a sign-out <a href> ended the session wherever it sat in the
+            # crawl (scan-reproducibility V12).
+            if self._excluded(target):
+                continue
             if depth < self._config.max_depth and target not in visited:
                 queue.append((target, depth + 1))
 

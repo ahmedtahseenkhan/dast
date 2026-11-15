@@ -60,8 +60,22 @@ _PRIVATE = (
 )
 
 _RESOLVE_TIMEOUT_SECONDS = 2.0
-_resolved_cache: dict[str, tuple[str, ...]] = {}
+#: host -> (addresses, loop time resolved). Entries expire after
+#: :func:`_cache_ttl` seconds: without a TTL a long-lived worker kept the address a
+#: host had when the worker started, through a CDN or failover change, and a restart
+#: changed which edge every scan hit (scan-reproducibility V24). Expiry keeps the
+#: rebinding defence intact: :func:`pinned_address` only picks addresses
+#: :func:`refusal_for_address` permits, whatever the cache holds.
+_resolved_cache: dict[str, tuple[tuple[str, ...], float]] = {}
 _CACHE_LIMIT = 4096
+
+
+def _cache_ttl() -> float:
+    """``DAST_DNS_CACHE_SECONDS``, default 300 (a typical CDN record's TTL)."""
+    try:
+        return max(0.0, float(os.environ.get("DAST_DNS_CACHE_SECONDS", "") or 300))
+    except ValueError:
+        return 300.0
 
 
 def _flag(name: str) -> bool:
@@ -107,10 +121,10 @@ def egress_refusal(host: str) -> str | None:
 
 
 async def _resolve(host: str) -> tuple[str, ...]:
-    cached = _resolved_cache.get(host)
-    if cached is not None:
-        return cached
     loop = asyncio.get_running_loop()
+    cached = _resolved_cache.get(host)
+    if cached is not None and loop.time() - cached[1] < _cache_ttl():
+        return cached[0]
     try:
         infos = await asyncio.wait_for(
             loop.getaddrinfo(host, None, type=socket.SOCK_STREAM),
@@ -121,7 +135,7 @@ async def _resolve(host: str) -> tuple[str, ...]:
     addresses = tuple(sorted({str(info[4][0]) for info in infos}))
     if len(_resolved_cache) >= _CACHE_LIMIT:
         _resolved_cache.clear()
-    _resolved_cache[host] = addresses
+    _resolved_cache[host] = (addresses, loop.time())
     return addresses
 
 

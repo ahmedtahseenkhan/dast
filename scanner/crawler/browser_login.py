@@ -36,6 +36,7 @@ from urllib.parse import urlsplit
 from scanner.http_engine.engine import jar_domain
 from scanner.scope import ScopeManager
 
+from .dynamic import _settle as settle_page
 from .dynamic import browser_may_fetch
 
 #: Request headers worth replaying from the app's own API calls: the credential
@@ -428,11 +429,14 @@ async def browser_login(
                     + ", ".join(f"'{k}'" for k in missing)
                     + " — use the field's label as it reads on the page, or its name"
                 ), None
-            for i, (_, value) in enumerate(extras):
-                await _fill(page.locator(f'[data-novascan="extra-{i}"]').first, value)
+            fills = [(page.locator(f'[data-novascan="extra-{i}"]').first, value)
+                     for i, (_, value) in enumerate(extras)]
             if found["user"]:
-                await page.locator('[data-novascan="user"]').first.fill(username)
-            await page.locator('[data-novascan="pass"]').first.fill(password)
+                fills.append((page.locator('[data-novascan="user"]').first, username))
+            fills.append((page.locator('[data-novascan="pass"]').first, password))
+            for locator, value in fills:
+                await _fill(locator, value)
+            await _confirm_filled(page, fills)
 
             submitted[0] = True
             await _press_submit(page, found)
@@ -501,12 +505,36 @@ async def _press_submit(page, found: dict) -> None:  # type: ignore[no-untyped-d
 
 async def _settle(page, *, quick: bool = False) -> None:  # type: ignore[no-untyped-def]
     """Let the page finish what the last action started: a client-side route change,
-    the XHRs it fires, the render after them."""
-    try:
-        await page.wait_for_load_state("networkidle", timeout=3_000 if quick else 8_000)
-    except Exception:  # noqa: BLE001 — a page that polls never goes idle; carry on
-        pass
-    await page.wait_for_timeout(300)
+    the XHRs it fires, the render after them. The crawl's wait (network idle, then
+    content stable), with the login's own idle caps."""
+    await settle_page(page, idle_ms=3_000 if quick else 8_000)
+
+
+async def _confirm_filled(page, fills: list) -> None:  # type: ignore[no-untyped-def]
+    """Fill again any text field the page emptied after it was filled.
+
+    A React form that hydrates after the fill re-renders its controlled inputs with
+    their initial state, and the login then fails as "Invalid credentials" between
+    runs that succeed (scan-reproducibility V14). Each round waits a moment, reads
+    every field back, and refills those that changed; three rounds at most."""
+    for _ in range(3):
+        await page.wait_for_timeout(250)
+        reset = []
+        for locator, value in fills:
+            try:
+                if await locator.evaluate("el => el.tagName", timeout=1_000) == "SELECT":
+                    continue  # chosen by value or label; nothing a render resets
+                if await locator.input_value(timeout=1_000) != value:
+                    reset.append((locator, value))
+            except Exception:  # noqa: BLE001 — replaced by a re-render: the judge decides
+                continue
+        if not reset:
+            return
+        for locator, value in reset:
+            try:
+                await _fill(locator, value)
+            except Exception:  # noqa: BLE001 — gone for good; the judge will say so
+                pass
 
 
 async def _judge(  # type: ignore[no-untyped-def]

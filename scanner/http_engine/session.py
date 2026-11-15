@@ -28,6 +28,7 @@ request, including any re-auth, still goes through the guarded engine.
 
 from __future__ import annotations
 
+import time
 from typing import Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
@@ -52,14 +53,29 @@ class Reauthenticator(Protocol):
 
 
 class FormLoginReauthenticator:
-    """Adapts :class:`FormLoginAuthenticator` to the reauthenticator protocol."""
+    """Adapts :class:`FormLoginAuthenticator` to the reauthenticator protocol.
 
-    def __init__(self, login: FormLoginConfig) -> None:
+    ``refresh_after``: log in again this many seconds after the last login, before
+    the session expires. A browser-login app may renew its token only from its own
+    keep-alive and answer every page route 200 when signed out, so only an API call
+    reveals the expiry, mid-pass (scan-reproducibility V16). None never refreshes,
+    and neither does a session someone else logged into (cookie or browser state):
+    there are no credentials to log in with again."""
+
+    def __init__(self, login: FormLoginConfig, refresh_after: float | None = None) -> None:
         self._login = login
         self.login_path = urlsplit(login.login_url).path or "/"
+        reusable = not (login.session_cookie or login.browser_state)
+        self._refresh_after = refresh_after if refresh_after and reusable else None
+        self._last = time.monotonic()  # the scan logged in just before this was built
+
+    def needs_refresh(self) -> bool:
+        return (self._refresh_after is not None
+                and time.monotonic() - self._last >= self._refresh_after)
 
     async def reauthenticate(self, engine: GuardedHttpEngine) -> bool:
         result = await FormLoginAuthenticator(self._login).authenticate(engine)
+        self._last = time.monotonic()
         return result.success
 
 
@@ -96,6 +112,7 @@ class SessionKeeper:
         self._logout_events = 0
         self._session_lost = False
         self._scheduled_refresh_failed = False
+        self._scheduled = 0
 
     async def send(self, probe: ProbeRequest) -> ProbeResult:
         await self._refresh_if_due()
@@ -144,6 +161,7 @@ class SessionKeeper:
         due = getattr(self._reauth, "needs_refresh", None)
         if due is None or not due():
             return
+        self._scheduled += 1
         if not await self._reauth.reauthenticate(self._engine):
             self._scheduled_refresh_failed = True
             self._session_lost = True
@@ -203,3 +221,9 @@ class SessionKeeper:
     @property
     def reauth_count(self) -> int:
         return self._reauths
+
+    @property
+    def renewals(self) -> dict[str, int]:
+        """How often the session was renewed: after the app signed it out, and on
+        schedule before it expired. Reported with the scan's result."""
+        return {"after_sign_out": self._reauths, "scheduled": self._scheduled}

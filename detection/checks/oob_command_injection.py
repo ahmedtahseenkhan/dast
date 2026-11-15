@@ -23,7 +23,13 @@ from scanner.transport import Prober, mutate
 
 from ..cvss import FULL_COMPROMISE
 from ..engine import Severity
-from ._oob import PROOF_SHELL_NONCE, await_callback, probe_nonce, shell_execution
+from ._oob import (
+    PROOF_SHELL_NONCE,
+    LateCallbacks,
+    await_callback,
+    probe_nonce,
+    shell_execution,
+)
 from .base import ActiveCheck, Finding, finding_for_input
 
 _REMEDIATION = (
@@ -60,6 +66,7 @@ class OobCommandInjectionCheck(ActiveCheck):
         self._oast = oast
         self._attempts = poll_attempts
         self._delay = poll_delay
+        self.late = LateCallbacks(oast)
 
     def applies_to(self, inp: InjectableInput) -> bool:
         """Out-of-band command injection accepts query/body, path segments, JSON
@@ -85,6 +92,13 @@ class OobCommandInjectionCheck(ActiveCheck):
         interactions = await await_callback(
             self._oast, token, attempts=self._attempts, delay=self._delay
         )
+        if not interactions:
+            self.late.defer(token, lambda hits: self._report(inp, url, nonce, hits))
+            return []
+        return self._report(inp, url, nonce, interactions)
+
+    def _report(self, inp: InjectableInput, url: str, nonce: str,
+                interactions: list) -> list[Finding]:  # type: ignore[type-arg]
         executed = shell_execution(interactions, nonce)
         if executed is None:
             # No callback, or only a fetch without our nonce: the URL was fetched by

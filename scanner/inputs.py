@@ -30,6 +30,32 @@ class InputLocation(StrEnum):
     XML_ELEMENT = "xml_element"
 
 
+_DEFAULT_PORT = {"http": 80, "https": 443}
+
+
+def canonical_url(url: str) -> str:
+    """``url`` with the spelling differences that don't change the resource removed:
+    an empty path is ``/``, scheme and host are lower-case, a default port and the
+    fragment are dropped; the query is kept. ``https://host`` and ``https://host/``
+    are one place. A scan's seed is stored this way, so findings recorded against
+    it keep one fingerprint whichever way the URL was typed (scan-reproducibility
+    V21), and the diff matches findings on it."""
+    try:
+        parts = urlsplit(url or "")
+        port = parts.port
+    except ValueError:
+        return url or ""
+    if not parts.scheme or not parts.hostname:
+        return url or ""
+    scheme = parts.scheme.lower()
+    host = parts.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"  # an IPv6 literal keeps its brackets
+    if port is not None and port != _DEFAULT_PORT.get(scheme):
+        host = f"{host}:{port}"
+    return urlunsplit((scheme, host, parts.path or "/", parts.query, ""))
+
+
 def canonical_endpoint(url: str) -> str:
     """scheme://host[:port]/path with query and fragment stripped.
 

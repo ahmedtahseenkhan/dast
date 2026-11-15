@@ -26,10 +26,10 @@ import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from html import escape
-from urllib.parse import urlsplit, urlunsplit
 
 from detection import Finding, Severity
 from detection.aggregation import normalize
+from scanner.inputs import canonical_url
 
 _SEVERITY_ORDER = [
     Severity.CRITICAL,
@@ -49,26 +49,11 @@ def _by_severity(findings: list[Finding]) -> list[Finding]:
     return sorted(findings, key=lambda f: (_RANK.get(f.severity, 9), -f.confidence))
 
 
-_DEFAULT_PORT = {"http": 80, "https": 443}
-
-
 def _same_place(url: str) -> str:
-    """``url`` with the spelling differences that don't change the resource removed:
-    an empty path is ``/``, scheme and host are lower-case, a default port is dropped.
-    Seeds typed with and without a trailing slash are the same target, and a finding
-    recorded against each must not show up as "new" *and* "fixed" in one diff."""
-    try:
-        parts = urlsplit(url or "")
-        port = parts.port
-    except ValueError:
-        return url or ""
-    if not parts.scheme or not parts.hostname:
-        return url or ""
-    scheme = parts.scheme.lower()
-    host = parts.hostname.lower()
-    if port is not None and port != _DEFAULT_PORT.get(scheme):
-        host = f"{host}:{port}"
-    return urlunsplit((scheme, host, parts.path or "/", parts.query, ""))
+    """Seeds typed with and without a trailing slash are the same target, and a
+    finding recorded against each must not show up as "new" *and* "fixed" in one
+    diff: the same canonical form the scan stores its seed in."""
+    return canonical_url(url)
 
 
 def diff_key(f: Finding) -> str:

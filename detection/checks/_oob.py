@@ -27,7 +27,7 @@ import uuid
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from oast import Interaction
 
@@ -66,6 +66,52 @@ async def await_callback(oast, token: str, *, attempts: int, delay: float):  # t
         if attempt < attempts - 1:
             await asyncio.sleep(delay)
     return oast.poll(token)
+
+
+class LateCallbacks:
+    """Probes whose callback had not arrived when their check stopped polling.
+
+    A check waits about half a second for its callback; a target that queues the
+    fetch (a webhook worker, a PDF renderer, a slow resolver) calls back later, and
+    that callback was never attributed (scan-reproducibility V20). Each OOB check
+    files the probe here with how to report it, and the engine polls every pending
+    token once more at the end of the scan. The token is unique to the probe, so a
+    late callback is attributed exactly as an early one."""
+
+    def __init__(self, oast) -> None:  # type: ignore[no-untyped-def]
+        self._oast = oast
+        self._pending: list[tuple[str, Callable[[list[Interaction]], list[Finding]]]] = []
+
+    def defer(self, token: str,
+              report: Callable[[list[Interaction]], list[Finding]]) -> None:
+        self._pending.append((token, report))
+
+    def __len__(self) -> int:
+        return len(self._pending)
+
+    def sweep(self) -> list[Finding]:
+        """Poll every pending token once; report the ones that called back."""
+        out: list[Finding] = []
+        pending, self._pending = self._pending, []
+        for token, report in pending:
+            try:
+                hits = self._oast.poll(token)
+            except Exception:  # noqa: BLE001 — one unreadable token must not cost the rest
+                continue
+            if hits:
+                out.extend(_late(f) for f in report(hits))
+        return out
+
+
+def _late(finding: Finding) -> Finding:
+    from dataclasses import replace
+
+    evidence = dict(finding.evidence or {})
+    evidence["late_callback"] = True
+    evidence["note"] = (str(evidence.get("note") or "") + " The callback arrived after "
+                        "the check stopped waiting and was matched to this probe by its "
+                        "unique token at the end of the scan.").strip()
+    return replace(finding, evidence=evidence)
 
 
 def _header(headers: dict[str, str], name: str) -> str:

@@ -15,7 +15,7 @@ from scanner.transport import Prober, mutate
 
 from ..cvss import SSRF
 from ..engine import Severity
-from ._oob import PROOF_BARE_FETCH, await_callback
+from ._oob import PROOF_BARE_FETCH, LateCallbacks, await_callback
 from .base import ActiveCheck, Finding, finding_for_input
 
 _REMEDIATION = (
@@ -37,6 +37,7 @@ class SsrfCheck(ActiveCheck):
         self._oast = oast
         self._attempts = poll_attempts
         self._delay = poll_delay
+        self.late = LateCallbacks(oast)
 
     def applies_to(self, inp: InjectableInput) -> bool:
         """SSRF accepts query/body plus path segments and JSON fields — any value the
@@ -62,8 +63,11 @@ class SsrfCheck(ActiveCheck):
             self._oast, token, attempts=self._attempts, delay=self._delay
         )
         if not interactions:
+            self.late.defer(token, lambda hits: self._report(inp, url, hits))
             return []
+        return self._report(inp, url, interactions)
 
+    def _report(self, inp: InjectableInput, url: str, interactions: list) -> list[Finding]:  # type: ignore[type-arg]
         first = interactions[0]
         return [
             finding_for_input(

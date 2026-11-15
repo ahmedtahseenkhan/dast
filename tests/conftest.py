@@ -51,6 +51,14 @@ def manager(scope_config: ScopeConfig) -> ScopeManager:
 
 
 @pytest.fixture(autouse=True)
+def _no_oast_sweep_wait(monkeypatch):  # type: ignore[no-untyped-def]
+    """The end-of-scan OAST sweep waits a few seconds for late callbacks; in tests the
+    collaborator is in-process, so a callback is either there or it never comes.
+    tests/test_late_callbacks.py sets its own wait."""
+    monkeypatch.setenv("DAST_OAST_SWEEP_WAIT_SECONDS", "0")
+
+
+@pytest.fixture(autouse=True)
 def _no_live_dns(request, monkeypatch):  # type: ignore[no-untyped-def]
     """Whole scans look up the target's SPF/DMARC over real DNS, so a test that ran
     one depended on the network: with DNS up, example.com's strong records gave no

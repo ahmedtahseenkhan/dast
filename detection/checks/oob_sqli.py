@@ -28,7 +28,7 @@ from scanner.transport import Prober, mutate
 from ..cvss import FULL_COMPROMISE
 from ..engine import Severity
 from ..payloads.sqli import oob_payloads
-from ._oob import PROOF_SQL_CONCAT, await_callback
+from ._oob import PROOF_SQL_CONCAT, LateCallbacks, await_callback
 from .base import ActiveCheck, Finding, finding_for_input
 
 _REMEDIATION = (
@@ -48,6 +48,7 @@ class OobSqlInjectionCheck(ActiveCheck):
 
     def __init__(self, oast: Oast, poll_attempts: int = 3, poll_delay: float = 0.25) -> None:
         self._oast = oast
+        self.late = LateCallbacks(oast)
         self._attempts = poll_attempts
         self._delay = poll_delay
 
@@ -76,7 +77,11 @@ class OobSqlInjectionCheck(ActiveCheck):
             self._oast, token, attempts=self._attempts, delay=self._delay
         )
         if not interactions:
+            self.late.defer(token, lambda hits: self._report(inp, url, hits))
             return []
+        return self._report(inp, url, interactions)
+
+    def _report(self, inp: InjectableInput, url: str, interactions: list) -> list[Finding]:  # type: ignore[type-arg]
         first = interactions[0]
         return [
             finding_for_input(
