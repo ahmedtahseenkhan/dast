@@ -23,13 +23,19 @@ from html import escape
 from urllib.parse import urlsplit
 
 from detection import Finding, Severity, Stride
+from detection.provenance import CONFIRMED, INFERRED, OBSERVED
 
 from .diff import render_diff_html
 from .fixes import fixes_for
 from .mitre import techniques_for
 from .model import ScanReport
 from .references import cve_ids, cve_url, cwe_url, finding_references, owasp_url
-from .reproduction import curl_command, is_out_of_band, reproduction_notes
+from .reproduction import (
+    curl_command,
+    inference_basis,
+    is_out_of_band,
+    reproduction_notes,
+)
 from .triage import LABELS as TRIAGE_LABELS
 
 _CRIT, _HIGH, _MED, _LOW, _INFO = (
@@ -796,17 +802,35 @@ def _fixes_html(f: Finding, stack: list[dict]) -> str:
     return f'<div class="sec-h">Fix for this stack</div>{"".join(blocks)}'
 
 
-def _description(f: Finding) -> str:
-    """A human-readable description — the check's own detail/note if present, else a
-    templated sentence from the classification."""
-    detail = f.evidence.get("detail") or f.evidence.get("note")
+#: The verb a finding's lead sentence uses, by provenance (detection/provenance.py):
+#: "confirmed" only where the target demonstrated it (report-claims R23).
+_ESTABLISHED = {CONFIRMED: "was confirmed", OBSERVED: "was observed",
+                INFERRED: "is indicated"}
+
+
+def _place(f: Finding) -> str:
+    """Where the finding is: a request for an HTTP finding, the host for one read off
+    DNS or a TLS handshake (it was never "on GET https://…")."""
+    if (f.location or "") in ("dns", "transport"):
+        return f' for <code>{escape(urlsplit(f.target_url).hostname or f.target_url)}</code>'
     where = " on"
     if f.param:
         where = (f' via the <code>{escape(f.param)}</code> '
                  f'{escape(f.location or "parameter")} of')
+    return f'{where} <code>{escape(f.method)} {escape(f.target_url)}</code>'
+
+
+def _description(f: Finding) -> str:
+    """A human-readable description — the check's own detail/note if present, else a
+    templated sentence from the classification."""
+    detail = f.evidence.get("detail") or f.evidence.get("note")
     article = "An" if (f.title or "x")[0].lower() in "aeiou" else "A"
-    lead = (f'{article} <b>{escape(f.title)}</b> ({escape(f.cwe)}) weakness was confirmed'
-            f'{where} <code>{escape(f.method)} {escape(f.target_url)}</code>.')
+    noun = "note" if f.kind == "note" else "weakness"
+    lead = (f'{article} <b>{escape(f.title)}</b> ({escape(f.cwe)}) {noun} '
+            f'{_ESTABLISHED[f.provenance]}{_place(f)}.')
+    if f.provenance == INFERRED:
+        lead += (f" The scanner inferred it from {inference_basis(f)}, not from a "
+                 "demonstrated exploit; confirm it by hand before acting on it.")
     if detail:
         return f'{lead} {escape(str(detail))}'
     return f'{lead} Confidence {f.confidence:.0%}; evidence is reproduced below.'
@@ -857,12 +881,34 @@ _OBSERVED_FROM = {
 }
 
 
+#: Transport findings read off different things; "a TLS handshake" was said of
+#: plain-HTTP and request-smuggling findings too (report-claims R24).
+_TRANSPORT_FROM = {
+    "insecure-transport": "how the target answers over plain HTTP",
+    "websocket-cleartext": "the WebSocket endpoints the application opened",
+    "http-request-smuggling": "how the server parsed requests with conflicting framing",
+}
+
+
 def _no_transaction_basis(f: Finding) -> str:
+    """What the proof of a finding without a single proving request is. Keyed on how
+    the finding was established, not on its ``location`` alone: a lockout or rate
+    limit that did not appear across a burst was "observed directly" (R24)."""
     if is_out_of_band(f):
         return ("This vulnerability was confirmed out-of-band: the proof is a callback "
                 "the target made to the scanner's collaborator, not a response it "
                 "returned. The evidence below records that interaction.")
-    source = _OBSERVED_FROM.get(f.location or "", "what the scanner observed of the target")
+    if f.provenance == INFERRED:
+        return (f"Inferred from {inference_basis(f)}; no single request shows it. The "
+                "evidence below records what the scanner measured.")
+    if f.provenance == CONFIRMED:
+        return ("Confirmed by a sequence of requests (signing in, acting, replaying) "
+                "rather than one; the evidence below records each step.")
+    if (f.location or "") == "transport":
+        source = _TRANSPORT_FROM.get(f.check_id, "a TLS handshake with the server")
+    else:
+        source = _OBSERVED_FROM.get(f.location or "",
+                                    "what the scanner observed of the target")
     return (f"Observed directly from {source}; there is no single exploit request to "
             "replay. The evidence below is what the scanner read.")
 

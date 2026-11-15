@@ -31,6 +31,7 @@ from html import escape
 from typing import Any
 
 from detection import Finding
+from detection.provenance import CONFIRMED, INFERRED
 
 from .completeness import SESSION_LOST_MARKER, SESSION_LOST_REASON
 from .model import ScanReport
@@ -297,6 +298,13 @@ _POSTURE_LABEL = {
 
 
 # ------------------------------------------------------------------ build
+def _needs_check(f: Finding) -> bool:
+    """Inferred, or confirmable but not confirmed by the replay."""
+    if f.provenance == INFERRED:
+        return True
+    return f.provenance == CONFIRMED and not f.verified
+
+
 def build_brief(report: ScanReport, *, now: datetime | None = None) -> ExecutiveBrief:
     """The executive brief for one scan. Pure: same report in, same brief out (bar
     ``now``, which only decides whether an SLA date is already past)."""
@@ -408,13 +416,16 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
     if total:
         breakdown = _join([f"{sev_counts[s]} {s}" for s in _SEV_ORDER if sev_counts.get(s)])
         overview.append(f"The scan{tested_txt} found {_n(total, 'open issue')}: {breakdown}.")
-        verified = sum(1 for f in open_findings if f.verified)
-        if verified == total:
-            overview.append("Every one is confirmed with reproducible evidence.")
+        # Settled: confirmed by a replay, or observed directly (the observation is the
+        # issue: nothing to replay). An inferred finding, or a confirmable one whose
+        # replay did not confirm it, needs a person to look (report-claims R5).
+        rest = sum(1 for f in open_findings if _needs_check(f))
+        if rest == 0:
+            overview.append("Each one is confirmed or observed directly, with the "
+                            "evidence recorded.")
         else:
-            rest = total - verified
             overview.append(
-                f"{verified} of {total} are confirmed with reproducible evidence; {rest} "
+                f"{total - rest} of {total} are confirmed or observed directly; {rest} "
                 f"{'needs' if rest == 1 else 'need'} a short manual check before anyone acts "
                 f"on {'it' if rest == 1 else 'them'}."
             )

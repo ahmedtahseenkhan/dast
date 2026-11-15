@@ -156,6 +156,15 @@ class Finding:
         return kind_for(self.check_id, str(self.severity))
 
     @property
+    def provenance(self) -> str:
+        """``confirmed``, ``observed`` or ``inferred`` — see :mod:`detection.provenance`.
+        Derived, like :attr:`kind`, so every stored finding has one."""
+        from .provenance import provenance_for
+
+        return provenance_for(self.check_id, kind=self.kind, title=self.title or "",
+                              evidence=self.evidence)
+
+    @property
     def references(self) -> list[str]:
         """Curated links for the report: the CWE definition page, the OWASP category
         page, an NVD page per CVE in the evidence, then any URL the check attached

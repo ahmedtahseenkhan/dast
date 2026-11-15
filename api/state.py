@@ -1518,6 +1518,7 @@ class AppState(IdentityMixin):
                 "title": f.title,
                 "severity": str(f.severity),
                 "kind": f.kind,
+                "provenance": f.provenance,
                 "cvss_score": f.cvss_score,
                 "verified": f.verified,
                 "requires_auth": not entry["any_anonymous"],

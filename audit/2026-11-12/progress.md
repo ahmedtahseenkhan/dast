@@ -344,14 +344,54 @@ against HEAD). Policy docs now say CI fails a partial scan by default.
   and in-scope pages left queued at the page limit, both warned about.
   `tests/test_scan_comparability.py` (13; all fail against HEAD).
 
+- *5c — browser mode sees the same app run to run (V2, V11-V16).* One wait for every
+  browser surface (crawl, login, DOM renderer): network idle, then until links,
+  fields and text stop changing between two samples and nothing says "Loading", up
+  to 10 s (an app shell that drew its links 1.5 s after load read as 0 links). The
+  WAF challenge check runs on the first rendered page (never set in browser mode). A
+  sign-out link is never followed (the exclusion applied to forms only), and record
+  pages collapse by template as in the static crawler. The DOM checks (DOM XSS,
+  client storage, postMessage) render inside the scan's session through the
+  crawler's own `open_session_context` (each probe opened a signed-out browser).
+  The browser login reads every field back after filling and refills any the page
+  reset. Headers the app sent during the crawl win over the login-time ones. A form
+  or browser login is renewed every 25 min (`DAST_SESSION_REFRESH_SECONDS`), never
+  for a session someone else logged into, and the result reports
+  `session_renewals`. `tests/test_browser_mode.py` (7, real Chromium; all fail
+  before).
+- *5d — cross-scan stability (V20-V22, V24).* Each OOB check files a probe whose
+  callback had not arrived in its poll window; the engine polls them all once more
+  at the end of the scan (`DAST_OAST_SWEEP_WAIT_SECONDS`, default 5) and reports a
+  late callback with `late_callback`. The seed is stored canonical (`canonical_url`,
+  the diff's rule moved to scanner/inputs.py). Pacing is per host across every
+  engine on the loop, not per scan. The DNS cache expires (`DAST_DNS_CACHE_SECONDS`,
+  default 300; pinning still picks only permitted addresses) and the result records
+  `pinned_addresses`. V23 (random markers) left as is: markers fixed per scan
+  would still differ across scans, and predictable markers weaken detection; which
+  equal-confidence evidence is kept is already deterministic since 5a's ordering.
+  `tests/test_scan_determinism.py` (6; 5 fail before, 1 guard).
+
+**Phase 2b — provenance** (2026-11-15). `detection/provenance.py` classifies all 122
+ids as confirmed (the target demonstrated it), observed (read directly from what it
+sends or publishes) or inferred (timing, response differences, a control that did
+not appear, a version matched to advisories); a time-based or boolean branch and a
+"Possible …" title lower it to inferred, a note is observed, an unlisted id is
+inferred. `Finding.provenance` is derived. The HTML lead says "was confirmed" only
+when it was ("was observed", "is indicated … confirm it by hand"), DNS/TLS findings
+name the host instead of "GET https://…" (R23); a finding without a request says
+what its proof is by provenance, and transport findings by check (R24); the
+reproduction "Expected" line fits the proof (timing, differential, absence) (R25);
+the brief counts what needs a person instead of the `verified` share (R5). JSON,
+the findings API and the issue list carry `provenance`.
+`tests/test_finding_provenance.py` (10; 6 fail against HEAD, 4 registry guards).
+
 ## Still open (in order)
 
-1. Phase 2 (rest) — provenance (confirmed / observed / inferred) and the wording it
-   drives (R5, R23-R25); `observed_at`; per-branch CVSS with a registry-wide
-   consistency test (severity-calibration.md).
+1. Phase 2 (rest) — `observed_at` (edge vs app); per-branch CVSS with a registry-wide
+   severity/CVSS consistency test (severity-calibration.md). Stopped by the
+   assistant's safety filter while reading the CVSS stamping code; to be done with
+   the product owner reviewing.
 2. Phase 3 — remaining check classes: session/token fields picked by name substring,
    timing cohorts sampled in sequence, claims about tests never run (postMessage,
    secret-in-url query branch, cloud bucket names), edge-vs-app attribution
-   (observed_at), mobile. Class 3 still needs its own regression tests.
-3. Phase 5 — scan execution: browser mode (V2, V11-V16), OAST sweep and the rest
-   (V20-V24).
+   (observed_at). Class 3 still needs its own regression tests. (Mobile deferred.)

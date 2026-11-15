@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 
 from detection import Finding
 from detection.evidence import CREDENTIAL_HEADERS
+from detection.provenance import INFERRED, OBSERVED, proof_shape
 
 #: Marker that :mod:`detection.evidence` leaves in a masked value.
 _REDACTION_MARKER = "[redacted]"
@@ -95,6 +96,63 @@ def is_out_of_band(finding: Finding) -> bool:
     return str(finding.check_id or "").endswith("-oob")
 
 
+#: What an inferred finding rests on, by id, when its evidence does not say.
+_BASIS = {
+    **dict.fromkeys(("weak-lockout", "missing-rate-limiting", "otp-no-rate-limit",
+                     "password-reset-rate-limit", "registration-weaknesses"),
+                    "the absence of a control across repeated attempts"),
+    **dict.fromkeys(("user-enumeration", "password-reset-enumeration",
+                     "host-header-validation", "password-reset-host-header",
+                     "password-reset-abuse", "api-version-sibling-reachable"),
+                    "differences between the target's responses"),
+    "password-reset-timing": "response timing",
+    "http-request-smuggling": "how the server handled requests with conflicting framing",
+    **dict.fromkeys(("session-token-quality", "session-token-entropy",
+                     "session-token-expiry", "password-reset-token-quality"),
+                    "statistics over the tokens the target issued"),
+    **dict.fromkeys(("unbounded-page-size", "graphql-no-depth-limit",
+                     "malformed-input-handling", "api-server-error"),
+                    "how the target coped with oversized or malformed requests"),
+    **dict.fromkeys(("known-vulnerable-component", "network-vulnerable-service"),
+                    "the version the target reported, matched against published advisories"),
+}
+
+
+def inference_basis(finding: Finding) -> str:
+    """What an inferred finding was concluded from, in a few words."""
+    shape = proof_shape(finding.evidence)
+    if shape == "timing":
+        return "response timing"
+    if shape == "differential":
+        return "differences between the target's responses"
+    return _BASIS.get(finding.check_id, "indirect signals")
+
+
+def _expected(finding: Finding, status: int) -> str:
+    """What running the command should show. "HTTP N, with the evidence present" was
+    said of every proof; a timing or a difference between responses is in no single
+    response, and an absence is not "present" (report-claims R25)."""
+    shape = proof_shape(finding.evidence)
+    if shape == "timing":
+        return ("Expected: a response noticeably slower than a normal request to the same "
+                "URL; the timings are in the evidence above. One request on its own "
+                "proves nothing: compare it with the control.")
+    if shape == "differential":
+        return ("Expected: this request and the control request in the evidence get "
+                "different responses, as recorded. One response on its own proves "
+                "nothing.")
+    if finding.provenance == INFERRED:
+        return (f"Expected: HTTP {status}. The finding is inferred from more than one "
+                "response; repeat the whole sequence the evidence records, not only this "
+                "request.")
+    if finding.provenance == OBSERVED:
+        return (f"Expected: HTTP {status}, and the response matches the evidence above: "
+                "what it records as present is there, and what it records as missing is "
+                "absent.")
+    return (f"Expected: HTTP {status}, with the evidence shown above present in the "
+            "response.")
+
+
 def reproduction_notes(finding: Finding) -> list[str]:
     """Caveats the reader needs before trusting the command above.
 
@@ -130,8 +188,5 @@ def reproduction_notes(finding: Finding) -> list[str]:
             "-k skips TLS certificate verification, matching how the scan ran. Drop "
             "it if the target presents a trusted certificate."
         )
-    notes.append(
-        f"Expected: HTTP {tx.status_code}, with the evidence shown above present in "
-        "the response."
-    )
+    notes.append(_expected(finding, tx.status_code))
     return notes
