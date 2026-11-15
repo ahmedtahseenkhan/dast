@@ -106,7 +106,7 @@ def prioritize(issue: dict, *, asset_criticality: str = "medium") -> Priority:
 
     Recognised keys (all optional except they drive the score when present):
     ``severity``, ``cvss_score``, ``verified``, ``requires_auth``, ``status``,
-    ``sla_breached``, ``age_days``, ``occurrences``. Unknown or missing keys are
+    ``sla_breached``, ``age_days``, ``occurrences``, ``kind``. Unknown or missing keys are
     treated as the neutral default — a sparse issue still scores, just with fewer
     factors cited.
     """
@@ -165,6 +165,10 @@ def prioritize(issue: dict, *, asset_criticality: str = "medium") -> Priority:
     if status in _CLOSED_STATUSES:
         score = min(score, 5.0)
         factors.append(f"triaged as {status.replace('_', ' ')}")
+    # --- a note is information, not work: it never outranks an issue (R9).
+    if issue.get("kind") == "note":
+        score = min(score, 5.0)
+        factors.append("informational note (no risk on its own)")
 
     score = round(max(0.0, min(100.0, score)), 1)
     return Priority(score=score, band=_band_for(score), factors=factors)

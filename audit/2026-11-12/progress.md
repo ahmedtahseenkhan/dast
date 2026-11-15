@@ -287,14 +287,26 @@ not already fixed in phases 1–2c are grouped by shared cause and fixed class b
   (4e's rule had missed them: status was "completed" whenever none was running).
   `tests/test_triage_in_reports.py` (13; 12 fail against HEAD) + an e-mail test.
 
+**Phase 2a — finding kind** (2026-11-15; classification by market standard, on the
+product owner's instruction: Burp/ZAP "Information", Invicti "Best Practice").
+`detection/taxonomy.py` classifies all 122 emitted ids as vulnerability (direct
+impact), hardening (missing defence, disclosure without direct impact, policy and
+resilience, mail hygiene) or note (coverage note, security.txt, robots.txt, Flash,
+cross-domain policy); any finding emitted at INFO severity is a note (every INFO branch
+in the code is informational). `Finding.kind` is derived, so stored findings have it
+with no migration; a note's CVSS is forced to no impact (security.txt was 5.3). Notes
+never set the HTML posture, the OWASP chart or the HTML compliance panel (R14, R15),
+map to no compliance control (R17), never lead or count as open issues in the brief
+(R9, R10), sit at the bottom of priority, and are passing JUnit cases (R40). JSON, the
+findings API and the issue list carry `kind`. Guardrails: every emitted id classified,
+no dead ids, one kind per id. `tests/test_finding_kind.py` (12; the 7 surface tests fail
+against HEAD). Policy docs now say CI fails a partial scan by default.
+
 ## Still open (in order)
 
-1. Phase 2 (rest) — finding model: kind (vulnerability / hardening / note),
-   provenance and `observed_at`; per-branch CVSS with a registry-wide consistency
-   test. Waiting on the per-finding classification of kind and provenance, to be
-   supplied by the product owner. Report fixes that need it: notes out of posture,
-   compliance and the priority lead (R9, R14, R15, R17), "confirmed"/"observed"
-   wording from provenance (R5, R23-R25), the coverage note's executive category (R10).
+1. Phase 2 (rest) — provenance (confirmed / observed / inferred) and the wording it
+   drives (R5, R23-R25); `observed_at`; per-branch CVSS with a registry-wide
+   consistency test (severity-calibration.md).
 2. Phase 3 — remaining check classes: session/token fields picked by name substring,
    timing cohorts sampled in sequence, claims about tests never run (postMessage,
    secret-in-url query branch, cloud bucket names), edge-vs-app attribution

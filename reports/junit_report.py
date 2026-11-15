@@ -9,7 +9,8 @@ lost its login, never reached the target) never emits that passing case
 (report-claims R36): it adds an ``<error>`` case instead, which fails the build, as
 the CI clients' exit code 3 does. A finding triage closed (false positive, accepted
 risk, fixed since the scan) is a ``<skipped>`` case carrying the verdict: listed,
-never a failure (report-claims R13).
+never a failure (report-claims R13). An informational note is a passing case with
+the note as its output: information is not a failed test (R40).
 
 SECURITY: findings carry live payloads; every value is XML-escaped (text via
 ``escape``, attributes via ``quoteattr``) so the document can never be broken — or
@@ -65,7 +66,9 @@ def _completeness_case(report: ScanReport) -> str:
 
 
 def to_junit(report: ScanReport) -> str:
-    findings = report.findings_sorted()
+    every = report.findings_sorted()
+    findings = [f for f in every if f.kind != "note"]
+    notes = [f for f in every if f.kind == "note"]
     suite_name = report.target or report.seed_url
     failures = len(findings)
     incomplete = _completeness_case(report)
@@ -83,7 +86,14 @@ def to_junit(report: ScanReport) -> str:
                 f"{body}</failure>\n"
                 f"    </testcase>"
             )
-    elif not incomplete:
+    for f in notes:
+        cases.append(
+            f"    <testcase name={quoteattr(_case_name(f))} "
+            f"classname={quoteattr(_classname(f))}>\n"
+            f"      <system-out>{escape(_failure_body(f))}</system-out>\n"
+            f"    </testcase>"
+        )
+    if not findings and not notes and not incomplete:
         # Only a scan that finished can pass on the strength of finding nothing.
         cases.append(
             '    <testcase name="no-verified-findings" classname="dast.clean"/>'

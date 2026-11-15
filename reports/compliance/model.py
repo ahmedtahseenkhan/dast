@@ -247,6 +247,10 @@ def _build_standard(
     mapped_cwes = standard.mapped_cwes
     unmapped: list[Finding] = []
     for f in findings:
+        # A note (coverage, security.txt, a banner) is no evidence a control failed,
+        # and is not "unmapped" either: it is simply not compliance evidence (R17).
+        if f.kind == "note":
+            continue
         controls = standard.control_for_cwe(f.cwe)
         if not controls:
             # Only genuinely-unmapped CWEs count; a CWE mapped to *some* control is

@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 from scanner.inputs import InjectableInput
 from scanner.transport import HttpTransaction
 
-from .cvss import CvssMetrics
+from .cvss import NO_IMPACT, CvssMetrics
 
 
 class Severity(StrEnum):
@@ -140,6 +140,20 @@ class Finding:
             object.__setattr__(self, "transaction", capture(self.transaction))
         if self.evidence:
             object.__setattr__(self, "evidence", redact_evidence(self.evidence))
+        # A note has no confidentiality, integrity or availability impact, so it has
+        # no CVSS impact either, whatever class constant a check stamps on it (the
+        # security.txt note was 5.3). Here so stored findings read the same way.
+        if self.cvss is not None and self.kind == "note" and self.cvss != NO_IMPACT:
+            object.__setattr__(self, "cvss", NO_IMPACT)
+
+    @property
+    def kind(self) -> str:
+        """``vulnerability``, ``hardening`` or ``note`` — see :mod:`detection.taxonomy`.
+        Derived from the id and severity, so it needs no storage and every stored
+        finding has one."""
+        from .taxonomy import kind_for
+
+        return kind_for(self.check_id, str(self.severity))
 
     @property
     def references(self) -> list[str]:

@@ -79,6 +79,8 @@ def to_json(report: ScanReport) -> dict[str, Any]:
                 "fingerprint": f.fingerprint,
                 "title": f.title,
                 "severity": str(f.severity),
+                # vulnerability | hardening | note (detection/taxonomy.py).
+                "kind": f.kind,
                 "confidence": f.confidence,
                 "cwe": f.cwe,
                 "owasp": f.owasp,

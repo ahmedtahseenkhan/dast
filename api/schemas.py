@@ -788,6 +788,8 @@ class FindingOut(BaseModel):
     # and STRIDE categories derived from the CWE — the same fields the reports carry.
     cvss_score: float = 0.0
     cvss_vector: str = ""
+    #: vulnerability | hardening | note (detection/taxonomy.py).
+    kind: str = "vulnerability"
     stride: list[str] = Field(default_factory=list)
     # The sanitised proving request/response (None for blind / out-of-band findings),
     # a pasteable curl reproducing it, and reference links for the weakness class.
@@ -817,6 +819,8 @@ class IssueOut(BaseModel):
     check_id: str
     title: str
     severity: str
+    #: vulnerability | hardening | note (detection/taxonomy.py).
+    kind: str = "vulnerability"
     cvss_score: float = 0.0
     verified: bool = False
     #: False when at least one scan reached this finding with no authenticated

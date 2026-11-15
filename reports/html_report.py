@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections import Counter
 from datetime import UTC, datetime
 from html import escape
 from urllib.parse import urlsplit
@@ -366,7 +367,8 @@ def _by_type(findings: list[Finding]) -> list[tuple[str, int]]:
 
 def _by_owasp(findings: list[Finding]) -> list[tuple[str, int]]:
     counts: dict[str, int] = {}
-    for f in findings:
+    # A note is no Top 10 risk: it is listed, never charted as a failed category (R14).
+    for f in (f for f in findings if f.kind != "note"):
         for _, owasp in _expand(f):
             key = owasp or "Category not determined"
             counts[key] = counts.get(key, 0) + 1
@@ -548,7 +550,8 @@ def _risk_posture(summary: dict[str, int], complete: bool = True) -> tuple[str, 
         return "High", _SEV_COLOR[_HIGH]
     if summary.get("medium", 0):
         return "Elevated", _SEV_COLOR[_MED]
-    if summary.get("low", 0) or summary.get("info", 0):
+    # INFO findings are notes (detection/taxonomy.py): listed, but no risk to rate.
+    if summary.get("low", 0):
         return "Low", _SEV_COLOR[_LOW]
     # Nothing found by a scan that did not finish is not a clean result.
     return ("Clean", "#0ca30c") if complete else ("Incomplete", "#8a8a94")
@@ -591,9 +594,10 @@ def _compliance(summary: dict[str, int], findings: list[Finding], complete: bool
     rule the compliance report states in its disclaimer."""
     has_real = any(summary.get(str(s), 0) for s in (_CRIT, _HIGH, _MED))
     has_high = bool(summary.get("critical") or summary.get("high"))
+    # A note (the coverage note, security.txt, robots.txt) is no evidence of a gap.
     exposes_data = any(
         f.cwe in {"CWE-200", "CWE-311", "CWE-312", "CWE-89", "CWE-284", "CWE-285"}
-        for f in findings
+        for f in findings if f.kind != "note"
     )
     items = [
         ("PCI DSS 4.0", not has_real, "Req. 6.2.4 — protect against common attacks"),
@@ -705,6 +709,16 @@ def _analysis(report: ScanReport, findings: list[Finding], summary: dict[str, in
                 "in the tested surface. Configuration hygiene and coverage are still worth "
                 "reviewing, but nothing exploitable was confirmed.")
     parts = [f"The scan of <b>{seed}</b> surfaced <b>{total}</b> finding(s)."]
+    kinds = Counter(f.kind for f in findings)
+    kind_bits = [
+        f"{n} {label}" for n, label in (
+            (kinds["vulnerability"], "vulnerability" if kinds["vulnerability"] == 1
+             else "vulnerabilities"),
+            (kinds["hardening"], "hardening item(s)"),
+            (kinds["note"], "informational note(s), which carry no risk rating"),
+        ) if n
+    ]
+    parts.append("Of these: " + ", ".join(kind_bits) + ".")
     if not done.complete:
         parts.append(f"It <b>did not complete</b>: {escape(done.reason)} These findings are "
                      "real, but they are not the whole picture.")

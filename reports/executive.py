@@ -313,7 +313,10 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
     for f in report.findings:
         by_fp.setdefault(f.fingerprint, f)
     closed = {fp for fp, f in by_fp.items() if report.closed_status(f) is not None}
-    open_findings = [f for fp, f in by_fp.items() if fp not in closed]
+    # A note (coverage, security.txt, a version banner) is no issue to fix: it never
+    # leads, sets the posture or counts as an open issue (report-claims R9, R10, R14).
+    notes = [f for fp, f in by_fp.items() if fp not in closed and f.kind == "note"]
+    open_findings = [f for fp, f in by_fp.items() if fp not in closed and f.kind != "note"]
     sev_counts = Counter(str(f.severity) for f in open_findings)
     total = len(open_findings)
     worst = next((s for s in _SEV_ORDER[:4] if sev_counts.get(s)), None)
@@ -425,6 +428,11 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
             f"{_n(len(closed), 'further finding')} already triaged as false positive, accepted "
             "risk or fixed are not counted here."
         )
+    if notes:
+        overview.append(
+            f"{_n(len(notes), 'informational note')}, which carry no risk on their own, "
+            "are listed in the technical report."
+        )
 
     # ---- change since the last scan
     change: str | None = None
@@ -474,8 +482,8 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
         posture=posture, posture_label=_POSTURE_LABEL[posture], headline=headline,
         overview=overview, categories=categories, actions=actions, change=change,
         not_covered=not_covered, owasp=owasp,
-        counts={"open": total, "closed": len(closed), **{s: sev_counts.get(s, 0)
-                                                          for s in _SEV_ORDER}},
+        counts={"open": total, "closed": len(closed), "notes": len(notes),
+                **{s: sev_counts.get(s, 0) for s in _SEV_ORDER}},
     )
 
 
