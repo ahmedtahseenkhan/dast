@@ -28,10 +28,12 @@ request, including any re-auth, still goes through the guarded engine.
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Protocol, runtime_checkable
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
+from scanner.session_cookie import is_session_cookie
 from scanner.transport import Prober, ProbeRequest, ProbeResult
 
 from .auth import _LOGIN_FORM, FormLoginAuthenticator, FormLoginConfig
@@ -77,6 +79,11 @@ class FormLoginReauthenticator:
         result = await FormLoginAuthenticator(self._login).authenticate(engine)
         self._last = time.monotonic()
         return result.success
+
+
+#: Where each form on a page submits ("" when it has no action: the page itself).
+_FORM_ACTION = re.compile(
+    r"""<form\b(?:[^>]*?\baction\s*=\s*["']?([^"'\s>]*))?""", re.IGNORECASE)
 
 
 class SessionKeeper:
@@ -187,6 +194,14 @@ class SessionKeeper:
         # A request *to* the login page legitimately returns the login page.
         if self._is_login_path(probe.url):
             return False
+        # A probe that sent its own credential (a payload in the session cookie, a
+        # forged bearer token) is signed out by design: the session it replaced for
+        # that one request is still valid. Read as a sign-out, each one cost a
+        # re-login, and DVWA's PHPSESSID probes used all three, so the scan reported
+        # the session lost and tested the rest logged out (proof run, 2026-11-16).
+        if any(is_session_cookie(name) for name in probe.cookies) or any(
+                name.lower() in ("authorization", "cookie") for name in probe.headers):
+            return False
 
         # Redirect back to the login page — the cookie-web-app case.
         if tx.status_code in _REDIRECT:
@@ -207,9 +222,16 @@ class SessionKeeper:
         if "www-authenticate" in {k.lower() for k in tx.response_headers}:
             return True
 
-        # A 2xx/403 body shaped like a login form means we were bounced to it.
+        # A 2xx/403 body shaped like a login form means we were bounced to it. With the
+        # login page known, only its own form says so: a signed-in page may carry a
+        # password form of its own (change password, DVWA's brute-force and CAPTCHA
+        # exercises), and reading those as the login page cost every re-login in a
+        # DVWA scan, 725 times over (proof run, 2026-11-16).
         if tx.status_code in (200, 403) and _LOGIN_FORM.search(tx.text):
-            return True
+            if not self._login_path:
+                return True
+            return any(self._is_login_path(urljoin(tx.url, action))
+                       for action in _FORM_ACTION.findall(tx.text))
         return False
 
     @property

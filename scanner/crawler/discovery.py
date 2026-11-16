@@ -195,6 +195,34 @@ def _string_to_url(value: str, origin: str) -> str | None:
     return None
 
 
+# ------------------------------------------------------------ query inputs
+
+#: Parameters a real-time transport library puts on its own polling requests:
+#: Engine.IO (under Socket.IO) and SignalR. They are the library's protocol, not the
+#: application's inputs; the connection id in them changes on every connection, so it
+#: was a new input in every scan, and secret-in-url read Engine.IO's ``sid`` as a
+#: session id (proof run, Juice Shop).
+_TRANSPORT_MARKERS = frozenset({"eio", "connectiontoken", "negotiateversion"})
+
+
+def query_inputs(url: str, method: str = "GET") -> list[InjectableInput]:
+    """One QUERY input per parameter of ``url``, a blank value included.
+
+    ``parse_qsl`` drops blank values unless told otherwise, and an app's own calls
+    often carry one: Juice Shop's product search is ``/rest/products/search?q=``, so
+    both crawlers recorded no input for it and its SQL injection went untested.
+    """
+    pairs = [(n, v) for n, v in parse_qsl(urlsplit(url).query, keep_blank_values=True) if n]
+    if any(name.lower() in _TRANSPORT_MARKERS for name, _ in pairs):
+        return []
+    endpoint = canonical_endpoint(url)
+    return [
+        InjectableInput(url=endpoint, method=method, location=InputLocation.QUERY,
+                        name=name, example_value=value)
+        for name, value in pairs
+    ]
+
+
 # ------------------------------------------------ header / cookie / body inputs
 
 

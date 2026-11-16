@@ -265,3 +265,16 @@ def test_old_and_new_scans_of_one_condition_are_one_issue() -> None:
     st = _state_with({"old": pages, "new": normalize(pages)})
     issues = [i for i in st.list_issues() if i["check_id"] == "server-version-disclosure"]
     assert len(issues) == 1 and set(issues[0]["scan_ids"]) == {"old", "new"}
+
+
+def test_a_phpinfo_page_is_one_finding_though_two_checks_report_it() -> None:
+    url = "https://app.example.com/phpinfo.php"
+    probe = Finding(check_id="sensitive-file-exposure", title="phpinfo() page exposed",
+                    severity=Severity.MEDIUM, confidence=0.9, cwe="CWE-538",
+                    target_url=url, location="path")
+    passive = Finding(check_id="phpinfo-disclosure", title="PHP information disclosure",
+                      severity=Severity.MEDIUM, confidence=0.9, cwe="CWE-200",
+                      target_url=url, location="body")
+    assert [f.check_id for f in normalize([probe, passive])] == ["phpinfo-disclosure"]
+    # Found by the probe alone (the crawl never fetched the page), it is kept.
+    assert [f.check_id for f in normalize([probe])] == ["sensitive-file-exposure"]

@@ -32,6 +32,7 @@ from .cvss import (
     CORS_MISCONFIG,
     CORS_WILDCARD,
     CREDENTIAL_ATTACK_ENABLER,
+    FULL_COMPROMISE,
     INFO_DISCLOSURE,
     MINOR_EXPOSURE,
     AttackComplexity,
@@ -62,6 +63,9 @@ RATED_APART: dict[str, str] = dict.fromkeys(
 
 #: The vector for a branch reported at a severity its class vector does not fit.
 _BY_BRANCH: dict[tuple[str, str], CvssMetrics] = {
+    # An upload the server then executed is code execution, rated as command
+    # injection is; an upload merely served back keeps the class's 8.8.
+    ("file-upload", "critical"): FULL_COMPROMISE,
     # Credentialed origin reflection is the class's worst case; a bare wildcard only
     # exposes what is public anyway.
     ("cors-misconfiguration", "high"): CORS_MISCONFIG,

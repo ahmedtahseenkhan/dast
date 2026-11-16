@@ -34,7 +34,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from urllib.parse import parse_qsl, urldefrag, urljoin, urlsplit
+from urllib.parse import urldefrag, urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -444,16 +444,8 @@ class Crawler:
     def _capture_query_params(
         self, url: str, method: str, add_input: Callable[[InjectableInput], None]
     ) -> None:
-        for name, value in parse_qsl(urlsplit(url).query):
-            add_input(
-                InjectableInput(
-                    url=canonical_endpoint(url),
-                    method=method,
-                    location=InputLocation.QUERY,
-                    name=name,
-                    example_value=value,
-                )
-            )
+        for inp in discovery.query_inputs(url, method):
+            add_input(inp)
 
     def _capture_path_inputs(self, url: str, state: _CrawlState) -> None:
         for inp in path_inputs(url, "GET"):

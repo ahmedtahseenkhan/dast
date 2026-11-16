@@ -461,9 +461,67 @@ end-to-end scan behind a Cloudflare-fronted seed).
   dropped `<script>` blocks with their opening tag, so a plain-HTTP `<script src>` was
   never reported as mixed content; the opening tag is now kept.
 
+### Proof run (2026-11-16)
+
+DVWA (signed in, security low) and Juice Shop (browser mode) twice each, and two
+public scanner test sites, ginandjuice.shop (PortSwigger) and demo.testfire.net (IBM),
+twice each at 5 requests a second. Every report was compared run against run by
+fingerprint, and the findings were re-sent by hand against the live target.
+
+Repeatability: DVWA 36 = 36; both public sites identical in both runs (15, 19); Juice
+Shop differed by one finding whose URL carried Socket.IO's per-connection `sid`.
+
+Fixed (tests in `tests/test_crawl_reach.py`, `tests/test_password_forms.py`, and the
+existing formfill, aggregation, security-header, session-keeper and calibration tests):
+
+- *Browser crawl reach.* Fragments were stripped, so a hash-routed app was one page
+  (Juice Shop: 2 pages, 2 endpoints). `crawl_target` keeps `#/route` and `#!/route`.
+  Both crawlers dropped a query parameter with a blank value (`parse_qsl`), so Juice
+  Shop's own `/rest/products/search?q=` gave no input and its SQL injection was never
+  tested; one shared `discovery.query_inputs` keeps them. The browser crawl now reads
+  robots.txt and the sitemap as the static crawler does. Result: 20 pages, 60 inputs,
+  the SQL injection found (Critical, confirmed by hand).
+- *Transport-library ids.* Engine.IO and SignalR polling requests are not inputs (the
+  `sid` was read as a session id in the URL), and a WebSocket finding is keyed on
+  `ws(s)://host/path` (`websocket.ws_endpoint`), so it is one finding in every scan.
+- *Directory listing* was checked at seven fixed folders and missed Express's
+  serve-index page; it now also checks the folders robots.txt names and those of
+  crawled pages (bounded), with serve-index and Jetty signatures. Juice Shop's `/ftp/`
+  and DVWA's `/docs/` and `/vulnerabilities/` are reported.
+- *The scan changed the account it tests with.* DVWA's change-password form is GET:
+  the crawler submitted it with its fill value in both boxes, and the active pass did
+  the same, so the admin password changed and re-login failed. The crawler never
+  submits a GET form with a password field, and the fields of a form that sets a
+  password (two password fields: change-password, sign-up) are tested only with
+  destructive checks on, said in the coverage warning (`inputs.sets_password`).
+- *Session reported lost.* The session keeper took any signed-in page with a password
+  form for the login page: DVWA's brute-force, CSRF and CAPTCHA exercises read as a
+  sign-out 725 times in one scan (logged with a diagnostic wrapper), the three
+  re-logins went, and the rest of the scan ran logged out (partial). With the login
+  page known, only a form that submits to it says the scan was bounced. A probe that
+  sent its own credential (a payload in `PHPSESSID`, a forged bearer token) is also no
+  longer read as a sign-out.
+- *Score outside its band.* file-upload's Critical branch scored 8.8; the severity was
+  assigned to a local variable, which `tests/_emitted.emitted_branches` did not read.
+  It now resolves local assignments, found exactly this branch, and the branch scores
+  9.8 like command injection.
+- *Duplicates and noise.* phpinfo.php was reported by two checks (one kept, with the
+  richer evidence); "Missing Content-Type" and the page policies were reported on
+  redirects (now only the headers that act on a response: HSTS and Referrer-Policy on
+  a redirect, Content-Type and nosniff where there is a body); a private bucket the
+  app merely refers to (GitHub's github-cloud) is no note.
+Found and not fixed:
+
+- ginandjuice.shop's catalog `category` SQL injection is not reported (a quote gives a
+  generic 500; true/false conditions change the product list). Left for the product
+  owner to review in the SQL check directly.
+- Angular forms the page's script submits (no action, no method) are read as GET forms
+  to the current URL: a few useless inputs on `/`, no findings.
+- DOM XSS through a hash-route parameter (Juice Shop `#/search?q=`) is not a source the
+  DOM check tries.
+
 ## Still open (in order)
 
-1. Proof run (README step 6): the NexusLine-like fixture SPA run repeatedly for an
-   identical finding set; DVWA and Juice Shop twice each; NexusLine only with the
-   product owner's go-ahead.
+1. Proof run, rest: the NexusLine-like fixture SPA run repeatedly; NexusLine only with
+   the product owner's go-ahead.
 2. Mobile (deferred by the product owner, 2026-11-15).

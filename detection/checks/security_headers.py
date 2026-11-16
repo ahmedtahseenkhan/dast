@@ -41,21 +41,28 @@ class SecurityHeadersCheck(PassiveCheck):
         h = tx.response_headers  # already lower-cased by the executor
         is_https = urlsplit(tx.url).scheme == "https"
 
+        # A header is missing only where it does something. A redirect is never
+        # rendered, so the page policies (CSP, framing, permissions) do not apply to
+        # it, and a response with no body has nothing to type or sniff. "Missing
+        # Content-Type" was reported for two sites' login redirects (proof run).
+        # HSTS and Referrer-Policy act on a redirect too.
+        has_body = bool(tx.text) or h.get("content-length", "0").strip() not in ("", "0")
+        rendered = not 300 <= tx.status_code < 400
         missing: list[str] = []
-        if "content-security-policy" not in h:
+        if rendered and "content-security-policy" not in h:
             missing.append("Content-Security-Policy")
         if is_https and "strict-transport-security" not in h:
             missing.append("Strict-Transport-Security")
-        if h.get("x-content-type-options", "").lower() != "nosniff":
+        if has_body and h.get("x-content-type-options", "").lower() != "nosniff":
             missing.append("X-Content-Type-Options: nosniff")
         csp = h.get("content-security-policy", "")
-        if "x-frame-options" not in h and "frame-ancestors" not in csp.lower():
+        if rendered and "x-frame-options" not in h and "frame-ancestors" not in csp.lower():
             missing.append("X-Frame-Options / CSP frame-ancestors")
         if "referrer-policy" not in h:
             missing.append("Referrer-Policy")
-        if "permissions-policy" not in h:
+        if rendered and "permissions-policy" not in h:
             missing.append("Permissions-Policy")
-        if "content-type" not in h:
+        if has_body and "content-type" not in h:
             missing.append("Content-Type")
 
         if missing:

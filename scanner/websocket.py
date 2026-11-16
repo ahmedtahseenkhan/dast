@@ -20,7 +20,7 @@ and the active probe degrades gracefully when the optional dependency is absent.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 
 @dataclass(frozen=True)
@@ -30,16 +30,29 @@ class WsWeakness:
     detail: str
 
 
+def ws_endpoint(url: str) -> str:
+    """``ws(s)://host/path``: a socket's identity in a finding.
+
+    The query is per connection on most stacks (Socket.IO's ``sid``, a one-time auth
+    token), so a finding keyed on the whole URL was a new finding in every scan, and
+    a fixed one in every diff (proof run, Juice Shop).
+    """
+    parts = urlsplit(url)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", "", ""))
+
+
 def unencrypted_ws(urls: list[str]) -> list[WsWeakness]:
-    """Flag plain ``ws://`` endpoints. Pure — the URL scheme is the whole signal."""
+    """Flag plain ``ws://`` endpoints, one per endpoint. Pure — the URL scheme is the
+    whole signal."""
     out: list[WsWeakness] = []
     seen: set[str] = set()
     for url in urls:
-        if urlsplit(url).scheme == "ws" and url not in seen:
-            seen.add(url)
+        endpoint = ws_endpoint(url)
+        if urlsplit(url).scheme == "ws" and endpoint not in seen:
+            seen.add(endpoint)
             out.append(
                 WsWeakness(
-                    "unencrypted", url,
+                    "unencrypted", endpoint,
                     "WebSocket uses cleartext ws://; messages and any auth token sent "
                     "over it are exposed to network attackers. Use wss:// (TLS).",
                 )

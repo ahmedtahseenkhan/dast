@@ -55,3 +55,13 @@ def test_hsts_not_required_over_http() -> None:
     http_headers = {k: v for k, v in SECURE_HEADERS.items() if k != "strict-transport-security"}
     findings = SecurityHeadersCheck().inspect(_tx("http://app.example.com/", http_headers))
     assert findings == []  # HSTS only expected on https
+
+
+def test_a_redirect_is_judged_only_on_the_headers_that_act_on_it() -> None:
+    # Two sites' login redirects were reported as "Missing Content-Type" (proof run).
+    redirect = HttpTransaction(method="GET", url="https://app.example.com/my-account",
+                               status_code=302,
+                               response_headers={"location": "/login", "content-length": "0"},
+                               text="", elapsed_ms=1.0)
+    (f,) = SecurityHeadersCheck().inspect(redirect)
+    assert f.evidence["missing"] == ["Strict-Transport-Security", "Referrer-Policy"]

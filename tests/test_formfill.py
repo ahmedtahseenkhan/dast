@@ -78,6 +78,17 @@ def test_only_safe_get_forms_are_submitted() -> None:
     assert get_submission_url("https://a.test/search", "GET", []) is None
 
 
+def test_a_get_form_with_a_password_is_never_submitted() -> None:
+    # DVWA's change-password form is GET; submitting it with the fill value in both
+    # boxes changed the account's password and the scan's re-login failed.
+    change = [{"name": "password_new", "type": "password"},
+              {"name": "password_conf", "type": "password"},
+              {"name": "Change", "type": "submit", "value": "Change"}]
+    assert get_submission_url("https://a.test/vulnerabilities/csrf/", "GET", change) is None
+    login = [{"name": "username"}, {"name": "password", "type": "password"}]
+    assert get_submission_url("https://a.test/brute/", "GET", login) is None
+
+
 # ------------------------------------------------------------------ crawler
 SITE = {
     "/": """<html><body>

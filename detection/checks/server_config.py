@@ -33,10 +33,12 @@ from ..engine import Finding, Severity
 from ..responder import is_application
 from .base import SiteCheck
 
-# Directory-listing signatures — Apache autoindex, nginx, Python http.server, IIS.
+# Directory-listing signatures — Apache autoindex, nginx, lighttpd, Python
+# http.server, Tomcat, IIS, Express serve-index ("listing directory /ftp/", Juice
+# Shop) and Jetty.
 _DIRLIST_SIG = re.compile(
     r"<title>Index of /|<h1>Index of /|Directory listing for |"
-    r"\[To Parent Directory\]",
+    r"\[To Parent Directory\]|<title>listing directory /|<title>Directory: /",
     re.IGNORECASE,
 )
 # Wildcard cross-domain grants.
@@ -49,10 +51,39 @@ _CLIENTACCESS_WILDCARD = re.compile(
 )
 _DISALLOW = re.compile(r"(?im)^\s*Disallow:\s*(\S+)")
 
-# A handful of paths worth checking for an exposed directory index. The crawler's
-# discovered directories would be a richer source, but this fixed set catches the
-# common cases without needing the endpoint list.
+# Directories always checked for an exposed index.
 _DIRLIST_PATHS = ("", "uploads/", "files/", "images/", "assets/", "backup/", "static/")
+#: Further directories, from robots.txt and from the pages the crawl reached. Only
+#: the fixed set was checked, so Juice Shop's /ftp/ (in robots.txt, and the folder of
+#: /ftp/legal.md, which the crawl fetched) went unreported (proof run).
+_MAX_DISCOVERED_DIRS = 20
+
+
+def _ancestors(path: str) -> list[str]:
+    """``a/``, ``a/b/`` for ``/a/b/c.md`` or ``/a/b/``: every folder above a page."""
+    segments = [s for s in path.split("/") if s]
+    if segments and not path.endswith("/"):
+        segments = segments[:-1]
+    return ["/".join(segments[:i]) + "/" for i in range(1, len(segments) + 1)]
+
+
+def listing_candidates(root: str, endpoints: list[str], disallowed: list[str]) -> list[str]:
+    """Directories to check for an index, relative to ``root``: the fixed set, then
+    the folders robots.txt names, then the folders of the crawled pages, bounded."""
+    host = urlsplit(root).netloc
+    found: list[str] = []
+    for path in disallowed:
+        if not any(c in path for c in "*$?"):
+            found += _ancestors(path if "." in path.rsplit("/", 1)[-1] else path + "/")
+    for url in endpoints:
+        parts = urlsplit(url)
+        if parts.netloc == host:
+            found += _ancestors(parts.path)
+    out = list(_DIRLIST_PATHS)
+    for rel in found:
+        if rel not in out and len(out) < len(_DIRLIST_PATHS) + _MAX_DISCOVERED_DIRS:
+            out.append(rel)
+    return out
 
 
 class ServerConfigCheck(SiteCheck):
@@ -66,28 +97,30 @@ class ServerConfigCheck(SiteCheck):
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober
     ) -> list[Finding]:
-        del endpoints
         parts = urlsplit(base_url)
         root = f"{parts.scheme}://{parts.netloc}/"
         findings: list[Finding] = []
-        findings += await self._robots(root, prober)
+        robots, disallowed = await self._robots(root, prober)
+        findings += robots
         findings += await self._cross_domain(root, prober)
-        findings += await self._dir_listing(root, prober)
+        findings += await self._dir_listing(
+            root, prober, listing_candidates(root, endpoints, disallowed))
         findings += await self._trace(root, prober)
         findings += await self._security_txt(root, prober)
         return findings
 
-    async def _robots(self, root: str, prober: Prober) -> list[Finding]:
+    async def _robots(self, root: str, prober: Prober) -> tuple[list[Finding], list[str]]:
+        """The robots-disclosure finding, and the paths robots.txt disallows."""
         url = urljoin(root, "robots.txt")
         res = await prober.send(ProbeRequest("GET", url))
         if not res.ok or res.transaction is None:
-            return []
+            return [], []
         tx = res.transaction
         if tx.status_code != 200 or "text/html" in tx.response_headers.get("content-type", ""):
-            return []  # a soft-404 HTML page is not a robots file
+            return [], []  # a soft-404 HTML page is not a robots file
         disallowed = _DISALLOW.findall(tx.text or "")
         if not disallowed:
-            return []
+            return [], []
         return [
             Finding(
                 check_id="robots-disclosure",
@@ -113,7 +146,7 @@ class ServerConfigCheck(SiteCheck):
                 transaction=tx,
                 verified=True,
             )
-        ]
+        ], disallowed
 
     async def _cross_domain(self, root: str, prober: Prober) -> list[Finding]:
         findings: list[Finding] = []
@@ -162,10 +195,11 @@ class ServerConfigCheck(SiteCheck):
             )
         return findings
 
-    async def _dir_listing(self, root: str, prober: Prober) -> list[Finding]:
+    async def _dir_listing(self, root: str, prober: Prober,
+                           candidates: list[str]) -> list[Finding]:
         findings: list[Finding] = []
         seen_dirs: set[str] = set()
-        for rel in _DIRLIST_PATHS:
+        for rel in candidates:
             url = urljoin(root, rel)
             res = await prober.send(ProbeRequest("GET", url))
             if not res.ok or res.transaction is None:

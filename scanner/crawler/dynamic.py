@@ -37,7 +37,7 @@ import json
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from urllib.parse import parse_qsl, urldefrag, urlsplit
+from urllib.parse import urldefrag, urlsplit
 
 from scanner import formfill
 from scanner.inputs import (
@@ -327,14 +327,15 @@ class DynamicCrawler:
         visited: set[str] = set()
         discovered: set[str] = set()
         blocked_hosts: set[str] = set()
-        queue: deque[tuple[str, int]] = deque([(urldefrag(seed_url).url, 0)])
+        queue: deque[tuple[str, int]] = deque([(crawl_target(seed_url), 0)])
         for extra in self._start_urls:
-            if urldefrag(extra).url != urldefrag(seed_url).url:
-                queue.append((urldefrag(extra).url, 0))
+            if crawl_target(extra) != crawl_target(seed_url):
+                queue.append((crawl_target(extra), 0))
         stack = StackObserver()  # technology signals from the pages the browser loads
         storage: set[str] = set()  # cloud buckets the rendered pages refer to
         template_fetches: dict[str, int] = {}
         collapsed: set[str] = set()
+        seeded = False
         self._last_status: int | None = None
 
         def add_input(inp: InjectableInput) -> None:
@@ -458,6 +459,16 @@ class DynamicCrawler:
                         [u for u in submissions if not self._excluded(u)],
                         visited, discovered, queue, depth, result, add_input,
                     )
+                    if not seeded:
+                        # robots.txt and sitemap candidates follow the seed page's own
+                        # links, as in the static crawler. The browser crawl never read
+                        # them, so Juice Shop's /ftp (named in robots.txt) went unseen.
+                        seeded = True
+                        if self._config.seed_from_robots_and_sitemaps:
+                            self._enqueue_urls(
+                                await self._robots_and_sitemaps(context, seed_url),
+                                visited, discovered, queue, 0, result, add_input,
+                            )
                 if result.pages_crawled >= self._config.max_pages:
                     result.pages_left_unvisited = len({
                         u for u, _ in queue if u not in visited and self._allowed(u)})
@@ -555,6 +566,43 @@ class DynamicCrawler:
                 )
         return submissions
 
+    async def _robots_and_sitemaps(self, context, seed_url: str) -> list[str]:  # type: ignore[no-untyped-def]
+        """Page URLs named by robots.txt and the sitemap(s), read with the static
+        crawler's parsers and caps. The browser context's request client does not pass
+        through the page route, so each URL is checked against scope here."""
+        parts = urlsplit(seed_url)
+        origin = f"{parts.scheme}://{parts.netloc}"
+
+        async def fetch(url: str) -> bytes:
+            if not self._allowed(url) or self._excluded(url):
+                return b""
+            try:
+                resp = await context.request.get(url, timeout=15000)
+                if resp.status != 200:
+                    return b""
+                return (await resp.body())[: discovery.MAX_SCRIPT_BYTES]
+            except Exception:  # noqa: BLE001 — a missing robots.txt contributes nothing
+                return b""
+
+        robots = (await fetch(origin + "/robots.txt")).decode("utf-8", "replace")
+        named_sitemaps, found = discovery.parse_robots(robots, origin)
+        default = origin + "/sitemap.xml"
+        pending = deque([s for s in named_sitemaps if s != default] + [default])
+        fetched: set[str] = set()
+        pages_seen = 0
+        while pending and len(fetched) < discovery.MAX_SITEMAP_FILES:
+            sitemap = pending.popleft()
+            if sitemap in fetched:
+                continue
+            fetched.add(sitemap)
+            children, pages = discovery.parse_sitemap(
+                discovery.decode_sitemap_body(await fetch(sitemap)))
+            pending.extend(children)
+            take = pages[: max(0, discovery.MAX_SITEMAP_URLS - pages_seen)]
+            pages_seen += len(take)
+            found = [*found, *take]
+        return found
+
     def _excluded(self, url: str) -> bool:
         low = url.lower()
         return any(pat in low for pat in self._config.exclude_patterns)
@@ -572,7 +620,7 @@ class DynamicCrawler:
         self, hrefs, visited, discovered, queue, depth, result, add_input
     ) -> None:
         for href in hrefs:
-            target = urldefrag(href).url
+            target = crawl_target(href)
             if urlsplit(target).scheme not in _FETCHABLE_SCHEMES:
                 continue
             if target not in discovered:
@@ -604,16 +652,21 @@ def _replayable(headers: dict[str, str]) -> dict[str, str]:
 
 
 def _capture_query_params(url: str, add_input) -> None:  # type: ignore[no-untyped-def]
-    for name, value in parse_qsl(urlsplit(url).query):
-        add_input(
-            InjectableInput(
-                url=canonical_endpoint(url),
-                method="GET",
-                location=InputLocation.QUERY,
-                name=name,
-                example_value=value,
-            )
-        )
+    for inp in discovery.query_inputs(url):
+        add_input(inp)
+
+
+def crawl_target(url: str) -> str:
+    """The page a browser crawl visits for ``url``: the URL without its fragment, or
+    with it when the fragment is a client-side route.
+
+    A hash-routed app (Angular's ``useHash``, Vue's hash mode, React's HashRouter)
+    serves every page at one URL and picks the page from ``#/route``. Stripping the
+    fragment made the whole app one page: Juice Shop crawled 2 pages and tested two
+    endpoints (proof run). An in-page anchor (``#top``) is not a page.
+    """
+    base, fragment = urldefrag(url)
+    return f"{base}#{fragment}" if fragment.startswith(("/", "!/")) else base
 
 
 def _request_body_inputs(req) -> list[InjectableInput]:  # type: ignore[no-untyped-def]

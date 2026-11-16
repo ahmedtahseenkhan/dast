@@ -91,9 +91,13 @@ def _builds_finding(call: ast.Call) -> bool:
     return name in _BUILDERS or (name.startswith("_") and name.endswith("finding"))
 
 
-def _severities(node: ast.AST | None) -> list[tuple[str, str]]:
-    """(severity, branch key) for a ``Severity.X`` literal or a conditional of them;
-    the key pairs each arm with the same arm of a conditional cvss."""
+def _severities(node: ast.AST | None,
+                local: dict[str, list[ast.AST]] | None = None) -> list[tuple[str, str]]:
+    """(severity, branch key) for a ``Severity.X`` literal or a conditional of them,
+    or a local variable the enclosing function assigns them to (``severity =
+    Severity.CRITICAL if executed else Severity.HIGH`` read as a name hid file-upload's
+    Critical branch, proof run); the key pairs each arm with the same arm of a
+    conditional cvss."""
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
             and node.value.id == "Severity":
         return [(node.attr.lower(), "")]
@@ -101,7 +105,28 @@ def _severities(node: ast.AST | None) -> list[tuple[str, str]]:
         test = ast.dump(node.test)
         return ([(s, f"{test}:1") for s, _ in _severities(node.body)]
                 + [(s, f"{test}:0") for s, _ in _severities(node.orelse)])
+    if isinstance(node, ast.Name) and local:
+        return [s for value in local.get(node.id, []) for s in _severities(value)]
     return []
+
+
+def _locals_by_call(tree: ast.AST) -> dict[int, dict[str, list[ast.AST]]]:
+    """For each call, the plain ``name = value`` assignments of the innermost
+    function around it."""
+    out: dict[int, dict[str, list[ast.AST]]] = {}
+    for fn in ast.walk(tree):  # outer functions first, so inner ones overwrite
+        if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        assigned: dict[str, list[ast.AST]] = {}
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        assigned.setdefault(target.id, []).append(node.value)
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Call):
+                out[id(node)] = assigned
+    return out
 
 
 def _vectors(node: ast.AST | None) -> list[tuple[str, str]]:
@@ -137,6 +162,7 @@ def emitted_branches() -> list[tuple[str, str, str, str]]:
     for path in _files():
         tree = ast.parse(path.read_text())
         slots = _id_slots(tree)
+        local_of = _locals_by_call(tree)
         rel = path.relative_to(_ROOT).as_posix()
         scopes: list[tuple[ast.AST, dict[str, ast.AST]]] = [(tree, {})]
         scopes += [(n, _class_attrs(n)) for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]
@@ -156,9 +182,10 @@ def emitted_branches() -> list[tuple[str, str, str, str]]:
                     cid = ast.Constant(positional)
                 if not (isinstance(cid, ast.Constant) and isinstance(cid.value, str)):
                     continue
-                sevs = _severities(kw.get("severity"))
+                local = local_of.get(id(call))
+                sevs = _severities(kw.get("severity"), local)
                 if not sevs:
-                    sevs = [s for a in call.args for s in _severities(a)]
+                    sevs = [s for a in call.args for s in _severities(a, local)]
                 vecs = _vectors(kw["cvss"]) if "cvss" in kw else cls_cvss
                 vecs = [(cls_cvss[0][0] if v == "self" and cls_cvss else v, k) for v, k in vecs]
                 for sev, skey in sevs:

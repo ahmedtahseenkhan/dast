@@ -210,3 +210,20 @@ def path_inputs(url: str, method: str = "GET") -> list[InjectableInput]:
             )
         )
     return out
+
+
+#: A field name that holds a password.
+_PASSWORD_FIELD = re.compile(r"(?i)passw(?:or)?d|pwd|(?:^|[_.-])pass(?:$|[_.-])")
+
+
+def sets_password(inp: InjectableInput) -> bool:
+    """Whether ``inp`` belongs to a form that sets a password: two or more password
+    fields (new and confirm), as on a change-password or sign-up form. A sign-in form
+    has one. Testing such a form submits it, with the same fill value in both boxes:
+    the active pass changed DVWA's admin password and the scan could not sign in again
+    (proof run, 2026-11-16)."""
+    if inp.location not in (InputLocation.QUERY, InputLocation.BODY,
+                            InputLocation.JSON_POINTER):
+        return False
+    names = [inp.name, *inp.siblings]
+    return sum(1 for n in names if _PASSWORD_FIELD.search(n)) >= 2

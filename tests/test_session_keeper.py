@@ -70,3 +70,42 @@ async def test_bounded_reauth_attempts() -> None:
         await keeper.send(ProbeRequest("GET", "http://app/x"))
     assert keeper.reauth_count <= 3  # capped, no infinite loop
     assert keeper.session_lost  # and the loss is recorded, not silent
+
+
+async def test_a_probe_that_sends_its_own_credential_is_not_a_sign_out() -> None:
+    # A payload in the session cookie, or a forged token, is answered signed out by
+    # design; DVWA's PHPSESSID probes used up every re-login (proof run).
+    inner = _Inner()
+    keeper = _keeper(inner, succeeds=True)
+    url = "http://app/vulnerabilities/sqli/"
+    await keeper.send(ProbeRequest("GET", url, cookies={"PHPSESSID": "x' OR '1"}))
+    await keeper.send(ProbeRequest("GET", url, headers={"Authorization": "Bearer forged"}))
+    assert keeper.reauth_count == 0 and not keeper.session_lost
+    # Another cookie (here DVWA's security level) leaves the session in place.
+    await keeper.send(ProbeRequest("GET", url, cookies={"security": "x"}))
+    assert keeper.reauth_count == 1
+
+
+class _Pages:
+    """Answers every probe 200 with the page set for its path."""
+
+    def __init__(self, pages: dict[str, str]) -> None:
+        self.pages = pages
+
+    async def send(self, probe: ProbeRequest) -> ProbeResult:
+        path = probe.url.split("app", 1)[1]
+        return ProbeResult(probe, _tx(probe.url, 200, text=self.pages.get(path, "ok")))
+
+
+async def test_a_signed_in_page_with_its_own_password_form_is_not_the_login_page() -> None:
+    # DVWA's brute-force and change-password pages carry password forms that submit to
+    # themselves; read as the login page, they used up every re-login (proof run).
+    own = '<form action="#" method="GET"><input type="password" name="password"></form>'
+    bounced = '<form action="login.php" method="post"><input type="password" name="p"></form>'
+    pages = _Pages({"/vulnerabilities/brute/": own, "/vulnerabilities/sqli/": bounced})
+    keeper = SessionKeeper(pages, engine=None,
+                           reauthenticator=_FakeReauth(_Inner(), succeeds=True))
+    await keeper.send(ProbeRequest("GET", "http://app/vulnerabilities/brute/"))
+    assert keeper.reauth_count == 0
+    await keeper.send(ProbeRequest("GET", "http://app/vulnerabilities/sqli/"))
+    assert keeper.reauth_count == 1

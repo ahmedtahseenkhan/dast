@@ -296,6 +296,12 @@ def get_submission_url(action: str, method: str, fields: list[Mapping[str, Any]]
     crawler — the checks probe them; submitting one blindly can create real data."""
     if method.upper() != "GET" or _UNSAFE_ACTION.search(action):
         return None
+    if any(_attr(f, "type").lower() == "password" for f in fields):
+        # A GET form with a password is a sign-in or a password change, never
+        # navigation: the crawl submitted DVWA's change-password form with the fill
+        # value in both boxes, changed the account's password, and the scan's own
+        # re-login then failed (proof run, 2026-11-16).
+        return None
     values = {
         k: v for k, v in fill([f for f in fields if _attr(f, "type").lower() != "file"]).items()
     }

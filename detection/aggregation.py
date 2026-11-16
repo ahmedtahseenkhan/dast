@@ -98,6 +98,11 @@ _UNION: dict[str, str] = {
 MAX_AFFECTED_URLS = 50
 _RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
+#: A finding another check reports at the same URL, with more to say: (id, title) ->
+#: the covering id. The sensitive-files probe and the phpinfo check both reported
+#: DVWA's phpinfo.php, as two Medium findings (proof run, 2026-11-16).
+_COVERED_BY = {("sensitive-file-exposure", "phpinfo() page exposed"): "phpinfo-disclosure"}
+
 
 def _norm(value: object) -> str:
     if isinstance(value, (list, tuple, set, frozenset)):
@@ -170,6 +175,13 @@ def _split(f: Finding) -> list[Finding]:
     ]
 
 
+def _drop_covered(findings: list[Finding]) -> list[Finding]:
+    present = {(f.check_id, f.target_url) for f in findings}
+    return [f for f in findings
+            if (cover := _COVERED_BY.get((f.check_id, f.title))) is None
+            or (cover, f.target_url) not in present]
+
+
 def _dedup(findings: list[Finding]) -> list[Finding]:
     kept: dict[tuple[str, ...], Finding] = {}
     for f in findings:
@@ -239,7 +251,7 @@ def normalize(findings: list[Finding]) -> list[Finding]:
     marked = _mark_old_survivors(list(findings))
     pieces = [p for f in marked for p in _split(f)]
     subjected = [p if p.subject else replace(p, subject=subject_of(p)) for p in pieces]
-    merged = _aggregate(_dedup(subjected))
+    merged = _aggregate(_dedup(_drop_covered(subjected)))
     # A fingerprint is never its own legacy. A finding the pass left as it was comes
     # back as the caller's own object, not an equal copy.
     originals: dict[str, list[Finding]] = {}

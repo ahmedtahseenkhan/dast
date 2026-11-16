@@ -82,6 +82,7 @@ from scanner.inputs import (
     InputLocation,
     canonical_endpoint,
     canonical_url,
+    sets_password,
 )
 from scanner.scope import (
     AuditLog,
@@ -98,7 +99,7 @@ from scanner.storage_refs import bucket_refs
 from scanner.tls_probe import probe_tls
 from scanner.tls_probe import weaknesses as tls_weaknesses
 from scanner.transport import HttpTransaction, Prober, ProbeRequest, ScanStopped
-from scanner.websocket import probe_origin_validation, unencrypted_ws
+from scanner.websocket import probe_origin_validation, unencrypted_ws, ws_endpoint
 from scheduling import Schedule, ScheduleSpec
 from storage import Database, Repository
 
@@ -1975,9 +1976,10 @@ class AppState(IdentityMixin):
             warnings.append(
                 "Checks that send logins or change data were not run (destructive checks "
                 "off): default credentials, user enumeration, account lockout, OTP rate "
-                "limiting, registration and password policy, password-reset abuse, and "
-                "API rate limiting. Enable destructive checks against a test account to "
-                "cover them."
+                "limiting, registration and password policy, password-reset abuse, "
+                "API rate limiting, and the fields of forms that set a password "
+                "(change-password, sign-up). Enable destructive checks against a test "
+                "account to cover them."
             )
 
         if not self.oast_status(record)["reachable_by_target"]:
@@ -2945,6 +2947,11 @@ class AppState(IdentityMixin):
         out: list[Finding] = []
         for b in buckets:
             public = b.status == "public"
+            if b.referenced and not public:
+                # A bucket the app loads from that refuses listing is the safe state,
+                # and often a third party's: Juice Shop links GitHub's github-cloud,
+                # which came back as a note about the target (proof run).
+                continue
             owned = public and b.referenced
             out.append(
                 Finding(
@@ -3009,10 +3016,15 @@ class AppState(IdentityMixin):
             )
         # Active Origin-validation probe (Cross-Site WebSocket Hijacking) — bounded,
         # authorized hosts only, and only when the optional client is installed.
-        for url in ws_urls[:5]:
+        probed: set[str] = set()
+        for url in ws_urls:
+            endpoint = ws_endpoint(url)
             host = (host_of(url) or "").lower()
+            if endpoint in probed or len(probed) >= 5:
+                continue
             if not host or not self.scope.is_authorized(host):
                 continue
+            probed.add(endpoint)
             try:
                 accepted = await probe_origin_validation(url)
             except Exception:  # noqa: BLE001 — never let a WS hiccup fail the scan
@@ -3026,12 +3038,12 @@ class AppState(IdentityMixin):
                         confidence=0.8,
                         cwe="CWE-346",
                         cvss=cvss.CORS_MISCONFIG,
-                        target_url=url,
+                        target_url=endpoint,
                         location="websocket",
                         method="GET",
                         owasp="A05:2021 Security Misconfiguration",
                         evidence={
-                            "url": url,
+                            "url": endpoint,
                             "note": "The server completed the WebSocket handshake for a "
                             "foreign Origin — any site can open an authenticated socket "
                             "in a victim's browser (Cross-Site WebSocket Hijacking).",
@@ -3503,6 +3515,11 @@ class AppState(IdentityMixin):
                     record.pages_left_unvisited = int(
                         getattr(crawl, "pages_left_unvisited", 0) or 0)
                     record.stack = list(getattr(crawl, "stack", None) or [])
+                if not record.allow_destructive:
+                    # A form that sets a password changes the account it is tested
+                    # with; like the other account-changing tests, it waits for
+                    # destructive checks to be enabled (warned about below).
+                    scan_inputs = [i for i in scan_inputs if not sets_password(i)]
                 record.inputs = scan_inputs
 
                 testing_extra = {
