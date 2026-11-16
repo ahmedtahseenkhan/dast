@@ -510,15 +510,28 @@ existing formfill, aggregation, security-header, session-keeper and calibration 
   redirects (now only the headers that act on a response: HSTS and Referrer-Policy on
   a redirect, Content-Type and nosniff where there is a body); a private bucket the
   app merely refers to (GitHub's github-cloud) is no note.
+- *DOM XSS missed on both apps* (`tests/test_dom_sources.py`, 7; each fails against
+  the code before it). The checks that need a browser (DOM XSS, browser storage,
+  postMessage) ran only in browser mode, so DVWA (JavaScript rendering off) never
+  rendered a page; they now run in every active scan when Playwright is installed
+  (about a second per page; `DAST_BROWSER_CHECKS=0` turns them off, and the coverage
+  warning says when they did not run). Query payloads were sent fully percent-encoded
+  with an `&&` guard, and DVWA's page decodes its URL with `decodeURI`, which keeps
+  `%26`, `%3D` and `%2F`: they now go in as a link carries them. Juice Shop's search is
+  a box its script turns into `#/search?q=`, linked from nowhere: the browser crawl now
+  searches once with each search box, and a hash-route parameter is a DOM source,
+  tried first. A payload the server itself wrote (DVWA's reflected-XSS page) is left
+  to the reflected check instead of also being called DOM-based.
+  Result: Juice Shop `#/search` `q` and DVWA `xss_d` `default` reported (High,
+  browser-confirmed).
+
 Found and not fixed:
 
 - ginandjuice.shop's catalog `category` SQL injection is not reported (a quote gives a
-  generic 500; true/false conditions change the product list). Left for the product
-  owner to review in the SQL check directly.
+  generic 500; true/false conditions change the product list), nor DVWA's blind SQL
+  injection page. Left for the product owner to review in the SQL check directly.
 - Angular forms the page's script submits (no action, no method) are read as GET forms
   to the current URL: a few useless inputs on `/`, no findings.
-- DOM XSS through a hash-route parameter (Juice Shop `#/search?q=`) is not a source the
-  DOM check tries.
 
 ## Still open (in order)
 

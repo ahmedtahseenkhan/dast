@@ -178,6 +178,44 @@ _FORM_EXTRACT_JS = """
 """
 
 
+#: Type ``term`` into the page's first search box not yet searched and press Enter;
+#: return the box's signature (null when there is none). A box is a text input that
+#: is, or sits in, something named for search: Juice Shop's has no name, id or label,
+#: only its container (``app-mat-search-bar#searchQuery``). The events are dispatched,
+#: not typed, so a box that opens only when its icon is clicked works too; none of
+#: them submits a form (a synthetic Enter does not).
+_SEARCH_JS = r"""
+([term, done]) => {
+  const searchy = /search|query/i;
+  const named = (n) => [n.tagName, n.id, typeof n.className === 'string' ? n.className : '',
+    n.getAttribute('role'), n.getAttribute('aria-label'), n.getAttribute('name'),
+    n.getAttribute('placeholder')].filter(Boolean).join(' ');
+  for (const el of document.querySelectorAll('input')) {
+    const type = (el.getAttribute('type') || 'text').toLowerCase();
+    if (!['text', 'search'].includes(type) || el.disabled || el.readOnly) continue;
+    let hit = type === 'search' || /^(q|s|query|search|keyword)$/i.test(el.name || '');
+    const path = [];
+    for (let n = el, i = 0; n && i < 4; n = n.parentElement, i++) {
+      hit = hit || searchy.test(named(n));
+      path.push(n.tagName + (n.id ? '#' + n.id : '') + (n.name ? '[' + n.name + ']' : ''));
+    }
+    const sig = path.join('<');
+    if (!hit || done.includes(sig)) continue;
+    el.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, term);
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+    el.dispatchEvent(new Event('change', {bubbles: true}));
+    for (const t of ['keydown', 'keypress', 'keyup'])
+      el.dispatchEvent(new KeyboardEvent(t, {key: 'Enter', code: 'Enter', keyCode: 13,
+                                             which: 13, bubbles: true}));
+    return sig;
+  }
+  return null;
+}
+"""
+_SEARCH_TERM = "test"
+
+
 #: localStorage keys a token-based SPA is likely to read on boot. We seed the bearer
 #: token under all of them because the key name is app-specific and unknowable from
 #: the outside — the cost of an unused key is nil (the browser profile is discarded),
@@ -336,6 +374,7 @@ class DynamicCrawler:
         template_fetches: dict[str, int] = {}
         collapsed: set[str] = set()
         seeded = False
+        searched: set[str] = set()  # search boxes already tried (a top bar is on every page)
         self._last_status: int | None = None
 
         def add_input(inp: InjectableInput) -> None:
@@ -459,6 +498,11 @@ class DynamicCrawler:
                         [u for u in submissions if not self._excluded(u)],
                         visited, discovered, queue, depth, result, add_input,
                     )
+                    if self._config.submit_get_forms:
+                        searched_to = await self._search(page, searched)
+                        if searched_to is not None and not self._excluded(searched_to):
+                            self._enqueue_urls([searched_to], visited, discovered, queue,
+                                               depth, result, add_input)
                     if not seeded:
                         # robots.txt and sitemap candidates follow the seed page's own
                         # links, as in the static crawler. The browser crawl never read
@@ -514,6 +558,29 @@ class DynamicCrawler:
         except Exception:  # noqa: BLE001
             headers = {}
         return True, dict(headers)
+
+    async def _search(self, page, searched: set[str]) -> str | None:  # type: ignore[no-untyped-def]
+        """Search with the page's search box; return where the app went when the
+        term is in the URL (``/#/search?q=test``), else None.
+
+        A search box the page's script handles is not a form the crawl submits, and
+        its results page is linked from nowhere: Juice Shop's ``#/search?q=``, where
+        its DOM XSS is, was never visited (proof run, 2026-11-16). The app's own
+        search request is captured on the way, as for any page."""
+        before = page.url
+        try:
+            sig = await page.evaluate(_SEARCH_JS, [_SEARCH_TERM, sorted(searched)])
+        except Exception:  # noqa: BLE001 — the page navigated or has no DOM
+            return None
+        if not sig:
+            return None
+        searched.add(sig)
+        await _settle(page, idle_ms=2_000, stable=False)
+        after = page.url
+        parts = urlsplit(after)
+        if after == before or _SEARCH_TERM not in parts.query + parts.fragment:
+            return None
+        return after
 
     async def _extract_forms(self, page, add_input) -> list[str]:  # type: ignore[no-untyped-def]
         """Record each form's inputs; return the URLs its GET forms lead to (see

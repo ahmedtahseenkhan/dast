@@ -303,12 +303,13 @@ defensible.
 
 ### 6.5 Configuration-gated capabilities
 
-Four capability groups are present but **inactive unless configured**. They must be
+These capability groups are present but **inactive unless configured**. They must be
 switched on before an evaluation or acceptance run, or they will appear absent:
 
 | Capability | Requirement |
 |---|---|
-| DOM-XSS, WebSocket testing | Dynamic mode — `--dynamic` and the `[browser]` extra |
+| DOM-XSS, browser-storage secrets, postMessage | The `[browser]` extra (Playwright + Chromium); run in every active scan, browser crawl or not. `DAST_BROWSER_CHECKS=0` turns them off |
+| WebSocket testing, client-rendered routes | Dynamic mode — `--dynamic` and the `[browser]` extra |
 | Brute-force, rate-limit, smuggling, business-logic checks | `--allow-destructive` |
 | Blind SSRF / RFI / OOB SQLi / OOB command injection / OOB XXE | An OAST collaborator URL reachable from the target (`DAST_OAST_BASE_URL`) |
 | IDOR / BOLA | A second set of credentials for the cross-account differential |

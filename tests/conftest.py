@@ -15,6 +15,9 @@ os.environ.setdefault("DAST_AUTH_DISABLED", "1")
 # resolution step of the egress policy so no real lookups happen. tests/test_egress.py
 # exercises the resolved path with a stubbed resolver.
 os.environ.setdefault("DAST_EGRESS_RESOLVE", "0")
+# The checks that drive a real browser would open the fictional hosts for real;
+# tests that want them set DAST_BROWSER_CHECKS=1 against a local server.
+os.environ.setdefault("DAST_BROWSER_CHECKS", "0")
 
 import pytest  # noqa: E402
 

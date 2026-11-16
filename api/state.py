@@ -174,6 +174,13 @@ def session_refresh_seconds() -> int:
     return _env_int("DAST_SESSION_REFRESH_SECONDS", 1500)
 
 
+def browser_checks_enabled() -> bool:
+    """Whether an active scan runs the checks that need a browser (DOM XSS, client
+    storage, postMessage): when Playwright is installed, unless
+    ``DAST_BROWSER_CHECKS=0``. They add about a second per page they render."""
+    return os.environ.get("DAST_BROWSER_CHECKS", "1").strip() != "0" and dom_available()
+
+
 def post_pass_timeout_seconds() -> int:
     """Wall-clock budget shared by the post-scan steps (TLS configuration, smuggling,
     mail DNS, cloud storage, WebSocket, session fixation, logout, auth coverage).
@@ -2006,6 +2013,13 @@ class AppState(IdentityMixin):
                 "rendering for single-page applications. WebSocket endpoints are only "
                 "observed in this mode, so WebSocket security was not tested."
             )
+        if record.active and not record.imported_inputs and not browser_checks_enabled():
+            warnings.append(
+                "No browser was available to the scan (Playwright is not installed, or "
+                "DAST_BROWSER_CHECKS=0), so the checks that run the page's own script "
+                "were not run: DOM-based XSS, secrets in browser storage, and "
+                "postMessage origin validation."
+            )
         if not (
             record.login
             or record.auth_headers
@@ -2507,10 +2521,15 @@ class AppState(IdentityMixin):
         self, record: ScanRecord, stack: AsyncExitStack,
         engine: Any = None,
     ) -> PlaywrightDomRenderer | None:
-        """A browser renderer for DOM XSS — only in dynamic mode and only when
-        Playwright is installed (otherwise DOM XSS is skipped gracefully). It
-        renders inside the scan's session, as the crawl did."""
-        if not record.active or not record.dynamic or not dom_available():
+        """A browser renderer for the checks that need one (DOM XSS, client storage,
+        postMessage), whenever Playwright is installed. It renders inside the scan's
+        session, as the crawl did.
+
+        These checks need a browser to run the page's script, not a browser crawl:
+        built only in browser mode, a scan with JavaScript rendering off skipped them
+        and said nothing, and DVWA's DOM XSS page went untested (proof run,
+        2026-11-16). ``DAST_BROWSER_CHECKS=0`` turns them off."""
+        if not record.active or not browser_checks_enabled():
             return None
         session = self._browser_seed(record, engine) if engine is not None else None
         renderer = PlaywrightDomRenderer(self.scope, session=session)

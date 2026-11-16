@@ -10,16 +10,24 @@ The renderer is injected so the check's logic is testable without a browser; the
 real one (:class:`PlaywrightDomRenderer`) is used only when dynamic mode is on and
 Playwright is installed. Execution is genuine (browser-confirmed), so confidence is
 high.
+
+Proof run (2026-11-16): DVWA's DOM page and Juice Shop's search were both missed.
+The payloads went into the query fully percent-encoded and guarded with ``&&``; a page
+that decodes its URL with ``decodeURI`` keeps ``%26``, ``%3D`` and ``%2F`` as they
+are, so no payload ever ran there. A link carries ``<script>`` as typed and the
+browser encodes what it must, so the probe URL does the same. And a hash-routed app's
+parameters (``/#/search?q=``) were not a source the check tried: they never reach the
+server, so this is the only check that can test them.
 """
 
 from __future__ import annotations
 
 import uuid
 from typing import Protocol, runtime_checkable
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
 from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
-from scanner.transport import Prober
+from scanner.transport import Prober, ProbeRequest
 
 from ..cvss import REFLECTED_XSS
 from ..engine import Finding, Severity
@@ -37,7 +45,9 @@ class DomRenderer(Protocol):
 
 
 def _payloads(sentinel: str) -> list[str]:
-    call = f"window.__dastdom&&window.__dastdom('{sentinel}')"
+    # A bare call: ``&&`` would end the value in a query (and ``%26`` is never decoded
+    # by decodeURI). The renderer always exposes the binding.
+    call = f"__dastdom('{sentinel}')"
     return [
         f'"><img src=x onerror="{call}">',
         f"<img src=x onerror={call}>",
@@ -46,16 +56,57 @@ def _payloads(sentinel: str) -> list[str]:
     ]
 
 
+#: What a payload keeps as typed in a URL: all but the characters that would end or
+#: change the value (``&``, ``#``, ``+``, ``%``) and what a URL cannot carry (spaces,
+#: controls, non-ASCII). The browser encodes the rest as it does for a clicked link.
+_AS_TYPED = "!$'()*,/:;=?@<>\"[]{}|\\^`"
+
+
+def _pair(name: str, value: str, *, typed: bool = False) -> str:
+    return f"{quote(name, safe='')}={quote(value, safe=_AS_TYPED if typed else '')}"
+
+
 def _with_param(url: str, name: str, value: str) -> str:
     parts = urlsplit(url)
-    return urlunsplit(
-        (parts.scheme, parts.netloc, parts.path, urlencode({name: value}), parts.fragment)
-    )
+    return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                       _pair(name, value, typed=True), parts.fragment))
+
+
+def route_query(url: str) -> tuple[str, list[tuple[str, str]]] | None:
+    """The route and parameters of a hash-routed URL: ``/#/search?q=apple`` →
+    ``("/search", [("q", "apple")])``. None for any other URL."""
+    fragment = urlsplit(url).fragment
+    if not fragment.startswith(("/", "!/")) or "?" not in fragment:
+        return None
+    route, _, query = fragment.partition("?")
+    pairs = parse_qsl(query, keep_blank_values=True)
+    return (route, pairs) if pairs else None
+
+
+def _with_route_param(endpoint: str, route: str, pairs: list[tuple[str, str]],
+                      name: str, value: str) -> str:
+    query = "&".join(_pair(k, value, typed=True) if k == name else _pair(k, v)
+                     for k, v in pairs)
+    return f"{endpoint}#{route}?{query}"
 
 
 def _with_fragment(url: str, value: str) -> str:
     parts = urlsplit(url)
     return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, value))
+
+
+async def _server_wrote(prober: Prober | None, url: str, payload: str) -> bool:
+    """Whether the server's own page carries the payload as sent. A browser runs a
+    reflected payload as readily as a DOM one, so DVWA's reflected-XSS page was also
+    reported as DOM-based (proof run, 2026-11-16); the reflected check reports it."""
+    if prober is None:
+        return False
+    try:
+        result = await prober.send(ProbeRequest("GET", url, marker="dom-xss-reflection"))
+    except Exception:  # noqa: BLE001 — unknown: keep the browser's verdict
+        return False
+    tx = result.transaction
+    return tx is not None and payload in (tx.text or "")
 
 
 _REMEDIATION = (
@@ -84,7 +135,26 @@ class DomXssCheck(FlowCheck):
         findings: list[Finding] = []
         tested: set[str] = set()
 
-        # 1) Query-parameter sources on discovered inputs.
+        # 1) Hash-route parameters (/#/search?q=): only the page's script reads them,
+        #    so no server-side check can test them. They go first.
+        for url in endpoints:
+            parsed = route_query(url)
+            if parsed is None:
+                continue
+            route, pairs = parsed
+            endpoint = canonical_endpoint(url)
+            for name in dict(pairs):
+                key = f"{endpoint}#{route}?{name}"
+                if key in tested or len(tested) >= _MAX_TARGETS:
+                    continue
+                tested.add(key)
+                hit = await self._probe(
+                    lambda p, e=endpoint, r=route, ps=pairs, n=name:
+                    _with_route_param(e, r, ps, n, p))
+                if hit is not None:
+                    findings.append(self._finding(f"{endpoint}#{route}", f"route:{name}", hit[0]))
+
+        # 2) Query-parameter sources on discovered inputs.
         for inp in inputs:
             if inp.location is not InputLocation.QUERY:
                 continue
@@ -93,10 +163,10 @@ class DomXssCheck(FlowCheck):
                 continue
             tested.add(key)
             hit = await self._probe(lambda p, i=inp: _with_param(i.url, i.name, p))
-            if hit is not None:
-                findings.append(self._finding(inp.url, f"query:{inp.name}", hit))
+            if hit is not None and not await _server_wrote(prober, *hit):
+                findings.append(self._finding(inp.url, f"query:{inp.name}", hit[0]))
 
-        # 2) Fragment source (location.hash) on each unique endpoint.
+        # 3) Fragment source (location.hash) on each unique endpoint.
         for url in endpoints:
             endpoint = canonical_endpoint(url)
             key = f"{endpoint}#"
@@ -105,14 +175,15 @@ class DomXssCheck(FlowCheck):
             tested.add(key)
             hit = await self._probe(lambda p, e=endpoint: _with_fragment(e, p))
             if hit is not None:
-                findings.append(self._finding(endpoint, "fragment", hit))
+                findings.append(self._finding(endpoint, "fragment", hit[0]))
         return findings
 
-    async def _probe(self, make_url) -> str | None:  # type: ignore[no-untyped-def]
+    async def _probe(self, make_url) -> tuple[str, str] | None:  # type: ignore[no-untyped-def]
+        """The URL and payload that ran in the browser, or None."""
         for payload in _payloads(sentinel := "dd" + uuid.uuid4().hex[:10]):
             url = make_url(payload)
             if await self._renderer.probe(url, sentinel):  # type: ignore[union-attr]
-                return url
+                return url, payload
         return None
 
     def _finding(self, url: str, source: str, proof_url: str) -> Finding:
