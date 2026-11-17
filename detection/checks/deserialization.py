@@ -24,7 +24,11 @@ from ..cvss import DESERIALIZATION_EXPOSURE
 from ..engine import Finding, Severity
 from .base import PassiveCheck
 
-# Each signature: (label, compiled pattern matched against the *decoded* value).
+# Each signature: (label, compiled pattern matched at the *start* of the decoded value).
+# A serialized blob begins with its magic bytes; searched for anywhere, the two or
+# three characters of a base64 signature turn up by chance inside any long random
+# token. An Auth.js session cookie (an encrypted JWE, ``eyJhbGciOiJkaXIi…``) was
+# reported as a "Python pickle" that way on a Node.js app.
 _SIGNATURES: tuple[tuple[str, re.Pattern[str]], ...] = (
     # Java: raw stream is AC ED 00 05 → base64 begins "rO0AB"; hex form "aced0005".
     ("Java serialized object", re.compile(r"rO0AB|\xac\xed\x00\x05|aced0005", re.IGNORECASE)),
@@ -56,9 +60,9 @@ class DeserializationCheck(PassiveCheck):
         findings: list[Finding] = []
         seen: set[str] = set()
         for value, location in self._client_values(tx):
-            decoded = unquote(value)
+            decoded = unquote(value).strip().strip('"')
             for label, pattern in _SIGNATURES:
-                if pattern.search(decoded):
+                if pattern.match(decoded):
                     key = f"{label}:{location}"
                     if key in seen:
                         break

@@ -641,6 +641,10 @@ class ServerBannerCheck(PassiveCheck):
     cvss = MINOR_EXPOSURE
 
     _HEADERS = ("server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version", "x-generator")
+    #: Headers that exist only to advertise the stack. Without a version they are
+    #: still worth removing (ZAP reports X-Powered-By on its own); a bare ``Server``
+    #: is not, since nearly every server and CDN sends one.
+    _ADVERTISING = ("x-powered-by", "x-aspnet-version", "x-aspnetmvc-version", "x-generator")
     _HAS_VERSION = re.compile(r"\d+\.\d+")
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
@@ -650,7 +654,7 @@ class ServerBannerCheck(PassiveCheck):
             if k in tx.response_headers and self._HAS_VERSION.search(tx.response_headers[k])
         }
         if not disclosed:
-            return []
+            return self._technology_only(tx)
 
         evidence: dict[str, Any] = {"headers": disclosed}
         matches = []
@@ -690,6 +694,40 @@ class ServerBannerCheck(PassiveCheck):
                 # The version string in the header is an observed fact. (Whether the
                 # matched CVEs are exploitable on this build is not — see
                 # evidence["verification"] when CVEs are attached.)
+                verified=True,
+            )
+        ]
+
+
+    def _technology_only(self, tx: HttpTransaction) -> list[Finding]:
+        """A note for ``X-Powered-By: Next.js`` and the like: the framework, without a
+        version. A local Next.js app sent it on every page and nothing reported it."""
+        named = {k: tx.response_headers[k] for k in self._ADVERTISING
+                 if (tx.response_headers.get(k) or "").strip()}
+        if not named:
+            return []
+        return [
+            Finding(
+                check_id=self.check_id,
+                title="Technology disclosed in response headers",
+                subject="technology " + ", ".join(
+                    f"{k}: {v}".lower() for k, v in sorted(named.items())),
+                severity=Severity.INFO,
+                confidence=0.9,
+                cwe=self.cwe,
+                target_url=tx.url,
+                location="header",
+                method=tx.method,
+                owasp=self.owasp,
+                evidence={
+                    "headers": named,
+                    "note": "The header names the framework but no version, so it maps "
+                    "to no known CVE; it only tells an attacker which exploits to try.",
+                },
+                remediation=(
+                    "Remove the header (Next.js: poweredByHeader: false in next.config; "
+                    "Express: app.disable('x-powered-by'); PHP: expose_php = Off)."
+                ),
                 verified=True,
             )
         ]

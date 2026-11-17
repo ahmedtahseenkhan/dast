@@ -121,10 +121,11 @@ class PinnedTransport(httpx.AsyncHTTPTransport):
     For a request whose host is a name, the host is resolved through the egress
     module's cached resolver — the same cache the scope guard used, so there is one
     resolution per host per process — every address is judged, and the request is
-    rewritten to the chosen IP literal. The original ``Host`` header and the TLS
-    SNI (``request.extensions["sni_hostname"]``) are preserved, so the server sees
-    the name it expects and certificate verification (where enabled) still checks
-    the hostname. The rewrite happens only here, inside the transport: cookies,
+    rewritten to the chosen IP literal. The request's ``Host`` header (the original
+    name, or a forged one a check set) and the TLS SNI
+    (``request.extensions["sni_hostname"]``) are preserved, so the server sees the
+    Host it was sent and certificate verification (where enabled) still checks the
+    hostname. The rewrite happens only here, inside the transport: cookies,
     redirects and scope checks at the client layer keep seeing the original URL.
 
     Pinning is skipped for IP-literal hosts, when ``DAST_EGRESS_RESOLVE=0``, and
@@ -146,7 +147,13 @@ class PinnedTransport(httpx.AsyncHTTPTransport):
             self.pinned = {}
         self.pinned[host] = pinned
         headers = httpx.Headers(request.headers)
-        headers["Host"] = request.url.netloc.decode("ascii")
+        # The Host header is the request's own: httpx set it from the URL, or a check
+        # set it on purpose (a forged Host is how DNS rebinding and Host-header
+        # poisoning are tested). Overwriting it sent the real name instead, so every
+        # such test of a named target saw the real site and reported it as accepting
+        # any Host. Only the address connected to changes here.
+        if "host" not in headers:
+            headers["Host"] = request.url.netloc.decode("ascii")
         extensions = dict(request.extensions)
         if request.url.scheme == "https":
             extensions["sni_hostname"] = host

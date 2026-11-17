@@ -41,6 +41,30 @@ def ws_endpoint(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", "", ""))
 
 
+#: Live-reload sockets that development servers open in every page they serve. They
+#: carry file-change notices, never user data, and production builds do not serve
+#: them. Next.js's ``/_next/webpack-hmr`` was reported as cross-site WebSocket
+#: hijacking (High) and cleartext transport (Medium) on a local Next.js app.
+_DEV_SOCKETS: tuple[tuple[str, str], ...] = (
+    ("/_next/webpack-hmr", "Next.js development server"),
+    ("/_next/turbopack-hmr", "Next.js development server (Turbopack)"),
+    ("/sockjs-node", "webpack-dev-server"),
+    ("/ng-cli-ws", "Angular CLI development server"),
+    ("/livereload", "LiveReload"),
+    ("/browser-sync/socket.io", "BrowserSync"),
+)
+
+
+def dev_server_socket(url: str) -> str | None:
+    """The development server that serves ``url``'s live-reload socket, or None when it
+    is an application socket."""
+    path = (urlsplit(url).path or "/").rstrip("/").lower()
+    for prefix, server in _DEV_SOCKETS:
+        if path == prefix or path.startswith(prefix + "/"):
+            return server
+    return None
+
+
 def unencrypted_ws(urls: list[str]) -> list[WsWeakness]:
     """Flag plain ``ws://`` endpoints, one per endpoint. Pure — the URL scheme is the
     whole signal."""

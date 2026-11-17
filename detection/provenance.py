@@ -61,7 +61,7 @@ _OBSERVED_IDS = frozenset({
     "security-headers", "csp-weak-directive", "csp-unsafe-inline", "csp-unsafe-eval",
     "csp-arbitrary-source", "csp-base-uri", "csp-frame-ancestors", "insecure-cookie",
     "persistent-session-cookie", "session-hygiene", "missing-sri", "missing-sri-script",
-    "missing-sri-stylesheet", "sensitive-response-cacheable", "missing-csrf-token",
+    "missing-sri-stylesheet", "sensitive-response-cacheable",
     "static-csrf-token", "jwt-weakness",
     # What the target serves or discloses.
     "server-version-disclosure", "html-comment-disclosure", "error-message-disclosure",
@@ -83,6 +83,10 @@ _OBSERVED_IDS = frozenset({
 })
 
 _INFERRED_IDS = frozenset({
+    # A defence not visible in the page: a form without a token field may still be
+    # defended by a header token, a SameSite cookie or an Origin check (a Next.js
+    # server action), which only a cross-site submission shows.
+    "missing-csrf-token",
     # A control that did not appear across repeated attempts.
     "weak-lockout", "missing-rate-limiting", "otp-no-rate-limit",
     "password-reset-rate-limit", "registration-weaknesses",
@@ -138,3 +142,17 @@ def provenance_for(check_id: str, *, kind: str = "", title: str = "",
     if (title or "").lower().startswith(_TENTATIVE_TITLES):
         level = INFERRED
     return level
+
+
+def needs_manual_check(finding: Any) -> bool:
+    """Inferred, or confirmable but not confirmed when replayed: a person should look
+    before anyone acts on it.
+
+    Reports rate risk, claim compliance gaps and say "confirmed" from the rest only.
+    The ``verified`` flag alone said too much: it means the signal reproduced, and a
+    difference between two responses reproduces as well as a working exploit does
+    (app.nexusline.io's report showed "89% verified" and a check mark on 20 LDAP
+    findings that were two validation errors)."""
+    if finding.provenance == INFERRED:
+        return True
+    return finding.provenance == CONFIRMED and not finding.verified

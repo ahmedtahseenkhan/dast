@@ -74,7 +74,9 @@ class LdapInjectionCheck(ActiveCheck):
                         # against a baseline that had none.
                         transaction=trig.transaction)]
 
-        confirmed = await self._filter_differential(inp, prober, base_value)
+        confirmed = await self._filter_differential(
+            inp, prober, base_value, base.transaction.status_code
+        )
         if confirmed:
             evidence, proof = confirmed
             # The wildcard response from the reproducing pair: it carries the
@@ -82,9 +84,16 @@ class LdapInjectionCheck(ActiveCheck):
             return [self._finding(inp, "filter-differential", evidence, 0.7, transaction=proof)]
         return []
 
-    async def _filter_differential(self, inp, prober, base_value):  # type: ignore[no-untyped-def]
+    async def _filter_differential(self, inp, prober, base_value, base_status):  # type: ignore[no-untyped-def]
         """Returns (evidence, wildcard transaction) when the differential holds AND
-        reproduces, else ``None``."""
+        reproduces, else ``None``.
+
+        The wildcard broadens a filter the baseline value already ran, so it must be
+        answered the way the baseline was, with a success. Two rejections differ only
+        where each error message echoes its own input: app.nexusline.io answered both
+        values of an id parameter with FastAPI's 422 ("found * at 36", "found ) at
+        36"), the payloads never reached a query, and 20 ids were reported as LDAP
+        injection."""
 
         async def pair():  # type: ignore[no-untyped-def]
             w = await prober.send(mutate(inp, base_value + LDAP_WILDCARD))
@@ -96,13 +105,18 @@ class LdapInjectionCheck(ActiveCheck):
             # nothing to do with an LDAP filter. Only compare application responses.
             if not is_application(w.transaction) or not is_application(f.transaction):
                 return None
+            if w.transaction.status_code >= 400 or w.transaction.status_code != base_status:
+                return None
             wn = normalize(w.transaction.text, base_value + LDAP_WILDCARD)
             fn = normalize(f.transaction.text, base_value + LDAP_FALSE)
             sim = ratio(wn, fn)
             if sim < _DIFFERENT and wn:  # broaden vs false diverge → input hit the filter
                 return {"wildcard_payload": base_value + LDAP_WILDCARD,
                         "false_payload": base_value + LDAP_FALSE,
-                        "similarity_wildcard_vs_false": round(sim, 3)}, w.transaction
+                        "similarity_wildcard_vs_false": round(sim, 3),
+                        "statuses": f"baseline {base_status}, wildcard "
+                                    f"{w.transaction.status_code}, false "
+                                    f"{f.transaction.status_code}"}, w.transaction
             return None
 
         first = await pair()

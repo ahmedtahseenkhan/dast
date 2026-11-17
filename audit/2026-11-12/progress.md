@@ -533,8 +533,79 @@ Found and not fixed:
 - Angular forms the page's script submits (no action, no method) are read as GET forms
   to the current URL: a few useless inputs on `/`, no findings.
 
+### NexusLine scan and the GRC review (2026-11-16)
+
+app.nexusline.io (the product owner's own GRC app; go-ahead given) was scanned signed
+in as its demo tenant (browser login, 5 rps, logout, password, MFA and organisation
+security settings excluded). The GRC team checked the report against their code: 21 of
+28 findings were false, including all 20 High. Each defect below was fixed as a class.
+
+- *A forged Host header never left the scanner.* The IP-pinning transport rewrote
+  every request's `Host` to the real name, so DNS rebinding (and the password-reset
+  Host-header test) reported any named target as serving the app for any Host:
+  NexusLine answers 403, ginandjuice.shop 421. A Host header the request carries is
+  now kept; only the address connected to changes (`tests/test_engine_pinning.py`,
+  through the real engine and the real check).
+- *LDAP injection from two validation errors.* The filter differential compared the
+  wildcard and false-clause responses with each other only. NexusLine's id parameters
+  answered both with FastAPI's 422 (replayed: "invalid character: found `*` at 36" and
+  "invalid length: found 51"), 87% alike, under the 90% cutoff. The wildcard must now
+  be answered as the baseline was, with a success (`tests/test_injection_variants.py`,
+  the real bodies). NoSQL and XPath already compare against the baseline.
+- *PR:N on endpoints that need a login.* After an authenticated scan each finding's
+  request is sent once more without credentials, once per endpoint, from a fresh engine
+  (`detection/login_required.py`): an auth challenge sets PR:L (the severity follows the
+  score when it leaves its band), the app serving it records that a login is not
+  needed. The issue list and the brief read their exposure from it.
+- *Reports said more than the evidence.* `needs_manual_check` (inferred, or confirmable
+  but not confirmed on replay) is now the one rule: the HTML posture, the brief's
+  posture and headline, the compliance section, the compliance report (a control with
+  only such findings is "to confirm", not a gap) and the priority score rate from the
+  rest and name the others "to confirm". "89% verified" and the per-finding "✓
+  verified" (a reproduced difference reproduces too) became "Confirmed or observed N
+  of M" and confirmed / observed / inferred: confirm by hand, in the report and the UI.
+  "These findings are real" is gone from the partial-scan narrative. "Inputs tested"
+  showed the inputs the crawl found (333); it is now tested of total (106 of 273), with
+  the found count beside it, in the report, the brief and the UI. DNS rebinding moved
+  from server-side request forgery to request handling flaws
+  (`tests/test_report_claims_nexusline.py`, `tests/test_login_required.py`,
+  `tests/test_compliance_report.py`).
+
+Real, for the GRC team: TLS 1.0/1.1 at the Cloudflare edge, a 500 on a NUL byte in
+free-text GET filters, CSP `unsafe-inline`, DMARC `p=none`, no security.txt.
+
+### Social Scheduling SaaS scan and its owner's review (2026-11-17)
+
+A local Next.js app (the product owner's, `localhost:3810`, publishing mocked) scanned as
+`member@demo.test` with `reviewer@demo.test` as the second identity (the owner account
+has MFA). The owner checked all 40 findings against the code and the running app: none
+of the 8 High or 2 Medium held. Fixed as classes:
+
+- *A refusal with status 200 read as access.* The settings pages show "Only owners and
+  admins can manage the team." to everyone else, with 200; two such pages, one per
+  identity, were seven High vertical privilege escalations. `refusal_in_page`
+  (`detection/signed_in.py`, visible text only) now stops vertical escalation,
+  authorization bypass, IDOR, API-auth-not-enforced and the login-required replay from
+  reading one as access.
+- *Development server sockets.* Next.js's `/_next/webpack-hmr` was CSWSH (High) and
+  ws:// (Medium). Known live-reload sockets (Next.js, webpack-dev-server, Angular CLI,
+  LiveReload, BrowserSync; `scanner/websocket.py`) are not tested as the application;
+  the coverage warnings say a development build is being served.
+- *A JWE called a Python pickle.* Serialization signatures were searched anywhere in a
+  value, and three base64 characters turn up by chance in any long token. They now
+  match only at the start, where a serialized blob's magic bytes are.
+- *One Sign-out form, 19 CSRF findings.* One finding per form (action and fields are
+  its subject; host-level, so the pages are listed), and forms the framework defends by
+  Origin (Next.js server actions, SvelteKit form actions) are skipped. The finding is
+  inferred now: its own note always said a header token or SameSite cookie is invisible.
+- *A redirect as "serves any Host".* DNS rebinding needs content: both the real-Host and
+  forged-Host answers must be 2xx (the root answered 307 to /login for both).
+- *Missed:* `X-Powered-By: Next.js` (no version) is now a note naming the header.
+
+`tests/test_nextjs_false_positives.py` (7), plus the CSRF and Host tests; each fails
+against the code before it.
+
 ## Still open (in order)
 
-1. Proof run, rest: the NexusLine-like fixture SPA run repeatedly; NexusLine only with
-   the product owner's go-ahead.
+1. Proof run, rest: the NexusLine-like fixture SPA run repeatedly.
 2. Mobile (deferred by the product owner, 2026-11-15).

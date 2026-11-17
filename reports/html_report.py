@@ -18,14 +18,16 @@ from __future__ import annotations
 import json
 import math
 from collections import Counter
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from html import escape
 from urllib.parse import urlsplit
 
 from detection import Finding, Severity, Stride
 from detection.attribution import EDGE
-from detection.provenance import CONFIRMED, INFERRED, OBSERVED
+from detection.provenance import CONFIRMED, INFERRED, OBSERVED, needs_manual_check
 
+from .completeness import input_counts
 from .diff import render_diff_html
 from .fixes import fixes_for
 from .mitre import techniques_for
@@ -486,7 +488,7 @@ def _donut_svg(summary: dict[str, int]) -> str:
       <div class="donut-legend">{"".join(legend)}</div>"""
 
 
-def _risk_gauge(summary: dict[str, int], posture_word: str) -> str:
+def _risk_gauge(summary: dict[str, int], posture_word: str, posture_note: str = "") -> str:
     kpis = "".join(
         f'<div class="kpi"><div class="k-val" style="color:{_SEV_COLOR[s]}">'
         f'{summary.get(str(s), 0)}</div>'
@@ -501,11 +503,32 @@ def _risk_gauge(summary: dict[str, int], posture_word: str) -> str:
       <div>
         <div class="kpis">{kpis}</div>
         <div class="meter">{mark}</div>
-        <div class="risk-word">Aggregated risk posture: <b>{escape(posture_word)}</b></div>
+        <div class="risk-word">Aggregated risk posture: <b>{escape(posture_word)}</b>{
+            f" (+ {escape(posture_note)})" if posture_note else ""}</div>
       </div>"""
 
 
-def _risk_posture(summary: dict[str, int], complete: bool = True) -> tuple[str, str]:
+_POSTURE_SEVERITY = {"Critical": 0, "High": 1, "Elevated": 2, "Low": 3}
+
+
+def _risk_posture(findings: list[Finding], complete: bool = True) -> tuple[str, str, str]:
+    """The posture word and colour from the settled findings, and a note naming the
+    inferred ones that would rate higher ("20 high to confirm"), or "".
+
+    An inferred finding needs a person to look before it means anything, so it does
+    not set the posture: twenty inferred LDAP findings made app.nexusline.io "High",
+    and all were false (detection/provenance.py, needs_manual_check)."""
+    settled = Counter(str(f.severity) for f in findings if not needs_manual_check(f))
+    word, color = _posture_of(settled, complete)
+    unsettled = Counter(str(f.severity) for f in findings if needs_manual_check(f))
+    rank = _POSTURE_SEVERITY.get(word, 9)
+    worse = [s for i, s in enumerate((_CRIT, _HIGH, _MED, _LOW))
+             if i < rank and unsettled.get(str(s))]
+    note = f"{unsettled[str(worse[0])]} {worse[0]} to confirm" if worse else ""
+    return word, color, note
+
+
+def _posture_of(summary: Mapping[str, int], complete: bool) -> tuple[str, str]:
     if summary.get("critical", 0):
         return "Critical", _SEV_COLOR[_CRIT]
     if summary.get("high", 0):
@@ -521,8 +544,9 @@ def _risk_posture(summary: dict[str, int], complete: bool = True) -> tuple[str, 
 
 def _stat_tiles(summary: dict[str, int], report: ScanReport, findings: list[Finding]) -> str:
     total = summary.get("total", 0)
-    verified = sum(1 for f in findings if f.verified)
-    vpct = f"{round(verified / total * 100)}%" if total else "—"
+    # Confirmed or observed directly; the rest were inferred and need a manual check.
+    # "Verified" counted a reproduced signal, which an inferred difference also is.
+    settled = sum(1 for f in findings if not needs_manual_check(f))
     stats = report.stats or {}
     tiles: list[tuple[str, str, str | None]] = [
         ("Total findings", str(total), None),
@@ -530,15 +554,17 @@ def _stat_tiles(summary: dict[str, int], report: ScanReport, findings: list[Find
          _SEV_COLOR[_CRIT] if summary.get("critical") else None),
         ("High", str(summary.get("high", 0)),
          _SEV_COLOR[_HIGH] if summary.get("high") else None),
-        ("Verified", vpct, None),
+        ("Confirmed or observed", f"{settled} of {total}" if total else "—", None),
     ]
     closed = len(report.closed_findings)
     if closed:
         tiles.append(("Closed by triage", str(closed), None))
     if stats.get("pages_crawled") is not None:
         tiles.append(("Pages tested", str(stats["pages_crawled"]), None))
-    if stats.get("injectable_inputs") is not None:
-        tiles.append(("Inputs tested", str(stats["injectable_inputs"]), None))
+    counts = input_counts(stats)
+    if counts is not None:
+        tested, of = counts
+        tiles.append(("Inputs tested", f"{tested} of {of}" if tested != of else str(of), None))
 
     def _tile(lab: str, val: str, color: str | None) -> str:
         style = f' style="color:{color}"' if color else ""
@@ -554,21 +580,37 @@ def _compliance(summary: dict[str, int], findings: list[Finding], complete: bool
     A DAST can evidence a weakness; it cannot prove a control is met. So a framework
     with no relevant findings reads "no issues observed", never "passed" — the same
     rule the compliance report states in its disclaimer."""
-    has_real = any(summary.get(str(s), 0) for s in (_CRIT, _HIGH, _MED))
-    has_high = bool(summary.get("critical") or summary.get("high"))
-    # A note (the coverage note, security.txt, robots.txt) is no evidence of a gap.
-    exposes_data = any(
-        f.cwe in {"CWE-200", "CWE-311", "CWE-312", "CWE-89", "CWE-284", "CWE-285"}
-        for f in findings if f.kind != "note"
-    )
+    del summary  # the gaps are read off the findings, settled ones apart
+    # A gap is claimed from settled findings only. One that rests on inferred findings
+    # alone reads "to confirm": twenty inferred LDAP findings put PCI DSS and GDPR "Gaps
+    # found" on app.nexusline.io's report, and all were false.
+    settled = [f for f in findings if not needs_manual_check(f)]
+    unsettled = [f for f in findings if needs_manual_check(f)]
+
+    def gaps(group: list[Finding]) -> dict[str, bool]:
+        sev = Counter(str(f.severity) for f in group)
+        has_real = any(sev.get(str(s), 0) for s in (_CRIT, _HIGH, _MED))
+        has_high = bool(sev.get("critical") or sev.get("high"))
+        # A note (the coverage note, security.txt, robots.txt) is no evidence of a gap.
+        exposes_data = any(
+            f.cwe in {"CWE-200", "CWE-311", "CWE-312", "CWE-89", "CWE-284", "CWE-285"}
+            for f in group if f.kind != "note"
+        )
+        return {"PCI DSS 4.0": has_real, "GDPR": has_high or exposes_data,
+                "OWASP ASVS L1": has_real}
+
+    found, inferred = gaps(settled), gaps(unsettled)
     items = [
-        ("PCI DSS 4.0", not has_real, "Req. 6.2.4 — protect against common attacks"),
-        ("GDPR", not (has_high or exposes_data), "Art. 5(1)(f), 32 — integrity & confidentiality"),
-        ("OWASP ASVS L1", not has_real, "Verification requirements"),
+        ("PCI DSS 4.0", "Req. 6.2.4 — protect against common attacks"),
+        ("GDPR", "Art. 5(1)(f), 32 — integrity & confidentiality"),
+        ("OWASP ASVS L1", "Verification requirements"),
     ]
-    def verdict(ok: bool) -> tuple[str, str]:
-        if not ok:
+
+    def verdict(name: str) -> tuple[str, str]:
+        if found[name]:
             return "c-fail", "✖ Gaps found"
+        if inferred[name]:
+            return "", "To confirm (inferred findings only)"
         # A scan that did not finish observed nothing about the rest of the target.
         if complete:
             return "c-pass", "No issues observed"
@@ -576,18 +618,19 @@ def _compliance(summary: dict[str, int], findings: list[Finding], complete: bool
 
     cards = "".join(
         f'<div class="comp-item"><div class="c-name">{escape(name)}</div>'
-        f'<div class="c-stat {verdict(ok)[0]}">{verdict(ok)[1]}</div>'
+        f'<div class="c-stat {verdict(name)[0]}">{verdict(name)[1]}</div>'
         f'<div class="muted" style="font-size:11.5px;margin-top:4px">{escape(note)}</div></div>'
-        for name, ok, note in items
+        for name, note in items
     )
-    failed = _by_owasp(findings)
-    fails_html = ""
-    real_fails = [(lbl, n) for lbl, n in failed if lbl != "Category not determined"]
-    if real_fails:
-        rows = "".join(f"<li>{escape(lbl)} — {n} finding(s)</li>" for lbl, n in real_fails)
-        fails_html = (f'<div class="comp-fails"><b>Failed control areas:</b>'
-                      f'<ul style="margin:6px 0 0;padding-left:18px">{rows}</ul></div>')
-    return f'<div class="comp">{cards}</div>{fails_html}'
+
+    def areas(group: list[Finding], heading: str) -> str:
+        rows = "".join(f"<li>{escape(lbl)} — {n} finding(s)</li>"
+                       for lbl, n in _by_owasp(group) if lbl != "Category not determined")
+        return (f'<div class="comp-fails"><b>{heading}:</b>'
+                f'<ul style="margin:6px 0 0;padding-left:18px">{rows}</ul></div>') if rows else ""
+
+    return (f'<div class="comp">{cards}</div>{areas(settled, "Failed control areas")}'
+            f'{areas(unsettled, "Control areas to confirm (inferred findings)")}')
 
 
 def _network_panel(report: ScanReport) -> str:
@@ -682,22 +725,45 @@ def _analysis(report: ScanReport, findings: list[Finding], summary: dict[str, in
     ]
     parts.append("Of these: " + ", ".join(kind_bits) + ".")
     if not done.complete:
-        parts.append(f"It <b>did not complete</b>: {escape(done.reason)} These findings are "
-                     "real, but they are not the whole picture.")
+        parts.append(f"It <b>did not complete</b>: {escape(done.reason)} The findings below "
+                     "are what it reached, not the whole picture.")
     sev_bits = [f"{summary[str(s)]} {str(s)}" for s in _SEV_SEQ if summary.get(str(s), 0)]
     if sev_bits:
         parts.append("By severity: " + ", ".join(sev_bits) + ".")
-    prio = summary.get("critical", 0) + summary.get("high", 0)
+    serious = [f for f in findings if str(f.severity) in ("critical", "high")]
+    prio = sum(1 for f in serious if not needs_manual_check(f))
+    unsure = len(serious) - prio
     if prio:
-        parts.append(f"<b>{prio}</b> are high-severity or above — remediate these first.")
+        parts.append(f"<b>{prio}</b> confirmed or observed {'is' if prio == 1 else 'are'} "
+                     "high-severity or above — remediate these first.")
+    if unsure:
+        parts.append(f"<b>{unsure}</b> high-severity or above {'was' if unsure == 1 else 'were'}"
+                     " inferred and need a manual check before anyone acts on "
+                     f"{'it' if unsure == 1 else 'them'}.")
     # _by_owasp is in A01..A10 order (for the chart); "dominant" means the most findings.
     owasp = [kv for kv in _by_owasp(findings) if kv[0] != "Category not determined"]
     if owasp:
         top = max(owasp, key=lambda kv: kv[1])  # max keeps the first on a tie
         parts.append(f"The dominant category is <b>{escape(top[0])}</b> ({top[1]}).")
-    verified = sum(1 for f in findings if f.verified)
-    parts.append(f"{round(verified / total * 100)}% carry reproducible, verified evidence.")
+    by = Counter(f.provenance for f in findings)
+    check = sum(1 for f in findings if needs_manual_check(f))
+    bits = [f"{n} {label}" for n, label in (
+        (by[CONFIRMED] - sum(1 for f in findings
+                             if f.provenance == CONFIRMED and needs_manual_check(f)),
+         "confirmed"),
+        (by[OBSERVED], "observed directly"),
+    ) if n]
+    settled_txt = (_join_and(bits) if bits else "None") + " of the findings"
+    parts.append(f"{settled_txt[0].upper()}{settled_txt[1:]} "
+                 f"{'carries' if total == 1 else 'carry'} the evidence that establishes "
+                 f"{'it' if total == 1 else 'them'}" + (
+                     f"; <b>{check}</b> {'was' if check == 1 else 'were'} inferred or not "
+                     "confirmed when replayed, and need a manual check." if check else "."))
     return " ".join(parts)
+
+
+def _join_and(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
 
 
 _FILTER_JS = """
@@ -1068,7 +1134,11 @@ def _meta_table(vid: int, rep: Finding, sev: Severity) -> str:
     mitre = "".join(
         f'<span>{escape(tid)} — {escape(name)}</span><br>' for tid, name in _mitre(rep)
     ) or '<span class="muted">None applies</span>'
-    verified = " · ✓ verified" if rep.verified else ""
+    # How it was established, not whether a signal reproduced: an inferred finding
+    # whose difference reproduced carried "✓ verified" beside "confirm it by hand".
+    verified = (" · inferred: confirm by hand" if needs_manual_check(rep)
+                else " · ✓ confirmed" if rep.provenance == CONFIRMED
+                else " · observed directly")
     return f"""
       <table class="mtab">
         <tr><th>Vulnerability ID</th><td>{vid}</td></tr>
@@ -1214,11 +1284,17 @@ def _metadata_panel(report: ScanReport) -> str:
     for key, label in (
         ("pages_crawled", "Pages crawled"),
         ("links_found", "Links found"),
-        ("injectable_inputs", "Inputs tested"),
+        ("injectable_inputs", "Inputs found"),
         ("requests_sent", "Requests sent"),
     ):
         if stats.get(key) is not None:
             cells.append((label, escape(str(stats[key]))))
+    counts = input_counts(stats)
+    if counts is not None and "inputs_total" in stats:
+        tested, of = counts
+        capped = int(stats.get("inputs_capped") or 0)
+        cells.append(("Inputs tested", escape(
+            f"{tested} of {of}" + (f" ({capped} more over the per-scan limit)" if capped else ""))))
     if stats.get("stop_reason"):
         reason = escape(str(stats["stop_reason"]))
         cells.append(("Stop reason", f'<span style="color:#d03b3b">{reason}</span>'))
@@ -1364,7 +1440,7 @@ def render_html(report: ScanReport) -> str:
     findings = report.findings_sorted()
     groups = _group_findings(findings)
     complete = report.completeness.complete
-    posture_word, posture_color = _risk_posture(summary, complete)
+    posture_word, posture_color, posture_note = _risk_posture(findings, complete)
     strip, legend = _severity_strip(summary)
 
     findings_html = (
@@ -1433,6 +1509,8 @@ def render_html(report: ScanReport) -> str:
       <div class="posture" style="background:{posture_color}">
         <div class="p-lab">Risk posture</div>
         <div class="p-val">{escape(posture_word)}</div>
+        {f'<div class="p-lab" style="margin-top:4px">+ {escape(posture_note)}</div>'
+         if posture_note else ""}
       </div>
       <div class="exec-narr">{_analysis(report, findings, summary)}</div>
     </div>
@@ -1442,7 +1520,7 @@ def render_html(report: ScanReport) -> str:
   <div class="panel">
     <h2 class="sec">Detected vulnerabilities statistics ({total} findings)</h2>
     <div class="riskgrid">
-      {_risk_gauge(summary, posture_word)}
+      {_risk_gauge(summary, posture_word, posture_note)}
       <div class="donut-wrap">{_donut_svg(summary)}</div>
     </div>
     <div style="margin-top:16px">{strip}{legend}</div>

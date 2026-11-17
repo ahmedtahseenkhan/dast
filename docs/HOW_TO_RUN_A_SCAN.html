@@ -272,7 +272,7 @@
       <tr><th>Number</th><th>What it means</th></tr>
       <tr><td><b>Findings</b></td><td>How many issues were found</td></tr>
       <tr><td><b>Pages crawled</b></td><td>How many pages the scanner actually visited</td></tr>
-      <tr><td><b>Inputs tested</b></td><td>How many form fields / parameters it probed</td></tr>
+      <tr><td><b>Inputs tested</b></td><td>How many of the form fields / parameters it planned to test it actually tested, e.g. &ldquo;106 of 273&rdquo; when a time limit stopped it. The number found by the crawl is shown underneath</td></tr>
       <tr><td><b>Authenticated</b></td><td>Whether it was logged in (Yes/No)</td></tr>
     </table>
 
@@ -305,9 +305,13 @@
     <p>Findings are sorted by severity: <b>Critical → High → Medium → Low → Info</b>.
     Click one to open it:</p>
     <ul>
-      <li><b>Summary</b> shows the evidence. <b>Verified</b> means the scanner saw proof
-      in the site’s response. <b>Unverified</b> means it is a strong suspicion, and the
-      note says how to confirm it.</li>
+      <li><b>Summary</b> shows the evidence and how the finding was established.
+      <b>Confirmed</b> means the site demonstrated it in response to what the scanner
+      sent. <b>Observed</b> means it was read directly from what the site sent (a header,
+      a certificate, a DNS record). <b>Inferred: confirm by hand</b> means the scanner
+      concluded it from indirect signals, such as timing or a difference between two
+      responses. Check these before acting on them; the note says how. The risk rating
+      and compliance gaps count only confirmed and observed findings.</li>
       <li><b>Request</b> and <b>Response</b> show exactly what was sent and what came
       back. <b>Copy as cURL</b> gives you a command that reproduces it.</li>
       <li><b>Status</b> records your decision. Marking something <b>false positive</b>

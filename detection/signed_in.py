@@ -49,6 +49,45 @@ def shows_login_form(tx: HttpTransaction) -> bool:
     return _PASSWORD_FIELD.search(tx.text or "") is not None
 
 
+#: A page that answers 200 and says, in words, that the caller may not have it. A
+#: Next.js app showed every non-owner "Only owners and admins can manage the team." on
+#: its settings pages with status 200; two such refusals, one per identity, were seven
+#: High "vertical privilege escalation" findings.
+_REFUSAL = re.compile(
+    r"\bonly\s+(?:the\s+)?(?:workspace\s+|account\s+|organi[sz]ation\s+)?"
+    r"(?:owners?|admins?|administrators?|managers?|moderators?|staff)\b[^.<]{0,80}?"
+    r"\b(?:can|may|are\s+allowed|have\s+access)\b"
+    r"|\b(?:access|permission)\s+denied\b"
+    r"|\bnot\s+(?:authori[sz]ed|permitted|allowed)\s+to\s+(?:view|access|see|open|manage|"
+    r"edit|do)\b"
+    r"|\byou\s+(?:do\s+not|don['’]t|lack)\s+(?:have\s+)?(?:the\s+)?(?:required\s+|necessary\s+)?"
+    r"(?:permissions?|access|rights|privileges?)\b"
+    r"|\binsufficient\s+(?:permissions?|privileges?|rights|role)\b"
+    r"|\b(?:requires?|needs?)\s+(?:an?\s+)?(?:admin|administrator|owner)\s+"
+    r"(?:role|access|privileges?|rights|account)\b",
+    re.IGNORECASE,
+)
+_SCRIPT_OR_STYLE = re.compile(r"<(script|style)\b.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+_TAG = re.compile(r"<[^>]+>")
+
+
+def refusal_in_page(tx: HttpTransaction | None) -> str | None:
+    """The words in which a 200 response refuses the caller ("Only owners and admins
+    can …", "Access denied", "You don't have permission …"), or None.
+
+    Read from the visible text only (scripts and styles removed), so a bundle that
+    merely contains the message for some other route does not count. An access check
+    must not read such a page as access, whatever its status."""
+    return refusal_in_text(tx.text if tx is not None else "")
+
+
+def refusal_in_text(body: str) -> str | None:
+    """:func:`refusal_in_page` for a body on its own."""
+    text = _TAG.sub(" ", _SCRIPT_OR_STYLE.sub(" ", body or ""))
+    m = _REFUSAL.search(" ".join(text.split()))
+    return m.group(0) if m else None
+
+
 def _signed_out_answer(tx: HttpTransaction) -> bool:
     """A status that means "not signed in" whatever the body says."""
     return tx.status_code in (401, 403) or 300 <= tx.status_code < 400

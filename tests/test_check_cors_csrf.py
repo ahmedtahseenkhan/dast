@@ -77,7 +77,44 @@ def test_csrf_flags_post_form_without_token() -> None:
         "<input type='submit'></form></body></html>"
     )
     findings = _csrf(html)
-    assert findings and findings[0].evidence["post_forms_without_token"] == 1
+    assert len(findings) == 1
+    assert findings[0].evidence["form"] == "POST /transfer [amount, to]"
+    assert findings[0].provenance == "inferred"  # a header token or Origin check is invisible
+
+
+# A Next.js app's sidebar Sign-out (a server action) was a CSRF finding on all 19 pages
+# it appears on; sent from a foreign site, Next.js refused it.
+_SIGN_OUT = ("<form action='' encType='multipart/form-data' method='POST'>"
+             "<input type='hidden' name='$ACTION_ID_00f58248fd70a4f95d7ae3429f475ff3434b9d0aa6'/>"
+             "<button type='submit'>Sign out</button></form>")
+
+
+def test_csrf_skips_forms_the_framework_defends() -> None:
+    assert _csrf(f"<html><body>{_SIGN_OUT}</body></html>") == []
+    sveltekit = ("<html><body><form method='POST' action='?/rename'>"
+                 "<input name='title'></form></body></html>")
+    assert _csrf(sveltekit) == []
+
+
+def test_csrf_one_finding_per_form_across_pages() -> None:
+    from detection.aggregation import normalize
+    from detection.checks.csrf import CsrfCheck
+    from scanner.transport import HttpTransaction
+
+    form = ("<form method='post' action='/logout'><input name='next'>"
+            "<button>Log out</button></form>")
+    other = "<form method='post' action='/notes'><input name='body'></form>"
+    pages = [f"https://app.example.com/{p}" for p in ("a", "b", "c")]
+    raw = []
+    for url in pages:
+        extra = other if url.endswith("c") else ""
+        tx = HttpTransaction("GET", url, 200, {"content-type": "text/html"},
+                             f"<html><body>{form}{extra}</body></html>", 1.0)
+        raw += CsrfCheck().inspect(tx)
+    merged = normalize(raw)
+    assert len(merged) == 2
+    layout = next(f for f in merged if f.evidence["form"].startswith("POST /logout"))
+    assert sorted(layout.evidence["affected_urls"]) == pages
 
 
 def test_csrf_quiet_when_token_present() -> None:

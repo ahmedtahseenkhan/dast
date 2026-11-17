@@ -25,6 +25,7 @@ from scanner.transport import Prober, mutate
 from ..cvss import BROKEN_ACCESS_CONTROL
 from ..engine import Finding, Severity
 from ..responder import all_application
+from ..signed_in import refusal_in_page
 from .base import FlowCheck
 
 _ID_NAMES = {
@@ -165,6 +166,11 @@ class IdorCheck(FlowCheck):
 
         b = await self._secondary.send(mutate(inp, value))  # type: ignore[union-attr]
         if not b.ok or b.transaction is None or b.transaction.status_code != 200:
+            return None
+        if refusal_in_page(a.transaction) or refusal_in_page(b.transaction):
+            # A 200 that refuses in words ("You don't have permission …"): two of them
+            # are alike because both identities were turned away, not because B got A's
+            # object.
             return None
 
         a_norm = _norm(a_body, value)

@@ -86,3 +86,21 @@ def test_absent_x_xss_protection_and_feature_policy_are_not_findings() -> None:
     assert "x-xss-protection" not in titles and "feature-policy" not in titles
     assert not {f.check_id for f in findings} & {
         "missing-x-xss-protection", "missing-feature-policy"}
+
+
+async def test_no_rebinding_when_the_root_only_redirects() -> None:
+    """A Next.js app's root answered 307 to its login page, for the real Host and for a
+    forged one; two redirects were reported as "served the app for an arbitrary Host".
+    A redirect serves nothing a rebinding page could read."""
+
+    class _Redirects:
+        async def send(self, probe: ProbeRequest) -> ProbeResult:
+            from urllib.parse import urlsplit
+
+            if (urlsplit(probe.url).path or "/") != "/":
+                return ProbeResult(probe, _tx(probe.url, "<html>not found</html>", status=404))
+            return ProbeResult(probe, _tx(probe.url, "", status=307,
+                                          headers={"Location": "/login"}))
+
+    findings = await HostHeaderCheck().scan("http://app.example.com/", [], _Redirects())
+    assert not any(f.check_id == "dns-rebinding" for f in findings)

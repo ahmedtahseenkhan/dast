@@ -150,12 +150,15 @@ def _finding_titles(titles: list[str], limit: int = 6) -> str:
     return f"<ul class='findlist'>{items}{extra}</ul>"
 
 
-def _coverage_bar(clean: int, gaps: int, not_assessed: int = 0) -> str:
+def _coverage_bar(clean: int, gaps: int, not_assessed: int = 0, to_confirm: int = 0) -> str:
     segs = ""
     if clean:
         segs += f'<div class="cseg" style="flex:{clean}; background:{_OK}"></div>'
     if gaps:
         segs += f'<div class="cseg" style="flex:{gaps}; background:{_GAP}"></div>'
+    if to_confirm:
+        segs += (f'<div class="cseg" style="flex:{to_confirm}; background:{_GAP}; '
+                 'opacity:.35"></div>')
     if not_assessed:
         segs += f'<div class="cseg" style="flex:{not_assessed}; background:{_NA}"></div>'
     return f'<div class="cbar">{segs}</div>'
@@ -199,6 +202,10 @@ def _control_row(cr: ControlResult, main_report_href: str) -> str:
     if status is ControlStatus.GAP:
         status_html = "<span class='stat gap'>Gap</span>"
         detail = _evidence_details(cr, main_report_href)
+    elif status is ControlStatus.TO_CONFIRM:
+        status_html = "<span class='stat na'>To confirm</span>"
+        detail = ("<div class='reason'>Inferred findings only: check by hand before "
+                  "counting this as a gap.</div>" + _evidence_details(cr, main_report_href))
     elif status is ControlStatus.NOT_ASSESSED:
         status_html = "<span class='stat na'>Not assessed</span>"
         reasons = "".join(
@@ -227,6 +234,8 @@ def _standard_section(sr: StandardResult, main_report_href: str = "") -> str:
         f"<span class='chip {gap_cls}'>{s['gaps']} control gap(s)</span>"
         f"<span class='chip ok'>{s['no_issues']} no issues observed</span>"
     )
+    if s["to_confirm"]:
+        chips += f"<span class='chip na'>{s['to_confirm']} to confirm (inferred)</span>"
     if s["not_assessed"]:
         chips += f"<span class='chip na'>{s['not_assessed']} not assessed</span>"
     if s["unmapped_findings"]:
@@ -246,6 +255,8 @@ def _standard_section(sr: StandardResult, main_report_href: str = "") -> str:
         )
     # "Clean" counts only assessed controls; an unassessed one is neither clean nor a gap.
     ratio = f"<b>{s['no_issues']}</b>/{s['controls']} controls clean"
+    if s["to_confirm"]:
+        ratio += f" · {s['to_confirm']} to confirm"
     if s["not_assessed"]:
         ratio += f" · {s['not_assessed']} not assessed"
 
@@ -255,7 +266,7 @@ def _standard_section(sr: StandardResult, main_report_href: str = "") -> str:
       <h2>{escape(sr.standard.name)}</h2>
       <span class="ratio">{ratio}</span>
     </div>
-    {_coverage_bar(s['no_issues'], s['gaps'], s['not_assessed'])}
+    {_coverage_bar(s['no_issues'], s['gaps'], s['not_assessed'], s['to_confirm'])}
     <div class="chips">{chips}</div>
     <div class="scope">{escape(sr.standard.scope_note)}</div>
     <div class="sub">{escape(sr.standard.note)}</div>
@@ -271,6 +282,8 @@ def _posture(report: ComplianceReport) -> tuple[str, str]:
     total_gaps = sum(sr.gap_count for sr in report.standards)
     if total_gaps:
         return "Gaps found", _GAP
+    if any(sr.to_confirm_count for sr in report.standards):
+        return "Possible gaps to confirm", _NA
     # A scan that did not finish observed nothing about the rest: not "no gaps".
     return ("Scan incomplete", _NA) if report.coverage.incomplete else ("No gaps observed", _OK)
 
@@ -283,6 +296,7 @@ def _tiles(report: ComplianceReport) -> str:
     tiles = [
         ("Frameworks", str(frameworks), None),
         ("Control gaps", str(total_gaps), _GAP if total_gaps else None),
+        ("To confirm", str(sum(sr.to_confirm_count for sr in report.standards)), None),
         ("Controls clean", str(total_clean), None),
         ("Not assessed", str(total_na), _NA if total_na else None),
         ("Findings", str(report.scan.summary().get("total", 0)), None),
@@ -313,6 +327,12 @@ def _analysis(report: ComplianceReport) -> str:
         f" {sum(closed.values())} finding(s) closed by triage ("
         + ", ".join(f"{n} {TRIAGE_LABELS[s]}" for s, n in sorted(closed.items()))
         + ") count against no control; the technical report lists them." if closed else ""
+    )
+    total_tc = sum(sr.to_confirm_count for sr in report.standards)
+    triage_note += (
+        f" <b>{total_tc}</b> control(s) have only inferred findings behind them and are "
+        "marked “to confirm”, not counted as gaps: check those findings by hand first."
+        if total_tc else ""
     )
     stopped = report.coverage.incomplete
     stopped_note = (

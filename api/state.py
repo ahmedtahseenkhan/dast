@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -32,6 +31,7 @@ from detection.engine import Severity
 from detection.intel import load_feed_from_repository, set_feed_provider
 from detection.intel.feed import default_feed
 from detection.intel.update import _load_seed_records
+from detection.login_required import mark_login_required, needs_login
 from detection.orchestrator import LocalDetectionEngine, build_default_engine
 from detection.responder import CATCH_ALL_PROBE_PATH, is_application, same_page
 from detection.retry import RetryingProber, ThrottleStats
@@ -99,7 +99,12 @@ from scanner.storage_refs import bucket_refs
 from scanner.tls_probe import probe_tls
 from scanner.tls_probe import weaknesses as tls_weaknesses
 from scanner.transport import HttpTransaction, Prober, ProbeRequest, ScanStopped
-from scanner.websocket import probe_origin_validation, unencrypted_ws, ws_endpoint
+from scanner.websocket import (
+    dev_server_socket,
+    probe_origin_validation,
+    unencrypted_ws,
+    ws_endpoint,
+)
 from scheduling import Schedule, ScheduleSpec
 from storage import Database, Repository
 
@@ -299,7 +304,21 @@ def url_host(url: str | None) -> str | None:
 
 # A password field in a response marks a login page — used by the auth-coverage probe
 # to tell "bounced to login" from "genuinely public".
-_PASSWORD_FIELD_HTML = re.compile(r"""<input[^>]*type=['"]?password""", re.IGNORECASE)
+
+
+def _carries_credentials(record: ScanRecord) -> bool:
+    """The scan was configured to sign in or send credentials of some kind."""
+    return bool(
+        record.login
+        or record.auth_headers
+        or record.auth_query
+        or record.auth_cookies
+        or record.oauth
+        or record.dynamic_token
+        or record.digest
+    )
+
+
 TRIAGE_STATUSES = ("new", "confirmed", "false_positive", "accepted_risk", "fixed")
 
 # Residual test categories that still need human judgement after the automated checks
@@ -1530,7 +1549,10 @@ class AppState(IdentityMixin):
                 "observed_at": f.observed_at,
                 "cvss_score": f.cvss_score,
                 "verified": f.verified,
-                "requires_auth": not entry["any_anonymous"],
+                # Measured per finding when the scan signed in (login_required.py);
+                # otherwise read off whether any scan reached it anonymously.
+                "requires_auth": (f.evidence or {}).get(
+                    "login_required", not entry["any_anonymous"]),
                 "cwe": f.cwe,
                 "target_url": f.target_url,
                 "param": f.param,
@@ -1830,6 +1852,16 @@ class AppState(IdentityMixin):
         nothing. These say which coverage was unavailable and why.
         """
         warnings: list[str] = []
+        dev = sorted({f"{server} ({ws_endpoint(u)})"
+                      for u in (record.discovered_websockets or [])
+                      if (server := dev_server_socket(u))})
+        if dev:
+            warnings.append(
+                "The pages opened a development server's live-reload socket: "
+                + ", ".join(dev) + ". The target is running a development build, which "
+                "production should not serve. The socket carries file-change notices, not "
+                "application data, so it was not tested as part of the application."
+            )
         backoffs = sum(int(n) for n in (record.backoff_events or {}).values())
         throttle = record.throttle_stats or {}
         lost = int(throttle.get("lost") or 0)
@@ -3011,7 +3043,11 @@ class AppState(IdentityMixin):
         observed. Unencrypted ws:// is judged from the URL; missing Origin validation
         is confirmed with a real cross-site handshake against authorized hosts only.
         Never fatal."""
-        ws_urls = record.discovered_websockets
+        # A development server's live-reload socket is not the application's: it was
+        # cross-site WebSocket hijacking (High) and cleartext (Medium) on a Next.js dev
+        # server. The coverage warnings name it instead.
+        ws_urls = [u for u in (record.discovered_websockets or [])
+                   if dev_server_socket(u) is None]
         if not ws_urls:
             return []
         findings: list[Finding] = []
@@ -3073,6 +3109,22 @@ class AppState(IdentityMixin):
                 )
         return findings
 
+    async def _mark_login_required(
+        self, record: ScanRecord, findings: list[Finding]
+    ) -> list[Finding]:
+        """CVSS Privileges Required from evidence: each finding's request sent once
+        more without credentials (detection/login_required.py). Its own engine, for
+        the reason :meth:`_anonymous_prober` gives. Never fails a scan."""
+        try:
+            async with self._engine_for(record) as anon:
+                return await mark_login_required(findings, Executor(anon))
+        except Exception as exc:  # noqa: BLE001 — the scores stand as the checks set them
+            self.audit.record(
+                "scan.login_check_failed", target=record.target, scan_id=record.id,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return findings
+
     async def _auth_coverage_finding(
         self, record: ScanRecord, endpoints: list[str]
     ) -> list[Finding]:
@@ -3082,16 +3134,7 @@ class AppState(IdentityMixin):
         discovered endpoints with a *fresh, unauthenticated* engine and reports how
         many were reachable only because credentials were supplied — the surface an
         unauthenticated scan would have missed. Informational; never fatal."""
-        authenticated = bool(
-            record.login
-            or record.auth_headers
-            or record.auth_query
-            or record.auth_cookies
-            or record.oauth
-            or record.dynamic_token
-            or record.digest
-        )
-        if not authenticated or not endpoints:
+        if not _carries_credentials(record) or not endpoints:
             return []
         sample = endpoints[:15]
         protected: list[str] = []
@@ -3105,14 +3148,7 @@ class AppState(IdentityMixin):
                         raise
                     except Exception:  # noqa: BLE001 — unreachable endpoint, skip
                         continue
-                    body = resp.text or ""
-                    needs_auth = (
-                        resp.status_code in (401, 403)
-                        or (resp.status_code in (301, 302, 307, 308)
-                            and "login" in resp.headers.get("location", "").lower())
-                        or (_PASSWORD_FIELD_HTML.search(body) is not None)
-                    )
-                    if needs_auth:
+                    if needs_login(resp.status_code, resp.headers, resp.text or ""):
                         protected.append(url)
                     elif resp.status_code < 400:
                         public += 1
@@ -3695,6 +3731,13 @@ class AppState(IdentityMixin):
                     findings, reverified = await self._reverify_findings(
                         record, findings, RetryingProber(governed, throttle, "re-verification")
                     )
+                if (
+                    _carries_credentials(record)
+                    and not record.waf_challenge
+                    and findings
+                    and os.environ.get("DAST_LOGIN_CHECK", "1").strip() != "0"
+                ):
+                    findings = await self._mark_login_required(record, findings)
                 record.throttle_stats = throttle.to_dict()
                 if record.waf_challenge:
                     # Every HTTP-derived finding describes the WAF's interstitial, not

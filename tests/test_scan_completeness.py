@@ -169,8 +169,11 @@ def test_compliance_has_no_clean_controls_for_an_incomplete_scan(case: str) -> N
 
 
 def test_compliance_gaps_from_an_incomplete_scan_are_still_gaps() -> None:
+    # Verified, as the check emits it with its proving response: an unverified one
+    # marks the control "to confirm", not a gap.
     finding = Finding(check_id="sql-injection", title="t", severity=Severity.HIGH,
-                      confidence=0.9, cwe="CWE-89", target_url=f"https://{HOST}/")
+                      confidence=0.9, cwe="CWE-89", target_url=f"https://{HOST}/",
+                      verified=True)
     comp = build_compliance_report(_report("stopped", {"stop_reason": "x"}, [finding]))
     assert any(sr.gap_count for sr in comp.standards)
 

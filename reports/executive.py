@@ -31,9 +31,9 @@ from html import escape
 from typing import Any
 
 from detection import Finding
-from detection.provenance import CONFIRMED, INFERRED
+from detection.provenance import needs_manual_check
 
-from .completeness import SESSION_LOST_MARKER, SESSION_LOST_REASON
+from .completeness import SESSION_LOST_MARKER, SESSION_LOST_REASON, inputs_tested_phrase
 from .model import ScanReport
 from .prioritize import prioritize
 
@@ -133,7 +133,10 @@ for _key, _checks in {
     "xss": ("reflected-xss", "stored-xss", "dom-xss", "css-injection", "aspx-cookieless-xss",
             "postmessage-no-origin-validation"),
     "file-read": ("path-traversal", "xxe"),
-    "ssrf": ("ssrf", "dns-rebinding"),
+    # dns-rebinding is the Host-header check's finding (the app answers any Host), not
+    # the server fetching an address: it sat here and read as server-side request
+    # forgery in reports.
+    "ssrf": ("ssrf",),
     "csrf": ("missing-csrf-token", "static-csrf-token", "websocket-no-origin-validation"),
     "business-logic": ("business-logic-numeric-tampering", "business-logic-single-use-reuse"),
     "components": ("known-vulnerable-component", "network-vulnerable-service"),
@@ -141,8 +144,8 @@ for _key, _checks in {
     "cloud": ("cloud-storage-exposure",),
     "redirect": ("open-redirect",),
     "ai": ("llm-prompt-injection", "llm-output-handling", "llm-system-prompt-leak"),
-    "request": ("crlf-injection", "host-header-validation", "web-cache-poisoning",
-                "http-parameter-pollution", "mail-header-injection"),
+    "request": ("crlf-injection", "host-header-validation", "dns-rebinding",
+                "web-cache-poisoning", "http-parameter-pollution", "mail-header-injection"),
     "transport": ("insecure-transport", "tls-configuration", "tls-untrusted-certificate",
                   "websocket-cleartext", "mobile-cleartext-traffic"),
     "exposure": ("sensitive-file-exposure", "sensitive-data-exposure", "secret-in-url",
@@ -299,11 +302,7 @@ _POSTURE_LABEL = {
 
 
 # ------------------------------------------------------------------ build
-def _needs_check(f: Finding) -> bool:
-    """Inferred, or confirmable but not confirmed by the replay."""
-    if f.provenance == INFERRED:
-        return True
-    return f.provenance == CONFIRMED and not f.verified
+_needs_check = needs_manual_check
 
 
 def build_brief(report: ScanReport, *, now: datetime | None = None) -> ExecutiveBrief:
@@ -328,9 +327,21 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
     open_findings = [f for fp, f in by_fp.items() if fp not in closed and f.kind != "note"]
     sev_counts = Counter(str(f.severity) for f in open_findings)
     total = len(open_findings)
-    worst = next((s for s in _SEV_ORDER[:4] if sev_counts.get(s)), None)
+    # The posture and the headline rest on what is settled: an inferred finding is
+    # named beside them, as something to confirm, and never sets them. Twenty
+    # inferred LDAP findings made app.nexusline.io "High risk"; all were false.
+    settled = [f for f in open_findings if not _needs_check(f)]
+    settled_counts = Counter(str(f.severity) for f in settled)
+    unsettled_counts = Counter(str(f.severity) for f in open_findings if _needs_check(f))
+    worst = next((s for s in _SEV_ORDER[:4] if settled_counts.get(s)), None)
     done = report.completeness
     posture = worst or ("clean" if done.complete else "incomplete")
+    posture_label = _POSTURE_LABEL[posture]
+    worse_unsettled = [s for s in _SEV_ORDER[:4] if unsettled_counts.get(s)
+                       and _SEV_RANK[s] < _SEV_RANK.get(posture, 9)]
+    if worse_unsettled:
+        top = worse_unsettled[0]
+        posture_label += (f" ({_n(unsettled_counts[top], top + ' finding')} to confirm)")
 
     # ---- categories
     grouped: dict[str, list[Finding]] = {}
@@ -342,7 +353,8 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
         worst_sev = min((str(f.severity) for f in items), key=lambda s: _SEV_RANK.get(s, 9))
         categories.append(CategoryLine(
             key=key, title=cat.title, impact=cat.impact, count=len(items), worst=worst_sev,
-            verified=sum(1 for f in items if f.verified),
+            # Confirmed or observed: an inferred finding's signal reproduces too.
+            verified=sum(1 for f in items if not _needs_check(f)),
         ))
     categories.sort(key=lambda c: (_SEV_RANK.get(c.worst, 9), -c.count, c.title))
 
@@ -356,7 +368,10 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
         due = _aware(t.get("due_at")) or due_date(str(f.severity), first_seen)
         issue = {
             "severity": str(f.severity), "cvss_score": f.cvss_score, "verified": f.verified,
-            "requires_auth": False if anonymous else None,
+            "provenance": f.provenance,
+            # Measured per finding when the scan signed in (detection/login_required.py).
+            "requires_auth": (f.evidence or {}).get(
+                "login_required", False if anonymous else None),
             "status": t.get("status", "new"),
             "sla_breached": bool(due and due < now),
             "age_days": (now - first_seen).days,
@@ -379,38 +394,50 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
         ))
     # Equal priority: the item that fixes more places goes first.
     actions.sort(key=lambda a: (-a.priority, _SEV_RANK.get(a.severity, 9), -a.count, a.title))
+    settled_serious = {f.check_id for f in settled if str(f.severity) in ("critical", "high")}
+    lead = next((a for a in actions if a.check_id in settled_serious), None)
     actions = actions[:5]
 
     # ---- headline
-    serious = sev_counts.get("critical", 0) + sev_counts.get("high", 0)
+    serious = settled_counts.get("critical", 0) + settled_counts.get("high", 0)
+    to_confirm = unsettled_counts.get("critical", 0) + unsettled_counts.get("high", 0)
+    confirm_txt = (
+        f" {_n(to_confirm, 'high-severity finding')} "
+        f"{'was' if to_confirm == 1 else 'were'} inferred and "
+        f"{'needs' if to_confirm == 1 else 'need'} a manual check before anyone acts on "
+        f"{'it' if to_confirm == 1 else 'them'}." if to_confirm else ""
+    )
     if total == 0 and not done.complete:
         headline = (f"The scan of {target} did not complete, so finding nothing does not mean "
                     "there is nothing to find.")
     elif total == 0:
         headline = (f"No exploitable weaknesses were confirmed on {target} in the areas this "
                     "scan tested.")
-    elif serious:
-        lead = actions[0]
+    elif serious and lead is not None:
         lead_cat = category_for(lead.check_id).title.lower()
         reach = " An attacker would not need an account to reach it." if anonymous else ""
         headline = (
             f"{target} has {_n(serious, 'serious weakness', 'serious weaknesses')} that should "
-            f"be fixed now, led by {lead_cat} ({lead.where[0]}).{reach}"
+            f"be fixed now, led by {lead_cat} ({lead.where[0]}).{reach}{confirm_txt}"
         )
     else:
-        top_cat = categories[0].title.lower() if categories else "configuration"
-        headline = (
-            f"{target} has no critical or high-risk weaknesses; "
-            f"{_n(total, 'lower-risk issue')} remain, mostly {top_cat}."
-        )
+        lower = total - to_confirm
+        top_cat = next((c.title.lower() for c in categories
+                        if c.worst not in ("critical", "high")), None) or "configuration"
+        rest = (f"; {_n(lower, 'lower-risk issue')} remain, mostly {top_cat}."
+                if lower else ".")
+        qualified = "confirmed " if to_confirm else ""
+        headline = (f"{target} has no {qualified}critical or high-risk weaknesses"
+                    f"{rest}{confirm_txt}")
 
     # ---- overview
     overview: list[str] = []
     tested = []
     if stats.get("pages_crawled") is not None:
         tested.append(_n(int(stats["pages_crawled"]), "page"))
-    if stats.get("injectable_inputs") is not None:
-        tested.append(_n(int(stats["injectable_inputs"]), "input"))
+    tested_inputs = inputs_tested_phrase(stats)
+    if tested_inputs:
+        tested.append(tested_inputs)
     when = _aware(report.finished_at) or _aware(report.started_at)
     when_txt = f" on {when:%d %B %Y}" if when else ""
     tested_txt = f" tested {_join(tested)}{when_txt} and" if tested else ""
@@ -491,7 +518,7 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
     return ExecutiveBrief(
         target=target, scan_id=report.scan_id,
         generated_at=(report.generated_at or now).isoformat(),
-        posture=posture, posture_label=_POSTURE_LABEL[posture], headline=headline,
+        posture=posture, posture_label=posture_label, headline=headline,
         overview=overview, categories=categories, actions=actions, change=change,
         not_covered=not_covered, owasp=owasp,
         counts={"open": total, "closed": len(closed), "notes": len(notes),

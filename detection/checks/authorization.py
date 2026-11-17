@@ -29,6 +29,7 @@ from scanner.transport import Prober, ProbeRequest
 from ..cvss import BROKEN_ACCESS_CONTROL
 from ..engine import Finding, Severity
 from ..responder import all_application, catch_all_page, is_application, same_page
+from ..signed_in import refusal_in_page
 from .base import FlowCheck
 
 _FORBIDDEN = {401, 403}
@@ -174,6 +175,8 @@ class AuthorizationBypassCheck(FlowCheck):
         tx = r.transaction
         if tx.status_code != 200 or len(tx.text) < _MIN_BODY or not is_application(tx):
             return None
+        if refusal_in_page(tx):
+            return None  # a 200 that says, in words, the caller may not have it
         if shell is not None and same_page(tx, shell):
             # /API/admin falling through to the single-page app's shell: the host
             # serves that page for every path, so reaching it reached nothing.
@@ -240,10 +243,17 @@ class VerticalPrivEscCheck(FlowCheck):
             return None
         if len(a.transaction.text) < _MIN_BODY:
             return None
+        if refusal_in_page(a.transaction):
+            # The primary was refused too, in words, with a 200 ("Only owners and admins
+            # can …"): it holds no privilege here for the secondary to escalate to. Two
+            # such refusals were seven High findings on a Next.js app.
+            return None
         # Low-priv secondary requests the same privileged endpoint.
         b = await self._secondary.send(ProbeRequest("GET", url))  # type: ignore[union-attr]
         if not b.ok or b.transaction is None or b.transaction.status_code != 200:
             return None  # secondary was correctly denied → no escalation
+        if refusal_in_page(b.transaction):
+            return None  # denied with a 200 page that says so
         if not all_application(a.transaction, b.transaction):
             return None  # a challenge or block page served to both is not the resource
         shell = await _catch_all(url, primary, self._catch_all_cache)

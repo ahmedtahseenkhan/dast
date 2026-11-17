@@ -21,6 +21,15 @@ from .base import PassiveCheck, SiteCheck
 _FORM = re.compile(r"<form\b.*?</form>", re.IGNORECASE | re.DOTALL)
 _METHOD_POST = re.compile(r"""\bmethod\s*=\s*['"]?post""", re.IGNORECASE)
 _INPUT_NAME = re.compile(r"""<input\b[^>]*\bname\s*=\s*['"]?([^'"\s>]+)""", re.IGNORECASE)
+_ACTION = re.compile(r"""<form\b[^>]*\baction\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
+                     re.IGNORECASE)
+#: Forms a framework defends without a field in the form: it rejects a cross-site
+#: submission by its Origin header. Next.js server actions (a hidden
+#: ``$ACTION_ID_…``/``$ACTION_REF_…`` field) since Next.js 14; SvelteKit form actions
+#: (``action="?/name"``, ``csrf.checkOrigin`` on by default). A Next.js app's sidebar
+#: Sign-out action was reported as a CSRF gap on all 19 pages it appears on; sent from
+#: a foreign site it answered "Invalid Server Actions request".
+_FRAMEWORK_FIELD = re.compile(r"^\$ACTION_(?:ID|REF)_", re.IGNORECASE)
 # Broad: any hidden field whose name hints at a CSRF/one-time token counts as defended.
 _TOKEN_HINT = re.compile(
     r"csrf|xsrf|token|nonce|authenticity|verification|__requestverification|_token|antiforgery",
@@ -44,18 +53,27 @@ class CsrfCheck(PassiveCheck):
     cvss = UNCONFIRMED_CSRF
 
     def inspect(self, tx: HttpTransaction) -> list[Finding]:
+        """One finding per unprotected POST form, its action and fields as the subject:
+        the same form on every page (a layout's Sign-out button) is one finding listing
+        those pages (detection/aggregation.py, HOST_LEVEL), not one per page."""
         if "html" not in tx.response_headers.get("content-type", "html").lower():
             return []
-        unprotected = 0
+        forms: dict[str, None] = {}
         for form in _FORM.findall(tx.text):
             if not _METHOD_POST.search(form):
                 continue
             names = _INPUT_NAME.findall(form)
-            if not any(_TOKEN_HINT.search(n) for n in names):
-                unprotected += 1
-        if unprotected == 0:
-            return []
-        return [
+            if any(_TOKEN_HINT.search(n) for n in names):
+                continue
+            action = _form_action(form)
+            if any(_FRAMEWORK_FIELD.match(n) for n in names) or action.startswith("?/"):
+                continue  # the framework checks the Origin of every submission
+            fields = ", ".join(sorted({n for n in names})) or "no named fields"
+            forms.setdefault(f"POST {action or '(this page)'} [{fields}]")
+        return [self._finding(tx, form) for form in forms]
+
+    def _finding(self, tx: HttpTransaction, form: str) -> Finding:
+        return (
             Finding(
                 check_id=self.check_id,
                 title="Form submits state-changing request without an anti-CSRF token",
@@ -66,8 +84,9 @@ class CsrfCheck(PassiveCheck):
                 location="body",
                 method=tx.method,
                 owasp=self.owasp,
+                subject=form.lower(),
                 evidence={
-                    "post_forms_without_token": unprotected,
+                    "form": form,
                     "note": (
                         "Passive read: a token delivered via header/JS or a SameSite "
                         "cookie defense would not be visible here. Confirm manually."
@@ -82,7 +101,12 @@ class CsrfCheck(PassiveCheck):
                 ),
                 verified=False,  # absence of a field is not absence of a defense
             )
-        ]
+        )
+
+
+def _form_action(form: str) -> str:
+    m = _ACTION.search(form)
+    return next((g for g in m.groups() if g is not None), "").strip() if m else ""
 
 
 class CsrfTokenStrengthCheck(SiteCheck):

@@ -23,6 +23,7 @@ from enum import StrEnum
 from typing import Any
 
 from detection import Finding, Severity
+from detection.provenance import needs_manual_check
 
 from ..model import ScanReport
 from .mappings import STANDARDS, Control, Requirement, Standard
@@ -39,6 +40,11 @@ _SEVERITY_RANK = {
 class ControlStatus(StrEnum):
     #: One or more findings map to this control — an observed weakness.
     GAP = "gap"
+    #: Every finding mapped to it was inferred, or not confirmed when replayed: a
+    #: possible gap for a person to check, not evidence of one. Twenty inferred LDAP
+    #: findings made "gaps" of app.nexusline.io's injection controls, and all were
+    #: false (detection/provenance.py, needs_manual_check).
+    TO_CONFIRM = "to_confirm"
     #: The scan tested this control's concern and surfaced nothing.
     NO_ISSUES = "no_issues_observed"
     #: The scan could not test this control's concern (coverage requirement unmet),
@@ -178,6 +184,8 @@ class ControlResult:
     @property
     def status(self) -> ControlStatus:
         if self.findings:
+            if all(needs_manual_check(f) for f in self.findings):
+                return ControlStatus.TO_CONFIRM
             return ControlStatus.GAP
         if self.not_assessed_reasons:
             return ControlStatus.NOT_ASSESSED
@@ -203,6 +211,14 @@ class StandardResult:
         return [c for c in self.controls if c.status is ControlStatus.GAP]
 
     @property
+    def to_confirm(self) -> list[ControlResult]:
+        return [c for c in self.controls if c.status is ControlStatus.TO_CONFIRM]
+
+    @property
+    def to_confirm_count(self) -> int:
+        return len(self.to_confirm)
+
+    @property
     def not_assessed(self) -> list[ControlResult]:
         return [c for c in self.controls if c.status is ControlStatus.NOT_ASSESSED]
 
@@ -222,8 +238,10 @@ class StandardResult:
         return {
             "controls": self.control_count,
             "gaps": self.gap_count,
+            "to_confirm": self.to_confirm_count,
             # "Clean" means assessed and clean — never counts an unassessed control.
-            "no_issues": self.control_count - self.gap_count - self.not_assessed_count,
+            "no_issues": (self.control_count - self.gap_count - self.to_confirm_count
+                          - self.not_assessed_count),
             "not_assessed": self.not_assessed_count,
             "unmapped_findings": len(self.unmapped),
         }

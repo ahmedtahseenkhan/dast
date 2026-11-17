@@ -435,7 +435,7 @@ At the top you'll see four numbers:
 |---|---|
 | **Findings** | How many issues were found |
 | **Pages crawled** | How many pages the scanner actually visited |
-| **Inputs tested** | How many form fields / parameters it probed |
+| **Inputs tested** | How many of the form fields / parameters it planned to test it actually tested, e.g. "106 of 273" when a time limit stopped it. The number found by the crawl is shown underneath |
 | **Authenticated** | Whether it was logged in (Yes/No) |
 
 ### Coverage — what the scan could and couldn't test
@@ -463,9 +463,13 @@ If you have scanned the same site before, this box shows what changed: **New**,
 Findings are sorted by severity: **Critical → High → Medium → Low → Info**. Click one
 to open it:
 
-- **Summary** shows the evidence. **Verified** means the scanner saw proof in the
-  site's response. **Unverified** means it is a strong suspicion, and the note says
-  how to confirm it.
+- **Summary** shows the evidence and how the finding was established.
+  **Confirmed** means the site demonstrated it in response to what the scanner sent.
+  **Observed** means it was read directly from what the site sent (a header, a
+  certificate, a DNS record). **Inferred: confirm by hand** means the scanner
+  concluded it from indirect signals, such as timing or a difference between two
+  responses. Check these before acting on them; the note says how. The risk rating
+  and compliance gaps count only confirmed and observed findings.
 - **Request** and **Response** show exactly what was sent and what came back.
   **Copy as cURL** gives you a command that reproduces it.
 - **Status** records your decision. Marking something **false positive** or

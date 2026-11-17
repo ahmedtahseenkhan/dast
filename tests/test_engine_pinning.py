@@ -211,3 +211,59 @@ async def test_redirect_and_cookies_operate_on_the_original_url(
         assert str(resp.url) == "http://pinned.example/next"
         assert engine.cookies.get("sid", domain="pinned.example") == "1"
     assert "sid=1" in nxt.calls.last.request.headers.get("cookie", "")
+
+
+# ------------------------------------------------- a Host header a check sets on purpose
+# Pinning overwrote every Host header with the real name, so a check that forges one
+# (DNS rebinding, Host-header poisoning of a password-reset link) never sent it to a
+# named target: ginandjuice.shop and app.nexusline.io answer a forged Host with 421 and
+# 403, and both were reported as serving the app for any Host. The unit tests of those
+# checks use a fake prober, so only a test through the real engine can see this.
+
+
+def _vhost_server(*, validates_host: bool):  # type: ignore[no-untyped-def]
+    """A pinned site: the real page at /, 404 elsewhere, and (when it validates the
+    Host header, as a CDN does) 403 for any Host but its own."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if validates_host and request.headers.get("host") != "pinned.example":
+            return httpx.Response(403, text="forbidden")
+        if request.url.path != "/":
+            return httpx.Response(404, text="<html>not found</html>")
+        return httpx.Response(
+            200, text="<html><body>welcome to the real site</body></html>",
+            headers={"content-type": "text/html"},
+        )
+
+    return respond
+
+
+@respx.mock
+async def test_a_forged_host_header_reaches_the_pinned_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_resolver(monkeypatch, {"pinned.example": (GOOD,)})
+    route = respx.get(host=GOOD).mock(return_value=httpx.Response(200))
+    async with GuardedHttpEngine(_manager("pinned.example")) as engine:
+        await engine.get("http://pinned.example/", headers={"Host": "forged.invalid"})
+        await engine.get("http://pinned.example/")
+    forged, plain = (c.request for c in route.calls)
+    assert forged.headers["host"] == "forged.invalid"
+    assert plain.headers["host"] == "pinned.example"
+    assert forged.url.host == plain.url.host == GOOD  # still connects to the pinned address
+
+
+@pytest.mark.parametrize("validates_host", [True, False])
+@respx.mock
+async def test_dns_rebinding_check_through_the_pinned_engine(
+    monkeypatch: pytest.MonkeyPatch, validates_host: bool,
+) -> None:
+    from detection.checks import HostHeaderCheck
+    from scanner.executor import Executor
+
+    _stub_resolver(monkeypatch, {"pinned.example": (GOOD,)})
+    respx.get(host=GOOD).mock(side_effect=_vhost_server(validates_host=validates_host))
+    async with GuardedHttpEngine(_manager("pinned.example")) as engine:
+        findings = await HostHeaderCheck().scan("http://pinned.example/", [], Executor(engine))
+    reported = any(f.check_id == "dns-rebinding" for f in findings)
+    assert reported is (not validates_host)

@@ -105,7 +105,7 @@ def prioritize(issue: dict, *, asset_criticality: str = "medium") -> Priority:
     """Score one issue dict (as :meth:`AppState.list_issues` produces) 0–100.
 
     Recognised keys (all optional except they drive the score when present):
-    ``severity``, ``cvss_score``, ``verified``, ``requires_auth``, ``status``,
+    ``severity``, ``cvss_score``, ``verified``, ``provenance``, ``requires_auth``, ``status``,
     ``sla_breached``, ``age_days``, ``occurrences``, ``kind``. Unknown or missing keys are
     treated as the neutral default — a sparse issue still scores, just with fewer
     factors cited.
@@ -119,8 +119,11 @@ def prioritize(issue: dict, *, asset_criticality: str = "medium") -> Priority:
 
     # --- confidence: verified evidence is actionable now, so it earns a small bonus;
     # an inferential finding is discounted (it might not reproduce), never inflated.
-    # We never invent danger the evidence does not support.
-    if issue.get("verified"):
+    # We never invent danger the evidence does not support. An inferred finding is
+    # discounted even when its signal reproduced: a reproducible difference between
+    # two responses is still only a difference (20 LDAP "injections" on
+    # app.nexusline.io were two validation errors that reproduced every time).
+    if issue.get("verified") and issue.get("provenance") != "inferred":
         score += 5.0
         factors.append("verified (reproducible evidence)")
     else:

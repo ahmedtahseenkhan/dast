@@ -113,6 +113,38 @@ class _LdapFilterApp:
 async def test_ldap_filter_differential() -> None:
     findings = await LdapInjectionCheck().run(INP, _LdapFilterApp())
     assert findings and "differential" in findings[0].evidence["technique"]
+    assert findings[0].evidence["statuses"] == "baseline 200, wildcard 200, false 200"
+
+
+class _UuidApp:
+    """FastAPI with a UUID-typed parameter, as app.nexusline.io answered (replayed
+    2026-11-16): a valid id is served; anything else is a 422. The wildcard value is
+    one character too long ("invalid character: found `*` at 36"), the false clause
+    much longer ("invalid length: found 51"), so the two error bodies were 87% alike
+    once the payloads were stripped, under the 90% cutoff, and every id parameter was
+    reported as LDAP injection."""
+
+    UUID = "df125dc3-7e92-4195-95e9-244897d934a2"
+
+    async def send(self, probe) -> ProbeResult:
+        v = _v(probe)
+        if v == self.UUID:
+            return ProbeResult(probe, _tx(text='{"items": [], "total": 0}'))
+        error = (f"invalid character: found `{v[36]}` at 36" if len(v) == 37
+                 else f"invalid length: found {len(v)}")
+        # The body app.nexusline.io sent, byte for byte.
+        body = ('{"detail":[{"type":"uuid_parsing","loc":["query","entity_id"],"msg":'
+                f'"Input should be a valid UUID, {error}","input":"{v}",'
+                f'"ctx":{{"error":"{error}"}}}}]}}')
+        return ProbeResult(probe, HttpTransaction("GET", "https://app/q", 422,
+                                                  {"content-type": "application/json"},
+                                                  body, 1.0))
+
+
+async def test_ldap_not_reported_when_both_values_are_rejected() -> None:
+    inp = InjectableInput(url="https://app/q", method="GET", location=InputLocation.QUERY,
+                          name="entity_id", example_value=_UuidApp.UUID)
+    assert await LdapInjectionCheck().run(inp, _UuidApp()) == []
 
 
 # -------------------------------------------------------------------------- CRLF

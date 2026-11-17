@@ -89,16 +89,19 @@ def test_an_access_control_bypass_is_an_a01_gap_not_no_issues() -> None:
     from reports.compliance import build_compliance_report
     from reports.compliance.model import ControlStatus
 
-    def finding(check_id: str, cwe: str) -> Finding:
+    # As the checks emit them: the bypass reproduced (verified); the vertical
+    # escalation is a path heuristic, unverified, so on its own it would be "to confirm".
+    def finding(check_id: str, cwe: str, verified: bool) -> Finding:
         return Finding(check_id=check_id, title=check_id, severity=Severity.HIGH,
-                       confidence=0.9, cwe=cwe, target_url="https://app.example.com/admin")
+                       confidence=0.9, cwe=cwe, target_url="https://app.example.com/admin",
+                       verified=verified)
 
     t = datetime(2026, 1, 1, tzinfo=UTC)
     report = ScanReport(
         scan_id="s", target="app.example.com", seed_url="https://app.example.com/",
         status="completed", started_at=t, finished_at=t, generated_at=t,
-        findings=[finding("authorization-bypass", "CWE-284"),
-                  finding("vertical-privilege-escalation", "CWE-269")],
+        findings=[finding("authorization-bypass", "CWE-284", True),
+                  finding("vertical-privilege-escalation", "CWE-269", False)],
         scope_rules=[], authorizations=[], stats={"pages_crawled": 3},
     )
     top10 = build_compliance_report(report, ["owasp-top10"]).get("owasp-top10")

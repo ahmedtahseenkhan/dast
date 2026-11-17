@@ -76,6 +76,9 @@ HOST_LEVEL = frozenset({
     "insecure-transport",
     "jwt-weakness",
     "known-vulnerable-component",
+    # One finding per form (its action and fields are the subject), listing the pages
+    # it is on: a layout's form was a finding on every page.
+    "missing-csrf-token",
     "missing-sri-script",
     "missing-sri-stylesheet",
     "persistent-session-cookie",

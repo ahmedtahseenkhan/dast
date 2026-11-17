@@ -4,7 +4,7 @@ import { api, hasRole } from '../api'
 import type {
   ApiCoverage, ApiCoverageStatus, ApiDrift, ComplianceReport, ComplianceStandard, DiffRow, Finding,
   FixSnippet, StackTech,
-  Scan, ScanDiff, SurfaceDiff, SurfaceDiffRow,
+  Scan, ScanDiff, ScanResult, SurfaceDiff, SurfaceDiffRow,
 } from '../types'
 import { TRIAGE_STATUSES } from '../types'
 import {
@@ -222,7 +222,8 @@ export function ScanDetail() {
           <Card pad={false}><div className="kpi"><div className="l">Findings</div><div className="n">{r?.findings ?? findings.length}</div></div></Card>
           <Card pad={false}><div className="kpi"><div className="l">Pages crawled</div><div className="n">{r?.pages_crawled ?? '—'}</div>
             <div className="hint">{r?.links_found != null ? `${r.links_found} link${r.links_found === 1 ? '' : 's'} found` : ''}{r?.requests_sent != null ? ` · ${r.requests_sent} requests` : ''}</div></div></Card>
-          <Card pad={false}><div className="kpi"><div className="l">Inputs tested</div><div className="n">{r?.injectable_inputs ?? '—'}</div></div></Card>
+          <Card pad={false}><div className="kpi"><div className="l">Inputs tested</div><div className="n">{inputsTested(r)}</div>
+            <div className="hint">{r?.injectable_inputs != null ? `${r.injectable_inputs} found` : ''}</div></div></Card>
           <Card pad={false}><div className="kpi"><div className="l">Authenticated</div><div className="n">{r?.authenticated ? 'Yes' : 'No'}</div>
             <div className="hint">{fmtDuration(scan.started_at, scan.finished_at)} · {scan.dynamic ? 'JS rendering on' : 'JS rendering off'}</div></div></Card>
         </div>
@@ -820,17 +821,19 @@ function CompliancePanel({ scanId }: { scanId: string }) {
 
 function StandardTile({ s }: { s: ComplianceStandard }) {
   const gaps = s.summary.gaps
+  const toConfirm = s.summary.to_confirm ?? 0
   return (
     <div className="card" style={{ padding: 14 }}>
       <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
         <b style={{ fontSize: 13.5 }}>{s.name}</b>
         <span className="grow" style={{ flex: 1 }} />
         <span className={`pill ${gaps ? 'running' : ''}`} style={{ fontSize: 11 }}>
-          {gaps ? `${gaps} gap${gaps > 1 ? 's' : ''}` : 'no issues'}
+          {gaps ? `${gaps} gap${gaps > 1 ? 's' : ''}` : toConfirm ? `${toConfirm} to confirm` : 'no issues'}
         </span>
       </div>
       <div className="muted" style={{ fontSize: 12, marginTop: 8 }}>
         {s.summary.no_issues}/{s.summary.controls} controls clean
+        {toConfirm > 0 && ` · ${toConfirm} to confirm (inferred findings only)`}
         {s.summary.unmapped_findings > 0 && ` · ${s.summary.unmapped_findings} outside scope`}
       </div>
       {gaps > 0 && (
@@ -1179,11 +1182,32 @@ function HeadersTable({ headers, caption }: { headers: Record<string, string>; c
   )
 }
 
+/** Inferred, or confirmable but not confirmed when replayed (needs_manual_check in
+ *  detection/provenance.py). A finding stored without a provenance falls back to the
+ *  verified flag. */
+function needsManualCheck(f: Finding): boolean {
+  if (!f.provenance) return !f.verified
+  if (f.provenance === 'inferred') return true
+  return f.provenance === 'confirmed' && !f.verified
+}
+
+/** "106 of 273" when the active pass recorded it; the found count for a result stored
+ *  before it did. `injectable_inputs` is what the crawl found, not what was tested. */
+function inputsTested(r: ScanResult | null | undefined): string {
+  if (r?.inputs_total != null) {
+    if (!r.inputs_total) return '—'
+    const tested = r.inputs_tested ?? 0
+    return tested === r.inputs_total ? String(tested) : `${tested} of ${r.inputs_total}`
+  }
+  return r?.injectable_inputs != null ? String(r.injectable_inputs) : '—'
+}
+
 function FindingTabs({ f, idBase }: { f: Finding; idBase: string }) {
   const [tab, setTab] = useState<FindingTab>('summary')
   const ev = f.evidence || {}
   const verificationText = typeof ev.verification === 'string' ? ev.verification : null
   const reverified = ev.reverified === true
+  const toConfirm = needsManualCheck(f)
   const tx = f.transaction ?? null
   const summaryKeys = Object.keys(ev).filter((k) => !EVIDENCE_SHOWN_ELSEWHERE.has(k))
 
@@ -1226,12 +1250,14 @@ function FindingTabs({ f, idBase }: { f: Finding; idBase: string }) {
         {tab === 'summary' && (
           <>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
-              {f.verified
-                ? <span className="chip ok" title="Backed by a reproducible positive signal">Verified</span>
-                : <span className="chip warn" title="Heuristic signal; confirm before reporting">Unverified</span>}
+              {toConfirm
+                ? <span className="chip warn" title="Inferred from indirect signals, or not confirmed when replayed; confirm before reporting">Inferred: confirm by hand</span>
+                : f.provenance === 'observed'
+                  ? <span className="chip ok" title="Read directly from what the target sent or publishes">Observed</span>
+                  : <span className="chip ok" title="The target demonstrated it in response to what the scanner sent">Confirmed</span>}
               {reverified && <span className="chip ok" title="Replayed after the scan and the signal reproduced">Re-verified</span>}
             </div>
-            {!f.verified && verificationText && (
+            {toConfirm && verificationText && (
               <p style={{ fontSize: 13, margin: '8px 0 0' }}><b>To confirm:</b> {verificationText}</p>
             )}
             {summaryKeys.length === 0 ? (

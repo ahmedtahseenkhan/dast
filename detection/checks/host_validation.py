@@ -44,7 +44,11 @@ class HostHeaderCheck(SiteCheck):
     ) -> list[Finding]:
         del endpoints
         base = await prober.send(ProbeRequest("GET", base_url))
-        if not base.ok or base.transaction is None or base.transaction.status_code >= 400:
+        # Content, not a redirect: a root that redirects to its login page (307 for the
+        # real Host and for a forged one) serves nothing a rebinding page could read,
+        # and two redirects were reported as "served the app for an arbitrary Host"
+        # on a Next.js app.
+        if not base.ok or base.transaction is None or not 200 <= base.transaction.status_code < 300:
             return []
         if not is_application(base.transaction):
             return []
@@ -63,7 +67,7 @@ class HostHeaderCheck(SiteCheck):
             and forged.ok
             and forged.transaction is not None
             and is_application(forged.transaction)
-            and forged.transaction.status_code < 400
+            and 200 <= forged.transaction.status_code < 300
             and _similar(baseline, forged.transaction)
         ):
             findings.append(

@@ -89,6 +89,34 @@ class Completeness:
         return {"complete": self.complete, "state": self.state, "reason": self.reason}
 
 
+def input_counts(stats: Mapping | None) -> tuple[int, int] | None:
+    """``(tested, total)`` inputs of the active pass, or None when it did not run.
+
+    ``injectable_inputs`` is what the crawl *found*; reports labelled it "Inputs
+    tested", so app.nexusline.io's read 333 tested beside a banner saying 106 of 273.
+    The active pass records what it tested (``inputs_tested`` of ``inputs_total``,
+    after the per-scan cap). A result stored before it did has neither key; there,
+    and only there, the found count is the best the result can say."""
+    stats = stats or {}
+    if "inputs_total" not in stats:
+        found = stats.get("injectable_inputs")
+        return (int(found), int(found)) if found is not None else None
+    total = int(stats.get("inputs_total") or 0)
+    if not total:
+        return None
+    return int(stats.get("inputs_tested") or 0), total
+
+
+def inputs_tested_phrase(stats: Mapping | None) -> str | None:
+    """"106 of 273 inputs", "12 inputs", "1 input", or None."""
+    counts = input_counts(stats)
+    if counts is None:
+        return None
+    tested, total = counts
+    noun = "input" if total == 1 else "inputs"
+    return f"{tested} of {total} {noun}" if tested != total else f"{total} {noun}"
+
+
 def scan_completeness(status: str | None, stats: Mapping | None) -> Completeness:
     """How far the scan with this ``status`` and result/stats got.
 

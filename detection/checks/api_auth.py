@@ -47,7 +47,7 @@ from scanner.transport import HttpTransaction, Prober, ProbeRequest
 from ..cvss import UNAUTHENTICATED_OPERATION
 from ..engine import Finding, Severity
 from ..responder import catch_all_page, is_application, same_page
-from ..signed_in import shows_login_form
+from ..signed_in import refusal_in_page, shows_login_form
 from .base import FlowCheck
 
 #: Operations probed per scan. A large spec can declare hundreds; this check sends
@@ -167,8 +167,10 @@ class ApiAuthNotEnforcedCheck(FlowCheck):
         tx = first.transaction
         if not is_application(tx) or not (200 <= tx.status_code < 300):
             return None
-        if not _is_substantive(tx.text) or shows_login_form(tx):
-            return None  # a stub, or the sign-in page: authentication working
+        if not _is_substantive(tx.text) or shows_login_form(tx) or refusal_in_page(tx):
+            # A stub, the sign-in page, or a 200 that refuses in words: authentication
+            # working.
+            return None
         shell = await self._catch_all(op.url, anonymous)
         if shell is not None and same_page(tx, shell):
             return None  # the page this host serves for every path, not the resource

@@ -29,7 +29,11 @@ export interface ScanResult {
   phase_total?: number
   authenticated?: boolean | null
   pages_crawled?: number
+  /** Inputs the crawl found. */
   injectable_inputs?: number
+  /** Inputs the active pass tested, of those it set out to test (after the cap). */
+  inputs_tested?: number
+  inputs_total?: number
   skipped_out_of_scope?: number
   findings?: number
   findings_by_severity?: Record<string, number>
@@ -390,6 +394,9 @@ export interface Finding {
   evidence: Record<string, unknown>
   remediation: string
   verified: boolean
+  /** How it was established (detection/provenance.py). `verified` only says the
+   *  signal reproduced, which an inferred difference also does. */
+  provenance?: 'confirmed' | 'observed' | 'inferred'
   fingerprint: string
   status: string
   cvss_score?: number
@@ -939,7 +946,8 @@ export interface LoginConfig {
 export interface ComplianceControl {
   id: string
   title: string
-  status: 'gap' | 'no_issues_observed'
+  /** to_confirm: every finding behind it was inferred; a possible gap to check by hand. */
+  status: 'gap' | 'to_confirm' | 'no_issues_observed' | 'not_assessed'
   worst_severity: string | null
   findings: { check_id: string; title: string; severity: string; cwe: string; target_url: string }[]
 }
@@ -948,7 +956,10 @@ export interface ComplianceStandard {
   key: string
   name: string
   note: string
-  summary: { controls: number; gaps: number; no_issues: number; unmapped_findings: number }
+  summary: {
+    controls: number; gaps: number; to_confirm?: number; no_issues: number
+    not_assessed?: number; unmapped_findings: number
+  }
   controls: ComplianceControl[]
   unmapped_findings: { title: string; cwe: string; severity: string }[]
 }

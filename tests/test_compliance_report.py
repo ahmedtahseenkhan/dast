@@ -37,6 +37,9 @@ def _finding(**over) -> Finding:  # type: ignore[no-untyped-def]
         owasp="A03:2021 Injection",
         evidence={"payload": "' OR 1=1--"},
         remediation="Use parameterized queries.",
+        # As a check emits it: its proving response attached, so verified. An
+        # unverified or inferred finding marks a control "to confirm", not a gap.
+        verified=True,
     )
     base.update(over)
     return Finding(**base)  # type: ignore[arg-type]
@@ -110,7 +113,7 @@ def test_finding_on_mapped_cwe_never_counts_as_unmapped() -> None:
 
 
 def test_multiple_frameworks_share_findings() -> None:
-    idor = _finding(check_id="idor", title="IDOR", cwe="CWE-639", severity=Severity.HIGH)
+    idor = _finding(check_id="idor-bola", title="IDOR", cwe="CWE-639", severity=Severity.HIGH)
     compliance = build_compliance_report(_report([idor]), ["pci-dss", "hipaa", "owasp-api-top10"])
     # Access control is a gap in every framework that models it.
     assert compliance.get("pci-dss").gap_count >= 1
@@ -423,3 +426,22 @@ def test_compliance_report_uses_white_label_branding() -> None:
     assert "Acme Security — Compliance Report" in html
     assert "Prepared by Acme Security" in html
     assert "Client &amp; Co" in html
+
+
+def test_a_control_with_only_inferred_findings_is_to_confirm_not_a_gap() -> None:
+    """Twenty inferred LDAP findings (two validation errors each) made gaps of
+    app.nexusline.io's injection controls. A gap needs a settled finding."""
+    inferred = _finding(check_id="ldap-injection", title="LDAP injection (filter-differential)",
+                        cwe="CWE-90", severity=Severity.HIGH,
+                        evidence={"technique": "filter-differential"})
+    report = build_compliance_report(_report([inferred]), ["pci-dss"])
+    pci = report.get("pci-dss")
+    assert pci is not None and pci.gap_count == 0 and pci.to_confirm_count == 1
+    assert pci.to_confirm[0].status is ControlStatus.TO_CONFIRM
+    assert pci.summary()["to_confirm"] == 1
+    html = render_compliance_html(report)
+    assert "Possible gaps to confirm" in html and "Gaps found" not in html
+    assert "marked “to confirm”, not counted as gaps" in html
+    # One settled finding on the same control makes it a gap again.
+    both = build_compliance_report(_report([inferred, _finding()]), ["pci-dss"])
+    assert both.get("pci-dss").gap_count == 1  # type: ignore[union-attr]
