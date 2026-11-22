@@ -605,6 +605,29 @@ of the 8 High or 2 Medium held. Fixed as classes:
 `tests/test_nextjs_false_positives.py` (7), plus the CSRF and Host tests; each fails
 against the code before it.
 
+### A third owner's review: a live site's two scans (2026-11-17)
+
+The owner of a site scanned twice (the first stopped at its time limit, the second
+completed) checked the report. Three defects were NovaScan's:
+
+- *"14 regressed" beside "no earlier scan to compare against".* The stopped scan was
+  no baseline, but the history rule counted every finding it shared as having come
+  back. History now says a finding came back only against a finished baseline; with
+  none, the latest stopped scan is the comparison, labelled as unfinished (14 unchanged,
+  3 new).
+- *SRI asked of Google Fonts.* Its CSS differs per browser, so no hash can hold; the
+  same is true of loaders their vendors update in place (Maps, Tag Manager, Analytics,
+  Stripe.js, reCAPTCHA, Turnstile, hCaptcha, the Facebook pixel, Adobe Fonts). Not
+  reported for those.
+- *Critical from an Ubuntu banner.* `Apache/2.4.52 (Ubuntu)` was told to "upgrade from
+  2.4.52". A banner naming a distribution (Ubuntu, Debian, RHEL and its rebuilds,
+  Fedora, Amazon Linux, SUSE) now says fixes may be backported, asks for the installed
+  package (`apt list --installed apache2`, `rpm -q --changelog httpd`) against the
+  distribution's tracker, and gives the package update as the fix, at lower confidence.
+
+Also: `docker-compose.yml` never passed `DAST_SCAN_REQUEST_BUDGET` to the containers,
+so a scan started from the UI could not be given more than 25,000 requests.
+
 ## Still open (in order)
 
 1. Proof run, rest: the NexusLine-like fixture SPA run repeatedly.

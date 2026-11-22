@@ -94,6 +94,9 @@ class ScanDiff:
     not_comparable: list[str] = field(default_factory=list)
     #: Where the current scan's coverage fell under half the baseline's.
     coverage_collapsed: list[str] = field(default_factory=list)
+    #: The baseline is the latest earlier scan, which did not finish: no finished scan
+    #: of the target existed. A finding missing from it may not have been reached.
+    baseline_partial: bool = False
 
     def summary(self) -> dict[str, int]:
         return {
@@ -123,6 +126,7 @@ def compute_diff(
     current_complete: bool = True,
     retested: Callable[[Finding], bool] | None = None,
     not_comparable: list[str] | None = None,
+    baseline_partial: bool = False,
     coverage_collapsed: list[str] | None = None,
 ) -> ScanDiff:
     """Classify ``current`` against ``baseline`` by fingerprint.
@@ -140,8 +144,13 @@ def compute_diff(
     :data:`FIXED_TRIAGE_STATUSES` count as previously fixed.
 
     ``known_fingerprints``: fingerprints seen in *any* earlier scan of this target.
-    A current finding absent from the baseline but present here is **regressed**
-    (it went away and came back) rather than new.
+    A current finding absent from a finished baseline but known from an older scan is
+    **regressed** (it went away and came back) rather than new. Only a finished
+    baseline says it went away: with none, or with one that stopped early
+    (``baseline_partial``), its absence there may only mean the scan never reached it.
+    A site's second scan reported "14 regressed" beside "no earlier scan to compare
+    against": the first had stopped at its time limit, so it was not the baseline,
+    and every finding the two shared counted as having come back.
 
     ``current_complete``: False when the current scan stopped early (time limit,
     page budget, a stop). A baseline finding it did not report then lands in
@@ -167,7 +176,8 @@ def compute_diff(
     for fp, entry in (baseline_triage or {}).items():
         if str((entry or {}).get("status", "")).lower() in FIXED_TRIAGE_STATUSES:
             fixed_fps.add(fp)
-    known = known_fingerprints or set()
+    # History says a finding came back only when a finished baseline lacked it.
+    known = (known_fingerprints or set()) if baseline_scan_id and not baseline_partial else set()
 
     # Keep the highest-confidence instance per place on each side.
     def index(findings: list[Finding]) -> dict[str, Finding]:
@@ -214,6 +224,7 @@ def compute_diff(
         not_retested = [f for f in gone if retested is not None and not retested(f)]
 
     return ScanDiff(
+        baseline_partial=baseline_partial,
         current_scan_id=current_scan_id,
         baseline_scan_id=baseline_scan_id,
         new=_by_severity(new),
@@ -247,6 +258,7 @@ def to_diff_json(diff: ScanDiff) -> dict:
         "current_scan_id": diff.current_scan_id,
         "baseline_scan_id": diff.baseline_scan_id,
         "has_baseline": diff.has_baseline,
+        "baseline_partial": diff.baseline_partial,
         "summary": diff.summary(),
         "new": [_finding_row(f) for f in diff.new],
         "regressed": [_finding_row(f) for f in diff.regressed],
@@ -328,8 +340,13 @@ def render_diff_html(diff: ScanDiff) -> str:
             "finding is reported as new; this scan becomes the reference for the next."
         )
     else:
+        partial = (
+            " (the latest earlier scan; it did not finish, so a finding listed as new "
+            "may only be one it never reached)" if diff.baseline_partial else ""
+        )
         lead = (
-            f"Compared with scan <code>{escape(diff.baseline_scan_id or '')}</code>: "
+            f"Compared with scan <code>{escape(diff.baseline_scan_id or '')}</code>"
+            f"{partial}: "
             f"<b>{s['regressed']}</b> regressed, <b>{s['new']}</b> new, "
             f"<b>{s['severity_increased']}</b> increased in severity, "
             f"<b>{s['fixed']}</b> fixed, <b>{s['unchanged']}</b> unchanged."

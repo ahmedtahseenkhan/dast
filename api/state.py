@@ -2162,8 +2162,15 @@ class AppState(IdentityMixin):
         current = self.repo.get_scan(scan_id)
         if current is None:
             return None
+        baseline_partial = False
         if baseline_id is None:
             baseline_id = self._auto_baseline(current)
+            if baseline_id is None:
+                # No finished scan of the target before this one: the latest that
+                # stopped early still says what was seen before (unchanged, not new and
+                # not "regressed"), and is labelled as unfinished.
+                baseline_id = self._auto_baseline(current, statuses=("stopped",))
+                baseline_partial = baseline_id is not None
         baseline_findings = self.repo.get_findings(baseline_id) if baseline_id else []
         current_findings = self.repo.get_findings(scan_id)
         current_fps = list({f.fingerprint for f in current_findings})
@@ -2212,6 +2219,7 @@ class AppState(IdentityMixin):
             retested=retest.reached,
             not_comparable=compare["not_comparable"],
             coverage_collapsed=compare["collapsed"],
+            baseline_partial=baseline_partial,
         )
 
     def api_contract_drift(self, record: ScanRecord) -> dict | None:
@@ -2255,16 +2263,19 @@ class AppState(IdentityMixin):
             "removed": removed,
         }
 
-    def _auto_baseline(self, current: dict) -> str | None:
+    def _auto_baseline(
+        self, current: dict, statuses: tuple[str, ...] = ("completed",)
+    ) -> str | None:
         """The most recent completed scan of the same target that finished before this
-        one. Used as the default diff baseline."""
+        one (or, with ``statuses``, one in those states). Used as the default diff
+        baseline."""
         target = current.get("target")
         cur_id = current["id"]
         cur_time = current.get("finished_at") or current.get("created_at")
         best_id: str | None = None
         best_time = None
         for s in self.repo.list_scans():
-            if s["id"] == cur_id or s.get("target") != target or s.get("status") != "completed":
+            if s["id"] == cur_id or s.get("target") != target or s.get("status") not in statuses:
                 continue
             t = s.get("finished_at") or s.get("created_at")
             if cur_time is not None and t is not None and t >= cur_time:

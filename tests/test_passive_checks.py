@@ -68,6 +68,29 @@ def test_sri_flags_external_script_without_integrity() -> None:
     assert script.evidence["resources_without_integrity"] == ["https://cdn.other.com/a.js"]
 
 
+def test_sri_not_asked_of_resources_that_change_by_design() -> None:
+    """Google Fonts serves different CSS to each browser, so no hash can stay valid; a
+    site was told to add SRI to its Google Fonts stylesheet. Loaders their vendors
+    update in place (Maps, Tag Manager, Stripe.js) are the same case. A pinned CDN
+    file beside them is still reported."""
+    html = (
+        '<html><head>'
+        '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter&display=swap">'
+        '<script src="https://maps.googleapis.com/maps/api/js?key=k"></script>'
+        '<script src="https://www.googletagmanager.com/gtag/js?id=G-1"></script>'
+        '<script src="//js.stripe.com/v3/"></script>'
+        '<script src="https://cdn.jsdelivr.net/npm/lib@1.0.0/x.js"></script>'
+        '</head></html>'
+    )
+    findings = SriCheck().inspect(_tx(headers={"Content-Type": "text/html"}, text=html))
+    assert [f.check_id for f in findings] == ["missing-sri-script"]
+    assert findings[0].evidence["resources_without_integrity"] == [
+        "https://cdn.jsdelivr.net/npm/lib@1.0.0/x.js"]
+    fonts_only = ('<html><head><link rel="stylesheet" '
+                  'href="https://fonts.googleapis.com/css?family=Roboto"></head></html>')
+    assert SriCheck().inspect(_tx(headers={"Content-Type": "text/html"}, text=fonts_only)) == []
+
+
 # ------------------------------------------------------------ information leakage
 def test_error_message_disclosure() -> None:
     text = "Warning: mysqli_query() expects parameter 1 ... You have an error in your SQL syntax"

@@ -132,3 +132,72 @@ CVE_VERIFICATION_NOTE = (
     "running build is not a distribution backport that patched these CVEs, or replay "
     "a CVE-specific probe against the endpoint."
 )
+
+
+#: Distributions that ship security fixes in their own builds without changing the
+#: upstream version number, as their banners name them: ``Apache/2.4.52 (Ubuntu)``,
+#: ``PHP/8.1.2-1ubuntu2.14``, ``OpenSSL/1.0.2k-fips`` on an ``.el7`` build. For these
+#: the version cannot say whether a CVE is fixed: an Apache 2.4.52 (Ubuntu) banner was
+#: reported Critical and told to "upgrade from 2.4.52", which on Ubuntu is not how the
+#: fix arrives. (pattern, name, package manager)
+_DISTRIBUTIONS: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (re.compile(r"ubuntu", re.I), "Ubuntu", "apt"),
+    (re.compile(r"debian|[+~]deb\d+u\d+", re.I), "Debian", "apt"),
+    (re.compile(r"red ?hat|rhel|\.el\d", re.I), "Red Hat Enterprise Linux", "rpm"),
+    (re.compile(r"centos", re.I), "CentOS", "rpm"),
+    (re.compile(r"rocky", re.I), "Rocky Linux", "rpm"),
+    (re.compile(r"almalinux", re.I), "AlmaLinux", "rpm"),
+    (re.compile(r"fedora", re.I), "Fedora", "rpm"),
+    (re.compile(r"amazon", re.I), "Amazon Linux", "rpm"),
+    (re.compile(r"suse|sles", re.I), "SUSE", "rpm"),
+)
+#: product -> (Debian/Ubuntu package, RPM package).
+_PACKAGES = {
+    "Apache httpd": ("apache2", "httpd"),
+    "nginx": ("nginx", "nginx"),
+    "OpenSSL": ("openssl", "openssl"),
+    "PHP": ("php", "php"),
+    "Apache Tomcat": ("tomcat9", "tomcat"),
+}
+
+
+def distribution(headers: dict[str, str]) -> tuple[str, str] | None:
+    """``(name, package manager)`` of the distribution a response's banners name, or
+    None (an upstream build, or one that does not say)."""
+    lowered = {k.lower(): v for k, v in headers.items()}
+    banner = " ".join(lowered.get(h, "") for h in ("server", "x-powered-by"))
+    for pattern, name, manager in _DISTRIBUTIONS:
+        if pattern.search(banner):
+            return name, manager
+    return None
+
+
+def distribution_advice(product: str, version: str, distro: tuple[str, str]) -> dict[str, str]:
+    """What to check instead of the version, for a distribution build: the installed
+    package against the distribution's own security tracker."""
+    name, manager = distro
+    deb, rpm = _PACKAGES.get(product, (product.lower(), product.lower()))
+    if manager == "apt":
+        check = f"apt list --installed {deb}"
+        update = f"apt update && apt install --only-upgrade {deb}"
+    else:
+        check = f"rpm -q --changelog {rpm} | grep CVE-"
+        update = f"dnf update {rpm}"
+    return {
+        "distribution": name,
+        "backport_note": (
+            f"{name} ships security fixes for {product} in its own builds without changing "
+            f"the version number, so {version} alone does not show whether these CVEs are "
+            "fixed."
+        ),
+        "verification": (
+            f"Run `{check}` on the server and compare the installed build with {name}'s "
+            "security tracker for the CVEs listed; only a build older than the fix is "
+            "affected."
+        ),
+        "remediation": (
+            f"On {name} the fix arrives as a package update, not a new {product} version. "
+            f"Check the installed build (`{check}`); if it is older than {name}'s security "
+            f"update for these CVEs, install the update (`{update}`)."
+        ),
+    }

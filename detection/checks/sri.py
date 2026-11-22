@@ -24,6 +24,33 @@ _REL_STYLE = re.compile(r"""\brel\s*=\s*['"]?[^'">]*stylesheet""", re.IGNORECASE
 _HAS_INTEGRITY = re.compile(r"\bintegrity\s*=", re.IGNORECASE)
 
 
+#: Third-party resources whose content changes by design, so no integrity hash can
+#: stay valid: Google Fonts serves different CSS to each browser (it was reported on
+#: a site that can do nothing about it); the others are loaders their vendors update
+#: in place and tell sites not to pin or self-host. (host, path prefix).
+_NO_SRI_POSSIBLE: tuple[tuple[str, str], ...] = (
+    ("fonts.googleapis.com", "/"),
+    ("maps.googleapis.com", "/maps/api/js"),
+    ("www.googletagmanager.com", "/"),
+    ("www.google-analytics.com", "/"),
+    ("js.stripe.com", "/"),
+    ("www.google.com", "/recaptcha/"),
+    ("www.gstatic.com", "/recaptcha/"),
+    ("www.recaptcha.net", "/recaptcha/"),
+    ("challenges.cloudflare.com", "/turnstile/"),
+    ("js.hcaptcha.com", "/"),
+    ("connect.facebook.net", "/"),
+    ("use.typekit.net", "/"),
+)
+
+
+def _sri_possible(url: str) -> bool:
+    parts = urlsplit(url if not url.startswith("//") else "https:" + url)
+    host = (parts.hostname or "").lower()
+    path = parts.path or "/"
+    return not any(host == h and path.startswith(prefix) for h, prefix in _NO_SRI_POSSIBLE)
+
+
 def _is_external(url: str, page_host: str) -> bool:
     if url.startswith("//"):
         return True
@@ -61,7 +88,7 @@ class SriCheck(PassiveCheck):
             if _HAS_INTEGRITY.search(frag):
                 continue
             src = attr.search(frag)
-            if src and _is_external(src.group(1), host):
+            if src and _is_external(src.group(1), host) and _sri_possible(src.group(1)):
                 out.append(src.group(1))
         return out
 
@@ -72,7 +99,7 @@ class SriCheck(PassiveCheck):
             if not _REL_STYLE.search(frag) or _HAS_INTEGRITY.search(frag):
                 continue
             href = _HREF.search(frag)
-            if href and _is_external(href.group(1), host):
+            if href and _is_external(href.group(1), host) and _sri_possible(href.group(1)):
                 out.append(href.group(1))
         return out
 

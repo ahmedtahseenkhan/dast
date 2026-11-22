@@ -21,6 +21,8 @@ from ._components import (
     HEADER_PRODUCTS,
     cve_evidence,
     cvss_for_band,
+    distribution,
+    distribution_advice,
     header_components,
     worst_severity,
 )
@@ -85,24 +87,40 @@ class KnownComponentsCheck(PassiveCheck):
         # One finding per outdated *component*, not per CVE. A single old Apache can
         # match 60+ CVEs; emitting one finding each buries the report in near-identical
         # cards. The CVE list travels in the evidence, so nothing is lost.
+        distro = distribution(tx.response_headers)
         for product, version in dict.fromkeys(detected):
             matches = feed.matches(product, parse_version(version))
             if matches:
-                findings.append(self._finding(tx, product, version, matches, feed.version))
+                findings.append(self._finding(
+                    tx, product, version, matches, feed.version,
+                    distro if product in HEADER_PRODUCTS else None))
         return findings
 
-    def _finding(self, tx, product, version, matches, feed_version) -> Finding:  # type: ignore[no-untyped-def]
+    def _finding(self, tx, product, version, matches, feed_version, distro=None) -> Finding:  # type: ignore[no-untyped-def]
         # Severity of the component = its worst known CVE, with a band-matched CVSS
         # preset so the vector cannot contradict the band (see _components).
         severity = worst_severity(matches)
         evidence = cve_evidence(matches)
         worst_ids = evidence["critical_and_high"]
+        remediation = (
+            f"Upgrade {product} from {version} to a current supported release. "
+            f"{len(matches)} known CVE(s) affect this version"
+            + (f", including {', '.join(worst_ids[:3])}." if worst_ids else ".")
+        )
+        extra: dict = {"verification": CVE_VERIFICATION_NOTE}
+        title = f"Known-vulnerable component: {product} {version}"
+        if distro is not None:
+            # A distribution build: the version is not the patch level.
+            advice = distribution_advice(product, version, distro)
+            remediation = advice.pop("remediation")
+            extra = advice
+            title += f" ({distro[0]} build; fixes may be backported)"
         return Finding(
             check_id=self.check_id,
-            title=f"Known-vulnerable component: {product} {version}",
+            title=title,
             severity=severity,
             cvss=cvss_for_band(severity),
-            confidence=0.8,
+            confidence=0.4 if distro is not None else 0.8,
             cwe=self.cwe,
             target_url=tx.url,
             location="header" if product in HEADER_PRODUCTS else "body",
@@ -115,12 +133,8 @@ class KnownComponentsCheck(PassiveCheck):
                 "feed_version": feed_version,
                 # The version string is observed; that the build is exploitable is
                 # inferred from it (distro backports patch without bumping it).
-                "verification": CVE_VERIFICATION_NOTE,
+                **extra,
             },
-            remediation=(
-                f"Upgrade {product} from {version} to a current supported release. "
-                f"{len(matches)} known CVE(s) affect this version"
-                + (f", including {', '.join(worst_ids[:3])}." if worst_ids else ".")
-            ),
+            remediation=remediation,
             verified=False,
         )

@@ -23,7 +23,13 @@ from ..cvss import (
     CvssMetrics,
 )
 from ..engine import Finding, Severity
-from ._components import CVE_VERIFICATION_NOTE, cve_evidence, cve_matches, header_components
+from ._components import (
+    CVE_VERIFICATION_NOTE,
+    cve_evidence,
+    cve_matches,
+    distribution,
+    header_components,
+)
 from ._reader_text import reader_text
 from .base import PassiveCheck
 
@@ -671,12 +677,18 @@ class ServerBannerCheck(PassiveCheck):
         )
         if matches:
             top = evidence["critical_and_high"][:3] or evidence["cves"][:3]
+            distro = distribution(tx.response_headers)
             remediation += (
                 f" The disclosed version matches {len(matches)} known CVE(s)"
                 + (f", including {', '.join(top)}" if top else "")
-                + " — upgrade to a current supported release. The Known-vulnerable "
-                "component finding for this header carries their severity."
+                + (f" — {distro[0]} builds carry fixes without a version change, so check "
+                   "the installed package rather than the number." if distro else
+                   " — upgrade to a current supported release.")
+                + " The Known-vulnerable component finding for this header carries their "
+                "severity."
             )
+            if distro:
+                evidence["distribution"] = distro[0]
         return [
             Finding(
                 check_id=self.check_id,

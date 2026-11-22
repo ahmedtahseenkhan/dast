@@ -207,3 +207,17 @@ def test_render_diff_html_without_baseline() -> None:
     html = render_diff_html(compute_diff([], [_f("a", "https://x/1")],
                                          current_scan_id="c", baseline_scan_id=None))
     assert "No earlier scan" in html
+
+
+def test_history_needs_a_finished_baseline_to_say_a_finding_came_back() -> None:
+    """Seen in an older scan, but with no baseline, or one that stopped early, nothing
+    shows that it went away: it is not regressed."""
+    old = _f("xss", "https://a/2")
+    none = compute_diff([], [old], current_scan_id="c", baseline_scan_id=None,
+                        known_fingerprints={old.fingerprint})
+    assert none.regressed == [] and none.new == [old]
+    partial = compute_diff([_f("sqli", "https://a/1")], [old], current_scan_id="c",
+                           baseline_scan_id="b", known_fingerprints={old.fingerprint},
+                           baseline_partial=True)
+    assert partial.regressed == [] and partial.new == [old]
+    assert to_diff_json(partial)["baseline_partial"] is True

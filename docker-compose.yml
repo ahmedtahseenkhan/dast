@@ -75,6 +75,7 @@ services:
       # blank to use the defaults (1800s scan / 2400s job); raise them together for
       # very large targets.
       DAST_SCAN_TIMEOUT_SECONDS: "${DAST_SCAN_TIMEOUT_SECONDS:-}"
+      DAST_SCAN_REQUEST_BUDGET: "${DAST_SCAN_REQUEST_BUDGET:-}"
       DAST_JOB_TIMEOUT_SECONDS: "${DAST_JOB_TIMEOUT_SECONDS:-}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -125,6 +126,7 @@ services:
       # blank to use the defaults (1800s scan / 2400s job); raise them together for
       # very large targets.
       DAST_SCAN_TIMEOUT_SECONDS: "${DAST_SCAN_TIMEOUT_SECONDS:-}"
+      DAST_SCAN_REQUEST_BUDGET: "${DAST_SCAN_REQUEST_BUDGET:-}"
       DAST_JOB_TIMEOUT_SECONDS: "${DAST_JOB_TIMEOUT_SECONDS:-}"
       # How many scans this worker runs at once (default 4). Total concurrency is
       # this times the number of worker replicas (docker compose up --scale worker=N).

@@ -130,3 +130,23 @@ def test_compliance_csv_pdf_and_diff_html_routes(client, monkeypatch) -> None:  
 
     html = client.get("/scans/s2/report/compliance.html")
     assert html.status_code == 200 and "report.html" in html.text
+
+
+def test_a_second_scan_after_one_that_stopped_does_not_call_anything_regressed(client) -> None:  # type: ignore[no-untyped-def]
+    """A site's first scan stopped at its time limit; the second completed with the same
+    14 findings and 3 more. The report said "14 regressed" beside "no earlier scan to
+    compare against": the stopped scan was no baseline, and every finding it shared
+    counted as having come back. Nothing went away in between."""
+    st = apimain.state
+    shared = [_f(f"shared-{i}") for i in range(14)]
+    _scan(st, "first", shared, T0)
+    st.repo.update_scan("first", status="stopped")
+    _scan(st, "second", [*shared, *(_f(f"null-byte-{i}") for i in range(3))],
+          T0 + timedelta(days=1))
+    diff = st.compute_scan_diff("second")
+    assert diff.regressed == []
+    # The stopped scan is the comparison, labelled as unfinished.
+    assert diff.baseline_scan_id == "first" and diff.baseline_partial
+    assert len(diff.unchanged) == 14 and len(diff.new) == 3
+    from reports import render_diff_html
+    assert "it did not finish" in render_diff_html(diff)
