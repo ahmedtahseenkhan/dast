@@ -56,7 +56,8 @@ async def render_pdf(report: ScanReport) -> bytes:
     """Render ``report`` to PDF bytes. Requires Chromium (see module docstring).
 
     The page footer carries the white-label ``org_name`` when the report has one."""
-    return await html_to_pdf(render_html(report), footer_brand=report.brand_name)
+    return await html_to_pdf(render_html(report), footer_brand=report.brand_name,
+                             logo_url=report.org_logo_url)
 
 
 async def render_compliance_pdf(
@@ -71,17 +72,49 @@ async def render_compliance_pdf(
     from .compliance.html_report import render_compliance_html
 
     html = render_compliance_html(report, main_report_href=main_report_href)
-    return await html_to_pdf(html, footer_brand=report.scan.brand_name)
+    return await html_to_pdf(html, footer_brand=report.scan.brand_name,
+                             logo_url=report.scan.org_logo_url)
 
 
-async def html_to_pdf(html: str, *, footer_brand: str = _DEFAULT_FOOTER_BRAND) -> bytes:
+def _logo_only(logo_url: str):  # type: ignore[no-untyped-def]
+    """A scope that lets the report's browser fetch the white-label logo and nothing
+    else. The report quotes what targets sent (evidence, titles); escaped as it is, a
+    browser that could fetch anything would turn one slip into a request from the
+    scanner's own network, metadata service included."""
+    import re
+    from urllib.parse import urlsplit
+
+    from scanner.scope import AuditLog, ScopeConfig, ScopeManager, ScopeRule
+
+    rules: tuple = ()
+    parts = urlsplit(logo_url or "")
+    if parts.scheme in {"http", "https"} and parts.hostname:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        rules = (ScopeRule(
+            host=parts.hostname, schemes=frozenset({parts.scheme}), ports=frozenset({port}),
+            include_paths=("^" + re.escape(parts.path or "/") + "$",),
+        ),)
+    scope = ScopeManager(ScopeConfig(rules=rules), audit=AuditLog())
+    for rule in rules:
+        scope.authorize(rule.host, authorized_by="report branding", method="logo")
+    return scope
+
+
+async def html_to_pdf(
+    html: str, *, footer_brand: str = _DEFAULT_FOOTER_BRAND, logo_url: str = ""
+) -> bytes:
+    """Print ``html`` to PDF in the scanner's guarded browser, which may fetch the
+    white-label ``logo_url`` (egress policy applied) and nothing else."""
     from playwright.async_api import async_playwright
 
+    from scanner.crawler.guarded_browser import GuardedBrowser
+
     async with async_playwright() as p:
-        browser = await p.chromium.launch()
+        guarded = await GuardedBrowser(_logo_only(logo_url)).start(p)
         try:
-            page = await browser.new_page()
+            context = await guarded.browser.new_context()
+            page = await context.new_page()
             await page.set_content(html, wait_until="load")
             return await page.pdf(**_pdf_opts(footer_brand or _DEFAULT_FOOTER_BRAND))
         finally:
-            await browser.close()
+            await guarded.close()

@@ -30,6 +30,18 @@ class WsWeakness:
     detail: str
 
 
+def http_twin(url: str) -> str:
+    """The http(s) URL a WebSocket's handshake is judged as: ``ws`` is ``http`` and
+    ``wss`` is ``https``, with host, port, path and query unchanged. Scope rules are
+    written for http(s), so a socket is in scope exactly when its handshake is."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return ""
+    scheme = {"ws": "http", "wss": "https"}.get(parts.scheme.lower(), parts.scheme.lower())
+    return urlunsplit((scheme, parts.netloc, parts.path, parts.query, ""))
+
+
 def ws_endpoint(url: str) -> str:
     """``ws(s)://host/path``: a socket's identity in a finding.
 
@@ -85,21 +97,29 @@ def unencrypted_ws(urls: list[str]) -> list[WsWeakness]:
 
 
 async def probe_origin_validation(
-    url: str, *, foreign_origin: str = "https://dast-cswsh-probe.invalid", timeout: float = 6.0
+    url: str, *, foreign_origin: str = "https://dast-cswsh-probe.invalid", timeout: float = 6.0,
+    connect_to: str | None = None,
 ) -> bool | None:
     """Open ``url`` with a cross-site ``Origin`` header.
 
     Returns True if the server *accepted* the handshake (no Origin validation →
     Cross-Site WebSocket Hijacking risk), False if it rejected it, and None if the
     check could not run (``websockets`` not installed, connection error). Never raises.
+
+    ``connect_to``: the address the caller's scope gate resolved and pinned for the
+    host. The socket goes there, not to a second lookup that could return another
+    (blocked) address; TLS still verifies the URL's host name. Callers gate first:
+    this function opens whatever it is given.
     """
     try:
         import websockets  # lazy: optional dependency (ships with the browser extra)
     except ImportError:
         return None
+    pinned = {"host": connect_to} if connect_to else {}
     try:
         connect = websockets.connect(
-            url, origin=foreign_origin, open_timeout=timeout, close_timeout=timeout
+            url, origin=foreign_origin, open_timeout=timeout, close_timeout=timeout,
+            **pinned,
         )
         conn = await connect
     except Exception:  # noqa: BLE001 — rejection or transport error → not a confirmed accept
@@ -111,4 +131,4 @@ async def probe_origin_validation(
     return True
 
 
-__all__ = ["WsWeakness", "probe_origin_validation", "unencrypted_ws"]
+__all__ = ["WsWeakness", "http_twin", "probe_origin_validation", "unencrypted_ws"]

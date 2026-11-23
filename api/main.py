@@ -1828,7 +1828,8 @@ async def get_executive_pdf(scan_id: str, request: Request) -> Response:
                      "The HTML version is available at report/executive.html."},
         )
     pdf = await pdf_report.html_to_pdf(
-        render_executive_html(report), footer_brand=report.brand_name
+        render_executive_html(report), footer_brand=report.brand_name,
+        logo_url=report.org_logo_url,
     )
     return Response(
         content=pdf, media_type="application/pdf",

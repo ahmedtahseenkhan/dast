@@ -105,6 +105,7 @@ from scanner.scope import (
     scan_origins,
 )
 from scanner.scope.blocked import how_to_allow, note_linked_origin
+from scanner.scope.egress import pinned_address
 from scanner.session_cookie import is_session_cookie
 from scanner.session_ending import ends_session, input_ends_session
 from scanner.smuggling import probe_smuggling
@@ -114,6 +115,7 @@ from scanner.tls_probe import weaknesses as tls_weaknesses
 from scanner.transport import HttpTransaction, Prober, ProbeRequest, ScanStopped
 from scanner.websocket import (
     dev_server_socket,
+    http_twin,
     probe_origin_validation,
     unencrypted_ws,
     ws_endpoint,
@@ -3474,11 +3476,20 @@ class AppState(IdentityMixin):
             host = (host_of(url) or "").lower()
             if endpoint in probed or len(probed) >= 5:
                 continue
-            if not host or not self.scope.is_authorized(host):
+            if not host:
+                continue
+            # The handshake is an HTTP request like any other: scope (port, path
+            # exclusions, this scan's own origins), authorization and the egress
+            # policy all apply, and the socket goes to the address judged. It used
+            # to check only that the host was authorized.
+            try:
+                await self.scope.guard_resolved(http_twin(url))
+            except ScopeError:
                 continue
             probed.add(endpoint)
             try:
-                accepted = await probe_origin_validation(url)
+                accepted = await probe_origin_validation(
+                    url, connect_to=await pinned_address(host))
             except Exception:  # noqa: BLE001 — never let a WS hiccup fail the scan
                 accepted = None
             if accepted is True:

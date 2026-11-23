@@ -11,6 +11,11 @@ operator's Authorization header along. So two layers sit beneath the routes:
   process. It connects to in-scope host:port pairs alone, resolving and pinning the
   address like the HTTP engine, and so also covers WebSockets, preconnects and DNS
   rebinding. WebRTC may not send UDP around it.
+* **WebSocket gate.** The proxy sees a socket's host and port, never its path, so an
+  excluded path (``/ws/admin``) or a scan's narrower scope would still be opened. Every
+  context the browser creates routes its pages' WebSockets: one the URL gate would
+  refuse is closed in the page before it reaches the server. (A worker's socket is
+  not a page's; the connection gate still holds it to in-scope host:port pairs.)
 
 Callers keep their routes for what they record; enforcement does not depend on them.
 """
@@ -27,6 +32,7 @@ from urllib.parse import urlsplit
 
 from scanner.scope import ScopeManager, egress_refusal, egress_refusal_resolved, origin_of
 from scanner.scope.egress import pinned_address
+from scanner.websocket import http_twin
 
 _CONNECT_TIMEOUT_S = 15.0
 #: Schemes with nothing on the wire.
@@ -198,6 +204,7 @@ class GuardedBrowser:
                 proxy={"server": server, "bypass": "<-loopback>"},
                 args=list(_NO_DIRECT_UDP),
             )
+            self._gate_websockets()
             self._cdp = await self.browser.new_browser_cdp_session()
             self._cdp.on("Fetch.requestPaused", lambda e: self._tasks.start(self._judge(e)))
             # Before any context exists: it applies to network stacks created after it.
@@ -208,6 +215,34 @@ class GuardedBrowser:
             await self.close()  # never hand out a browser with half a gate
             raise
         return self
+
+    def _gate_websockets(self) -> None:
+        """Make every context this browser creates refuse out-of-scope WebSockets.
+
+        Installed on ``browser.new_context`` itself, so no caller can open a context
+        without it."""
+        new_context = self.browser.new_context
+        refused = self._refuses_socket
+
+        async def gated_context(*args: Any, **kwargs: Any) -> Any:
+            context = await new_context(*args, **kwargs)
+            try:
+                await context.route_web_socket(refused, self._close_socket)
+            except BaseException:
+                await context.close()  # never hand out a context without the gate
+                raise
+            return context
+
+        self.browser.new_context = gated_context
+
+    def _refuses_socket(self, url: str) -> bool:
+        return not browser_may_fetch(self._scope, http_twin(url))
+
+    async def _close_socket(self, ws: Any) -> None:
+        # Not connected to the server: closing it here means nothing was sent.
+        self._report(Refusal(http_twin(ws.url), "GET", "websocket", {}))
+        with suppress(Exception):
+            await ws.close(code=1008, reason="blocked by scope")
 
     async def close(self) -> None:
         try:

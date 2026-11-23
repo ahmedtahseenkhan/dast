@@ -337,7 +337,7 @@ def test_no_scanner_code_launches_a_browser_around_the_gate() -> None:
     a person drives that window, on their own machine."""
     root = Path(__file__).resolve().parent.parent
     launches = set()
-    for package in ("scanner", "detection", "recon", "api", "worker", "cli"):
+    for package in ("scanner", "detection", "recon", "api", "worker", "cli", "reports"):
         for path in (root / package).rglob("*.py"):
             for fn in ast.walk(ast.parse(path.read_text())):
                 if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
