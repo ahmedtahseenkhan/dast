@@ -8,6 +8,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, Field, computed_field, model_validator
 
+from .origins import parse_origin
+
 
 def _compiles(pattern: str) -> str:
     try:
@@ -26,6 +28,15 @@ _EXCLUDE_DESCRIPTION = (
 )
 # Validated at the edge so an out-of-range value is a 422, not a failed scan.
 _RPS_DESCRIPTION = "Per-scan request-rate ceiling (requests/second, 0 < rps <= 100)."
+
+
+InScopeOrigin = Annotated[str, Field(min_length=1, max_length=300), AfterValidator(parse_origin)]
+_ORIGINS_DESCRIPTION = (
+    "Other exact origins of the same application, e.g. its API on another port or "
+    "subdomain (max 10, no wildcards). Each is scoped and authorized under this "
+    "attestation and is tested like the target. Like the target's own scope rule, "
+    "they stay in scope for later scans."
+)
 
 
 class ScopeRuleIn(BaseModel):
@@ -399,6 +410,9 @@ class QuickScanIn(BaseModel):
     exclude_paths: list[ExcludePattern] = Field(
         default_factory=list, max_length=50, description=_EXCLUDE_DESCRIPTION
     )
+    additional_origins: list[InScopeOrigin] = Field(
+        default_factory=list, max_length=10, description=_ORIGINS_DESCRIPTION
+    )
     override_verification: bool = Field(
         default=False,
         description="Admin only: scan an unverified host even when "
@@ -609,6 +623,16 @@ class ScanOut(BaseModel):
 
         return scan_completeness(self.status, self.result).to_dict()
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def addable_origins(self) -> list[str]:
+        """Same-site origins this scan was blocked from: what the dashboard's "Add this
+        address & re-run" pre-fills. Offering one grants nothing; the operator attests."""
+        from scanner.scope.blocked import origins_to_offer
+
+        warnings = (self.result or {}).get("coverage_warnings") or []
+        return origins_to_offer(self.seed_url, self.error, warnings)
+
 
 class TargetIn(BaseModel):
     """Register an application or API to scan repeatedly — from the dashboard, a
@@ -641,6 +665,9 @@ class TargetIn(BaseModel):
         default_factory=list, max_length=5000, description=_ENDPOINT_FILTER_DESCRIPTION
     )
     workspace_id: str | None = None
+    additional_origins: list[InScopeOrigin] = Field(
+        default_factory=list, max_length=10, description=_ORIGINS_DESCRIPTION
+    )
     override_verification: bool = False
 
 
@@ -674,6 +701,10 @@ class TargetPatchIn(BaseModel):
     dynamic_token: DynamicTokenIn | None = None
     secondary_login: LoginIn | None = None
     workspace_id: str | None = None
+    additional_origins: list[InScopeOrigin] | None = Field(
+        default=None, max_length=10,
+        description=_ORIGINS_DESCRIPTION + " Needs authorized_by + confirm.",
+    )
     override_verification: bool = False
 
 

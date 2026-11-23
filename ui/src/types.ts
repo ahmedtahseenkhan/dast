@@ -98,6 +98,8 @@ export interface Scan {
   /** Summary of the API definition the scan imported (never the document). */
   api_definition?: ApiDefinitionSummary | null
   completeness?: Completeness
+  /** Same-site origins scope blocked, for "Add this address & re-run". */
+  addable_origins?: string[]
 }
 
 export type ApiDefinitionFormat =
@@ -297,6 +299,8 @@ export interface Target {
 }
 
 export interface TargetBody {
+  /** Other origins of the same app (its API), authorized with the target. */
+  additional_origins?: string[]
   name: string
   seed_url: string
   authorized_by: string
@@ -369,6 +373,8 @@ export interface ScanPrefill {
   workspace_id?: string | null
   rate_limit_rps?: number | null
   exclude_paths?: string[]
+  /** Blocked origins to fill in. The authorization tick is still the operator's. */
+  additional_origins?: string[]
   /** Non-secret login settings. The password / session cookie are never sent to the
    *  browser, so they must be re-entered when editing. */
   login?: LoginSummary | null
@@ -970,6 +976,8 @@ export interface ComplianceReport {
 }
 
 export interface QuickScanBody {
+  /** Other origins of the same app (its API), authorized with the target. */
+  additional_origins?: string[]
   target_url: string
   authorized_by: string
   confirm: boolean

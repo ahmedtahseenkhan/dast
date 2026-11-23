@@ -24,6 +24,9 @@ function prefillFromTarget(t: Target): ScanPrefill {
   }
 }
 
+/** An exact origin as a person types one; the server validates it properly. */
+const ORIGIN = /^https?:\/\/[^\s/?#@*]+\/?$/i
+
 const hostOf = (u: string): string => { try { return new URL(u).hostname } catch { return '' } }
 
 export function NewScan() {
@@ -110,6 +113,8 @@ export function NewScan() {
 
   const [err, setErr] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [originsText, setOriginsText] = useState((pre?.additional_origins ?? []).join('\n'))
+  const origins = originsText.split(/[\s,]+/).filter(Boolean)
 
   // API definition: test the endpoints it declares instead of crawling.
   const [siteType, setSiteType] = useState<SiteType>(
@@ -181,7 +186,9 @@ export function NewScan() {
   async function start(action: 'scan' | 'save' = 'scan') {
     setErr(null)
     if (!/^https?:\/\//i.test(url.trim())) { setErr('Enter a full URL, e.g. https://example.com'); return }
-    const needsAttestation = !editTarget || hostChanged
+    const badOrigin = origins.find((o) => !ORIGIN.test(o))
+    if (badOrigin) { setErr(`“${badOrigin}” is not an origin. Use scheme, host and port only, e.g. https://api.example.com or http://10.0.0.5:8000.`); return }
+    const needsAttestation = !editTarget || hostChanged || origins.length > 0
     if (needsAttestation && !confirm) { setErr('You must confirm you are authorized to test this target.'); return }
     if (needsAttestation && !authBy.trim()) { setErr('Enter who is authorizing this scan.'); return }
     if (saveTarget && !targetName.trim()) { setErr('Give the target a name — pipelines and schedules refer to it by name.'); return }
@@ -208,6 +215,11 @@ export function NewScan() {
     }
     if (sendCreds && useSecondary && !(secondary.login_url.trim() && secondary.username.trim())) {
       setErr('The second identity needs a login URL and a username — or turn it off.'); return
+    }
+    // Pre-filled forms never carry the password; submitted blank, the app reports
+    // "invalid credentials" a minute later and the real cause is invisible.
+    if (sendCreds && useLogin && authMode === 'form' && login.username.trim() && !login.password) {
+      setErr('Enter the password. It is never pre-filled, so a re-run needs it again.'); return
     }
     let rps: number | undefined
     if (rateLimit.trim()) {
@@ -295,6 +307,7 @@ export function NewScan() {
         ...(workspaceId ? { workspace_id: workspaceId } : {}),
         ...(rps !== undefined ? { rate_limit_rps: rps } : {}),
         ...(excludePaths.length ? { exclude_paths: excludePaths } : {}),
+        ...(origins.length ? { additional_origins: origins } : {}),
         ...(isAdmin && verifyDetail && overrideVerification ? { override_verification: true } : {}),
       }
       const apiDefinition = definitionBody()
@@ -313,7 +326,7 @@ export function NewScan() {
       if (editTarget) {
         const patch: TargetPatch = {
           name: targetName.trim(), seed_url: url.trim(), notes, ...settings,
-          ...(hostChanged ? { authorized_by: authBy.trim(), confirm } : {}),
+          ...(needsAttestation ? { authorized_by: authBy.trim(), confirm } : {}),
           ...(sendCreds ? creds : {}),
           exclude_paths: excludePaths,
           rate_limit_rps: rps ?? null,
@@ -382,6 +395,22 @@ export function NewScan() {
             <p className="hint">Running in Docker: <code>localhost</code> is mapped to your
               machine automatically, so this reaches a service on your host.</p>
           )}
+
+          <div style={{ marginTop: 14 }}>
+            <label className="fld" htmlFor="scan-origins">Additional in-scope origins (optional)</label>
+            <textarea id="scan-origins" rows={2} value={originsText} aria-describedby="scan-origins-hint"
+              placeholder={'https://api.example.com\nhttp://10.0.0.5:8000'}
+              style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
+              onChange={(e) => { setOriginsText(e.target.value); setConfirm(false); setVerifyDetail(null); setOverrideVerification(false) }} />
+            {Boolean(pre?.additional_origins?.length) && origins.length > 0 && (
+              <p className="hint" role="status">
+                <strong>Filled in from the scan that was blocked.</strong> Check it is this app's, then tick the
+                authorization box{pre?.login ? ' and enter the password again' : ''}.
+              </p>
+            )}
+            <p className="hint" id="scan-origins-hint">For an app whose API is on another port or subdomain. One exact
+              address per line. They are tested like the target, payloads included, and stay in scope for later scans.</p>
+          </div>
 
           <div style={{ marginTop: 14 }}>
             <label className="fld">Profile</label>
@@ -464,7 +493,7 @@ export function NewScan() {
         </Card>
 
         <Card title="Authorization">
-          {editTarget && !hostChanged && (
+          {editTarget && !hostChanged && !origins.length && (
             <p className="hint" style={{ marginTop: 0 }}>Authorized by {editTarget.authorized_by || '—'} when the target was saved.
               Re-attest only if you change the host.</p>
           )}
@@ -473,8 +502,15 @@ export function NewScan() {
             onChange={(e) => setAuthBy(e.target.value)} />
           <label className="check" style={{ marginTop: 12 }}>
             <input type="checkbox" checked={confirm} onChange={(e) => setConfirm(e.target.checked)} />
-            I confirm I am authorized to security-test this target.
+            {origins.length
+              ? 'I confirm I am authorized to security-test this target and these origins:'
+              : 'I confirm I am authorized to security-test this target.'}
           </label>
+          {origins.length > 0 && (
+            <ul className="hint mono" style={{ overflowWrap: 'anywhere' }}>
+              {origins.map((o, i) => <li key={`${i}-${o}`}>{o}</li>)}
+            </ul>
+          )}
         </Card>
 
         {editTarget && (

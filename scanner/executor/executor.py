@@ -40,6 +40,18 @@ class Executor:
             merged[cookie.name] = cookie.value or ""
         return "; ".join(f"{name}={value}" for name, value in merged.items())
 
+    async def _send(self, method: str, url: str, kwargs: dict, saved: list | None):  # type: ignore[no-untyped-def]
+        """Send through the engine; with ``saved``, restore the jar afterwards, error
+        or not."""
+        try:
+            return await self._engine.request(method, url, **kwargs)
+        finally:
+            if saved is not None:
+                jar = self._engine.cookies.jar
+                jar.clear()
+                for cookie in saved:
+                    jar.set_cookie(cookie)
+
     async def send(self, probe: ProbeRequest) -> ProbeResult:
         url = merge_query(probe.url, probe.params)
         kwargs: dict[str, object] = {}
@@ -61,10 +73,20 @@ class Executor:
         if probe.content is not None:
             kwargs["content"] = probe.content
 
+        # A probe that sends its own cookie or credential must not change the scan's
+        # session. Its response carries whatever the server gives a caller with that
+        # bad cookie — Laravel a fresh, anonymous laravel-session — and the client
+        # stored it in the scan's jar over the signed-in one, so the *next* ordinary
+        # request was signed out (three sign-outs in one scan of a clean Laravel app,
+        # precision suite 2026-11-22). Put the jar back as it was.
+        own_credential = bool(probe.cookies) or any(
+            name.lower() in ("cookie", "authorization") for name in probe.headers)
+        saved = list(self._engine.cookies.jar) if own_credential else None
+
         loop = asyncio.get_event_loop()
         start = loop.time()
         try:
-            resp = await self._engine.request(probe.method, url, **kwargs)
+            resp = await self._send(probe.method, url, kwargs, saved)
         except ScopeError as exc:
             # The scope gate blocked this probe *before* anything left the process
             # (safety preserved, and the refusal is in the audit log). Skip just this
@@ -102,3 +124,28 @@ class Executor:
             request_body=None,
         )
         return ProbeResult(request=probe, transaction=tx)
+
+
+class FreshSessionProber:
+    """A prober that starts every request from a brand-new session: it clears its
+    engine's cookie jar before each send, so the server mints a fresh session
+    identifier and a fresh per-session anti-CSRF token each time.
+
+    For the checks that must compare a value *across independent sessions* — session
+    identifier predictability (``session-token-quality``) and a static/global
+    anti-CSRF token (``static-csrf-token``). Reading a value twice inside ONE reused
+    session only re-observes the per-session value the framework issues by design
+    (Laravel's 40-char session id, one CSRF token per session), which is not a
+    weakness — that is the false positive this exists to avoid.
+
+    It MUST own its engine, never the authenticated scan's: clearing the shared jar
+    would log the scan out. Same ScopeManager, so every request is gated as usual.
+    """
+
+    def __init__(self, engine: GuardedHttpEngine) -> None:
+        self._engine = engine
+        self._inner = Executor(engine)
+
+    async def send(self, probe: ProbeRequest) -> ProbeResult:
+        self._engine.cookies.clear()
+        return await self._inner.send(probe)

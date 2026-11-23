@@ -21,8 +21,9 @@ When no script can log in (a one-time code, SSO, a CAPTCHA), a person logs in on
 in a real window (:func:`record_session`, ``dast-scan record-session``) and the saved
 session is loaded instead (:func:`session_from_text`).
 
-Scope holds throughout: every request the login page makes passes the same gate as
-the crawl's (scope, authorization, egress), and anything else is aborted.
+Scope holds throughout: every request the login page makes, redirect hops included,
+passes the same gate as the crawl's (scanner.crawler.guarded_browser), and anything
+else is refused. A login that ends outside scope is a failed login.
 """
 
 from __future__ import annotations
@@ -35,9 +36,17 @@ from urllib.parse import urlsplit
 
 from scanner.http_engine.engine import jar_domain
 from scanner.scope import ScopeManager
+from scanner.scope.blocked import (
+    BlockedRequest,
+    explain_login_failure,
+    fixable_by_adding_origin,
+    how_to_allow,
+    looks_like_app_api,
+    origin_of,
+)
 
 from .dynamic import _settle as settle_page
-from .dynamic import browser_may_fetch
+from .guarded_browser import GuardedBrowser, Refusal, browser_may_fetch
 
 #: Request headers worth replaying from the app's own API calls: the credential
 #: itself, and the anti-CSRF / "this is our own XHR" markers a cookie-authenticated
@@ -53,6 +62,16 @@ MAX_SESSION_BYTES = 2_000_000
 
 #: How long one login may take, end to end.
 _LOGIN_TIMEOUT_MS = 30_000
+
+#: What can break a login when blocked. Fonts, images and styles cannot.
+_LOGIN_RESOURCES = frozenset({"xhr", "fetch", "document", "script"})
+_MAX_BLOCKED = 200
+
+_MFA_DETAIL = (
+    "the app asked for a one-time code after the password (MFA). A script cannot "
+    "complete that: log in yourself and give the scanner that browser session, or "
+    "use a test account without MFA"
+)
 
 # Finds the login fields on whatever the page rendered and tags them with
 # data-novascan, so Playwright can fill them through real input events (a React
@@ -362,12 +381,34 @@ async def browser_login(
         ), None
 
     extras = list((extra_fields or {}).items())
-    blocked: set[str] = set()
+    blocked: dict[BlockedRequest, None] = {}  # in the order they happened
     app_requests: list[Any] = []
     submitted = [False]
 
+    loaded = [False]
+
+    def on_refused(refusal: Refusal) -> None:
+        if (
+            len(blocked) >= _MAX_BLOCKED
+            or refusal.resource not in _LOGIN_RESOURCES
+            or not fixable_by_adding_origin(scope, refusal.url)
+        ):
+            return
+        document = refusal.resource == "document"
+        blocked[BlockedRequest(
+            origin=origin_of(refusal.url),
+            method=refusal.method,
+            resource=refusal.resource,
+            # Where the login page or the sign-in itself redirects is part of the
+            # login, whatever its domain; a frame's redirect in between is not.
+            app_api=(document and (submitted[0] or not loaded[0]))
+            or looks_like_app_api(refusal.url, login_url, refusal.headers),
+            after_submit=submitted[0],
+        )] = None
+
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
+        guarded = await GuardedBrowser(scope, on_refused).start(pw)
+        browser = guarded.browser
         try:
             context = await browser.new_context(ignore_https_errors=True)
             context.set_default_timeout(_LOGIN_TIMEOUT_MS)
@@ -385,17 +426,30 @@ async def browser_login(
                         app_requests.append(route.request)
                     await route.continue_()
                 else:
-                    blocked_host = urlsplit(url).hostname or ""
-                    if blocked_host:
-                        blocked.add(blocked_host)
+                    req = route.request
+                    if (
+                        len(blocked) < _MAX_BLOCKED
+                        and req.resource_type in _LOGIN_RESOURCES
+                        and fixable_by_adding_origin(scope, url)
+                    ):
+                        blocked[BlockedRequest(
+                            origin=origin_of(url),
+                            method=req.method.upper(),
+                            resource=req.resource_type,
+                            app_api=looks_like_app_api(url, login_url, req.headers or {}),
+                            after_submit=submitted[0],
+                        )] = None
                     await route.abort()
 
             await context.route("**/*", guard)
             page = await context.new_page()
             try:
                 await page.goto(login_url, wait_until="domcontentloaded")
+                loaded[0] = True
             except Exception as exc:  # noqa: BLE001
-                return False, f"could not open the login page {login_url}: {exc}", None
+                return False, explain_login_failure(
+                    f"could not open the login page {login_url}: {exc}", blocked, login_url,
+                ), None
             await _settle(page)
 
             args = {
@@ -407,15 +461,16 @@ async def browser_login(
             if not found["pass"] and found["user"]:
                 # Two-step login: the address on one screen, the password on the next.
                 await page.locator('[data-novascan="user"]').first.fill(username)
+                submitted[0] = True
                 await _press_submit(page, found)
                 try:
                     await page.wait_for_selector(
                         "input[type=password]", state="visible", timeout=10_000
                     )
                 except PlaywrightTimeout:
-                    return False, (
+                    return False, explain_login_failure(
                         "entered the username and pressed the button, but no password "
-                        "field appeared"
+                        "field appeared", blocked, login_url,
                     ), None
                 await _settle(page, quick=True)
                 found = await page.evaluate(_TAG_FIELDS_JS, {**args, "skipUser": True})
@@ -446,15 +501,20 @@ async def browser_login(
                 pass  # judged below: still on the login page
             await _settle(page)
 
-            ok, detail = await _judge(page, success_contains, failure_contains)
+            if browser_may_fetch(scope, page.url):
+                ok, detail = await _judge(page, success_contains, failure_contains)
+            else:
+                # An error page has no password field either: it used to pass as a
+                # login ("landed on chrome-error://chromewebdata/").
+                ok, detail = False, "signing in did not land on a page in the scan's scope"
             if not ok:
-                if blocked:
-                    detail += f" (out-of-scope requests blocked: {', '.join(sorted(blocked)[:5])})"
+                if detail != _MFA_DETAIL:  # asked for a code: the password was accepted
+                    detail = explain_login_failure(detail, blocked, login_url)
                 return False, detail, None
             session = await _capture(context, page, scope, app_requests)
             return True, detail, session
         finally:
-            await browser.close()
+            await guarded.close()
 
 
 async def record_session(url: str) -> BrowserSession:
@@ -549,11 +609,7 @@ async def _judge(  # type: ignore[no-untyped-def]
         return False, f"the failure text '{failure_contains}' is on the page after signing in"
     outcome = await page.evaluate(_OUTCOME_JS)
     if outcome["otp"]:
-        return False, (
-            "the app asked for a one-time code after the password (MFA). A script cannot "
-            "complete that: log in yourself and give the scanner that browser session, or "
-            "use a test account without MFA"
-        )
+        return False, _MFA_DETAIL
     if outcome["password"]:
         said = f": “{outcome['alert']}”" if outcome.get("alert") else ""
         return False, f"the login page is still showing after signing in{said}"
@@ -586,11 +642,12 @@ async def _capture(  # type: ignore[no-untyped-def]
     return session
 
 
-def _no_form_detail(url: str, field_count: int, blocked: set[str]) -> str:
+def _no_form_detail(url: str, field_count: int, blocked: dict[BlockedRequest, None]) -> str:
     detail = f"no password field on the login page ({url}, {field_count} visible field(s))"
-    if blocked:
+    origins = list(dict.fromkeys(b.origin for b in blocked))[:5]
+    if origins:
         detail += (
-            "; the page tried to load from hosts outside the scan's scope, which were "
-            "blocked and may be what draws the form: " + ", ".join(sorted(blocked)[:5])
+            f"; the page's requests to {', '.join(origins)} were blocked by scope and "
+            f"may be what draws the form: {how_to_allow(origins, url)}"
         )
     return detail

@@ -48,6 +48,7 @@ from scanner.inputs import (
     path_inputs,
     template_url,
 )
+from scanner.session_ending import SESSION_ENDING_PATTERNS
 from scanner.stack import StackObserver
 from scanner.storage_refs import bucket_refs
 from scanner.transport import RATE_LIMIT_STATUSES
@@ -66,16 +67,10 @@ class CrawlConfig:
     max_depth: int = 2
     max_pages: int = 50
     parser: str = "lxml"  # falls back to html.parser if lxml is unavailable
-    # URL substrings (case-insensitive) never to fetch. Following a logout link
-    # mid-crawl destroys the authenticated session and silently unauthenticates the
-    # rest of the scan — so avoid them by default (PLAN §6).
-    exclude_patterns: tuple[str, ...] = (
-        "logout",
-        "signout",
-        "sign-out",
-        "log-off",
-        "logoff",
-    )
+    # URL substrings (case-insensitive) never to fetch, nor to take inputs from.
+    # Following a logout link mid-crawl destroys the authenticated session and silently
+    # unauthenticates the rest of the scan — so avoid them by default (PLAN §6).
+    exclude_patterns: tuple[str, ...] = SESSION_ENDING_PATTERNS
     # Auxiliary discovery sources. Each is bounded on its own (see discovery.py) and
     # can be switched off for a minimal crawl.
     seed_from_robots_and_sitemaps: bool = True
@@ -95,6 +90,12 @@ class CrawlResult:
     urls_visited: list[str] = field(default_factory=list)
     inputs: list[InjectableInput] = field(default_factory=list)
     skipped_out_of_scope: int = 0
+    # Browser crawl, for an app whose API is on another origin: the GET endpoints its
+    # pages called there (in scope), and the API origins the scope gate refused.
+    api_endpoints: list[str] = field(default_factory=list)
+    blocked_api_origins: list[str] = field(default_factory=list)
+    # Where the target's pages redirected and scope stopped the browser.
+    blocked_redirect_origins: list[str] = field(default_factory=list)
     # WebSocket endpoints the page opened during a dynamic (browser) crawl. Empty for
     # the static crawler, which cannot observe client-side socket connections.
     websockets: list[str] = field(default_factory=list)
@@ -300,6 +301,16 @@ class Crawler:
             result.challenge = detect_challenge(resp.status_code, resp.headers, resp.text)
             result.spa_suspected = is_html and looks_like_spa(resp.text)
 
+        # A redirect is a link to where the page is. The engine does not follow it (each
+        # hop must pass the scope gate), and it carries no HTML, so its target was never
+        # considered: a FastAPI app whose "/" answers 303 to /orders was crawled as one
+        # page with no links and reported complete. The target goes through the same
+        # gates as any link, at this page's depth — a hop is not a level.
+        location = resp.headers.get("location") if 300 <= resp.status_code < 400 else None
+        if location:
+            self._consider(urljoin(url, location), depth - 1, state)
+            return
+
         if "json" in content_type and self._config.walk_json:
             self._walk_json(url, resp, depth, state)
             return
@@ -482,7 +493,10 @@ class Crawler:
         for form in soup.find_all("form"):
             method = (form.get("method") or "GET").upper()
             action = urljoin(base_url, form.get("action") or base_url)
-            if not self._allowed(action):
+            # A sign-out form is never an input: its fields carry the page's real
+            # token, so the first baseline probe of it signs the scan out (Laravel's
+            # POST /logout on shaheenom.com).
+            if not self._allowed(action) or self._excluded(action):
                 continue
             location = InputLocation.BODY if method == "POST" else InputLocation.QUERY
 

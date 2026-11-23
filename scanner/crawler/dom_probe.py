@@ -2,8 +2,9 @@
 
 Loads a URL in headless Chromium with a ``__dastdom`` binding exposed; the DOM-XSS
 payloads call that binding, so a fired call is browser-proof that the injected
-script executed. Scope is enforced by request interception — every request the page
-makes is aborted unless in scope — so a rendered page can never touch a third party.
+script executed. Scope is enforced beneath the page by
+:mod:`scanner.crawler.guarded_browser` — redirects, popups, workers and sockets
+included — so a rendered page can never touch a third party.
 
 Playwright is an optional dependency (``pip install '.[browser]' && playwright
 install chromium``); the import is lazy so nothing here loads it until a DOM scan
@@ -16,6 +17,8 @@ import json
 from typing import TYPE_CHECKING
 
 from scanner.scope import ScopeManager
+
+from .guarded_browser import GuardedBrowser, browser_may_fetch
 
 #: The origin the postMessage probe sends from. ``.invalid`` never resolves (RFC 6761);
 #: the browser is answered from a route, so nothing is ever sent there.
@@ -43,6 +46,7 @@ class PlaywrightDomRenderer:
         self._timeout = timeout_ms
         self._session = session
         self._pw = None
+        self._guarded = None
         self._browser = None
 
     async def _context(self):  # type: ignore[no-untyped-def]
@@ -63,16 +67,11 @@ class PlaywrightDomRenderer:
             from playwright.async_api import async_playwright
 
             self._pw = await async_playwright().start()
-            self._browser = await self._pw.chromium.launch()
+            self._guarded = await GuardedBrowser(self._scope).start(self._pw)
+            self._browser = self._guarded.browser
 
     def _in_scope(self, url: str) -> bool:
-        from urllib.parse import urlsplit
-
-        try:
-            decision = self._scope.evaluate(url)
-        except Exception:  # noqa: BLE001
-            return False
-        return decision.allowed and self._scope.is_authorized(urlsplit(url).hostname or "")
+        return browser_may_fetch(self._scope, url)
 
     async def probe(self, url: str, sentinel: str) -> bool:
         if not self._in_scope(url):
@@ -122,6 +121,16 @@ class PlaywrightDomRenderer:
                 prefix = "local" if kind == "localStorage" else "session"
                 for k, v in (entries or {}).items():
                     out[f"{prefix}:{k}"] = str(v)
+            # What the scanner put there itself is not the app's storage. A bearer-token
+            # scan copies its token into localStorage under guessed keys, so an SPA that
+            # keeps it there is signed in; read back, those copies were reported as "JWT
+            # exposed in client storage" (occurrences: 7, one per key) on an app that
+            # holds its token in memory. A planted key the app has overwritten, and
+            # anything a recorded browser session brought, are the app's and stay.
+            planted = (self._session.local_storage if self._session else None) or {}
+            for key, value in planted.items():
+                if out.get(f"local:{key}") == value:
+                    del out[f"local:{key}"]
         except Exception:  # noqa: BLE001 — a nav/eval error is just "no data"
             pass
         finally:
@@ -184,7 +193,7 @@ class PlaywrightDomRenderer:
             await route.abort()
 
     async def aclose(self) -> None:
-        if self._browser is not None:
-            await self._browser.close()
+        if self._guarded is not None:
+            await self._guarded.close()
         if self._pw is not None:
             await self._pw.stop()

@@ -26,6 +26,9 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
+from scanner.scope import OutOfScopeError
+from scanner.scope.blocked import fixable_by_adding_origin, how_to_allow, origin_of
+
 from .engine import GuardedHttpEngine, jar_domain
 
 
@@ -133,6 +136,41 @@ def digest_authorization(
 
 # A password field means we're (still) looking at a login form — i.e. NOT logged in.
 _LOGIN_FORM = re.compile(r"""<input[^>]*type=['"]?password""", re.IGNORECASE)
+_FORM_BLOCK = re.compile(r"<form\b([^>]*)>(.*?)</form>", re.IGNORECASE | re.DOTALL)
+_ACTION_ATTR = re.compile(r"""\baction\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+
+
+def _paths(*urls: str) -> frozenset[str]:
+    return frozenset((urlsplit(u).path or "/") for u in urls if u)
+
+
+def _shows_login_form(body: str, page_url: str, login_paths: frozenset[str]) -> bool:
+    """Whether a page is the login form: a password field in a form that submits to
+    the login (its page, or where the sign-in was posted).
+
+    A signed-in page may carry a password form of its own — WordPress's profile page
+    ("New password"), a change-password screen — and read as the login page, a
+    successful sign-in was reported failed: "the login page came back again" on a stock
+    WordPress whose verify page was /wp-admin/profile.php (precision suite, 2026-11-22).
+    Without a login path to compare with, any password field still counts."""
+    if _LOGIN_FORM.search(body or "") is None:
+        return False
+    if not login_paths or not page_url:
+        return True
+    # Landed back on the login page itself: that is the login form, wherever its form
+    # posts (a sign-in to an API origin the scope blocked came back here).
+    if (urlsplit(page_url).path or "/") in login_paths:
+        return True
+    for attrs, inner in _FORM_BLOCK.findall(body):
+        if _LOGIN_FORM.search(inner) is None:
+            continue
+        m = _ACTION_ATTR.search(attrs)
+        action = next((g for g in m.groups() if g is not None), "") if m else ""
+        target = urljoin(page_url, action) if action else page_url
+        if (urlsplit(target).path or "/") in login_paths:
+            return True
+    # A password field outside any form (a script-rendered login) is still a login.
+    return not _FORM_BLOCK.search(body)
 
 
 @dataclass(frozen=True)
@@ -294,6 +332,7 @@ class FormLoginAuthenticator:
 
         detected = LoginForm()
         post_url = cfg.login_url
+        cross_host_action = ""
         page_html = ""
         if cfg.prefetch:
             # Best-effort: seed cookies and read the login form — its own fields
@@ -303,12 +342,19 @@ class FormLoginAuthenticator:
                 page = await engine.get(cfg.login_url)
                 page_html = page.text
                 detected = parse_login_form(page_html, cfg.login_url)
-                if detected.found and detected.action and _same_host(
-                    detected.action, cfg.login_url
+                action = detected.action if detected.found else None
+                if action and (
+                    _same_host(action, cfg.login_url)
+                    or (
+                        engine.scope.evaluate(action).allowed
+                        and engine.scope.is_authorized(urlsplit(action).hostname or "")
+                    )
                 ):
-                    # Post where the form posts. Cross-host actions (SSO) are left
-                    # alone: the scope gate would refuse them anyway.
-                    post_url = detected.action
+                    # Post where the form posts. Another host only once the operator
+                    # put it in scope (app. + api.); SSO hosts are otherwise left alone.
+                    post_url = action
+                elif action:
+                    cross_host_action = action
             except Exception:  # noqa: BLE001 — prefetch is optional
                 pass
 
@@ -339,7 +385,22 @@ class FormLoginAuthenticator:
             password_field: cfg.password,
             **cfg.extra_fields,
         }
-        resp = await engine.post(post_url, data=form)
+        try:
+            resp = await engine.post(post_url, data=form)
+        except OutOfScopeError:
+            # Only the form's own action on another origin becomes a failed login with
+            # advice. An unauthorized host, or a login URL that is itself out of scope,
+            # stays a hard stop.
+            origin = origin_of(post_url)
+            if origin == origin_of(cfg.login_url) or not fixable_by_adding_origin(
+                engine.scope, post_url
+            ):
+                raise
+            return self._record(
+                engine, False, None,
+                f"the login request to {origin} was blocked by scope, so the password "
+                f"was not sent: {how_to_allow([origin], cfg.login_url)}",
+            )
 
         after = [c.name for c in engine.cookies.jar]
         new_cookies = [c for c in after if c not in before]
@@ -363,7 +424,9 @@ class FormLoginAuthenticator:
         # Follow one redirect so we judge the real landing page, not an empty 302 —
         # a failed login usually 302s back to the login form.
         judged = await self._follow_once(engine, judged, cfg.verify_url or post_url)
-        success, detail = self._judge(judged.status_code, judged.text, new_cookies)
+        success, detail = self._judge(judged.status_code, judged.text, new_cookies,
+                                      page_url=str(judged.url),
+                                      login_paths=_paths(cfg.login_url, post_url))
         if success and bearer:
             detail += "; token from the login response is sent as Authorization"
         elif (
@@ -383,6 +446,12 @@ class FormLoginAuthenticator:
                 "'API token → Dynamic' and name the token's JSON path"
             )
         if not success:
+            if cross_host_action and fixable_by_adding_origin(engine.scope, cross_host_action):
+                origin = origin_of(cross_host_action)
+                notes.append(
+                    f"the form posts to {origin}, which is blocked by scope: "
+                    f"{how_to_allow([origin], cfg.login_url)}"
+                )
             # Say what we actually submitted and where. "Login failed" with no idea
             # which fields went over the wire is the single hardest thing to debug.
             detail = "; ".join(
@@ -535,7 +604,9 @@ class FormLoginAuthenticator:
                     pass
         return resp
 
-    def _judge(self, status: int, body: str, new_cookies: list[str]) -> tuple[bool, str]:
+    def _judge(self, status: int, body: str, new_cookies: list[str], *,
+               page_url: str = "", login_paths: frozenset[str] = frozenset()
+               ) -> tuple[bool, str]:
         cfg = self._config
         if cfg.success_contains is not None:
             ok = cfg.success_contains in body
@@ -547,7 +618,7 @@ class FormLoginAuthenticator:
         # A "new cookie" alone is unreliable — many apps (e.g. DVWA) set the session
         # cookie on the pre-login GET, so a successful login issues no *new* cookie.
         # For precision, set success_contains/verify_url on the login config.
-        on_login_page = _LOGIN_FORM.search(body) is not None
+        on_login_page = _shows_login_form(body, page_url, login_paths)
         if status < 400 and not on_login_page:
             return True, f"logged in (status {status})"
         if on_login_page:

@@ -33,6 +33,7 @@ from detection.intel.feed import default_feed
 from detection.intel.update import _load_seed_records
 from detection.login_required import mark_login_required, needs_login
 from detection.orchestrator import LocalDetectionEngine, build_default_engine
+from detection.provenance import gate_by_evidence
 from detection.responder import CATCH_ALL_PROBE_PATH, is_application, same_page
 from detection.retry import RetryingProber, ThrottleStats
 from detection.signed_in import signed_in_view, views_differ
@@ -52,7 +53,7 @@ from scanner.crawler.dynamic import (
     playwright_cookies,
     storage_seed_from_headers,
 )
-from scanner.executor import Executor
+from scanner.executor import Executor, FreshSessionProber
 from scanner.governor import GovernedProber
 from scanner.http_engine import (
     DynamicTokenAuthenticator,
@@ -77,11 +78,18 @@ from scanner.importers import (
     select_operations,
     summarize,
 )
+from scanner.importers.discover import (
+    candidate_urls,
+    discover_definition,
+    in_scope,
+    read_only,
+)
 from scanner.inputs import (
     InjectableInput,
     InputLocation,
     canonical_endpoint,
     canonical_url,
+    framework_cache_buster,
     sets_password,
 )
 from scanner.scope import (
@@ -93,7 +101,9 @@ from scanner.scope import (
     ScopeRule,
     host_of,
 )
+from scanner.scope.blocked import how_to_allow
 from scanner.session_cookie import is_session_cookie
+from scanner.session_ending import ends_session, input_ends_session
 from scanner.smuggling import probe_smuggling
 from scanner.storage_refs import bucket_refs
 from scanner.tls_probe import probe_tls
@@ -319,7 +329,96 @@ def _carries_credentials(record: ScanRecord) -> bool:
     )
 
 
-TRIAGE_STATUSES = ("new", "confirmed", "false_positive", "accepted_risk", "fixed")
+#: What happened, and what to do about it, for each way the session keeper gives up.
+_SESSION_LOST_BECAUSE = {
+    "relogin_failed": (
+        "The authenticated session ended during the scan and logging in again failed",
+        "Check that the credentials and the login form still work, then re-run.",
+    ),
+    "refresh_failed": (
+        "The authenticated session was due for its scheduled renewal and logging in "
+        "again failed",
+        "Check that the credentials and the login form still work, then re-run.",
+    ),
+    "signed_out_repeatedly": (
+        "The scan was signed out again soon after each of several re-logins, so the "
+        "scanner stopped logging in: something the scan requests keeps ending the "
+        "session",
+        "Look at the requests named below, exclude the one that signs out (scope "
+        "exclusions), and re-run.",
+    ),
+    "login_limit": (
+        "The scanner reached its limit of logins for one scan",
+        "Look at the requests named below for what keeps signing the scan out, "
+        "exclude it, and re-run.",
+    ),
+    "cannot_renew": (
+        "The scan's credential (a token, cookie or saved session) stopped working "
+        "during the scan, and the scanner cannot renew it",
+        "Re-run with a fresh credential, or use a form login (or API token → Dynamic) "
+        "the scanner can renew.",
+    ),
+}
+
+
+def drop_session_ending(
+    inputs: list[InjectableInput], endpoints: list[str]
+) -> tuple[list[InjectableInput], list[str], list[str]]:
+    """The active pass's inputs and endpoints without sign-out URLs, and the
+    ``"METHOD /path"`` of each input left out.
+
+    Whatever found it — a form, an endpoint mined from a script, an API definition —
+    one baseline probe of a sign-out URL ends the session the scan is testing with
+    (scanner.session_ending); on shaheenom.com that probe was Laravel's
+    ``POST /logout`` with the page's real ``_token``."""
+    skipped = list(dict.fromkeys(
+        f"{i.method} {urlsplit(i.url).path or '/'}" for i in inputs if input_ends_session(i)))
+    return ([i for i in inputs if not input_ends_session(i)],
+            [u for u in endpoints if not ends_session(u)],
+            skipped)
+
+
+def _token_seconds_left(token: str) -> int | None:
+    """Seconds until a bearer JWT's exp, or None when it is not a JWT with one."""
+    import base64
+    import json as _json
+    import time as _time
+
+    raw = token.split(" ", 1)[-1]
+    parts = raw.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        claims = _json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+        left = int(claims["exp"]) - int(_time.time())
+    except Exception:  # noqa: BLE001 — not a readable JWT
+        return None
+    return left if left > 0 else None
+
+
+def _session_lost_warning(record: ScanRecord) -> str:
+    """The coverage warning for a lost session, saying which way it was lost (a scan
+    whose every re-login worked was told "re-authentication failed") and where the
+    sign-outs were noticed."""
+    what, advice = _SESSION_LOST_BECAUSE.get(
+        record.session_lost_reason or "",
+        ("The authenticated session was lost during the scan and could not be restored",
+         "Re-run with valid, longer-lived credentials, or a form login the scanner "
+         "can renew."),
+    )
+    text = (f"{what}. Requests sent after that point tested the application signed "
+            "out, so findings behind authentication are incomplete.")
+    if record.session_sign_outs:
+        seen = "; ".join(
+            f"{s['noticed_on']} answered {s['answer']}"
+            + (f" (the request before it: {s['after']})" if s.get("after") else "")
+            for s in record.session_sign_outs
+        )
+        text += f" Sign-outs were noticed on: {seen}."
+    return f"{text} {advice}"
+
+
+TRIAGE_STATUSES =("new", "confirmed", "false_positive", "accepted_risk", "fixed")
 
 # Residual test categories that still need human judgement after the automated checks
 # have run. The automatable slices ARE covered (OTP brute-force → otp-no-rate-limit;
@@ -467,6 +566,10 @@ class ScanRecord:
     # WebSocket endpoints the dynamic crawler observed the app open. Runtime only;
     # feeds the WebSocket security findings. Empty unless dynamic mode ran.
     discovered_websockets: list[str] = field(default_factory=list)
+    # API origins the app called and the scope gate refused (browser crawl).
+    blocked_api_origins: list[str] = field(default_factory=list)
+    # Origins the pages redirected to and the scope gate refused (browser crawl).
+    blocked_redirect_origins: list[str] = field(default_factory=list)
     #: Cloud buckets the crawled pages and scripts refer to (``provider:bucket``).
     storage_refs: list[str] = field(default_factory=list)
     # Seed-page signals from the crawl (runtime only): the target looked like a
@@ -484,6 +587,19 @@ class ScanRecord:
     pinned_addresses: dict[str, str] = field(default_factory=dict)
     # How often the session keeper renewed the login (runtime only).
     session_renewals: dict[str, int] = field(default_factory=dict)
+    # Why the session was given up (SessionKeeper.lost_reason), the first sign-outs
+    # (where noticed, the answer, the request before), and the endpoints that refused
+    # even a freshly verified session. Runtime only; they word the coverage warning.
+    session_lost_reason: str | None = None
+    session_sign_outs: list[dict[str, str]] = field(default_factory=list)
+    session_refusing_endpoints: dict[str, str] = field(default_factory=dict)
+    # Inputs and endpoints left out of the active pass because requesting them would
+    # sign the scan out (scanner.session_ending). Runtime only.
+    session_ending_skipped: list[str] = field(default_factory=list)
+    # Sign-out operations a discovered API definition declares. Its write operations
+    # are held back from the scan, but the token-revocation check needs to call this
+    # one on its own throwaway session. Runtime only.
+    api_signouts: list[Operation] = field(default_factory=list)
     # Post-scan steps (TLS configuration, smuggling, mail DNS, …) that errored or ran
     # out of time, as "name: why" (runtime only). Each was not assessed.
     post_pass_errors: list[str] = field(default_factory=list)
@@ -1862,6 +1978,20 @@ class AppState(IdentityMixin):
                 "production should not serve. The socket carries file-change notices, not "
                 "application data, so it was not tested as part of the application."
             )
+        if record.blocked_redirect_origins:
+            named = record.blocked_redirect_origins[:5]
+            warnings.append(
+                f"The target redirected to {', '.join(named)}, which is outside the scan's "
+                "scope, so the browser did not follow and what is there was not tested. "
+                f"To include it, {how_to_allow(named, record.seed_url)}."
+            )
+        if record.blocked_api_origins:
+            named = record.blocked_api_origins[:5]
+            warnings.append(
+                f"The app's API calls to {', '.join(named)} were blocked by scope, so "
+                "that API was not tested and pages that depend on it may have been "
+                f"empty. To include it, {how_to_allow(named, record.seed_url)}."
+            )
         backoffs = sum(int(n) for n in (record.backoff_events or {}).values())
         throttle = record.throttle_stats or {}
         lost = int(throttle.get("lost") or 0)
@@ -1966,13 +2096,37 @@ class AppState(IdentityMixin):
                 "and what the endpoint answered."
             )
 
-        if record.session_lost:
+        summary = record.api_summary or {}
+        if summary.get("discovered"):
+            held = int(summary.get("writes_held_back") or 0)
             warnings.append(
-                "The authenticated session was lost during the scan and could not be "
-                "restored (a token expired, or re-authentication failed). Requests "
-                "sent after that point tested the application logged-out, so any "
-                "findings behind authentication are incomplete. Re-run with valid, "
-                "longer-lived credentials — or a form login the scanner can refresh."
+                f"The application publishes an API definition at {summary.get('source_url')}; "
+                f"its {summary.get('selected', 0)} operation(s) were tested from it, as an "
+                "uploaded definition would be."
+                + (f" {held} write operation(s) it declares were not (destructive checks "
+                   "off): they create, change or delete data, so they wait for an opt-in."
+                   if held else "")
+            )
+        if record.session_lost:
+            warnings.append(_session_lost_warning(record))
+        if record.session_refusing_endpoints:
+            refusing = record.session_refusing_endpoints
+            shown = "; ".join(f"{e} ({a})" for e, a in list(refusing.items())[:5])
+            more = f" and {len(refusing) - 5} more" if len(refusing) > 5 else ""
+            warnings.append(
+                f"{len(refusing)} endpoint(s) answered as if signed out even straight "
+                f"after a verified login: {shown}{more}. They refuse this kind of "
+                "session — typically an API that wants a token rather than the login "
+                "cookie — so they were tested only as a signed-out caller. To test "
+                "them signed in, give the scan that credential (API token → Dynamic)."
+            )
+        if record.session_ending_skipped:
+            skipped = record.session_ending_skipped
+            warnings.append(
+                f"{len(skipped)} input(s) on sign-out URLs were not tested ("
+                + ", ".join(skipped[:3]) + (" …" if len(skipped) > 3 else "")
+                + "): requesting them ends the session the scan is testing with. Test "
+                "them with a separate scan that is not signed in."
             )
 
         # Signed in, rendered with a browser, and still found no links: the crawl read
@@ -2539,6 +2693,64 @@ class AppState(IdentityMixin):
             endpoints=summary.get("operations", 0),
         )
 
+    async def _discovered_definition(
+        self, record: ScanRecord, engine: GuardedHttpEngine,
+        inputs: list[InjectableInput], endpoints: list[str],
+    ) -> tuple[list[InjectableInput], list[str]]:
+        """Ask the in-scope origins the crawl saw for the API definition they publish,
+        and add what it declares to the scan (scanner.importers.discover).
+
+        A contracts app's ``/openapi.json`` was found and reported as exposed, and its
+        API tested only as far as the crawl reached (owner review, 2026-11-23). Write
+        operations are tested only with destructive checks on: an uploaded definition
+        asks the operator per endpoint, and a discovered one has no one to ask. Never
+        fails a scan; ``DAST_DISCOVER_API_DEFINITION=0`` turns it off."""
+        if os.environ.get("DAST_DISCOVER_API_DEFINITION", "1") == "0":
+            return inputs, endpoints
+
+        def allowed(url: str) -> bool:
+            host = (urlsplit(url).hostname or "").lower()
+            return self.scope.evaluate(url).allowed and self.scope.is_authorized(host)
+
+        seen = [*endpoints, *(i.url for i in inputs)]
+        try:
+            found = await discover_definition(
+                candidate_urls(record.seed_url, seen), engine, allowed)
+        except ScanStopped:
+            raise
+        except Exception as exc:  # noqa: BLE001 — discovery only adds coverage
+            self.audit.record("scan.definition_discovery_failed", target=record.target,
+                              scan_id=record.id, error=f"{type(exc).__name__}: {exc}")
+            return inputs, endpoints
+        if found is None:
+            return inputs, endpoints
+        record.api_signouts = [op for op in found.result.operations
+                               if op.url and allowed(op.url) and ends_session(op.url)]
+        if record.allow_destructive:
+            chosen, held = in_scope(found.result, allowed), 0
+        else:
+            chosen, held = read_only(found.result, allowed)
+        record.imported_operations = chosen.operations
+        record.graphql_schema = chosen.graphql_schema
+        record.api_summary = {
+            **summarize(found.format, found.result, None,
+                        selected=len(chosen.operations)).to_dict(),
+            "source_url": found.url,
+            "discovered": True,
+            "writes_held_back": held,
+            "fetched_at": _utcnow().isoformat(),
+        }
+        self.audit.record("scan.definition_discovered", target=record.target,
+                          scan_id=record.id, source_url=found.url,
+                          operations=len(chosen.operations), writes_held_back=held)
+
+        def key(i: InjectableInput) -> tuple:
+            return (i.url, i.method.upper(), str(i.location), i.name)
+
+        have = {key(i) for i in inputs}
+        added = [i for i in chosen.inputs if key(i) not in have]
+        return [*inputs, *added], list(dict.fromkeys([*endpoints, *chosen.endpoints]))
+
     async def _anonymous_prober(
         self, record: ScanRecord, stack: AsyncExitStack
     ) -> Prober | None:
@@ -2694,8 +2906,13 @@ class AppState(IdentityMixin):
                 if not auth.success:
                     return None
                 old_session = self._session_cookie_values(engine.cookies)
-                if not old_session:
-                    return None  # no session cookie to test
+                # A login that answered with a token (a JSON API) has no session cookie:
+                # the token is the session, and a stateless one may outlive sign-out (a
+                # contracts API honoured it 30 minutes past logout; owner review,
+                # 2026-11-23). It was not tested at all.
+                old_bearer = None if old_session else engine.default_header("Authorization")
+                if not old_session and not old_bearer:
+                    return None  # no session to test
                 before = _as_tx(await engine.get(login.verify_url), login.verify_url)
                 anonymous = _as_tx(
                     await anonymous_engine.get(login.verify_url), login.verify_url
@@ -2703,7 +2920,8 @@ class AppState(IdentityMixin):
                 if not views_differ(before, anonymous, marker):
                     return None  # signed in and signed out look alike: inconclusive
 
-                logout_url = await self._invoke_logout(engine, login)
+                logout_url = (await self._invoke_logout(engine, login) if old_session
+                              else await self._invoke_api_logout(engine, record, login))
                 if logout_url is None:
                     return None  # no logout endpoint found: logout was never tested
 
@@ -2711,6 +2929,8 @@ class AppState(IdentityMixin):
                 host = urlsplit(login.verify_url).hostname or ""
                 for name, value in old_session.items():
                     engine.cookies.set(name, value, domain=jar_domain(host), path="/")
+                if old_bearer:
+                    engine.set_default_header("Authorization", old_bearer)
                 after = _as_tx(await engine.get(login.verify_url), login.verify_url)
                 verdict = signed_in_view(
                     after, signed_in=before, anonymous=anonymous, marker=marker
@@ -2720,6 +2940,8 @@ class AppState(IdentityMixin):
         except ScopeError:
             raise
 
+        if old_bearer:
+            return self._token_outlives_logout(login, logout_url, old_bearer, anonymous, after)
         return Finding(
             check_id="logout-not-invalidated",
             title="Logout does not invalidate the server-side session",
@@ -2745,6 +2967,72 @@ class AppState(IdentityMixin):
                 "Invalidate the session server-side on logout (destroy the session "
                 "record / rotate the identifier), not only by clearing the client "
                 "cookie. Enforce absolute and idle timeouts as defence in depth."
+            ),
+            transaction=after,
+        )
+
+    #: Where APIs commonly put sign-out, called with POST (the usual verb for it).
+    _API_LOGOUT_PATHS = ("/auth/logout", "/api/auth/logout", "/api/v1/auth/logout",
+                         "/v1/auth/logout", "/logout", "/api/logout", "/auth/signout")
+
+    async def _invoke_api_logout(self, engine: GuardedHttpEngine, record: ScanRecord,
+                                 login) -> str | None:  # type: ignore[no-untyped-def]
+        """Sign the token's session out: the sign-out operation the API's definition
+        declares (with its own method), else a common API sign-out path with POST.
+        Returns "METHOD url" of the first one that accepts the call, or None.
+
+        Only ever the scanner's own fresh session, as the cookie variant does."""
+        declared = [(op.method.upper(), op.url) for op in
+                    [*(record.imported_operations or []), *record.api_signouts]
+                    if op.url and ends_session(op.url)]
+        roots = dict.fromkeys(
+            f"{p.scheme}://{p.netloc}" for p in
+            (urlsplit(u) for u in (login.verify_url, login.login_url) if u) if p.netloc)
+        common = [("POST", root + path) for root in roots for path in self._API_LOGOUT_PATHS]
+        for method, url in dict.fromkeys([*declared, *common]):
+            try:
+                resp = await engine.request(method, url)
+            except ScopeError:
+                continue  # outside the scope: not ours to call
+            except Exception:  # noqa: BLE001 — try the next candidate
+                continue
+            if resp.status_code < 400:
+                return f"{method} {url}"
+        return None
+
+    @staticmethod
+    def _token_outlives_logout(login, logout_url: str, token: str, anonymous,  # type: ignore[no-untyped-def]
+                               after) -> Finding:  # type: ignore[no-untyped-def]
+        """The bearer token captured before sign-out still opened the signed-in view."""
+        lifetime = _token_seconds_left(token)
+        return Finding(
+            check_id="logout-not-invalidated",
+            title="Access token remains valid after logout",
+            severity=Severity.MEDIUM,
+            confidence=0.85,
+            cwe="CWE-613",
+            cvss=cvss.STOLEN_SESSION_REUSE,
+            target_url=login.verify_url,
+            location="session",
+            method="GET",
+            owasp="A07:2021 Identification and Authentication Failures",
+            evidence={
+                "note": "The bearer token the login returned still opened the signed-in "
+                "view after sign-out was called, and that view differs from what an "
+                "anonymous caller gets. Sign-out did not revoke the token, so a stolen "
+                "copy stays usable" + (f" for up to {lifetime // 60} more minute(s) "
+                                       "(its exp claim)." if lifetime else "."),
+                "token_type": "bearer",
+                "logout": logout_url,
+                "token_seconds_left": lifetime,
+                "anonymous_status": anonymous.status_code,
+                "replay_status": after.status_code,
+            },
+            remediation=(
+                "Revoke the access token on sign-out (a server-side deny-list or session "
+                "check keyed on the token's id), or keep access tokens short-lived and "
+                "check a revocable session on each request. Revoking only the refresh "
+                "token leaves the access token valid until it expires."
             ),
             transaction=after,
         )
@@ -3359,6 +3647,8 @@ class AppState(IdentityMixin):
             except Exception:  # noqa: BLE001 — an interrupted scan must still land
                 partial = []
         if partial:
+            # The same evidence gate as a finished scan (detection.provenance).
+            partial = gate_by_evidence(partial)
             try:
                 self.repo.save_findings(record.id, partial)
                 record.findings = partial
@@ -3568,7 +3858,13 @@ class AppState(IdentityMixin):
                             should_stop=crawl_should_stop,
                         )
                     scan_inputs = crawl.inputs
-                    scan_endpoints = crawl.urls_visited
+                    scan_endpoints = list(dict.fromkeys(
+                        [*crawl.urls_visited, *getattr(crawl, "api_endpoints", [])]
+                    ))
+                    record.blocked_api_origins = list(getattr(crawl, "blocked_api_origins", []))
+                    record.blocked_redirect_origins = list(
+                        getattr(crawl, "blocked_redirect_origins", [])
+                    )
                     pages_seen, skipped = crawl.pages_crawled, crawl.skipped_out_of_scope
                     record.discovered_websockets = list(getattr(crawl, "websockets", []))
                     record.storage_refs = list(getattr(crawl, "storage_refs", None) or [])
@@ -3581,6 +3877,16 @@ class AppState(IdentityMixin):
                     record.pages_left_unvisited = int(
                         getattr(crawl, "pages_left_unvisited", 0) or 0)
                     record.stack = list(getattr(crawl, "stack", None) or [])
+                if record.imported_inputs is None and record.active:
+                    # The API definition the app publishes, so its endpoints meet the
+                    # per-endpoint checks an uploaded one would (scanner.importers.
+                    # discover). Before the gates below: what it adds passes them too.
+                    scan_inputs, scan_endpoints = await self._discovered_definition(
+                        record, engine, scan_inputs, scan_endpoints)
+                scan_inputs, scan_endpoints, record.session_ending_skipped = (
+                    drop_session_ending(scan_inputs, scan_endpoints))
+                # A framework's cache key (Next.js _rsc) is not an application input.
+                scan_inputs = [i for i in scan_inputs if not framework_cache_buster(i)]
                 if not record.allow_destructive:
                     # A form that sets a password changes the account it is tested
                     # with; like the other account-changing tests, it waits for
@@ -3689,6 +3995,18 @@ class AppState(IdentityMixin):
                         anonymous_prober = RetryingProber(
                             anonymous_prober, throttle, "anonymous-caller"
                         )
+                    # A prober that opens a new session per request (own engine, own
+                    # jar), for the session-id and anti-CSRF-token checks that must
+                    # compare a value across independent sessions. Active web scans
+                    # only — it is wasted on a pure API target with no HTML tokens.
+                    fresh_prober: Prober | None = None
+                    if record.active and record.site_type != "api":
+                        fresh_prober = RetryingProber(
+                            FreshSessionProber(
+                                await extra.enter_async_context(self._engine_for(record))
+                            ),
+                            throttle, "fresh-session",
+                        )
                     engine_det = (
                         build_default_engine(
                             oast=self.oast,
@@ -3699,6 +4017,7 @@ class AppState(IdentityMixin):
                             site_type=record.site_type,
                             api_operations=record.imported_operations,
                             anonymous_prober=anonymous_prober,
+                            fresh_prober=fresh_prober,
                             graphql_schema=record.graphql_schema,
                             resolve_cname=resolve_cname_chain,
                         )
@@ -3801,6 +4120,10 @@ class AppState(IdentityMixin):
                 # Behind a CDN, TLS, smuggling and cache findings measure the edge, not
                 # the application: say which (detection/attribution.py).
                 record.findings = findings = attribute(findings, record.stack, record.seed_url)
+                # High and Critical only for what the target demonstrated: after replay
+                # verification and every post-pass, so nothing is held down that a
+                # later step would have confirmed (detection.provenance).
+                record.findings = findings = gate_by_evidence(findings)
                 # If the authenticated session was lost mid-pass and could not be
                 # restored, everything probed after that point tested a logged-out
                 # app. Record it so the report warns instead of reading as clean.
@@ -3808,6 +4131,9 @@ class AppState(IdentityMixin):
                     record.session_lost = True
                 if session_keeper is not None:
                     record.session_renewals = session_keeper.renewals
+                    record.session_lost_reason = session_keeper.lost_reason
+                    record.session_sign_outs = session_keeper.sign_outs
+                    record.session_refusing_endpoints = session_keeper.refusing_endpoints
                 record.pinned_addresses = dict(
                     getattr(engine, "pinned_addresses", None) or {})
 
@@ -3838,6 +4164,10 @@ class AppState(IdentityMixin):
                 # either one means an empty result is not a clean one.
                 "session_lost": record.session_lost,
                 "session_renewals": dict(record.session_renewals),
+                "session_lost_reason": record.session_lost_reason,
+                "session_sign_outs": list(record.session_sign_outs),
+                "session_refusing_endpoints": dict(record.session_refusing_endpoints),
+                "session_ending_skipped": list(record.session_ending_skipped),
                 "pinned_addresses": dict(record.pinned_addresses),
                 "unreachable": unreachable,
                 # The scan profile and seed-page signals travel with the result so a
@@ -3852,6 +4182,11 @@ class AppState(IdentityMixin):
                 "waf_challenge": record.waf_challenge,
                 "withheld_findings": record.withheld_findings,
                 "note": (
+                    "0 pages were crawled — the target redirects to "
+                    f"{', '.join(record.blocked_redirect_origins[:5])}, which is outside "
+                    "the scan's scope. Scan that address, or "
+                    f"{how_to_allow(record.blocked_redirect_origins[:5], record.seed_url)}."
+                    if unreachable and record.blocked_redirect_origins else
                     "Target appears unreachable — 0 pages were crawled. Check the URL is "
                     "reachable from the scanner (inside Docker, localhost is the container; "
                     "use your host's address)." if unreachable else None

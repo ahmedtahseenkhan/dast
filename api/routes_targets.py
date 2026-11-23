@@ -227,6 +227,7 @@ async def create_target(payload: TargetIn, request: Request) -> TargetOut:
     seed_url = m._scope_and_authorize(
         payload.seed_url, payload.authorized_by, payload.confirm, "target",
         caller, payload.override_verification, payload.exclude_paths,
+        payload.additional_origins,
     )
     credentials = _credentials_from(payload, authorized_by=payload.authorized_by)
     definition = summary = None
@@ -293,21 +294,35 @@ async def update_target(ref: str, payload: TargetPatchIn, request: Request) -> T
     caller = m._caller(request)
     target = require_target(request, ref)
     fields = payload.model_dump(exclude_unset=True)
-    for transient in ("confirm", "override_verification"):
+    for transient in ("confirm", "override_verification", "additional_origins"):
         fields.pop(transient, None)
+    authorized_by = (payload.authorized_by or "").strip()
+    if payload.additional_origins and not (payload.confirm and authorized_by):
+        raise HTTPException(status_code=400, detail="authorization attestation required")
 
     if fields.get("seed_url"):
         new_url = fields["seed_url"]
         if (host_of(new_url) or "") != (host_of(target["seed_url"]) or ""):
-            authorized_by = payload.authorized_by or ""
             fields["seed_url"] = m._scope_and_authorize(
                 new_url, authorized_by, payload.confirm, "target",
-                caller, payload.override_verification, None,
+                caller, payload.override_verification, None, payload.additional_origins,
             )
         else:
             fields["seed_url"] = m._apply_gateway(new_url) or new_url
     elif "seed_url" in fields:
         raise HTTPException(status_code=422, detail="seed_url cannot be empty")
+    if payload.additional_origins:
+        seed = fields.get("seed_url", target["seed_url"])
+        excluded = fields.get("exclude_paths")
+        if excluded is None:
+            excluded = target.get("exclude_paths") or []
+        m._add_origins(
+            # A changed host had them checked, before anything was recorded, above.
+            m._checked_origins(
+                payload.additional_origins, seed, caller, payload.override_verification, "target"
+            ),
+            seed, authorized_by, "target", caller, list(excluded),
+        )
     if "exclude_paths" in fields and fields["exclude_paths"]:
         try:
             m.state.apply_exclusions(

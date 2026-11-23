@@ -37,7 +37,7 @@ import json
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from urllib.parse import urldefrag, urlsplit
+from urllib.parse import urldefrag, urljoin, urlsplit
 
 from scanner import formfill
 from scanner.inputs import (
@@ -48,12 +48,18 @@ from scanner.inputs import (
     template_url,
 )
 from scanner.scope import ScopeManager
-from scanner.scope.egress import egress_refusal
+from scanner.scope.blocked import (
+    fixable_by_adding_origin,
+    looks_like_app_api,
+    origin_of,
+    same_site,
+)
 from scanner.stack import StackObserver
 from scanner.storage_refs import bucket_refs
 
 from . import discovery
 from .crawler import _TEMPLATE_SAMPLES, CrawlConfig, CrawlResult
+from .guarded_browser import GuardedBrowser, Refusal, browser_may_fetch
 from .page_signals import detect_challenge
 
 _FETCHABLE_SCHEMES = {"http", "https"}
@@ -124,27 +130,15 @@ async def _until_stable(page) -> None:  # type: ignore[no-untyped-def]
         return
 
 
-def browser_may_fetch(scope: ScopeManager, url: str) -> bool:
-    """Whether a browser the scanner drives may send this request.
-
-    The browser makes its own connections, so the engine's wire gate never sees
-    them: scope, authorization and the egress policy are all applied here.
-    """
-    parts = urlsplit(url)
-    if parts.scheme not in _FETCHABLE_SCHEMES:
-        return False
-    host = parts.hostname or ""
-    return (
-        scope.evaluate(url).allowed
-        and scope.is_authorized(host)
-        and egress_refusal(host) is None
-    )
-
 _CAPTURE_RESOURCE_TYPES = {"document", "xhr", "fetch"}
 _BODY_METHODS = {"POST", "PUT", "PATCH"}
 #: Bodies captured per crawl — an app polling an endpoint must not fill the input
 #: list with duplicates (dedup handles identity; this bounds the parsing work).
 _MAX_BODIES = 200
+#: Endpoints kept from an API on another origin, one per route template.
+_MAX_API_ENDPOINTS = 200
+_MAX_BLOCKED_ORIGINS = 20
+_MAX_FETCH_HOPS = 6  # redirects followed for robots.txt and sitemaps
 
 _FORM_EXTRACT_JS = """
 () => Array.from(document.querySelectorAll('form')).map(f => ({
@@ -365,6 +359,11 @@ class DynamicCrawler:
         visited: set[str] = set()
         discovered: set[str] = set()
         blocked_hosts: set[str] = set()
+        blocked_origins: dict[str, None] = {}
+        blocked_redirects: dict[str, None] = {}
+        refused_document = [False]  # during the visit under way
+        seed_origin = origin_of(seed_url)
+        api_routes: set[str] = set()
         queue: deque[tuple[str, int]] = deque([(crawl_target(seed_url), 0)])
         for extra in self._start_urls:
             if crawl_target(extra) != crawl_target(seed_url):
@@ -382,8 +381,35 @@ class DynamicCrawler:
                 seen_inputs.add(inp.key)
                 result.inputs.append(inp)
 
-        async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=True)
+        def on_refused(refusal: Refusal) -> None:
+            # What no route is shown: a redirect hop, mostly.
+            if refusal.resource == "document":
+                refused_document[0] = True
+            host = urlsplit(refusal.url).hostname or ""
+            if host and host not in blocked_hosts:
+                blocked_hosts.add(host)
+                result.skipped_out_of_scope += 1
+            if not fixable_by_adding_origin(self._scope, refusal.url):
+                return
+            origin = origin_of(refusal.url)
+            if refusal.resource == "document":
+                # The seed's own redirect (to https, to www) whatever its domain.
+                if (
+                    not result.pages_crawled or same_site(refusal.url, seed_url)
+                ) and len(blocked_redirects) < _MAX_BLOCKED_ORIGINS:
+                    blocked_redirects[origin] = None
+            elif (
+                refusal.resource in {"xhr", "fetch"}
+                and len(blocked_origins) < _MAX_BLOCKED_ORIGINS
+                and looks_like_app_api(refusal.url, seed_url, refusal.headers)
+            ):
+                blocked_origins[origin] = None
+
+        async with (
+            async_playwright() as pw,
+            await GuardedBrowser(self._scope, on_refused).start(pw) as guarded,
+        ):
+            browser = guarded.browser
             context = await open_session_context(browser, SessionSeed(
                 headers=self._headers, cookies=self._cookies,
                 local_storage=self._local_storage, storage_state=self._storage_state,
@@ -409,6 +435,20 @@ class DynamicCrawler:
                                 pass
                         if req.method == "GET":
                             _capture_query_params(req.url, add_input)
+                            # An API on another origin is never visited as a page, so
+                            # its calls are the only place its endpoints appear.
+                            if (
+                                req.resource_type != "document"
+                                and len(api_routes) < _MAX_API_ENDPOINTS
+                                and origin_of(req.url) not in {"", seed_origin}
+                                and not self._excluded(req.url)
+                            ):
+                                route_key = template_url(canonical_endpoint(req.url))
+                                if route_key not in api_routes:
+                                    api_routes.add(route_key)
+                                    result.api_endpoints.append(req.url)
+                                    for inp in path_inputs(req.url, "GET"):
+                                        add_input(inp)
                         elif req.method in _BODY_METHODS and bodies_seen[0] < _MAX_BODIES:
                             bodies_seen[0] += 1
                             for inp in _request_body_inputs(req):
@@ -421,6 +461,13 @@ class DynamicCrawler:
                     if host and host not in blocked_hosts:
                         blocked_hosts.add(host)
                         result.skipped_out_of_scope += 1
+                    if (
+                        req.resource_type in {"xhr", "fetch"}
+                        and len(blocked_origins) < _MAX_BLOCKED_ORIGINS
+                        and fixable_by_adding_origin(self._scope, req.url)
+                        and looks_like_app_api(req.url, seed_url, req.headers or {})
+                    ):
+                        blocked_origins[origin_of(req.url)] = None
                     await route.abort()
 
             await context.route("**/*", route_handler)
@@ -463,9 +510,16 @@ class DynamicCrawler:
                         continue
                     if templated:
                         template_fetches[template] = template_fetches.get(template, 0) + 1
+                    refused_document[0] = False
                     visited_ok, headers = await self._visit(page, url)
                     if not visited_ok:
-                        result.pages_failed += 1  # counted: its links were never seen
+                        if not refused_document[0]:
+                            result.pages_failed += 1  # counted: its links were never seen
+                        # A fresh tab: Chromium commits a failed navigation's error
+                        # page late, and that cancels whatever the tab loads next.
+                        spent, page = page, await context.new_page()
+                        page.on("websocket", _on_websocket)
+                        await spent.close()
                         continue
                     if result.pages_crawled < 20:
                         try:
@@ -527,6 +581,8 @@ class DynamicCrawler:
                 await browser.close()
         result.stack = [d.to_dict() for d in stack.detected()]
         result.storage_refs = sorted(storage)
+        result.blocked_api_origins = list(blocked_origins)
+        result.blocked_redirect_origins = list(blocked_redirects)
 
         if self._config.emit_header_and_cookie_inputs:
             # Same synthesized header inputs as the static crawler, so a dynamic scan
@@ -537,7 +593,11 @@ class DynamicCrawler:
                 endpoint = canonical_endpoint(url)
                 if endpoint not in endpoints:
                     endpoints.append(endpoint)
-            for endpoint in endpoints[: discovery.MAX_HEADER_ENDPOINTS]:
+            probed = endpoints[: discovery.MAX_HEADER_ENDPOINTS]
+            # One per API origin, so the pages cannot use up the whole allowance.
+            first_on = {origin_of(u): canonical_endpoint(u) for u in reversed(result.api_endpoints)}
+            probed += [e for e in first_on.values() if e not in probed]
+            for endpoint in probed:
                 for inp in discovery.header_inputs(endpoint, seed_url):
                     add_input(inp)
         return result
@@ -592,7 +652,8 @@ class DynamicCrawler:
         submissions: list[str] = []
         for form in forms or []:
             action = form.get("action") or page.url
-            if not self._allowed(action):
+            # A sign-out form is never an input (see scanner.session_ending).
+            if not self._allowed(action) or self._excluded(action):
                 continue
             method = (form.get("method") or "GET").upper()
             location = InputLocation.BODY if method == "POST" else InputLocation.QUERY
@@ -635,19 +696,26 @@ class DynamicCrawler:
 
     async def _robots_and_sitemaps(self, context, seed_url: str) -> list[str]:  # type: ignore[no-untyped-def]
         """Page URLs named by robots.txt and the sitemap(s), read with the static
-        crawler's parsers and caps. The browser context's request client does not pass
-        through the page route, so each URL is checked against scope here."""
+        crawler's parsers and caps. The browser context's request client passes through
+        neither the page route nor the URL gate (only the connection gate), so each URL
+        is checked here, and redirects are followed by hand to check every hop."""
         parts = urlsplit(seed_url)
         origin = f"{parts.scheme}://{parts.netloc}"
 
         async def fetch(url: str) -> bytes:
-            if not self._allowed(url) or self._excluded(url):
-                return b""
             try:
-                resp = await context.request.get(url, timeout=15000)
-                if resp.status != 200:
-                    return b""
-                return (await resp.body())[: discovery.MAX_SCRIPT_BYTES]
+                for _hop in range(_MAX_FETCH_HOPS):
+                    if not self._allowed(url) or self._excluded(url):
+                        return b""
+                    resp = await context.request.get(url, timeout=15000, max_redirects=0)
+                    location = resp.headers.get("location")
+                    if resp.status in {301, 302, 303, 307, 308} and location:
+                        url = urljoin(url, location)
+                        continue
+                    if resp.status != 200:
+                        return b""
+                    return (await resp.body())[: discovery.MAX_SCRIPT_BYTES]
+                return b""
             except Exception:  # noqa: BLE001 — a missing robots.txt contributes nothing
                 return b""
 
@@ -698,16 +766,17 @@ class DynamicCrawler:
                     result.skipped_out_of_scope += 1
                     visited.add(target)
                 continue
+            # A logout-style link is never followed: it applied to form submissions
+            # only, so a sign-out <a href> ended the session wherever it sat in the
+            # crawl (scan-reproducibility V12). Nor are its parameters inputs, as the
+            # static crawler already had it: probing /logout?next=… signs out too.
+            if self._excluded(target):
+                continue
             # In-scope link: its query params and identifier segments are injectable
             # even if the depth/page budget stops us navigating to it.
             _capture_query_params(target, add_input)
             for inp in path_inputs(target, "GET"):
                 add_input(inp)
-            # A logout-style link is never followed: it applied to form submissions
-            # only, so a sign-out <a href> ended the session wherever it sat in the
-            # crawl (scan-reproducibility V12).
-            if self._excluded(target):
-                continue
             if depth < self._config.max_depth and target not in visited:
                 queue.append((target, depth + 1))
 

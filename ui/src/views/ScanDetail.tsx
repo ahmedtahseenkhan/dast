@@ -4,7 +4,7 @@ import { api, hasRole } from '../api'
 import type {
   ApiCoverage, ApiCoverageStatus, ApiDrift, ComplianceReport, ComplianceStandard, DiffRow, Finding,
   FixSnippet, StackTech,
-  Scan, ScanDiff, ScanResult, SurfaceDiff, SurfaceDiffRow,
+  Scan, ScanDiff, ScanPrefill, ScanResult, SurfaceDiff, SurfaceDiffRow,
 } from '../types'
 import { TRIAGE_STATUSES } from '../types'
 import {
@@ -58,6 +58,14 @@ export function phasePercent(r: { phase?: string; phase_done?: number; phase_tot
   if (total <= 0) return from
   return from + (to - from) * Math.min(1, done / total)
 }
+
+/** A scan's settings as New Scan pre-fill values (secrets are never available). */
+const scanPrefill = (scan: Scan): ScanPrefill => ({
+  url: scan.seed_url, depth: scan.max_depth, pages: scan.max_pages,
+  active: scan.active, dynamic: scan.dynamic, profile: scan.profile,
+  authorized_by: scan.authorized_by, login: scan.login,
+  workspace_id: scan.workspace_id, rate_limit_rps: scan.rate_limit_rps, exclude_paths: scan.exclude_paths,
+})
 
 export function ScanDetail() {
   const { id = '' } = useParams()
@@ -155,12 +163,7 @@ export function ScanDetail() {
                 <Icon.external /> Share
               </button>
               <button className="ghost sm" title="Open New Scan pre-filled with this config (add a login, tweak, re-run)"
-                onClick={() => nav('/new', { state: { prefill: {
-                  url: scan.seed_url, depth: scan.max_depth, pages: scan.max_pages,
-                  active: scan.active, dynamic: scan.dynamic, profile: scan.profile,
-                  authorized_by: scan.authorized_by, login: scan.login,
-                  workspace_id: scan.workspace_id, rate_limit_rps: scan.rate_limit_rps,
-                  exclude_paths: scan.exclude_paths } } })}>
+                onClick={() => nav('/new', { state: { prefill: scanPrefill(scan) } })}>
                 <Icon.scan /> Edit &amp; re-run
               </button>
               <button className="ghost sm" title="Run this exact scan again"
@@ -188,6 +191,16 @@ export function ScanDetail() {
         <Notice error={`${scan.completeness.reason} Results are partial: no findings here does not mean none exist.`} />
       )}
       {!running && r?.note && <Notice error={r.note} />}
+      {!running && canOperate && Boolean(scan.addable_origins?.length) && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', margin: '12px 0 16px' }}>
+          <button className="sm" onClick={() => nav('/new', { state: { prefill: {
+            ...scanPrefill(scan), additional_origins: scan.addable_origins } } })}>
+            <Icon.scan /> {scan.addable_origins!.length === 1 ? 'Add this address' : 'Add these addresses'} &amp; re-run
+          </button>
+          <span className="mono" style={{ fontSize: 12.5, overflowWrap: 'anywhere' }}>{scan.addable_origins!.join(', ')}</span>
+          <span className="hint" style={{ margin: 0 }}>Opens the form. Nothing is scanned until you confirm authorization.</span>
+        </div>
+      )}
 
       {running ? (
         <Card
@@ -293,13 +306,7 @@ function CoveragePanel({ scan }: { scan: Scan }) {
   const nav = useNavigate()
   const r = scan.result
   const warnings = r?.coverage_warnings ?? []
-  const prefill = (over: Record<string, unknown>) => ({
-    url: scan.seed_url, depth: scan.max_depth, pages: scan.max_pages,
-    active: scan.active, dynamic: scan.dynamic, profile: scan.profile,
-    authorized_by: scan.authorized_by, login: scan.login,
-    workspace_id: scan.workspace_id, rate_limit_rps: scan.rate_limit_rps, exclude_paths: scan.exclude_paths,
-    ...over,
-  })
+  const prefill = (over: Record<string, unknown>) => ({ ...scanPrefill(scan), ...over })
   const rerunWith = (over: Record<string, unknown>) => nav('/new', { state: { prefill: prefill(over) } })
 
   const remedy = (w: string) => {

@@ -84,9 +84,11 @@ from scanner.importers import (
     resolved_format,
 )
 from scanner.scope import ScopeConfig, ScopeError, ScopeRule, egress_refusal, host_of
+from scanner.scope.blocked import ORIGINS_FIELD, origin_of
 from storage import DEFAULT_URL
 
 from . import auth_identity
+from . import origins as origins_scope
 from .auth_identity import AuthError
 from .auth_passwords import PasswordPolicyError
 from .schemas import (
@@ -1141,7 +1143,11 @@ def _digest_from(login_in):  # type: ignore[no-untyped-def]
         or not state.scope.is_authorized(host_of(login_url) or "")
     ):
         raise HTTPException(
-            status_code=403, detail="digest login URL out of scope or not authorized"
+            status_code=403,
+            detail=(
+                "digest login URL out of scope or not authorized. If it is on another "
+                f"origin of this app, add {origin_of(login_url)} to '{ORIGINS_FIELD}'"
+            ),
         )
     return DigestLoginConfig(
         login_url=login_url,
@@ -1205,7 +1211,11 @@ def _login_from(login_in):  # type: ignore[no-untyped-def]
         or not state.scope.is_authorized(host_of(check_url) or "")
     ):
         raise HTTPException(
-            status_code=403, detail="login/verify URL out of scope or not authorized"
+            status_code=403,
+            detail=(
+                "login/verify URL out of scope or not authorized. If it is on another "
+                f"origin of this app, add {origin_of(check_url)} to '{ORIGINS_FIELD}'"
+            ),
         )
     return login
 
@@ -1300,6 +1310,57 @@ async def _dispatch(record: ScanRecord, login=None) -> None:  # type: ignore[no-
         state.launch(record)
 
 
+def _checked_origins(
+    origins: list[str] | None, target_url: str, caller: dict, override: bool, method: str
+) -> list[str]:
+    """The additional origins, gateway-mapped, each through the target's own gates
+    (egress, ownership verification). Records nothing, so a bad entry adds none."""
+    seed = urlsplit(target_url)
+    out: dict[str, None] = {}
+    for value in origins or []:
+        origin = origin_of(_apply_gateway(value) or value)
+        if origin == origin_of(target_url) or origin in out:
+            continue
+        host = host_of(origin) or ""
+        egress = egress_refusal(host)
+        if egress is not None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"additional origin {origin} refused by egress policy ({egress})",
+            )
+        limited = origins_scope.restriction(state.scope.config, origin)
+        if limited:
+            raise HTTPException(status_code=422, detail=limited)
+        if host != seed.hostname:  # the target's own host was verified with it
+            _enforce_verification(host, caller, override, method)
+        out[origin] = None
+    return list(out)
+
+
+def _add_origins(
+    origins: list[str], target_url: str, authorized_by: str, method: str,
+    caller: dict, exclude_paths: list[str] | None = None,
+) -> None:
+    """Scope and authorize origins that passed :func:`_checked_origins`. The scan's
+    path exclusions follow them: /logout on the API ends the session too."""
+    for origin in origins:
+        config = origins_scope.with_origin(state.scope.config, origin)
+        if config is not state.scope.config:
+            state.set_scope_config(config)
+        if exclude_paths:
+            state.apply_exclusions(origin, list(exclude_paths))
+        host = host_of(origin) or ""
+        if host != host_of(target_url) or not state.scope.is_authorized(host):
+            state.authorize(
+                host, authorized_by=authorized_by, method=method,
+                note=f"additional origin of {origin_of(target_url)}",
+            )
+        state.audit.record(
+            "scope.origin_added", target=host, origin=origin, of=origin_of(target_url),
+            authorized_by=authorized_by, actor=caller.get("id"),
+        )
+
+
 def _scope_and_authorize(
     target_url: str,
     authorized_by: str,
@@ -1308,6 +1369,7 @@ def _scope_and_authorize(
     caller: dict | None = None,
     override_verification: bool = False,
     exclude_paths: list[str] | None = None,
+    additional_origins: list[str] | None = None,
 ) -> str:
     """Validate the target, ensure it's in scope, and record the authorization.
     Returns the (gateway-applied) target URL. Raises HTTPException on bad input.
@@ -1330,7 +1392,11 @@ def _scope_and_authorize(
             status_code=422,
             detail=f"target refused by egress policy ({egress}); see DAST_ALLOW_PRIVATE_TARGETS",
         )
-    _enforce_verification(host, caller or _ANONYMOUS_ADMIN, override_verification, method)
+    caller = caller or _ANONYMOUS_ADMIN
+    _enforce_verification(host, caller, override_verification, method)
+    origins = _checked_origins(
+        additional_origins, target_url, caller, override_verification, method
+    )
     port = parts.port or (443 if parts.scheme == "https" else 80)
     rules = list(state.scope.config.rules)
     covered = any(
@@ -1348,6 +1414,7 @@ def _scope_and_authorize(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     state.authorize(host, authorized_by=authorized_by, method=method)
+    _add_origins(origins, target_url, authorized_by, method, caller, exclude_paths)
     return target_url
 
 
@@ -1359,6 +1426,7 @@ async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
     target_url = _scope_and_authorize(
         payload.target_url, payload.authorized_by, payload.confirm, "quickscan",
         caller, payload.override_verification, payload.exclude_paths,
+        payload.additional_origins,
     )
     login = _login_from(payload.login)
     digest = _digest_from(payload.login)
