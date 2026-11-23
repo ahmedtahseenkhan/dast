@@ -103,8 +103,18 @@ async def test_admin_word_in_a_script_does_not_count() -> None:
     assert await _run({"login": (200, page)}) == []
 
 
-async def test_restricted_ambiguous_path_is_still_present() -> None:
-    # A 401/403 on /console (on a site that 404s unknown paths) is still a locked
-    # door worth listing, whatever the page says.
-    findings = await _run({"console": (403, "Forbidden")})
-    assert [f.evidence["path"] for f in findings] == ["console"]
+async def test_bare_denial_on_ambiguous_path_is_not_reported() -> None:
+    # The shaheenom.com false positive: /user/login is the user/{id} route answering
+    # 403 for id="login", not a hidden admin console. A 401/403 on a generically-named
+    # path (console, login, dashboard, user/login) says nothing without a login form or
+    # a page that calls itself administrative, so it is dropped.
+    assert await _run({"console": (403, "Forbidden")}) == []
+    assert await _run({"user/login": (403, "Forbidden")}) == []
+
+
+async def test_curated_admin_tool_denial_is_still_present() -> None:
+    # A denial on a path that names a real admin tool (adminer) is still worth listing:
+    # the name alone says the tool is deployed there.
+    findings = await _run({"adminer.php": (403, "Forbidden")})
+    assert [f.evidence["path"] for f in findings] == ["adminer.php"]
+    assert findings[0].title == "Administrative path present (access restricted)"

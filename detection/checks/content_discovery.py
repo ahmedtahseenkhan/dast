@@ -116,6 +116,13 @@ class ContentDiscoveryCheck(SiteCheck):
             if rel in ambiguous and status == 200 and not _calls_itself_admin(tx.text):
                 # /login, /dashboard, /portal answering 200 is the product working.
                 continue
+            if rel in ambiguous and status in (401, 403) and not is_login:
+                # A denial on a generically-named path says nothing: on shaheenom.com
+                # /user/login is the user/{id} route answering 403 for id="login", not
+                # a hidden admin console. For an ambiguous name only a login form or a
+                # 200 that calls itself administrative is reported; a curated admin
+                # tool (phpmyadmin, wp-admin) answering 401/403 still counts below.
+                continue
             norm = rel.rstrip("/")
             if norm in seen_paths:
                 continue

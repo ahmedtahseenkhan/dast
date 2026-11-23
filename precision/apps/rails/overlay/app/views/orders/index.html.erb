@@ -1,0 +1,14 @@
+<h1>Orders</h1>
+<%= form_with url: orders_path, method: :get do |f| %>
+  <%= f.text_field :q, value: params[:q] %>
+  <%= f.select :status, [["any", ""], *Order::STATUSES], selected: params[:status] %>
+  <%= f.date_field :from %> <%= f.date_field :to %>
+  <%= f.submit "Filter", name: nil %>
+<% end %>
+<% unless @filters %><p>Those filters are not valid.</p><% end %>
+<table>
+  <% @orders.each do |o| %>
+    <tr><td><%= link_to o.customer, order_path(o) %></td><td><%= o.status %></td><td><%= o.placed %></td></tr>
+  <% end %>
+</table>
+<%= link_to "Next", orders_path(page: (params[:page].to_i.clamp(1, 1000)) + 1) %>

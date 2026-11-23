@@ -14,6 +14,7 @@ from scanner.transport import HttpTransaction
 
 from ..cvss import WEAK_HARDENING
 from ..engine import Finding, Severity
+from ._reader_text import page_markup
 from .base import PassiveCheck
 
 _SCRIPT = re.compile(r"<script\b[^>]*>", re.IGNORECASE)
@@ -30,6 +31,9 @@ _HAS_INTEGRITY = re.compile(r"\bintegrity\s*=", re.IGNORECASE)
 #: in place and tell sites not to pin or self-host. (host, path prefix).
 _NO_SRI_POSSIBLE: tuple[tuple[str, str], ...] = (
     ("fonts.googleapis.com", "/"),
+    # Bunny Fonts, the Google Fonts drop-in Laravel's starter pages load by default: the
+    # same generated, per-request CSS (a clean Laravel app was reported on every page).
+    ("fonts.bunny.net", "/"),
     ("maps.googleapis.com", "/maps/api/js"),
     ("www.googletagmanager.com", "/"),
     ("www.google-analytics.com", "/"),
@@ -72,8 +76,12 @@ class SriCheck(PassiveCheck):
         if "html" not in tx.response_headers.get("content-type", "html").lower():
             return []
         page_host = urlsplit(tx.url).netloc
-        scripts = self._collect(_SCRIPT, _SRC, tx.text, page_host)
-        styles = self._collect_styles(tx.text, page_host)
+        # Read the markup with comments (and script/style *contents*) stripped: a
+        # <script src=…> inside an HTML comment is not loaded by the browser, so it
+        # carries no SRI risk — select2 commented out on shaheenom.com was reported.
+        markup = page_markup(tx)
+        scripts = self._collect(_SCRIPT, _SRC, markup, page_host)
+        styles = self._collect_styles(markup, page_host)
         findings: list[Finding] = []
         if scripts:
             findings.append(self._finding(tx, "script", scripts))

@@ -1,0 +1,11 @@
+{
+  "name": "precision-express",
+  "private": true,
+  "scripts": { "start": "node app.js" },
+  "dependencies": {
+    "ejs": "3.1.10",
+    "express": "4.21.2",
+    "express-session": "1.18.1",
+    "helmet": "8.0.0"
+  }
+}

@@ -21,8 +21,12 @@ def _tx(server: str, powered: str = "") -> HttpTransaction:
 
 def test_an_ubuntu_banner_asks_for_the_installed_package() -> None:
     (f,) = KnownComponentsCheck().inspect(_tx("Apache/2.4.52 (Ubuntu)"))
-    assert f.title == ("Known-vulnerable component: Apache httpd 2.4.52 "
-                       "(Ubuntu build; fixes may be backported)")
+    assert f.title.startswith("Patch level unconfirmed: Apache httpd 2.4.52 (Ubuntu build) — ")
+    assert f.title.endswith("upstream CVE(s) to check against installed package")
+    # Not the report's Critical headline (analytics.shaheenom.com: all 48 CVEs were
+    # fixed by Ubuntu backports); the advisories' severity stays in the evidence.
+    assert str(f.severity) == "low"
+    assert f.evidence["upstream_worst_severity"] in ("critical", "high")
     assert f.evidence["distribution"] == "Ubuntu"
     assert "apt list --installed apache2" in f.evidence["verification"]
     assert "Upgrade Apache httpd from" not in f.remediation

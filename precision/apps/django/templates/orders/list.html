@@ -1,0 +1,5 @@
+{% extends "base.html" %}{% block body %}<h1>Orders</h1>
+<form method="get">{{ form.as_p }}<button>Filter</button></form>
+<table>{% for o in page %}<tr><td><a href="{% url 'order' o.pk %}">{{ o.customer }}</a></td>
+<td>{{ o.status }}</td><td>{{ o.placed }}</td></tr>{% endfor %}</table>
+{% if page.has_next %}<a href="?page={{ page.next_page_number }}">Next</a>{% endif %}{% endblock %}

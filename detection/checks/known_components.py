@@ -15,7 +15,7 @@ from detection.intel import default_feed, parse_version
 from scanner.transport import HttpTransaction
 
 from ..cvss import MINOR_EXPOSURE
-from ..engine import Finding
+from ..engine import Finding, Severity
 from ._components import (
     CVE_VERIFICATION_NOTE,
     HEADER_PRODUCTS,
@@ -110,11 +110,17 @@ class KnownComponentsCheck(PassiveCheck):
         extra: dict = {"verification": CVE_VERIFICATION_NOTE}
         title = f"Known-vulnerable component: {product} {version}"
         if distro is not None:
-            # A distribution build: the version is not the patch level.
+            # A distribution build: the version is not the patch level, so the CVE list
+            # says what to check, not what is exploitable. Rated Low: an
+            # "Apache/2.4.58 (Ubuntu)" banner was the Critical headline of a report
+            # whose owner then found all 48 CVEs fixed by Ubuntu backports. The
+            # advisories' own severity stays in the evidence.
             advice = distribution_advice(product, version, distro)
             remediation = advice.pop("remediation")
-            extra = advice
-            title += f" ({distro[0]} build; fixes may be backported)"
+            extra = {**advice, "upstream_worst_severity": str(severity)}
+            title = (f"Patch level unconfirmed: {product} {version} ({distro[0]} build) — "
+                     f"{len(matches)} upstream CVE(s) to check against installed package")
+            severity = Severity.LOW
         return Finding(
             check_id=self.check_id,
             title=title,

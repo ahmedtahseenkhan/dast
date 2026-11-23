@@ -1,0 +1,76 @@
+# Clean applications for the precision suite (precision/README.md). Local only: each
+# binds to 127.0.0.1. The secrets are fixed test values, not credentials for anything.
+name: novascan-precision
+
+services:
+  fastapi:
+    build: apps/fastapi
+    environment:
+      SESSION_SECRET: precision-suite-fastapi-session-secret-0123456789abcdef
+    ports: ["127.0.0.1:27320:8000"]
+
+  django:
+    build: apps/django
+    environment:
+      DJANGO_SECRET_KEY: precision-suite-django-secret-key-0123456789abcdef
+    ports: ["127.0.0.1:27321:8000"]
+
+  laravel:
+    build: apps/laravel
+    ports: ["127.0.0.1:27322:8000"]
+
+  nextjs:
+    build: apps/nextjs
+    environment:
+      AUTH_SECRET: precision-suite-authjs-secret-0123456789abcdef0123456789
+      # Self-hosted Auth.js needs its public address, or redirects name the container.
+      AUTH_URL: http://localhost:27323
+    ports: ["127.0.0.1:27323:3000"]
+
+  express:
+    build: apps/express
+    environment:
+      SESSION_SECRET: precision-suite-express-session-secret-0123456789
+    ports: ["127.0.0.1:27324:3000"]
+
+  rails:
+    build: apps/rails
+    environment:
+      SECRET_KEY_BASE: precision-suite-rails-secret-key-base-0123456789abcdef0123456789abcdef
+      # Rails 8.1 leaves the production database to the deployer.
+      DATABASE_URL: sqlite3:storage/production.sqlite3
+    ports: ["127.0.0.1:27325:3000"]
+
+  # WordPress as its official image documents it: the app, MariaDB, and WP-CLI to install.
+  wordpress-db:
+    image: mariadb:11
+    environment:
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: precision-suite-wp-db
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+
+  wordpress:
+    image: wordpress:php8.3-apache
+    depends_on: [wordpress-db]
+    environment: &wp-env
+      WORDPRESS_DB_HOST: wordpress-db
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: precision-suite-wp-db
+      WORDPRESS_DB_NAME: wordpress
+    volumes: [wp-html:/var/www/html]
+    ports: ["127.0.0.1:27326:80"]
+
+  wordpress-setup:
+    image: wordpress:cli-php8.3
+    profiles: [setup]
+    user: "33:33"
+    depends_on: [wordpress]
+    environment: *wp-env
+    volumes:
+      - wp-html:/var/www/html
+      - ./apps/wordpress/setup.sh:/setup.sh:ro
+    command: ["sh", "/setup.sh"]
+
+volumes:
+  wp-html:

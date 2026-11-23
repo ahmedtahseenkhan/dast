@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+
 from detection.checks import (
     CrlfInjectionCheck,
     LdapInjectionCheck,
@@ -145,6 +147,32 @@ async def test_ldap_not_reported_when_both_values_are_rejected() -> None:
     inp = InjectableInput(url="https://app/q", method="GET", location=InputLocation.QUERY,
                           name="entity_id", example_value=_UuidApp.UUID)
     assert await LdapInjectionCheck().run(inp, _UuidApp()) == []
+
+
+class _NonDeterministicApp:
+    """shaheenom.com's balance report: the scanner input (``checkBalance``) is only
+    compared to a fixed string, so every payload runs the SAME query. But the response
+    changes on every call anyway — a field re-encrypted per request, and new invoices
+    arriving — so any two responses diverge. The wildcard-vs-false divergence is that
+    churn, not an LDAP filter, and two payloads that ran the identical query were
+    reported as injection."""
+
+    def __init__(self) -> None:
+        self._n = 0
+
+    async def send(self, probe) -> ProbeResult:
+        self._n += 1
+        # A fresh "encrypted" blob (dominates the body) plus a growing invoice list, so
+        # even two identical requests are far apart.
+        cipher = hashlib.sha256(str(self._n).encode()).hexdigest() * 4
+        invoices = " ".join(f"INV-{i}" for i in range(self._n + 3))
+        return ProbeResult(probe, _tx(text=f"Encrypted balance {cipher} invoices {invoices}"))
+
+
+async def test_ldap_not_reported_on_a_nondeterministic_endpoint() -> None:
+    # The baseline value does not reproduce (the body churns every call), so the
+    # differential is noise and nothing is reported.
+    assert await LdapInjectionCheck().run(INP, _NonDeterministicApp()) == []
 
 
 # -------------------------------------------------------------------------- CRLF

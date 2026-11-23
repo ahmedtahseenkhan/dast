@@ -1,0 +1,4 @@
+<!doctype html><html><head><title>Orders</title></head><body><nav>
+<% if (user) { %><a href="/orders">Orders</a> <a href="/search">Search</a>
+<form method="post" action="/logout"><input type="hidden" name="_csrf" value="<%= csrf %>"><button>Sign out</button></form>
+<% } %></nav><main>

@@ -34,6 +34,40 @@ def ratio(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b, autojunk=False).ratio()
 
 
+def answered_as_query(tx: HttpTransaction) -> bool:
+    """Whether a response is the application answering a query that *ran*: a
+    success, or a not-found (a false condition on a single-object lookup).
+
+    A server error or a validation rejection is the input breaking something — a
+    date cast, a type check — not a false condition being evaluated. Compared with a
+    success, it differs completely, and that difference reads as a differential:
+    analytics.shaheenom.com answered ``from=2026-01-01*`` with data and
+    ``from=2026-01-01)(!(dast=dast))`` with a 500 from Postgres's date cast, and four
+    date parameters were reported as LDAP injection (High). The crash is the
+    malformed-input check's finding, not an injection."""
+    return tx.status_code < 400 or tx.status_code == 404
+
+
+async def reproduces_baseline(
+    inp: InjectableInput, prober: Prober, base_value: str, base_norm: str
+) -> bool:
+    """Whether the endpoint answers the SAME input near-identically on a repeat.
+
+    A true/false (or wildcard/false) differential is only meaningful on a *stable*
+    endpoint: where the body changes on every request — a per-response nonce, a field
+    re-encrypted each call, a list that keeps growing — two *identical* requests
+    diverge as much as any payload pair, so a divergence proves nothing about whether
+    the input reached a query. shaheenom.com's balance report re-encrypted a field and
+    gained new invoices between calls, so two payloads that ran the same query still
+    produced different pages and were read as LDAP injection. Resending the baseline
+    value and requiring it to reproduce rules that out before a differential is trusted.
+    """
+    repeat = await prober.send(mutate(inp, base_value))
+    if not repeat.ok or repeat.transaction is None or not is_application(repeat.transaction):
+        return False
+    return ratio(base_norm, normalize(repeat.transaction.text, base_value)) >= _SAME
+
+
 async def confirm_boolean_pair(
     inp: InjectableInput,
     prober: Prober,
@@ -46,6 +80,11 @@ async def confirm_boolean_pair(
     reproduces, else None. The transaction is the false-condition response from the
     reproducing run — the observable half of the differential."""
 
+    # A differential on a non-deterministic endpoint is noise (see reproduces_baseline):
+    # confirm the baseline value reproduces before reading any true/false divergence.
+    if not await reproduces_baseline(inp, prober, base_value, base_norm):
+        return None
+
     async def once() -> tuple[dict, HttpTransaction] | None:
         t = await prober.send(mutate(inp, base_value + true_suffix))
         f = await prober.send(mutate(inp, base_value + false_suffix))
@@ -55,6 +94,9 @@ async def confirm_boolean_pair(
         # WAF blocked the false payload, or a rate limiter refused either probe, the
         # "difference" is the intermediary, not the app answering the injected logic.
         if not is_application(t.transaction) or not is_application(f.transaction):
+            return None
+        # Both conditions must be answered as queries that ran (see answered_as_query).
+        if not answered_as_query(t.transaction) or not answered_as_query(f.transaction):
             return None
         tn = normalize(t.transaction.text, base_value + true_suffix)
         fn = normalize(f.transaction.text, base_value + false_suffix)

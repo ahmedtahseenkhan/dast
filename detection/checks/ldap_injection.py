@@ -20,7 +20,7 @@ from ..payloads.injection_misc import (
     LDAP_WILDCARD,
 )
 from ..responder import is_application
-from ._diff import normalize, ratio
+from ._diff import answered_as_query, normalize, ratio, reproduces_baseline
 from .base import ActiveCheck, finding_for_input
 
 _DIFFERENT = 0.90
@@ -75,7 +75,8 @@ class LdapInjectionCheck(ActiveCheck):
                         transaction=trig.transaction)]
 
         confirmed = await self._filter_differential(
-            inp, prober, base_value, base.transaction.status_code
+            inp, prober, base_value, base.transaction.status_code,
+            normalize(base.transaction.text, base_value),
         )
         if confirmed:
             evidence, proof = confirmed
@@ -84,7 +85,7 @@ class LdapInjectionCheck(ActiveCheck):
             return [self._finding(inp, "filter-differential", evidence, 0.7, transaction=proof)]
         return []
 
-    async def _filter_differential(self, inp, prober, base_value, base_status):  # type: ignore[no-untyped-def]
+    async def _filter_differential(self, inp, prober, base_value, base_status, base_norm):  # type: ignore[no-untyped-def]
         """Returns (evidence, wildcard transaction) when the differential holds AND
         reproduces, else ``None``.
 
@@ -93,7 +94,13 @@ class LdapInjectionCheck(ActiveCheck):
         where each error message echoes its own input: app.nexusline.io answered both
         values of an id parameter with FastAPI's 422 ("found * at 36", "found ) at
         36"), the payloads never reached a query, and 20 ids were reported as LDAP
-        injection."""
+        injection.
+
+        The endpoint must also be stable: shaheenom.com's balance report re-encrypted
+        a field and gained invoices between calls, so wildcard and false diverged
+        though both ran the identical query. Require the baseline to reproduce first."""
+        if not await reproduces_baseline(inp, prober, base_value, base_norm):
+            return None
 
         async def pair():  # type: ignore[no-untyped-def]
             w = await prober.send(mutate(inp, base_value + LDAP_WILDCARD))
@@ -106,6 +113,11 @@ class LdapInjectionCheck(ActiveCheck):
             if not is_application(w.transaction) or not is_application(f.transaction):
                 return None
             if w.transaction.status_code >= 400 or w.transaction.status_code != base_status:
+                return None
+            # The false clause must narrow a query that ran, not crash it: a 500 from a
+            # date cast is not an empty filter (analytics.shaheenom.com, see
+            # answered_as_query).
+            if not answered_as_query(f.transaction):
                 return None
             wn = normalize(w.transaction.text, base_value + LDAP_WILDCARD)
             fn = normalize(f.transaction.text, base_value + LDAP_FALSE)

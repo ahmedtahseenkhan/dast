@@ -16,6 +16,7 @@ from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
 from ..cvss import CSRF, UNCONFIRMED_CSRF
 from ..engine import Finding, Severity
+from ._reader_text import page_markup
 from .base import PassiveCheck, SiteCheck
 
 _FORM = re.compile(r"<form\b.*?</form>", re.IGNORECASE | re.DOTALL)
@@ -59,7 +60,9 @@ class CsrfCheck(PassiveCheck):
         if "html" not in tx.response_headers.get("content-type", "html").lower():
             return []
         forms: dict[str, None] = {}
-        for form in _FORM.findall(tx.text):
+        # Comments stripped: a <form> inside an HTML comment is not rendered, so it is
+        # not a real form a browser would submit.
+        for form in _FORM.findall(page_markup(tx)):
             if not _METHOD_POST.search(form):
                 continue
             names = _INPUT_NAME.findall(form)
@@ -111,10 +114,15 @@ def _form_action(form: str) -> str:
 
 class CsrfTokenStrengthCheck(SiteCheck):
     """Active (but non-mutating) CSRF check: a form's anti-CSRF token is only a defense
-    if it is unpredictable and per-request. This fetches a token-bearing page **twice**
-    and reports when the token is byte-identical across two fresh requests — a static
-    token an attacker can embed, which is no better than having none. Only GETs are
-    sent, so nothing is submitted or changed.
+    if it is bound to the user's session. This fetches a token-bearing page from **two
+    independent sessions** and reports when the token is byte-identical across them — a
+    global/static token an attacker can embed, no better than having none.
+
+    It needs a *fresh-session* prober (``FreshSessionProber``): one token per session
+    is the correct synchronizer-token shape (Laravel, Django, Rails), so two reads
+    inside one reused session are identical by design and prove nothing — reporting
+    that was the shaheenom.com false positive (11 Medium). Without a fresh-session
+    prober the check cannot tell the two apart, so it stays silent. Only GETs are sent.
     """
 
     check_id = "static-csrf-token"
@@ -126,9 +134,16 @@ class CsrfTokenStrengthCheck(SiteCheck):
 
     _MAX_PAGES = 12
 
+    def __init__(self, fresh_prober: Prober | None = None) -> None:
+        # A prober that starts each request from a new session, so the server issues a
+        # fresh token per fetch; a per-session token then differs between fetches.
+        self._fresh = fresh_prober
+
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober
     ) -> list[Finding]:
+        if self._fresh is None:
+            return []  # can't distinguish a per-session token from a global one
         findings: list[Finding] = []
         seen: set[str] = set()
         for url in endpoints[: self._MAX_PAGES]:
@@ -136,22 +151,25 @@ class CsrfTokenStrengthCheck(SiteCheck):
             if endpoint in seen:
                 continue
             seen.add(endpoint)
-            finding = await self._probe(url, prober)
+            finding = await self._probe(url)
             if finding is not None:
                 findings.append(finding)
         return findings
 
-    async def _probe(self, url: str, prober: Prober) -> Finding | None:
-        first = await prober.send(ProbeRequest("GET", url))
+    async def _probe(self, url: str) -> Finding | None:
+        assert self._fresh is not None
+        first = await self._fresh.send(ProbeRequest("GET", url))
         if not first.ok or first.transaction is None:
             return None
-        tokens1 = dict(_TOKEN_FIELD.findall(first.transaction.text or ""))
+        tokens1 = dict(_TOKEN_FIELD.findall(page_markup(first.transaction)))
         if not tokens1:
             return None  # no anti-CSRF token field on this page
-        second = await prober.send(ProbeRequest("GET", url))
+        # A second brand-new session: a correct per-session token is re-minted here, so
+        # it differs; only a global/static token repeats.
+        second = await self._fresh.send(ProbeRequest("GET", url))
         if not second.ok or second.transaction is None:
             return None
-        tokens2 = dict(_TOKEN_FIELD.findall(second.transaction.text or ""))
+        tokens2 = dict(_TOKEN_FIELD.findall(page_markup(second.transaction)))
         static = [
             name for name, val in tokens1.items()
             if name in tokens2 and tokens2[name] == val and len(val) >= 6
@@ -160,7 +178,7 @@ class CsrfTokenStrengthCheck(SiteCheck):
             return None
         return Finding(
             check_id=self.check_id,
-            title="Anti-CSRF token is static across requests",
+            title="Anti-CSRF token is static across sessions",
             severity=Severity.MEDIUM,
             confidence=0.7,
             cwe=self.cwe,
@@ -171,9 +189,11 @@ class CsrfTokenStrengthCheck(SiteCheck):
             owasp=self.owasp,
             evidence={
                 "static_token_fields": static,
-                "note": "The same token value was served on two independent requests. A "
-                "predictable/static token can be embedded by an attacker, so it does not "
-                "prevent CSRF.",
+                "note": "The same token value was served to two independent sessions, "
+                "so the token is not bound to the session. A global/static token can be "
+                "embedded by an attacker, so it does not prevent CSRF. (A token that is "
+                "merely constant within one session is the correct per-session shape and "
+                "is not reported.)",
             },
             remediation=(
                 "Issue a fresh, unpredictable anti-CSRF token per session (ideally per "
@@ -181,5 +201,5 @@ class CsrfTokenStrengthCheck(SiteCheck):
                 "every state-changing request."
             ),
             transaction=second.transaction,
-            verified=True,  # the identical token value was observed twice
+            verified=True,  # the identical token value was observed across two sessions
         )

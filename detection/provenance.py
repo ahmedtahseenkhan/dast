@@ -156,3 +156,59 @@ def needs_manual_check(finding: Any) -> bool:
     if finding.provenance == INFERRED:
         return True
     return finding.provenance == CONFIRMED and not finding.verified
+
+
+#: What a held-back finding's evidence says about its rating.
+_GATE_NOTE = (
+    "Rated Medium until confirmed: High and Critical are kept for what the target "
+    "demonstrated (an error, an executed payload, a callback, data returned). This "
+    "finding rests on {basis}; confirm it by hand, and it is rated {rating}."
+)
+
+
+def gate_by_evidence(findings: list[Any]) -> list[Any]:
+    """High and Critical only for findings the target demonstrated.
+
+    A finding that still needs a manual check (:func:`needs_manual_check`) — inferred
+    from a difference, a timing or a version string, or confirmable but not reproduced
+    on replay — is held at Medium. Its own rating and the reason travel in the
+    evidence (``severity_before_gate``), and its CVSS vector is lowered to match
+    (:func:`detection.scoring.unconfirmed`), so nothing ranks or fails a build on it as
+    though it were proven. In four owner-reviewed reports every false High and
+    Critical was such a finding: LDAP "filter differentials" (26), the Apache version
+    match (the Critical headline), privilege escalation read off two refusals.
+
+    Applied once, after replay verification, at the end of the scan: verification
+    raises ``verified`` and must not find a finding already held down."""
+    from dataclasses import replace
+
+    from .engine import Severity
+    from .scoring import unconfirmed
+
+    out: list[Any] = []
+    for f in findings:
+        rating = str(f.severity).lower()
+        if rating in ("critical", "high") and needs_manual_check(f):
+            evidence = {
+                **(f.evidence or {}),
+                "severity_before_gate": rating,
+                "evidence_gate": _GATE_NOTE.format(basis=_basis(f), rating=rating),
+            }
+            f = replace(f, severity=Severity.MEDIUM, cvss=unconfirmed(f.cvss),
+                        evidence=evidence)
+        out.append(f)
+    return out
+
+
+def _basis(finding: Any) -> str:
+    """What a held-back finding rests on, in a few words."""
+    if finding.provenance != INFERRED:
+        return "a signal that did not reproduce when it was replayed"
+    shape = proof_shape(finding.evidence)
+    if shape == "timing":
+        return "response timing"
+    if shape == "differential":
+        return "a difference between the target's responses"
+    if finding.check_id in ("known-vulnerable-component", "network-vulnerable-service"):
+        return "the version the target reported, matched against published advisories"
+    return "indirect signals"

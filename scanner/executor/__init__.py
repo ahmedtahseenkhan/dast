@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
-from .executor import Executor
+from .executor import Executor, FreshSessionProber
 
-__all__ = ["Executor"]
+__all__ = ["Executor", "FreshSessionProber"]

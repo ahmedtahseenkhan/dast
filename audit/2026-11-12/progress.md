@@ -628,6 +628,220 @@ completed) checked the report. Three defects were NovaScan's:
 Also: `docker-compose.yml` never passed `DAST_SCAN_REQUEST_BUDGET` to the containers,
 so a scan started from the UI could not be given more than 25,000 requests.
 
+### A fourth owner's review: shaheenom.com (2026-11-22)
+
+A Laravel app the owner scanned (partial — stopped at the 3h time limit, 194/239
+inputs). Of 36 findings the owner confirmed 15 false positives; six were scanner-side
+defect classes, fixed here, each with a teeth-test built from the app's own behaviour:
+
+- *LDAP injection (2 High) on a non-deterministic endpoint.* The balance report
+  re-encrypted a field and gained invoices between calls, so the wildcard and false
+  payloads — which ran the identical query — produced different pages and "reproduced"
+  (both pairs differed). A differential now first proves the endpoint is stable (the
+  baseline value reproduces); if two identical requests diverge as much as the payload
+  pair, nothing is reported. Shared in `_diff.py` (`reproduces_baseline`), so SQL/NoSQL/
+  XPath/LDAP all inherit it.
+- *Static CSRF token (11 Medium).* The check fetched a page twice in the *same* session
+  and flagged the per-session token as static — a token constant within a session is
+  the correct synchronizer-token shape (Laravel). It now compares across *two fresh
+  sessions* via a new `FreshSessionProber` (own engine, jar cleared per request); only
+  a token identical across independent sessions is global/static. Without a fresh-
+  session prober the check stays silent.
+- *Predictable session id (Medium).* Same root cause: the "reused" verdict fired because
+  the scan reused one session, so the same 40-char Laravel id came back. The id-quality
+  check now draws identifiers from fresh sessions; the reused/sequential verdicts hold
+  only across independent sessions, else they are suppressed (low-entropy/expiry still
+  judged on the single value).
+- *Admin path /user/login (Info).* A 401/403 on a generically-named path (`user/login`
+  is the `user/{id}` route answering 403 for id="login") was read as a hidden admin
+  interface. A bare denial on an ambiguous name is now dropped; only a login form or a
+  200 that calls itself administrative counts. Curated admin tools (phpmyadmin,
+  wp-admin, adminer) still report on 401/403.
+- *XSRF-TOKEN flagged for missing HttpOnly (partly correct).* Laravel/Angular's double-
+  submit cookie is read by the page's JS and echoed in a header, so it must not be
+  HttpOnly. The cookie check now exempts known double-submit CSRF cookies from HttpOnly
+  (Secure/SameSite still apply).
+- *Script SRI on a commented-out select2 (partly correct).* The `<script>` was inside an
+  HTML comment, so the browser never loads it. SRI and the CSRF form scan now read
+  `page_markup()` (comments and script/style contents stripped), not the raw body.
+
+Stands (not touched): TLS 1.0/1.1, missing CSP/HSTS/Permissions-Policy, Secure missing
+on session/guest_id cookies, SPF/DMARC, CORS `*`, no security.txt, the real stylesheet/
+script SRI, the email exposure, the coverage note, the six unreplayed 500s (robustness).
+
+Not scanner false positives, and out of a dynamic scanner's reach (recorded for the
+owner, not fixed in a check): the raw-SQL `keyword` concatenation (SQLi), the Google
+service-account key committed to git, the commented-out driver-action permission checks,
+the unauthenticated customer-id writes with a hardcoded salt, and the three open
+broadcast channels. These need authenticated deep-crawl of specific actions, code
+reading, or secret scanning.
+
+Tests: `test_injection_variants.py` (LDAP non-determinism), `test_passive_checks.py`
+(SRI in a comment), `test_check_security_headers.py` (XSRF HttpOnly ×3),
+`test_check_content_discovery.py` (ambiguous denial; curated tool still reported),
+`test_check_session_token_quality.py` (reused-in-one-session suppressed) and
+`test_check_api_security.py` (static only across sessions). Each fails against the code
+before it.
+
+#### "The authenticated session was lost" on both shaheenom scans' sites
+
+Read from the dev database (no requests to the sites). Neither scan had what the
+warning claimed ("a token expired, or re-authentication failed"):
+
+- *shaheenom.com:* the layout's Laravel sign-out form (`POST /logout`, hidden `_token`)
+  was an attack input with the page's real token as its value — the crawler never
+  followed logout links, but took inputs from a logout *form* (and the browser crawler
+  from a logout link's query) — so a baseline probe signed the scan out (renewed once).
+  Sign-out URLs are now one predicate (`scanner/session_ending.py`, with Devise's
+  `sign_out` and `log_out` added) used by both crawlers' forms and links, a gate on every
+  active-pass input and endpoint (`drop_session_ending`, whatever found them), and the
+  API baseline (a spec's `GET /logout` is not "read-only").
+- *analytics.shaheenom.com:* signed out three times in a 1h42m scan, every re-login
+  verified, and the fourth sign-out was not tried: `max_reauths=3` was a lifetime cap.
+  The keeper now gives up only when re-login fails, or when it is signed out again
+  after 3 renewals within 500 probes (with a 25-login ceiling). A probe still signed
+  out straight after a verified re-login marks that endpoint as refusing the session
+  (an API wanting a token): one login, not counted, never the scan's loss.
+- *The warning* now says which of five ways the session was lost, names the first
+  sign-outs (endpoint, answer, the request just before — probes run one at a time),
+  and two new notes list endpoints that refuse a signed-in session and sign-out inputs
+  left untested.
+
+What signed the analytics scan out is not recorded anywhere (that is what the new
+sign-out list is for); its next scan will name it. `tests/test_session_signouts.py`
+(9); the keeper, crawler and API-baseline tests each fail against the code before.
+
+### A fifth owner's review: analytics.shaheenom.com, and the evidence gate (2026-11-22)
+
+The owner of the Next.js dashboard checked its 46 findings: the one Critical and all four
+Highs were false, 23 Lows were noise. Fixed as classes:
+
+- *LDAP injection (4 High) from a crash.* Evidence read "baseline 200, wildcard 200,
+  false 500": the false clause broke a Postgres date cast, and a page against an error
+  page was read as a filter differential. Both sides of a differential must now be a
+  query that ran — a success or a not-found (`answered_as_query` in `_diff.py`, used by
+  LDAP and the shared boolean helper; the helper's case is defensive, not reproduced).
+- *Critical from `Apache/2.4.58 (Ubuntu)`.* All 48 upstream CVEs were fixed by Ubuntu
+  backports. A distribution build's version match is now a Low "patch level
+  unconfirmed" finding listing the CVEs to check against the installed package, with
+  the advisories' severity kept as `upstream_worst_severity`.
+- *Parameter pollution (23 Low) on `_rsc`.* Next.js echoes the request URL escaped
+  (`&amp;`, `\u0026`), which the echo guard only recognised verbatim; it now reads every
+  encoding. `_rsc` (and jQuery's `_` timestamp) are framework cache keys, no longer
+  inputs at all — 78 of the scan's 337 inputs were `_rsc`.
+- *Wording.* A Report-Only CSP is named as such; a 500 that shows no stack trace says so
+  and drops the "never expose stack traces" line.
+
+Not reproduced: "a live session cookie in every curl block". Every NovaScan output for
+the scan (HTML/PDF, JSON, SARIF, the UI's copy-as-cURL) carries the placeholder or a
+4-character masked prefix, and no iron-session value; asked which file was shared.
+
+**The evidence gate.** Across the four owner-labelled reports 93 of 150 findings were
+false, and every false High or Critical rested on a difference, a timing or a version
+string. The 9 benchmarked checks produced none; all came from the 60 unmeasured. Now a
+finding that needs a manual check (`needs_manual_check`) is held at Medium after replay
+verification (`gate_by_evidence` in `provenance.py`, applied where a scan stores its
+findings, partial scans included), its rating kept as `severity_before_gate`, its CVSS
+lowered to agree (`scoring.unconfirmed`: AC:H, then High impacts to Low).
+`tests/test_evidence_gate.py` (9); each class test fails against the code before it.
+Next, per the analysis: a clean-app precision suite in CI (known-good Next.js,
+Laravel, Django, Rails, FastAPI, Express, WordPress), with the owner-labelled findings
+as replay fixtures.
+
+### The precision suite (2026-11-22)
+
+`precision/`: four clean apps on their frameworks' own defaults — FastAPI (Starlette
+sessions), Django 5.1 (contrib.auth), Laravel 13 + Breeze (nginx + PHP-FPM per the
+Laravel docs; every 11.x release is now refused by Composer for security advisories),
+Next.js 15 + Auth.js v5 — each with two users, owned records, filters, edit forms and a
+JSON API. `python -m precision` builds them (Docker Compose, 127.0.0.1:27320-27323),
+scans each signed in with a second identity and every check, and fails on any Medium+
+finding; coverage is gated first (signed in, session kept, minimum pages/inputs).
+Opt-in pytest gate: `DAST_PRECISION=1 pytest tests/test_precision_suite.py`.
+
+Its first afternoon found six scanner defects, none in the benchmark's 9 checks:
+
+- *The crawler did not follow redirects.* An app whose `/` redirects was crawled as one
+  page with no links and reported complete and clean. A redirect's Location is now a
+  link through the same scope and sign-out gates, at the page's own depth.
+- *A probe's own cookie signed the scan out.* Laravel answers an unreadable session
+  cookie with a fresh anonymous one; the client stored it over the scan's, so the next
+  request was signed out (3 sign-outs on a clean app — the likeliest cause of
+  shaheenom.com's). The executor restores the jar after any probe that sends its own
+  cookie or credential.
+- *A signed session cookie read as a JWT.* itsdangerous (Starlette/Flask) is
+  `base64(json).timestamp.signature`: "JWT without exp", the session's CSRF token printed
+  as the header. A JOSE header must name `alg` (`jose_header`, both JWT checks).
+- *Vertical privilege escalation between peers.* The second identity was assumed
+  lower-privilege (the CLI calls it the IDOR identity), and `/dashboard` is on the
+  privileged-path list. Now a path counts only when the app links it for the primary and
+  not for the secondary, yet the secondary opens it.
+- *The site's own address as an internal IP disclosure* (every page of an app reached
+  by IP). The page's own host is excluded.
+- *SRI asked of Bunny Fonts*, Laravel's default font CDN (generated CSS, like Google
+  Fonts).
+
+Also found and fixed in the apps themselves (they must be clean): a Laravel search
+action that 500ed without a query, `php artisan serve` serving `.htaccess`, Auth.js
+redirecting to its container address (AUTH_URL), an Edge middleware importing
+node:crypto. One true Low stays: the Next.js search page joins a repeated `?q=` as
+`A,B`. All four apps pass; precision/RESULTS.md. Full unit suite: 3096 passed.
+
+Then Express 4 (express-session, helmet), Rails 8.1 (the built-in authentication
+generator; force_ssl/assume_ssl off for plain http, DATABASE_URL set) and WordPress 7.1
+(official image, WP-CLI install). Two more scanner defects:
+
+- *A successful sign-in judged failed.* The login check took any password field for the
+  login form; WordPress's profile page ("New password") made a good sign-in read
+  "the login page came back again". A page is the login form only if a password form
+  on it submits to the login page or the sign-in endpoint (`_shows_login_form`).
+- *Rails' sign-out was probed.* Rails 8 signs out with `DELETE /session` (`button_to`,
+  `_method=delete`, the page's authenticity token): no sign-out word in the URL, four
+  sign-outs in one scan. `input_ends_session` also stops a request that deletes the
+  session resource (by method or `_method` override); the sign-in form to the same
+  `/session` stays tested.
+
+And app bugs the suite was right about: Express's error handler turned a 413 into a 500;
+Ruby 3.4's `Date.iso8601` raises ArgumentError over 128 characters. All seven pass; no
+known-true exemption was needed.
+
+### A sixth owner's review: the contracts app on 18.142.229.98 (2026-11-23)
+
+Scan 26b4ad1d ran on the live image built 2026-11-22 16:34 UTC, before this session's
+fixes. Of 11 finding classes the owner confirmed 9 (low-risk) and called 2 false:
+
+- *"JWT stored in the browser" (Medium) — the scanner's own token.* A bearer-token scan
+  seeds localStorage with its token under 7 guessed keys so a token-in-storage SPA is
+  signed in; the client-storage check read them back ("occurrences: 7"). The DOM renderer
+  now drops seeded values it reads back unchanged; a key the app overwrote, and what a
+  recorded browser session brought, are still the app's. Real-browser test.
+- *Parameter pollution ×30.* 18 on `_rsc` (now not an input) and 12 on `tab`/`q`, all
+  "both values on the page"; replaying the stored responses through the escaped-echo
+  guard (`hpp._echoes_query`) recognises every one as Next.js echoing its URL.
+
+The owner's code review found serious issues no scan was set up to reach — lifecycle
+skips approval, any role reads live signing links, self-approval by removing reviewers,
+webhook SSRF with the response echoed, rate limits keyed on client X-Forwarded-For.
+Built, the gaps a scanner can reach (each with a test that fails without it):
+
+- *A published API definition is used.* After the crawl, each in-scope origin seen
+  is asked for a definition at framework defaults (`/openapi.json`, `/v3/api-docs`,
+  `/swagger/v1/swagger.json`, ...) plus any definition URL crawled; the first that
+  parses feeds the scan through the uploaded-definition path
+  (`scanner/importers/discover.py`, `AppState._discovered_definition`). Writes are held
+  back unless destructive checks are on (no operator chose them), out-of-scope servers
+  dropped, and the report says how many writes waited. On the precision FastAPI app
+  (docs now on, as FastAPI defaults): 8 read operations tested, 3 writes held back,
+  still no Medium+. `DAST_DISCOVER_API_DEFINITION=0` turns it off.
+- *A NUL in a JSON body.* The malformed-input check now covers JSON fields.
+- *A bearer token after sign-out.* The logout check captured only cookies; a JSON
+  login's token is now captured, sign-out is called the way the API declares it (or a
+  common API path, with POST and the token), and the old token is replayed: "Access
+  token remains valid after logout", with its remaining lifetime from `exp`.
+- *A rate limit keyed on X-Forwarded-For* (destructive checks only): once a burst is
+  throttled, five requests each claiming a different documentation-range address must
+  go through while the endpoint stays throttled without the header before and after.
+
 ## Still open (in order)
 
 1. Proof run, rest: the NexusLine-like fixture SPA run repeatedly.

@@ -23,11 +23,15 @@ HOOK = "https://hooks.example.com/novascan"
 HTML = {"content-type": "text/html"}
 
 
-def _finding(check: str = "sqli", severity: Severity = Severity.HIGH) -> Finding:
+def _finding(check: str = "sql-injection", severity: Severity = Severity.HIGH,
+             *, verified: bool = True) -> Finding:
+    # A demonstrated High (an error-based SQL injection that reproduced): an unconfirmed
+    # one is held at Medium by the evidence gate and pages no one (test below).
     return Finding(check_id=check, title=f"{check} finding", severity=severity,
                    confidence=0.9, cwe="CWE-89", target_url="https://app.example.com/s",
-                   param="id", location="query", method="GET", evidence={},
-                   remediation="fix")
+                   param="id", location="query", method="GET",
+                   evidence={"technique": "error-based"}, remediation="fix",
+                   verified=verified)
 
 
 def _state(events: set[str]) -> AppState:
@@ -65,7 +69,7 @@ def _site() -> None:
 async def test_completed_new_high_then_regressed(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     _site()
     hook = respx.post(HOOK).mock(return_value=httpx.Response(204))
-    high, low = _finding("sqli"), _finding("banner", Severity.LOW)
+    high, low = _finding(), _finding("banner", Severity.LOW)
     monkeypatch.setattr(apistate, "build_default_engine", lambda **kw: _FakeEngine([high, low]))
     state = _state({"scan.completed", "finding.new_high", "finding.regressed"})
 
@@ -79,7 +83,7 @@ async def test_completed_new_high_then_regressed(monkeypatch) -> None:  # type: 
     assert completed["scan"]["id"] == first.id
     assert completed["scan_url"] == f"https://novascan.example.com/scans/{first.id}"
     new_high = next(p for e, p in events if e == "finding.new_high")
-    assert new_high["finding"]["check_id"] == "sqli"
+    assert new_high["finding"]["check_id"] == "sql-injection"
 
     # Same finding again: not new. Closed as fixed in between: regressed.
     state.set_triage(high.fingerprint, "fixed", note="patched", updated_by="dev")
@@ -89,7 +93,7 @@ async def test_completed_new_high_then_regressed(monkeypatch) -> None:  # type: 
     later = _events(hook)[before:]
     assert "finding.new_high" not in [e for e, _ in later]
     regressed = [p for e, p in later if e == "finding.regressed"]
-    assert len(regressed) == 1 and regressed[0]["finding"]["check_id"] == "sqli"
+    assert len(regressed) == 1 and regressed[0]["finding"]["check_id"] == "sql-injection"
     assert regressed[0]["previous_status"] == "fixed"
 
 
@@ -239,3 +243,20 @@ async def test_scheduler_loop_runs_maintenance_only_with_the_lease(monkeypatch) 
     with pytest.raises(asyncio.CancelledError):
         await apimain._scheduler_loop()  # noqa: SLF001
     assert maint == [1]
+
+
+@respx.mock
+async def test_an_unconfirmed_high_pages_no_one(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """A High that did not reproduce is held at Medium by the evidence gate
+    (detection.provenance.gate_by_evidence), so it raises no "new high" alert: in four
+    owner-reviewed reports every false High was such a finding."""
+    _site()
+    hook = respx.post(HOOK).mock(return_value=httpx.Response(204))
+    lead = _finding(verified=False)
+    monkeypatch.setattr(apistate, "build_default_engine", lambda **kw: _FakeEngine([lead]))
+    state = _state({"scan.completed", "finding.new_high"})
+    record = state.create_scan("https://app.example.com/", max_pages=1)
+    await state.run_scan(record)
+    assert [e for e, _ in _events(hook)] == ["scan.completed"]
+    (held,) = record.findings
+    assert str(held.severity) == "medium" and held.evidence["severity_before_gate"] == "high"

@@ -178,7 +178,7 @@ def _passive_tx(headers=None, text=""):
 
 def test_known_vulnerable_apache_flagged() -> None:
     findings = KnownComponentsCheck().inspect(
-        _passive_tx(headers={"Server": "Apache/2.4.49 (Debian)"})
+        _passive_tx(headers={"Server": "Apache/2.4.49"})
     )
     assert findings and findings[0].severity == "critical"
     # One finding per component carrying its CVE list (not one finding per CVE).

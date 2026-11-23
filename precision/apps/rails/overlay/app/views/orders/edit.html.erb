@@ -1,0 +1,5 @@
+<h1>Edit <%= @order.customer %></h1>
+<%= form_with model: @order do |f| %>
+  <%= f.text_area :note %>
+  <%= f.submit "Save" %>
+<% end %>

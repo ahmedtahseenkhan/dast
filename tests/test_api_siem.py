@@ -24,11 +24,13 @@ COLLECTOR = "https://collector.example.com/ingest"
 HTML = {"content-type": "text/html"}
 
 
-def _finding(check: str = "sqli", severity: Severity = Severity.HIGH) -> Finding:
+def _finding(check: str = "sql-injection", severity: Severity = Severity.HIGH) -> Finding:
+    # Demonstrated (error-based, reproduced), so the evidence gate keeps it High.
     return Finding(check_id=check, title=f"{check} finding", severity=severity,
                    confidence=0.9, cwe="CWE-89", target_url="https://app.example.com/s",
                    param="id", location="query", method="GET",
-                   evidence={"summary": "boolean-based blind"}, remediation="fix")
+                   evidence={"summary": "error-based", "technique": "error-based"},
+                   remediation="fix", verified=True)
 
 
 class Env:
@@ -145,7 +147,7 @@ async def test_completed_scan_streams_matching_events(monkeypatch) -> None:  # t
     respx.get(host="app.example.com", path="/").mock(
         return_value=httpx.Response(200, text="<html>hi</html>", headers=HTML))
     collector = respx.post(COLLECTOR).mock(return_value=httpx.Response(202))
-    high, low = _finding("sqli"), _finding("banner", Severity.LOW)
+    high, low = _finding(), _finding("banner", Severity.LOW)
     monkeypatch.setattr(apistate, "build_default_engine", lambda **kw: _FakeEngine([high, low]))
     state = _scan_state({"events": ["scan.completed", "finding.all", "finding.new_high"],
                          "min_severity": "high"})

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections import deque
 from typing import Protocol, runtime_checkable
 from urllib.parse import urljoin, urlsplit
 
@@ -81,6 +82,27 @@ class FormLoginReauthenticator:
         return result.success
 
 
+#: How many sign-outs are kept to name in the report.
+_SIGN_OUTS_KEPT = 5
+
+
+def _describe(probe: ProbeRequest) -> str:
+    """``"METHOD /path"``: the endpoint a probe went to, without its query (which
+    carries the payload)."""
+    return f"{probe.method.upper()} {urlsplit(probe.url).path or '/'}"
+
+
+def _answer(result: ProbeResult) -> str:
+    """What a signed-out answer was: its status, and where a redirect sent it."""
+    tx = result.transaction
+    if tx is None:
+        return "no response"
+    location = tx.response_headers.get("location", "")
+    if location:
+        return f"{tx.status_code} → {urlsplit(location).path or '/'}"
+    return str(tx.status_code)
+
+
 #: Where each form on a page submits ("" when it has no action: the page itself).
 _FORM_ACTION = re.compile(
     r"""<form\b(?:[^>]*?\baction\s*=\s*["']?([^"'\s>]*))?""", re.IGNORECASE)
@@ -95,6 +117,8 @@ class SessionKeeper:
         *,
         login_path: str | None = None,
         max_reauths: int = 3,
+        reauth_window: int = 500,
+        max_total_reauths: int = 25,
         lost_threshold: int = 3,
     ) -> None:
         """
@@ -103,8 +127,15 @@ class SessionKeeper:
         ``login_path`` — a path that is the login page itself, so a probe *of* it is
         not misread as a logged-out response. Taken from a form reauthenticator when
         not given explicitly.
-        ``max_reauths`` — cap on re-auth attempts, so a persistently-failing session
-        cannot loop.
+        ``max_reauths`` / ``reauth_window`` — the session is given up as lost when it
+        is signed out again after ``max_reauths`` renewals within ``reauth_window``
+        probes: something in the probe stream keeps ending it, and logging in again
+        would only loop. A scan signed out now and then is renewed whenever it needs
+        to be. (A lifetime cap of 3 gave up a healthy session: analytics.shaheenom.com
+        was signed out three times in a two-hour scan, every re-login worked, and the
+        fourth sign-out was not even tried.)
+        ``max_total_reauths`` — a ceiling on the logins one scan may send, so a
+        pathological target cannot draw hundreds of them.
         ``lost_threshold`` — how many logged-out signals a non-recoverable scan must
         see before it is declared lost. A single ``401`` can be a legitimately
         privileged endpoint; a pervasive one means the credential died.
@@ -114,39 +145,86 @@ class SessionKeeper:
         self._reauth = reauthenticator
         self._login_path = login_path or getattr(reauthenticator, "login_path", None)
         self._max_reauths = max_reauths
+        self._reauth_window = reauth_window
+        self._max_total = max_total_reauths
         self._lost_threshold = lost_threshold
-        self._reauths = 0
+        self._reauths = 0  # logins sent after a sign-out signal
+        self._probes = 0
+        self._renewed_at: deque[int] = deque()  # probe numbers of genuine renewals
         self._logout_events = 0
         self._session_lost = False
+        self._lost_reason: str | None = None
         self._scheduled_refresh_failed = False
         self._scheduled = 0
+        self._previous = ""  # the probe sent before the current one
+        self._sign_outs: list[dict[str, str]] = []
+        self._refusing: dict[str, str] = {}
 
     async def send(self, probe: ProbeRequest) -> ProbeResult:
         await self._refresh_if_due()
+        self._probes += 1
+        previous, self._previous = self._previous, _describe(probe)
         result = await self._inner.send(probe)
         if not self._looks_logged_out(probe, result):
             return result
+        endpoint = _describe(probe)
+        if endpoint in self._refusing:
+            return result  # it refused a freshly verified session too: not a sign-out
 
         self._logout_events += 1
 
         # No way to recover a static token — detect, warn once it is pervasive, and
         # return the result as-is (the check still sees the real response).
         if self._reauth is None:
+            self._note_sign_out(endpoint, result, previous)
             if self._logout_events >= self._lost_threshold:
-                self._session_lost = True
+                self._lose("cannot_renew")
+            return result
+        if self._session_lost:
             return result
 
-        if self._reauths >= self._max_reauths:
-            self._session_lost = True
+        while self._renewed_at and self._probes - self._renewed_at[0] >= self._reauth_window:
+            self._renewed_at.popleft()
+        if len(self._renewed_at) >= self._max_reauths:
+            self._note_sign_out(endpoint, result, previous)
+            self._lose("signed_out_repeatedly")
+            return result
+        if self._reauths >= self._max_total:
+            self._note_sign_out(endpoint, result, previous)
+            self._lose("login_limit")
             return result
 
         self._reauths += 1
-        if await self._reauth.reauthenticate(self._engine):
-            return await self._inner.send(probe)  # retry once with the fresh session
+        if not await self._reauth.reauthenticate(self._engine):
+            # Re-auth failed outright — the credentials no longer work.
+            self._note_sign_out(endpoint, result, previous)
+            self._lose("relogin_failed")
+            return result
+        retry = await self._inner.send(probe)  # retry once with the fresh session
+        if self._looks_logged_out(probe, retry):
+            # Signed out again straight after a login the authenticator verified: the
+            # session is fine and this endpoint refuses it (an API route that wants a
+            # token, a page that sends everyone to the login). Not a sign-out, and no
+            # more logins are spent on it.
+            self._refusing[endpoint] = _answer(retry)
+            return retry
+        # The session had really ended, and logging in again brought it back.
+        self._renewed_at.append(self._probes)
+        self._note_sign_out(endpoint, result, previous)
+        return retry
 
-        # Re-auth failed outright — the credentials no longer work.
-        self._session_lost = True
-        return result
+    def _lose(self, reason: str) -> None:
+        if not self._session_lost:
+            self._session_lost = True
+            self._lost_reason = reason
+
+    def _note_sign_out(self, endpoint: str, result: ProbeResult, previous: str) -> None:
+        """Where a sign-out was noticed, what was answered, and the request sent just
+        before it — probes go one at a time, so that request is the first suspect for
+        what ended the session. The first few are kept for the report."""
+        if len(self._sign_outs) < _SIGN_OUTS_KEPT:
+            self._sign_outs.append({"noticed_on": endpoint, "answer": _answer(result),
+                                    "after": previous})
 
     async def _refresh_if_due(self) -> None:
         """Renew a credential that is about to expire, *before* it does.
@@ -171,7 +249,7 @@ class SessionKeeper:
         self._scheduled += 1
         if not await self._reauth.reauthenticate(self._engine):
             self._scheduled_refresh_failed = True
-            self._session_lost = True
+            self._lose("refresh_failed")
 
     def _is_login_path(self, path_or_url: str) -> bool:
         """Whether a path (or a redirect target) is the login page itself.
@@ -239,6 +317,28 @@ class SessionKeeper:
         """True once the session was lost and could not be restored — the signal the
         scan surfaces as a coverage warning."""
         return self._session_lost
+
+    @property
+    def lost_reason(self) -> str | None:
+        """Why the session was given up, once it was: ``relogin_failed`` (logging in
+        again did not work), ``refresh_failed`` (a scheduled re-login did not work),
+        ``signed_out_repeatedly`` (signed out again soon after each renewal),
+        ``login_limit`` (the scan's login ceiling was reached) or ``cannot_renew``
+        (a credential the scanner cannot renew stopped working)."""
+        return self._lost_reason
+
+    @property
+    def sign_outs(self) -> list[dict[str, str]]:
+        """The first sign-outs: where each was noticed, what was answered there, and
+        the request sent just before it."""
+        return [dict(s) for s in self._sign_outs]
+
+    @property
+    def refusing_endpoints(self) -> dict[str, str]:
+        """Endpoints that answered as if signed out even straight after a verified
+        login (``"GET /path"`` -> what they answered). They refuse this kind of
+        session, so they were only ever tested as a signed-out caller."""
+        return dict(self._refusing)
 
     @property
     def reauth_count(self) -> int:

@@ -26,6 +26,8 @@ the guard in tests/conftest.py checks every finding a test makes the scanner pro
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from .cvss import (
     AUTH_BYPASS,
     CONDITIONAL_TAKEOVER,
@@ -83,6 +85,9 @@ _BY_BRANCH: dict[tuple[str, str], CvssMetrics] = {
     # A key id or a token in a page names a credential without being one; insecure
     # PHP settings are worse than the version list phpinfo() is reported for.
     ("sensitive-data-exposure", "medium"): INFO_DISCLOSURE,
+    # A limit that any client resets by naming a new X-Forwarded-For: brute force is
+    # open again, as with a missing limit, but shown rather than assumed.
+    ("missing-rate-limiting", "medium"): CREDENTIAL_ATTACK_ENABLER,
     ("phpinfo-disclosure", "medium"): INFO_DISCLOSURE,
     # A provider's "unclaimed" page with the DNS record unchecked: that anyone can
     # claim the host is not shown (AC:H), and harm still needs a visitor. 3.4 Low.
@@ -118,3 +123,25 @@ def agrees(check_id: str, severity: str, metrics: CvssMetrics | None) -> bool:
     if metrics is None or check_id in RATED_APART:
         return True
     return band(metrics) == str(severity).lower()
+
+
+def unconfirmed(metrics: CvssMetrics | None) -> CvssMetrics | None:
+    """The vector for a finding held at Medium until it is confirmed
+    (:func:`detection.provenance.gate_by_evidence`).
+
+    What was shown is a difference, a timing or a version string, not the exploit: the
+    conditions an attack needs were not demonstrated (Attack Complexity High, as for a
+    cache poisoning that is possible but not shown), and if that is not enough to
+    leave the High band, neither was the impact (High impacts read as Low). Attack
+    vector, privileges, interaction and scope are kept as the check scored them."""
+    if metrics is None or band(metrics) in ("info", "low", "medium"):
+        return metrics
+    harder = replace(metrics, attack_complexity=AttackComplexity.HIGH)
+    if band(harder) in ("low", "medium"):
+        return harder
+
+    def lower(impact: Impact) -> Impact:
+        return Impact.LOW if impact == Impact.HIGH else impact
+
+    return replace(harder, confidentiality=lower(harder.confidentiality),
+                   integrity=lower(harder.integrity), availability=lower(harder.availability))

@@ -35,6 +35,7 @@ def _f(
         check_id=check, title=f"{check} finding", severity=severity, confidence=0.9,
         cwe="CWE-79", target_url=f"https://{host}{path}", param=param, location="query",
         method="GET", evidence={}, remediation="encode output",
+        verified=True,  # an executed payload: High stands through the evidence gate
     )
 
 

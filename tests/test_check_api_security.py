@@ -151,15 +151,80 @@ class _CsrfServer:
         return ProbeResult(probe, HttpTransaction("GET", probe.url, 200, {}, body, 1.0))
 
 
+# The check compares the token across two independent sessions, so it is driven by a
+# fresh-session prober. ``_CsrfServer`` mints a token per request, so passing it there
+# models two fresh sessions; rotate=False returns the same token to both (global/static),
+# rotate=True returns a different one each (correct per-session).
 async def test_static_csrf_token_flagged() -> None:
-    findings = await CsrfTokenStrengthCheck().scan(
-        "https://app.example.com/", ["https://app.example.com/form"], _CsrfServer(rotate=False)
+    server = _CsrfServer(rotate=False)
+    findings = await CsrfTokenStrengthCheck(fresh_prober=server).scan(
+        "https://app.example.com/", ["https://app.example.com/form"], server
     )
     assert findings and findings[0].check_id == "static-csrf-token"
 
 
 async def test_rotating_csrf_token_ok() -> None:
-    findings = await CsrfTokenStrengthCheck().scan(
-        "https://app.example.com/", ["https://app.example.com/form"], _CsrfServer(rotate=True)
+    server = _CsrfServer(rotate=True)
+    findings = await CsrfTokenStrengthCheck(fresh_prober=server).scan(
+        "https://app.example.com/", ["https://app.example.com/form"], server
     )
     assert findings == []
+
+
+async def test_per_session_token_not_flagged_without_fresh_prober() -> None:
+    # The shaheenom.com false positive (11 Medium): with only the scan's own session
+    # the check cannot tell a per-session token (same within the session, by design)
+    # from a global one, so it reports nothing.
+    server = _CsrfServer(rotate=False)
+    findings = await CsrfTokenStrengthCheck().scan(
+        "https://app.example.com/", ["https://app.example.com/form"], server
+    )
+    assert findings == []
+
+
+# ------------------------------------------- a rate limit keyed on X-Forwarded-For
+class _Limiter:
+    """Allows 5 requests per client, then 429. ``keyed_on_header``: the client is the
+    first X-Forwarded-For value when one is sent (the contracts API's mistake);
+    otherwise the connection. ``expires_after``: the window resets after that many
+    requests in total."""
+
+    def __init__(self, keyed_on_header: bool, expires_after: int | None = None) -> None:
+        self.keyed_on_header, self.expires_after = keyed_on_header, expires_after
+        self.counts: dict[str, int] = {}
+        self.total = 0
+
+    async def send(self, probe: ProbeRequest) -> ProbeResult:
+        self.total += 1
+        if self.expires_after and self.total > self.expires_after:
+            self.counts.clear()
+            self.expires_after = None
+        xff = probe.headers.get("X-Forwarded-For", "")
+        client = xff.split(",")[0].strip() if (self.keyed_on_header and xff) else "peer"
+        self.counts[client] = self.counts.get(client, 0) + 1
+        status = 429 if self.counts[client] > 5 else 200
+        return ProbeResult(probe, HttpTransaction("GET", probe.url, status, {}, "ok", 1.0))
+
+
+async def test_a_limit_any_client_resets_with_x_forwarded_for_is_reported() -> None:
+    from detection.checks.rate_limit import ApiRateLimitCheck
+
+    url = "https://api.example.com/v1/contracts"
+    (f,) = await ApiRateLimitCheck().scan("https://api.example.com/", [url],
+                                          _Limiter(keyed_on_header=True))
+    assert f.title == "Rate limit bypassed with a client-supplied X-Forwarded-For"
+    assert str(f.severity) == "medium" and f.verified is True
+    assert all(s == 200 for s in f.evidence["spoofed_statuses"])
+
+
+async def test_a_limit_keyed_on_the_connection_holds() -> None:
+    from detection.checks.rate_limit import ApiRateLimitCheck
+
+    url = "https://api.example.com/v1/contracts"
+    assert await ApiRateLimitCheck().scan("https://api.example.com/", [url],
+                                          _Limiter(keyed_on_header=False)) == []
+    # A window that simply expires while the spoofed requests go out is not a bypass:
+    # the control afterwards is not throttled.
+    assert await ApiRateLimitCheck().scan("https://api.example.com/", [url],
+                                          _Limiter(keyed_on_header=False,
+                                                   expires_after=8)) == []

@@ -7,6 +7,7 @@ orchestrator reports each once per host (detection/aggregation.py).
 
 from __future__ import annotations
 
+import re
 from urllib.parse import urlsplit
 
 from scanner.transport import HttpTransaction, cookie_parts, set_cookies
@@ -50,7 +51,12 @@ class SecurityHeadersCheck(PassiveCheck):
         rendered = not 300 <= tx.status_code < 400
         missing: list[str] = []
         if rendered and "content-security-policy" not in h:
-            missing.append("Content-Security-Policy")
+            # A Report-Only policy is a rollout in progress: say so, rather than call
+            # the policy missing (an owner read "missing CSP" as the scan being stale).
+            missing.append(
+                "Content-Security-Policy (only Report-Only is set: it reports, it does "
+                "not block)" if "content-security-policy-report-only" in h
+                else "Content-Security-Policy")
         if is_https and "strict-transport-security" not in h:
             missing.append("Strict-Transport-Security")
         if has_body and h.get("x-content-type-options", "").lower() != "nosniff":
@@ -93,6 +99,12 @@ class SecurityHeadersCheck(PassiveCheck):
         for set_cookie in set_cookies(tx):
             name, _, attrs = cookie_parts(set_cookie)
             missing_attrs = [a for a, key in _COOKIE_ATTRS if key not in attrs]
+            # A double-submit anti-CSRF cookie (Laravel/Angular XSRF-TOKEN, Django
+            # csrftoken) is read back by the page's own JavaScript and echoed in a
+            # header, so it CANNOT carry HttpOnly — that is the design, not a defect.
+            # Secure and SameSite still apply to it.
+            if name and _JS_READABLE_CSRF.match(name):
+                missing_attrs = [a for a in missing_attrs if a != "HttpOnly"]
             if not name or not missing_attrs:
                 continue
             findings.append(
@@ -121,3 +133,7 @@ class SecurityHeadersCheck(PassiveCheck):
 #: Cookie attributes, in order of importance, and their parsed (lower-case) name.
 _COOKIE_ATTRS = (("Secure", "secure"), ("HttpOnly", "httponly"), ("SameSite", "samesite"))
 _COOKIE_CWE = {"Secure": "CWE-614", "HttpOnly": "CWE-1004", "SameSite": "CWE-1275"}
+#: Anti-CSRF cookies a front end reads from JavaScript and echoes in a request header
+#: (the double-submit pattern): Laravel/Angular ``XSRF-TOKEN``, Django ``csrftoken``.
+#: HttpOnly on these would break the defense, so its absence is not a finding.
+_JS_READABLE_CSRF = re.compile(r"^(?:x[-_]?)?(?:xsrf|csrf)[-_]?token$", re.IGNORECASE)

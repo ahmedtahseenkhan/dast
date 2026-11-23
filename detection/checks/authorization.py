@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 from difflib import SequenceMatcher
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from scanner.inputs import canonical_endpoint
 from scanner.transport import Prober, ProbeRequest
@@ -30,11 +30,16 @@ from ..cvss import BROKEN_ACCESS_CONTROL
 from ..engine import Finding, Severity
 from ..responder import all_application, catch_all_page, is_application, same_page
 from ..signed_in import refusal_in_page
+from ._reader_text import page_markup
 from .base import FlowCheck
 
 _FORBIDDEN = {401, 403}
 _MIN_BODY = 64
 _MAX_ENDPOINTS = 40
+#: Pages read as each identity to compare what the app offers them (crawl order, so
+#: the landing pages and their navigation first).
+_NAV_PAGES = 6
+_HREF = re.compile(r"""<a\b[^>]*\bhref\s*=\s*["']?([^"'\s>]+)""", re.IGNORECASE)
 _SAME = 0.9
 
 #: Tags a team uses for routes only staff should reach. Matched case-insensitively
@@ -216,6 +221,7 @@ class VerticalPrivEscCheck(FlowCheck):
         if self._secondary is None:
             return []
         self._catch_all_cache: dict = {}
+        offered = await self._offered_only_to_primary(endpoints, prober)
         findings: list[Finding] = []
         seen: set[str] = set()
         # Spec-tagged privileged operations first: the document naming a route
@@ -228,6 +234,13 @@ class VerticalPrivEscCheck(FlowCheck):
                 urlsplit(url).path
             ):
                 continue
+            # A path's name is not a role. Only a page the app links for the primary
+            # and does not link for the secondary shows the two hold different roles;
+            # a peer second identity (the IDOR one) sees the same navigation, and every
+            # page both reached was "an escalation" (Breeze's /dashboard, precision
+            # suite 2026-11-22). A route the API definition tags admin is its own basis.
+            if url not in self._privileged_urls and canon not in offered:
+                continue
             seen.add(canon)
             if len(seen) > _MAX_ENDPOINTS:
                 break
@@ -235,6 +248,21 @@ class VerticalPrivEscCheck(FlowCheck):
             if finding is not None:
                 findings.append(finding)
         return findings
+
+    async def _offered_only_to_primary(self, endpoints: list[str], primary: Prober) -> set[str]:
+        """Endpoints the app links for the primary identity and not for the secondary,
+        across the first pages of the crawl, read as both."""
+        mine: set[str] = set()
+        theirs: set[str] = set()
+        for url in list(dict.fromkeys(endpoints))[:_NAV_PAGES]:
+            for prober, links in ((primary, mine), (self._secondary, theirs)):
+                result = await prober.send(ProbeRequest("GET", url))  # type: ignore[union-attr]
+                tx = result.transaction
+                if tx is None or tx.status_code != 200:
+                    continue
+                links |= {canonical_endpoint(urljoin(tx.url, href))
+                          for href in _HREF.findall(page_markup(tx))}
+        return mine - theirs
 
     async def _probe(self, url: str, primary: Prober) -> Finding | None:
         # Primary (high-priv) must actually get the privileged page.
@@ -278,10 +306,10 @@ class VerticalPrivEscCheck(FlowCheck):
             method="GET",
             owasp=self.owasp,
             evidence={
-                "note": "A second identity configured as the low-privilege account "
-                "retrieved the same content as the primary session on a "
-                "privileged-looking endpoint. Confirm the endpoint is genuinely "
-                "restricted to higher privilege.",
+                "note": "The application links this endpoint for the primary session "
+                "and not for the second identity, yet the second identity retrieved the "
+                "same content when it requested it directly. Confirm the endpoint is "
+                "genuinely restricted to higher privilege.",
                 "privileged_path_heuristic": urlsplit(url).path,
                 "verification": "Confirm with the application owner that this "
                 "endpoint is restricted to a higher role than the secondary "

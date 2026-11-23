@@ -26,6 +26,7 @@ import json
 from dataclasses import dataclass, field
 
 from scanner.importers import Operation
+from scanner.session_ending import ends_session
 from scanner.transport import Prober, ProbeRequest
 
 from .responder import not_application
@@ -155,8 +156,11 @@ def _is_readable(op: Operation) -> bool:
     """Whether sending this operation once only observes.
 
     ``mutates`` is authoritative when the transport set it — a GraphQL query is a
-    POST that reads — and the HTTP method decides otherwise.
+    POST that reads — and the HTTP method decides otherwise. A sign-out never only
+    observes, whatever its method: a ``GET /logout`` ends the scan's session.
     """
+    if ends_session(op.url or op.path or ""):
+        return False
     if op.mutates is not None:
         return not op.mutates
     return op.method.upper() in _SAFE_METHODS

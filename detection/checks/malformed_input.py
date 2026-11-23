@@ -72,7 +72,8 @@ def _app_error(tx) -> bool:  # type: ignore[no-untyped-def]
 
 def _malformed_values(base: str, location: InputLocation | None = None) -> list[tuple[str, str]]:
     """(label, value) pairs, each a differently-malformed version of the input."""
-    size = _OVERSIZED_IN_BODY if location == InputLocation.BODY else _OVERSIZED_IN_URL
+    in_body = location in (InputLocation.BODY, InputLocation.JSON_POINTER)
+    size = _OVERSIZED_IN_BODY if in_body else _OVERSIZED_IN_URL
     return [
         ("oversized", "A" * size),
         ("null-byte", f"{base}\x00{base}"),
@@ -91,7 +92,12 @@ class MalformedInputCheck(ActiveCheck):
     cvss = MINOR_EXPOSURE
 
     def applies_to(self, inp: InjectableInput) -> bool:
-        return inp.location in {InputLocation.QUERY, InputLocation.BODY}
+        # JSON body fields too: a NUL in one is sent as \u0000, which PostgreSQL's
+        # driver refuses — a contracts API answered it with a 500 the scanner never
+        # tried, because only query and form fields were tested (owner review,
+        # 2026-11-23).
+        return inp.location in {InputLocation.QUERY, InputLocation.BODY,
+                                InputLocation.JSON_POINTER}
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         base_value = inp.example_value or "1"
@@ -115,6 +121,7 @@ class MalformedInputCheck(ActiveCheck):
             confirm = await self._provokes_error(inp, prober, value)
             if confirm is None:
                 continue
+            leaked = _STACK_TRACE.search(confirm.text or "") is not None
             return [
                 finding_for_input(
                     self,
@@ -125,15 +132,23 @@ class MalformedInputCheck(ActiveCheck):
                         "malformed_kind": label,
                         "baseline_status": base.transaction.status_code,
                         "error_status": confirm.status_code,
-                        "signal": "5xx" if confirm.status_code >= 500 else "stack-trace",
+                        "signal": "stack-trace" if leaked else "5xx",
+                        # Say what the error showed: the remediation's stack-trace line,
+                        # read on a 500 that showed none, was taken as a claim that one
+                        # leaked (analytics.shaheenom.com's handler returns a generic
+                        # message and an opaque error id).
                         "note": "The normal value returned cleanly; the malformed value "
-                        "produced an unhandled error, reproduced.",
+                        "produced an unhandled error, reproduced. " + (
+                            "The error response exposes a stack trace."
+                            if leaked else "The error response shows no stack trace or "
+                            "internal detail: this is a robustness bug (it should be a "
+                            "4xx), not an information leak."),
                     },
                     remediation=(
                         "Validate and normalise input types and sizes at the boundary, "
                         "and return a controlled error (4xx) for malformed input rather "
-                        "than letting it reach an unhandled exception. Never expose stack "
-                        "traces to clients."
+                        "than letting it reach an unhandled exception."
+                        + (" Never expose stack traces to clients." if leaked else "")
                     ),
                     transaction=confirm,
                 )

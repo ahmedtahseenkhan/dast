@@ -100,7 +100,7 @@ def test_default_feed_loads_bundled_seed() -> None:
 
 def test_check_still_flags_apache_and_jquery() -> None:
     # Behaviour preserved after migrating the check onto the feed.
-    apache = KnownComponentsCheck().inspect(_tx(headers={"Server": "Apache/2.4.49 (Debian)"}))
+    apache = KnownComponentsCheck().inspect(_tx(headers={"Server": "Apache/2.4.49"}))
     assert apache and apache[0].severity == "critical"
     assert "CVE-2021-41773" in apache[0].evidence["critical_and_high"]
 

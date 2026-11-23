@@ -48,6 +48,7 @@ from .jwt_flaws import (
     _b64url_encode,
     _crack_hmac,
     _decode_json,
+    jose_header,
 )
 
 _REMEDIATION = (
@@ -127,10 +128,10 @@ class JwtActiveVerificationCheck(ActiveCheck):
         parts = token.split(".")
         if len(parts) != 3:
             return []
-        header = _decode_json(parts[0])
+        header = jose_header(parts[0])
         claims = _decode_json(parts[1])
         if header is None or claims is None:
-            return []  # eyJ-looking string that is not a real JWT
+            return []  # not a JWT: an eyJ string, or a signed session cookie
 
         # Build the oracle: the real token is accepted; a bogus token is rejected.
         valid = await self._observe(inp, token, prober)

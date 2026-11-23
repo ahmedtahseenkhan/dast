@@ -1,0 +1,4 @@
+<!doctype html><html><head><title>{% block title %}Orders{% endblock %}</title></head><body>
+<nav>{% if user.is_authenticated %}<a href="/orders/">Orders</a> <a href="/search/">Search</a>
+<form method="post" action="{% url 'logout' %}">{% csrf_token %}<button>Sign out</button></form>
+{% endif %}</nav><main>{% block body %}{% endblock %}</main></body></html>

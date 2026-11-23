@@ -1,0 +1,8 @@
+# The authentication generator's User model, plus the orders association.
+class User < ApplicationRecord
+  has_secure_password
+  has_many :sessions, dependent: :destroy
+  has_many :orders, dependent: :destroy
+
+  normalizes :email_address, with: ->(e) { e.strip.downcase }
+end

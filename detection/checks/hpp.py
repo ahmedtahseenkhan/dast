@@ -17,6 +17,7 @@ Query inputs only (the classic HPP surface); body/JSON pollution is out of scope
 
 from __future__ import annotations
 
+import re
 import uuid
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -37,6 +38,22 @@ _REMEDIATION = (
 
 def _marker() -> str:
     return "hpp" + uuid.uuid4().hex[:8]
+
+
+#: How a page writes the ``&`` of an echoed URL: raw, as an HTML entity, escaped
+#: inside a script's JSON string, or percent-encoded.
+_AMPERSAND = r"(?:&|&amp;|&#0?38;|\\u0026|\\\\u0026|%26)"
+
+
+def _echoes_query(text: str, name: str, first: str, second: str) -> bool:
+    """Whether the page echoes the polluted query itself, in any of the ways a page
+    writes a URL — not two values the application used. Next.js puts the request URL
+    in its HTML (``&amp;``) and its RSC payload (``\\u0026``); read only verbatim,
+    that echo made every page of analytics.shaheenom.com a "both values consumed"
+    finding on its own ``_rsc`` parameter (23 Low)."""
+    pair = (re.escape(f"{name}={first}") + _AMPERSAND
+            + re.escape(f"{name}={second}"))
+    return re.search(pair, text) is not None
 
 
 def _polluted_url(inp: InjectableInput, first: str, second: str) -> str:
@@ -71,7 +88,7 @@ class HttpParameterPollutionCheck(ActiveCheck):
         # Guard: an app that echoes the raw query string shows both markers without any
         # server-side pollution. If the verbatim duplicate query is present, it is a raw
         # echo, not proof — unless the comma-merge (which a raw echo never produces) is.
-        raw_echo = f"{inp.name}={a}&{inp.name}={b}" in text
+        raw_echo = _echoes_query(text, inp.name, a, b)
         if not merged and (not both or raw_echo):
             return []
 

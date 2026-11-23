@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>Orders</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <%= csrf_meta_tags %>
+    <%= csp_meta_tag %>
+  </head>
+  <body>
+    <nav>
+      <% if authenticated? %>
+        <%= link_to "Orders", orders_path %> <%= link_to "Search", search_orders_path %>
+        <%= button_to "Sign out", session_path, method: :delete %>
+      <% end %>
+    </nav>
+    <main><%= yield %></main>
+  </body>
+</html>

@@ -91,6 +91,22 @@ def test_sri_not_asked_of_resources_that_change_by_design() -> None:
     assert SriCheck().inspect(_tx(headers={"Content-Type": "text/html"}, text=fonts_only)) == []
 
 
+def test_sri_ignores_resources_inside_html_comments() -> None:
+    """shaheenom.com: select2 was loaded by a <script> that is commented out, so the
+    browser never fetches it — no SRI risk. A commented tag must not be flagged, while
+    a real external script on the same page still is."""
+    html = (
+        '<html><head>'
+        '<!-- old integration, disabled:\n'
+        '<script src="https://cdn.other.com/select2.min.js"></script> -->\n'
+        '<script src="https://cdn.other.com/real.js"></script>'
+        '</head></html>'
+    )
+    findings = SriCheck().inspect(_tx(headers={"Content-Type": "text/html"}, text=html))
+    assert [f.check_id for f in findings] == ["missing-sri-script"]
+    assert findings[0].evidence["resources_without_integrity"] == ["https://cdn.other.com/real.js"]
+
+
 # ------------------------------------------------------------ information leakage
 def test_error_message_disclosure() -> None:
     text = "Warning: mysqli_query() expects parameter 1 ... You have an error in your SQL syntax"

@@ -1,0 +1,4 @@
+<%- include('layout_top') %><h1>Search</h1>
+<form method="get" action="/search"><input name="q" value="<%= q %>"><button>Go</button></form>
+<p><%= results.length %> result(s) for "<%= q %>"</p>
+<ul><% results.forEach(function (o) { %><li><%= o.customer %></li><% }) %></ul><%- include('layout_bottom') %>

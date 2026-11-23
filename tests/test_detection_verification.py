@@ -138,12 +138,18 @@ async def test_vertical_privesc_is_inferential() -> None:
         server: one that answers every path with that page is a catch-all, and equal
         catch-all pages say nothing about privilege."""
 
+        def __init__(self, nav: str) -> None:
+            self.nav = nav  # what this identity's home page links
+
         async def send(self, probe: ProbeRequest) -> ProbeResult:
             if probe.url.rstrip("/").endswith("/admin"):
                 return ProbeResult(probe, _tx(url=probe.url, text=body))
+            if probe.url.endswith("/home"):
+                return ProbeResult(probe, _tx(url=probe.url, text=f"<nav>{self.nav}</nav>"))
             return ProbeResult(probe, _tx(url=probe.url, text="Not found", status_code=404))
 
-    fs = await VerticalPrivEscCheck(Same()).run([], ["https://a/admin"], Same())
+    admin, user = Same('<a href="/admin">Admin</a>'), Same("")
+    fs = await VerticalPrivEscCheck(user).run([], ["https://a/home", "https://a/admin"], admin)
     assert fs and fs[0].verified is False
     assert "verification" in fs[0].evidence
 

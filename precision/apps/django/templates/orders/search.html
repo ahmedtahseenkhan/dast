@@ -1,0 +1,4 @@
+{% extends "base.html" %}{% block body %}<h1>Search</h1>
+<form method="get"><input name="q" value="{{ q }}"><button>Go</button></form>
+<p>{{ results|length }} result(s) for "{{ q }}"</p>
+<ul>{% for o in results %}<li>{{ o.customer }}</li>{% endfor %}</ul>{% endblock %}

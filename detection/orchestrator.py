@@ -672,6 +672,7 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     site_type: str = "web",
     api_operations: list[Operation] | None = None,
     anonymous_prober: Prober | None = None,
+    fresh_prober: Prober | None = None,
     graphql_schema: dict | None = None,
     resolve_cname=None,
 ) -> LocalDetectionEngine:
@@ -693,6 +694,11 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     parsed API definition and a credential-free prober — enable
     :class:`ApiAuthNotEnforcedCheck`; without both it is not added, which is the case
     for every scan that has no definition.
+
+    ``fresh_prober`` — a prober that starts each request from a new session
+    (``FreshSessionProber``) — lets the session-identifier and anti-CSRF-token checks
+    compare a value across *independent* sessions. Without it those checks stay silent,
+    since a value constant within one session is the correct per-session shape.
 
     ``resolve_cname`` — an async host -> CNAME-chain lookup — lets the subdomain
     takeover check confirm that a provider's "unclaimed" page belongs to a record that
@@ -742,10 +748,13 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         ApiDocsExposureCheck(),
         ApiVersionSiblingCheck(),
         ContentDiscoveryCheck(),
-        CsrfTokenStrengthCheck(),
+        # Both need a fresh-session prober to compare a value across independent
+        # sessions; without one they stay silent rather than flag the per-session
+        # token / reused id a single session shows by design.
+        CsrfTokenStrengthCheck(fresh_prober=fresh_prober),
         AspxCookielessXssCheck(),
         HttpMethodsCheck(),
-        SessionTokenQualityCheck(),
+        SessionTokenQualityCheck(fresh_prober=fresh_prober),
     ]
     if allow_destructive:
         # User enumeration submits real wrong-password logins for common usernames

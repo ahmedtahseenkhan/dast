@@ -70,16 +70,47 @@ async def test_public_endpoint_not_probed_for_bypass(manager: ScopeManager) -> N
 
 
 # ---------------------------------------------------- #71 vertical privilege escal.
+HOME = "https://app.example.com/home"
+
+
+def _home(request: httpx.Request) -> httpx.Response:
+    """The admin's navigation links the admin page; a user's does not."""
+    admin = "role=admin" in request.headers.get("cookie", "")
+    nav = '<a href="/admin/users">Users</a>' if admin else ""
+    return httpx.Response(200, text=f"<html><nav>{nav}<a href='/home'>Home</a></nav></html>",
+                          headers={"content-type": "text/html"})
+
+
 @respx.mock
 async def test_vertical_privesc_flagged(manager: ScopeManager) -> None:
-    """Both the primary and the low-priv secondary reach the admin page → escalation."""
+    """The app offers the admin page to the primary only, and the secondary opens it
+    anyway → escalation."""
     _authorized(manager)
+    respx.get(HOME).mock(side_effect=_home)
     respx.get(ADMIN).mock(return_value=httpx.Response(200, text=_ADMIN_BODY))
     async with GuardedHttpEngine(manager) as primary, GuardedHttpEngine(manager) as secondary:
+        primary.set_default_cookie("role", "admin", "app.example.com")
         check = VerticalPrivEscCheck(Executor(secondary))
-        fs = await check.run([], [ADMIN], Executor(primary))
+        fs = await check.run([], [HOME, ADMIN], Executor(primary))
     assert len(fs) == 1
     assert fs[0].check_id == "vertical-privilege-escalation"
+
+
+@respx.mock
+async def test_a_peer_second_identity_is_not_an_escalation(manager: ScopeManager) -> None:
+    """Two users of the same role see the same navigation, so a "privileged-looking"
+    page both reach is just their page: Laravel Breeze's /dashboard, reached by Alice
+    and Bob, was reported (precision suite, 2026-11-22)."""
+    _authorized(manager)
+    dashboard = "https://app.example.com/dashboard"
+    respx.get(HOME).mock(return_value=httpx.Response(
+        200, text="<html><nav><a href='/dashboard'>Dashboard</a></nav></html>",
+        headers={"content-type": "text/html"}))
+    respx.get(dashboard).mock(return_value=httpx.Response(200, text=_ADMIN_BODY))
+    async with GuardedHttpEngine(manager) as primary, GuardedHttpEngine(manager) as secondary:
+        fs = await VerticalPrivEscCheck(Executor(secondary)).run(
+            [], [HOME, dashboard], Executor(primary))
+    assert fs == []
 
 
 @respx.mock

@@ -1,0 +1,3 @@
+{% extends "base.html" %}{% block body %}<h1>{{ o.customer }}</h1>
+<p>{{ o.status }} · {{ o.placed }}</p><p>{{ o.note }}</p>
+<a href="{% url 'order-edit' o.pk %}">Edit</a>{% endblock %}

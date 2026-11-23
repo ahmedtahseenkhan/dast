@@ -7,7 +7,7 @@ import respx
 
 from scanner.crawler import CrawlConfig, Crawler
 from scanner.http_engine import GuardedHttpEngine
-from scanner.scope import ScopeManager
+from scanner.scope import ScopeConfig, ScopeManager, ScopeRule
 
 HTML = {
     "/": """
@@ -264,3 +264,32 @@ async def test_a_page_refused_twice_is_counted(manager: ScopeManager) -> None:
             "https://app.example.com/"
         )
     assert result.pages_refused == 1
+
+
+@respx.mock
+async def test_a_redirecting_page_is_followed_through_the_gates() -> None:
+    """A redirect carries no HTML, and the engine does not follow it (each hop must pass
+    the scope gate), so its target was never considered: an app whose "/" answers 303 to
+    /orders was crawled as one page with no links, and the scan reported complete
+    (precision suite, FastAPI, 2026-11-22). The target is a link like any other — in
+    scope, not a sign-out — and a hop does not spend a level of depth."""
+    manager = ScopeManager(ScopeConfig(rules=(
+        ScopeRule(host="app.example.com", schemes=frozenset({"https"})),)))
+    manager.authorize("app.example.com", authorized_by="tester@corp")
+    respx.get(host="app.example.com", path="/").mock(
+        return_value=httpx.Response(303, headers={"location": "/orders"}))
+    respx.get(host="app.example.com", path="/orders").mock(return_value=_html(
+        '<a href="/orders/1">one</a><a href="/old">old</a>'))
+    respx.get(host="app.example.com", path="/orders/1").mock(return_value=_html(
+        '<form method="get" action="/orders/1"><input name="tab"></form>'))
+    respx.get(host="app.example.com", path="/old").mock(
+        return_value=httpx.Response(302, headers={"location": "https://evil.com/"}))
+    evil = respx.get(host="evil.com").mock(return_value=httpx.Response(200))
+
+    async with GuardedHttpEngine(manager) as engine:
+        result = await Crawler(engine, CrawlConfig(max_depth=1, max_pages=10)).crawl(
+            "https://app.example.com/")
+
+    assert "https://app.example.com/orders/1" in result.urls_visited  # depth 1 past the hop
+    assert any(i.name == "tab" for i in result.inputs)
+    assert evil.called is False  # a redirect out of scope is still out of scope

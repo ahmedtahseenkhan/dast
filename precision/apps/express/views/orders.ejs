@@ -1,0 +1,8 @@
+<%- include('layout_top') %><h1>Orders</h1>
+<form method="get" action="/orders"><input name="q" value="<%= f.q || '' %>">
+<select name="status"><option value="">any</option><option>open</option><option>shipped</option><option>closed</option></select>
+<input type="date" name="from"><input type="date" name="to"><button>Filter</button></form>
+<% if (invalid) { %><p>Those filters are not valid.</p><% } %>
+<table><% rows.forEach(function (o) { %><tr><td><a href="/orders/<%= o.id %>"><%= o.customer %></a></td>
+<td><%= o.status %></td><td><%= o.placed %></td></tr><% }) %></table>
+<a href="/orders?page=<%= pageNo + 1 %>">Next</a><%- include('layout_bottom') %>

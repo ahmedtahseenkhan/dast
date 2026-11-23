@@ -86,6 +86,21 @@ def _decode_json(segment: str) -> dict | None:
     return obj if isinstance(obj, dict) else None
 
 
+def jose_header(segment: str) -> dict | None:
+    """The token's header, if the segment is a JOSE (JWT/JWS/JWE) header: a JSON
+    object that names its algorithm, as RFC 7515 4.1.1 requires of every one.
+
+    Base64 JSON with dots is not enough. Starlette's and Flask's signed session cookie
+    (itsdangerous: ``base64(json).timestamp.signature``) has that shape, and a FastAPI
+    app's session was reported as "JWT without an expiration (exp) claim", its
+    contents — the session's CSRF token among them — printed as the JWT "header"
+    (precision suite, 2026-11-22)."""
+    header = _decode_json(segment)
+    if header is None or not isinstance(header.get("alg"), str):
+        return None
+    return header
+
+
 def _lower_headers(headers: dict[str, str]) -> dict[str, str]:
     return {k.lower(): v for k, v in headers.items()}
 
@@ -121,9 +136,9 @@ class JwtFlawsCheck(PassiveCheck):
         for token, source in self._tokens(tx):
             header_seg, _, _ = token.partition(".")
             _, payload_seg, _ = token.split(".", 2)
-            header = _decode_json(header_seg)
+            header = jose_header(header_seg)
             if header is None:
-                continue  # not actually a JWT (random eyJ-looking string)
+                continue  # not a JWT: a random eyJ string, or a signed session cookie
             key = token.split(".", 1)[0] + token.rsplit(".", 1)[-1]
             if key in seen:
                 continue

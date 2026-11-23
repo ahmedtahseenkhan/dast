@@ -1,0 +1,4 @@
+<h1><%= @order.customer %></h1>
+<p><%= @order.status %> · <%= @order.placed %></p>
+<p><%= @order.note %></p>
+<%= link_to "Edit", edit_order_path(@order) %>

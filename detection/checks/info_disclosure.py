@@ -12,6 +12,7 @@ import ipaddress
 import json
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from scanner.transport import HttpTransaction
 
@@ -199,6 +200,12 @@ class InternalIpDisclosureCheck(PassiveCheck):
             found = _internal_addresses(str(value))
             if found:
                 where[f"header {name.lower()}"] = found
+        # The address the site is served from is not a disclosure: an app reached by IP
+        # writes it into every absolute URL and redirect. A clean Laravel app on
+        # 127.0.0.1 was reported on all eight of its pages (precision suite,
+        # 2026-11-22), and any staging server scanned by its 10.x address would be.
+        own = (urlsplit(tx.url).hostname or "").lower()
+        where = {k: kept for k, v in where.items() if (kept := [ip for ip in v if ip != own])}
         ips = [ip for found in where.values() for ip in found]
         if not ips:
             return []

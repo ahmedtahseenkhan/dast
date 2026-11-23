@@ -27,10 +27,16 @@ class _Server:
         return ProbeResult(probe, tx)
 
 
-async def _run(cookie_fn, endpoints=None) -> list:
+async def _run(cookie_fn, endpoints=None, *, fresh=True) -> list:
+    # ``_Server`` issues a cookie per request, i.e. it already behaves like a stream of
+    # independent sessions — which is exactly a fresh-session prober. The predictability
+    # verdicts (reused / sequential) are only valid across independent sessions, so they
+    # are proven only when a fresh-session prober is supplied; ``fresh=False`` models the
+    # scan's own reused session, where those verdicts must stay silent.
     server = _Server(cookie_fn)
     eps = _ENDPOINTS if endpoints is None else endpoints
-    return await SessionTokenQualityCheck().scan(_BASE, eps, server)
+    check = SessionTokenQualityCheck(fresh_prober=server if fresh else None)
+    return await check.scan(_BASE, eps, server)
 
 
 def _by_id(findings, check_id):
@@ -68,7 +74,8 @@ async def test_strong_random_session_id_is_quiet() -> None:
         "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv",
         "Wx2Yz3A4b5C6d7E8f9G0h1I2j3K4l5M6n",
         "P9o8I7u6Y5t4R3e2W1q0Z9x8C7v6B5n4M",
-    ]
+        "Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6J",
+    ]  # at least _FRESH_SESSIONS distinct values, so none repeats across the sessions
     findings = await _run(lambda n: f"sessionid={tokens[(n - 1) % len(tokens)]}; Path=/")
     assert findings == []
 
@@ -102,9 +109,22 @@ async def test_no_session_cookie_is_quiet() -> None:
     assert await _run(lambda _n: None) == []
 
 
-async def test_single_short_token_still_judged() -> None:
-    # Only the root issues a cookie (no extra endpoints): the single value is still
-    # judged on intrinsic entropy.
-    findings = _by_id(await _run(lambda _n: "sessionid=12345; Path=/", endpoints=[]),
+async def test_short_tokens_judged_on_intrinsic_entropy() -> None:
+    # Distinct but short identifiers (not a reused or numeric-sequential generator):
+    # judged on intrinsic entropy, reported inferentially.
+    findings = _by_id(await _run(lambda n: f"sessionid=ab{n}; Path=/"),
                       "session-token-entropy")
     assert findings and findings[0].evidence["issue"] == "low-entropy"
+    assert findings[0].verified is False
+
+
+async def test_reused_id_in_one_session_is_not_predictability() -> None:
+    # The shaheenom.com false positive: without a fresh-session prober the scan reads
+    # its own single session, which returns the same (strong, 40-char) identifier on
+    # every request. That is not reuse across sessions, so nothing is reported.
+    laravel = "Zk7Qw3Vx9Lp2Rn8Ty4Bc6Df0Gh1Jm5NsAb3Cd4E"  # 40 random chars, like Laravel
+    findings = _by_id(
+        await _run(lambda _n: f"laravel_session={laravel}; Path=/", fresh=False),
+        "session-token-entropy",
+    )
+    assert findings == []

@@ -33,6 +33,10 @@ from .base import SiteCheck
 from .session_hygiene import _session_setcookies
 
 _MAX_PAGES = 8
+#: How many fresh (cookie-cleared) sessions to open when a fresh-session prober is
+#: available: enough independent identifiers to tell a repeating/sequential generator
+#: from a sound one, without hammering the entry point.
+_FRESH_SESSIONS = 5
 #: Below this length (or this few distinct characters) a session id is too small to
 #: resist guessing — reported inferentially, since a short value is not proof of a
 #: weak generator, only a strong hint.
@@ -80,12 +84,46 @@ class SessionTokenQualityCheck(SiteCheck):
     severity = Severity.MEDIUM
     cvss = CREDENTIAL_ATTACK_ENABLER
 
+    def __init__(self, fresh_prober: Prober | None = None) -> None:
+        # A prober that clears its cookie jar before each request, so every GET opens a
+        # NEW session and the server mints a fresh identifier. Only then do "the same
+        # id came back" or "the ids increment" mean a weak generator. Without it, the
+        # scan's own session returns its one identifier repeatedly — which is expected,
+        # so the reused/sequential verdicts are suppressed (the shaheenom.com FP).
+        self._fresh = fresh_prober
+
     async def scan(
         self, base_url: str, endpoints: list[str], prober: Prober
     ) -> list[Finding]:
-        # name -> observed Set-Cookie strings, in issue order (dedup pages first).
+        observed, proof_tx, from_fresh = await self._collect(base_url, endpoints, prober)
+        if not observed:
+            return []
+        findings: list[Finding] = []
+        for name, setcookies in observed.items():
+            findings += self._judge(name, setcookies, base_url, proof_tx, from_fresh)
+        return findings
+
+    async def _collect(
+        self, base_url: str, endpoints: list[str], prober: Prober
+    ) -> tuple[dict[str, list[str]], HttpTransaction | None, bool]:
+        """``(name -> Set-Cookie strings, a proving transaction, from_fresh)``.
+
+        With a fresh-session prober each GET opens an independent session, so the
+        identifiers are genuinely distinct observations. Otherwise we read the scan's
+        own session across pages, where a repeated identifier is not evidence of
+        anything and the predictability verdicts are held back."""
         observed: dict[str, list[str]] = {}
         proof_tx: HttpTransaction | None = None
+        if self._fresh is not None:
+            for _ in range(_FRESH_SESSIONS):
+                res = await self._fresh.send(ProbeRequest("GET", base_url))
+                if not res.ok or res.transaction is None:
+                    continue
+                for setcookie in _session_setcookies(res.transaction):
+                    name, _ = _cookie_value(setcookie)
+                    observed.setdefault(name, []).append(setcookie)
+                    proof_tx = res.transaction
+            return observed, proof_tx, True
         seen: set[str] = set()
         for url in [base_url, *endpoints]:
             endpoint = canonical_endpoint(url)
@@ -101,21 +139,17 @@ class SessionTokenQualityCheck(SiteCheck):
                 name, _ = _cookie_value(setcookie)
                 observed.setdefault(name, []).append(setcookie)
                 proof_tx = res.transaction
-        if not observed:
-            return []
-        findings: list[Finding] = []
-        for name, setcookies in observed.items():
-            findings += self._judge(name, setcookies, base_url, proof_tx)
-        return findings
+        return observed, proof_tx, False
 
     def _judge(
-        self, name: str, setcookies: list[str], base_url: str, proof_tx: HttpTransaction | None
+        self, name: str, setcookies: list[str], base_url: str,
+        proof_tx: HttpTransaction | None, from_fresh: bool
     ) -> list[Finding]:
         values = [_cookie_value(sc)[1] for sc in setcookies if _cookie_value(sc)[1]]
         if not values:
             return []
         findings: list[Finding] = []
-        entropy = self._entropy_finding(name, values, base_url, proof_tx)
+        entropy = self._entropy_finding(name, values, base_url, proof_tx, from_fresh)
         if entropy is not None:
             findings.append(entropy)
         expiry = self._expiry_finding(name, setcookies, values, base_url)
@@ -124,9 +158,10 @@ class SessionTokenQualityCheck(SiteCheck):
         return findings
 
     def _entropy_finding(
-        self, name: str, values: list[str], base_url: str, proof_tx: HttpTransaction | None
+        self, name: str, values: list[str], base_url: str,
+        proof_tx: HttpTransaction | None, from_fresh: bool
     ) -> Finding | None:
-        verdict = self._judge_entropy(values)
+        verdict = self._judge_entropy(values, from_fresh)
         if verdict is None:
             return None
         issue, verified, detail = verdict
@@ -166,26 +201,34 @@ class SessionTokenQualityCheck(SiteCheck):
         )
 
     @staticmethod
-    def _judge_entropy(values: list[str]) -> tuple[str, bool, str] | None:
+    def _judge_entropy(values: list[str], from_fresh: bool) -> tuple[str, bool, str] | None:
         """The strongest predictability weakness the values show, or None if strong.
-        Verified only when *proven* (a reused or sequential identifier)."""
-        unique = list(dict.fromkeys(values))
-        if len(unique) < len(values):
-            return (
-                "reused",
-                True,
-                "The same session identifier was issued on independent requests, so "
-                "identifiers are not unique per session.",
-            )
-        if len(values) >= 2 and all(v.isdigit() for v in values):
-            nums = sorted(int(v) for v in values)
-            if all(0 < b - a <= 1000 for a, b in zip(nums, nums[1:], strict=False)):
+        Verified only when *proven* (a reused or sequential identifier).
+
+        The reused/sequential verdicts compare identifiers *across sessions*, so they
+        only hold when the values came from independent (freshly-issued) sessions.
+        Reading the scan's own session returns its one identifier repeatedly — that is
+        not reuse — so those verdicts are skipped and only intrinsic low entropy of the
+        single observed value is judged."""
+        if from_fresh:
+            unique = list(dict.fromkeys(values))
+            if len(unique) < len(values):
                 return (
-                    "sequential",
+                    "reused",
                     True,
-                    "Session identifiers are numeric and increase in small, "
-                    "predictable steps, so an attacker can guess other users' sessions.",
+                    "The same session identifier was issued to independent sessions, so "
+                    "identifiers are not unique per session.",
                 )
+            if len(values) >= 2 and all(v.isdigit() for v in values):
+                nums = sorted(int(v) for v in values)
+                if all(0 < b - a <= 1000 for a, b in zip(nums, nums[1:], strict=False)):
+                    return (
+                        "sequential",
+                        True,
+                        "Session identifiers are numeric and increase in small, "
+                        "predictable steps, so an attacker can guess other users' "
+                        "sessions.",
+                    )
         shortest = min(len(v) for v in values)
         charset = len(set("".join(values)))
         if shortest < _MIN_TOKEN_LEN or charset < _MIN_CHARSET:
