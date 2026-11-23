@@ -51,6 +51,7 @@ from scanner.scope import ScopeManager
 from scanner.scope.blocked import (
     fixable_by_adding_origin,
     looks_like_app_api,
+    note_linked_origin,
     origin_of,
     same_site,
 )
@@ -765,6 +766,8 @@ class DynamicCrawler:
                 if target not in visited:
                     result.skipped_out_of_scope += 1
                     visited.add(target)
+                    note_linked_origin(
+                        self._scope, result.seed_url, target, result.linked_origins_skipped)
                 continue
             # A logout-style link is never followed: it applied to form submissions
             # only, so a sign-out <a href> ended the session wherever it sat in the

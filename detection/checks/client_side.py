@@ -27,6 +27,7 @@ from scanner.transport import HttpTransaction, Prober
 from ..cvss import SCRIPT_READABLE_SECRET, CvssMetrics, Impact, Scope, UserInteraction
 from ..engine import Finding, Severity
 from .base import FlowCheck
+from .dom_xss import renders_page
 from .info_disclosure import SensitiveDataExposureCheck
 
 _MAX_TARGETS = 30
@@ -53,9 +54,11 @@ class ClientRenderer(Protocol):
         ...
 
 
-def _endpoints(endpoints: list[str]) -> list[str]:
+def _endpoints(endpoints: list[str], renderer: object = None) -> list[str]:
     seen: list[str] = []
     for url in endpoints:
+        if not renders_page(renderer, url):
+            continue
         canon = canonical_endpoint(url)
         if canon not in seen:
             seen.append(canon)
@@ -83,7 +86,7 @@ class ClientStorageCheck(FlowCheck):
         if self._renderer is None or not hasattr(self._renderer, "read_storage"):
             return []
         findings: list[Finding] = []
-        for url in _endpoints(endpoints):
+        for url in _endpoints(endpoints, self._renderer):
             try:
                 storage = await self._renderer.read_storage(url)
             except Exception:  # noqa: BLE001 — a render error is just "no data"
@@ -146,7 +149,7 @@ class PostMessageCheck(FlowCheck):
         if self._renderer is None or not hasattr(self._renderer, "probe_postmessage"):
             return []
         findings: list[Finding] = []
-        for url in _endpoints(endpoints):
+        for url in _endpoints(endpoints, self._renderer):
             sentinel = "dastpm" + uuid.uuid4().hex[:10]
             try:
                 fired = await self._renderer.probe_postmessage(url, sentinel)

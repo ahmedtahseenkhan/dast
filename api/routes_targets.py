@@ -29,7 +29,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 
 from reports.completeness import scan_completeness
 from scanner.importers import DefinitionError
-from scanner.scope import host_of
+from scanner.scope import host_of, origin_of
 
 from .schemas import (
     ApiDefinitionIn,
@@ -212,10 +212,18 @@ def _target_out(
         api_definition=target.get("api_definition"),
         site_type=target.get("site_type") or "web",
         endpoint_filter=list(target.get("endpoint_filter") or []),
+        additional_origins=list(target.get("additional_origins") or []),
         last_scan=last,
         schedule_ids=schedules.get(target["id"], []),
         created_at=target.get("created_at"),
         updated_at=target.get("updated_at"),
+    )
+
+
+def _already_scoped(m, url: str) -> bool:  # type: ignore[no-untyped-def]
+    """Whether ``url`` is in scope and its host authorized, as things stand."""
+    return bool(
+        m.state.scope.evaluate(url).allowed and m.state.scope.is_authorized(host_of(url) or "")
     )
 
 
@@ -224,7 +232,7 @@ async def create_target(payload: TargetIn, request: Request) -> TargetOut:
     m = _m()
     caller = m._caller(request)
     workspace_id = m._resolve_workspace(caller, payload.workspace_id)
-    seed_url = m._scope_and_authorize(
+    seed_url, origins = m._scope_authorize_origins(
         payload.seed_url, payload.authorized_by, payload.confirm, "target",
         caller, payload.override_verification, payload.exclude_paths,
         payload.additional_origins,
@@ -259,6 +267,7 @@ async def create_target(payload: TargetIn, request: Request) -> TargetOut:
             exclude_paths=list(payload.exclude_paths),
             site_type=payload.site_type,
             endpoint_filter=m._endpoint_filter(payload.endpoint_filter) or [],
+            additional_origins=origins,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -297,32 +306,40 @@ async def update_target(ref: str, payload: TargetPatchIn, request: Request) -> T
     for transient in ("confirm", "override_verification", "additional_origins"):
         fields.pop(transient, None)
     authorized_by = (payload.authorized_by or "").strip()
-    if payload.additional_origins and not (payload.confirm and authorized_by):
+    # Only an origin the target does not have yet grants anything new.
+    saved = {origin_of(o) for o in target.get("additional_origins") or []}
+    added = [o for o in payload.additional_origins or [] if origin_of(o) not in saved]
+    if added and not (payload.confirm and authorized_by):
         raise HTTPException(status_code=400, detail="authorization attestation required")
 
     if fields.get("seed_url"):
-        new_url = fields["seed_url"]
-        if (host_of(new_url) or "") != (host_of(target["seed_url"]) or ""):
+        new_url = m._apply_gateway(fields["seed_url"]) or fields["seed_url"]
+        same_host = (host_of(new_url) or "") == (host_of(target["seed_url"]) or "")
+        if not same_host or not _already_scoped(m, new_url):
+            # A new host, or another port or scheme of this one that scope does not
+            # cover yet: that can be a different app, so it needs the attestation.
             fields["seed_url"] = m._scope_and_authorize(
                 new_url, authorized_by, payload.confirm, "target",
                 caller, payload.override_verification, None, payload.additional_origins,
             )
         else:
-            fields["seed_url"] = m._apply_gateway(new_url) or new_url
+            fields["seed_url"] = new_url
     elif "seed_url" in fields:
         raise HTTPException(status_code=422, detail="seed_url cannot be empty")
-    if payload.additional_origins:
+    if payload.additional_origins is not None:
+        # The target's list is replaced: its scans reach exactly these. An empty list
+        # clears it and needs no attestation; it grants nothing.
         seed = fields.get("seed_url", target["seed_url"])
-        excluded = fields.get("exclude_paths")
-        if excluded is None:
-            excluded = target.get("exclude_paths") or []
-        m._add_origins(
-            # A changed host had them checked, before anything was recorded, above.
-            m._checked_origins(
-                payload.additional_origins, seed, caller, payload.override_verification, "target"
-            ),
-            seed, authorized_by, "target", caller, list(excluded),
+        origins = m._checked_origins(
+            payload.additional_origins, seed, caller, payload.override_verification, "target"
         )
+        fresh = [o for o in origins if o not in saved]
+        if fresh:
+            excluded = fields.get("exclude_paths")
+            if excluded is None:
+                excluded = target.get("exclude_paths") or []
+            m._add_origins(fresh, seed, authorized_by, "target", caller, list(excluded))
+        fields["additional_origins"] = origins
     if "exclude_paths" in fields and fields["exclude_paths"]:
         try:
             m.state.apply_exclusions(

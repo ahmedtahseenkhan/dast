@@ -53,6 +53,8 @@ from scanner.stack import StackObserver
 from scanner.storage_refs import bucket_refs
 from scanner.transport import RATE_LIMIT_STATUSES
 
+from scanner.scope.blocked import note_linked_origin
+
 from . import discovery
 from .page_signals import detect_challenge, looks_like_spa
 
@@ -96,6 +98,9 @@ class CrawlResult:
     blocked_api_origins: list[str] = field(default_factory=list)
     # Where the target's pages redirected and scope stopped the browser.
     blocked_redirect_origins: list[str] = field(default_factory=list)
+    # Other origins of the same site the pages link to, skipped because they are not
+    # this scan's (``note_linked_origin``): reported so the operator can add them.
+    linked_origins_skipped: list[str] = field(default_factory=list)
     # WebSocket endpoints the page opened during a dynamic (browser) crawl. Empty for
     # the static crawler, which cannot observe client-side socket connections.
     websockets: list[str] = field(default_factory=list)
@@ -253,6 +258,7 @@ class Crawler:
 
         if not self._allowed(url):
             result.skipped_out_of_scope += 1
+            note_linked_origin(self._scope, result.seed_url, url, result.linked_origins_skipped)
             return
 
         # The seed and sitemap/robots URLs reach here without passing _consider();
@@ -343,6 +349,9 @@ class Crawler:
             if target not in state.visited:
                 result.skipped_out_of_scope += 1
                 state.visited.add(target)
+                if not self._excluded(target):
+                    note_linked_origin(
+                        self._scope, result.seed_url, target, result.linked_origins_skipped)
             return False
         # Same-origin, in-scope: its query params and identifier segments are
         # injectable even if the depth/page budget stops us fetching the link itself.

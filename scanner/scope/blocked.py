@@ -39,6 +39,8 @@ _OFFER_IN_ERROR = re.compile(
 _OFFER_IN_WARNING = re.compile(
     rf"The app's API calls to {_ORIGINS} were blocked by scope, "
     rf"|The target redirected to {_ORIGINS}, which is outside the scan's scope"
+    rf"|The pages link to {_ORIGINS}, which is outside this scan's scope"
+    rf"|The app's API definition declares endpoints on {_ORIGINS}, which is outside "
 )
 
 
@@ -66,6 +68,28 @@ def fixable_by_adding_origin(scope: ScopeManager, url: str) -> bool:
     if decision.allowed:
         return not scope.is_authorized(urlsplit(url).hostname or "")
     return decision.reason != Decision.PATH_EXCLUDED
+
+
+#: How many skipped same-site origins a crawl keeps to report.
+MAX_LINKED_ORIGINS = 10
+
+
+def note_linked_origin(scope: ScopeManager, seed: str, url: str, found: list[str]) -> None:
+    """Add ``url``'s origin to ``found`` when the crawl skipped a link to another
+    origin of the same site that naming it would let through: the app's API or
+    another of its hosts, which a scan held to its own origins no longer wanders
+    onto. Other sites are not this app and are left out."""
+    origin = origin_of(url)
+    if (
+        not origin
+        or origin in found
+        or len(found) >= MAX_LINKED_ORIGINS
+        or origin == origin_of(seed)
+        or not same_site(seed, url)
+        or not fixable_by_adding_origin(scope, url)
+    ):
+        return
+    found.append(origin)
 
 
 def same_site(a: str, b: str) -> bool:

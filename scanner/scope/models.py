@@ -32,6 +32,8 @@ class Decision(StrEnum):
     PORT_NOT_ALLOWED = "port_not_allowed"
     PATH_EXCLUDED = "path_excluded"
     PATH_NOT_INCLUDED = "path_not_included"
+    #: In global scope, but not one of the origins this scan was started with.
+    NOT_IN_SCAN = "not_in_this_scan"
 
 
 @dataclass(frozen=True)

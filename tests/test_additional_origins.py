@@ -430,6 +430,7 @@ async def test_a_full_scan_signs_in_and_probes_the_api(split_app) -> None:  # ty
     state.authorize("127.0.0.1", authorized_by="t")
     record = state.create_scan(
         pages + "/", max_depth=1, max_pages=3, active=True, dynamic=True, rate_limit_rps=100,
+        additional_origins=[api],
         login=FormLoginConfig(
             login_url=pages + "/login", username="a@b.test", password="pw",
             username_field="username", password_field="password", browser=True),

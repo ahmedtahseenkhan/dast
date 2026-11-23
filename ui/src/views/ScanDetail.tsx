@@ -65,6 +65,7 @@ const scanPrefill = (scan: Scan): ScanPrefill => ({
   active: scan.active, dynamic: scan.dynamic, profile: scan.profile,
   authorized_by: scan.authorized_by, login: scan.login,
   workspace_id: scan.workspace_id, rate_limit_rps: scan.rate_limit_rps, exclude_paths: scan.exclude_paths,
+  additional_origins: scan.additional_origins,
 })
 
 export function ScanDetail() {
@@ -194,7 +195,8 @@ export function ScanDetail() {
       {!running && canOperate && Boolean(scan.addable_origins?.length) && (
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', margin: '12px 0 16px' }}>
           <button className="sm" onClick={() => nav('/new', { state: { prefill: {
-            ...scanPrefill(scan), additional_origins: scan.addable_origins } } })}>
+            ...scanPrefill(scan), origins_from_block: true,
+            additional_origins: [...new Set([...(scan.additional_origins ?? []), ...scan.addable_origins!])] } } })}>
             <Icon.scan /> {scan.addable_origins!.length === 1 ? 'Add this address' : 'Add these addresses'} &amp; re-run
           </button>
           <span className="mono" style={{ fontSize: 12.5, overflowWrap: 'anywhere' }}>{scan.addable_origins!.join(', ')}</span>

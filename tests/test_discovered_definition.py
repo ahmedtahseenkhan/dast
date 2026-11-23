@@ -87,7 +87,9 @@ async def test_a_web_scan_tests_the_api_its_app_documents(monkeypatch) -> None: 
         ScopeRule(host="api.example.com", schemes=frozenset({"https"})))))
     state.authorize("app.example.com", authorized_by="tester@corp")
     state.authorize("api.example.com", authorized_by="tester@corp")
-    record = state.create_scan(WEB + "/", max_pages=3)
+    # A scan reaches only the origins named for it: the API is named, as an operator
+    # does for an app whose API is on another subdomain (tests/test_scan_scope.py).
+    record = state.create_scan(WEB + "/", max_pages=3, additional_origins=[API])
     await state.run_scan(record)
 
     assert record.status == "completed", record.error

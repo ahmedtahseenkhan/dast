@@ -14,6 +14,7 @@ actually runs. ``available()`` lets callers skip DOM XSS gracefully when it's ab
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 from scanner.scope import ScopeManager
@@ -38,10 +39,18 @@ def available() -> bool:
 
 class PlaywrightDomRenderer:
     def __init__(self, scope: ScopeManager, timeout_ms: int = 8000, *,
-                 session: SessionSeed | None = None) -> None:
+                 session: SessionSeed | None = None,
+                 not_pages: Iterable[str] = ()) -> None:
         """``session``: the scan's browser session. Every page renders inside it,
         so an authenticated SPA shows the DOM checks its pages, not its login
-        screen (each probe used a fresh, signed-out context)."""
+        screen (each probe used a fresh, signed-out context).
+
+        ``not_pages``: the app's API calls (JSON the crawl saw its script fetch).
+        A browser shows them as text and runs no script of theirs, so rendering one
+        tests nothing and spends a probe slot a page could have had."""
+        from scanner.inputs import canonical_endpoint
+
+        self._not_pages = frozenset(canonical_endpoint(u) for u in not_pages)
         self._scope = scope
         self._timeout = timeout_ms
         self._session = session
@@ -71,7 +80,14 @@ class PlaywrightDomRenderer:
             self._browser = self._guarded.browser
 
     def _in_scope(self, url: str) -> bool:
-        return browser_may_fetch(self._scope, url)
+        return browser_may_fetch(self._scope, url) and self.renders_page(url)
+
+    def renders_page(self, url: str) -> bool:
+        """Whether ``url`` is a page with script to test, not one of the app's API
+        calls. The DOM checks skip the rest before spending a probe on them."""
+        from scanner.inputs import canonical_endpoint
+
+        return canonical_endpoint(url) not in self._not_pages
 
     async def probe(self, url: str, sentinel: str) -> bool:
         if not self._in_scope(url):

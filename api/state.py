@@ -17,6 +17,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -97,11 +98,13 @@ from scanner.scope import (
     Authorization,
     ScopeConfig,
     ScopeError,
+    ScanScope,
     ScopeManager,
     ScopeRule,
     host_of,
+    scan_origins,
 )
-from scanner.scope.blocked import how_to_allow
+from scanner.scope.blocked import how_to_allow, note_linked_origin
 from scanner.session_cookie import is_session_cookie
 from scanner.session_ending import ends_session, input_ends_session
 from scanner.smuggling import probe_smuggling
@@ -568,6 +571,13 @@ class ScanRecord:
     discovered_websockets: list[str] = field(default_factory=list)
     # API origins the app called and the scope gate refused (browser crawl).
     blocked_api_origins: list[str] = field(default_factory=list)
+    # Other origins of the same site the pages linked to, not this scan's (runtime).
+    linked_origins_skipped: list[str] = field(default_factory=list)
+    # Same, for the operations a discovered API definition declares (runtime).
+    declared_origins_skipped: list[str] = field(default_factory=list)
+    # The app's own API calls the browser crawl saw (JSON, not pages), runtime only:
+    # the browser checks skip them, since there is no page script to test there.
+    api_calls: list[str] = field(default_factory=list)
     # Origins the pages redirected to and the scope gate refused (browser crawl).
     blocked_redirect_origins: list[str] = field(default_factory=list)
     #: Cloud buckets the crawled pages and scripts refer to (``provider:bucket``).
@@ -619,6 +629,11 @@ class ScanRecord:
     # Regex path exclusions merged into the host's scope rule; persisted so a
     # re-run or a scheduled scan reapplies them.
     exclude_paths: list[str] | None = None
+    # Origins beyond the seed's this scan may reach (an SPA's API on another port or
+    # subdomain). With the seed and its auth endpoints these are the scan's whole
+    # reach: ``run_scan`` holds it to them (ScanScope). Persisted, so a re-run or a
+    # scheduled scan reaches the same API.
+    additional_origins: list[str] | None = None
     # Rate-limit backoffs the engine recorded this run (runtime only).
     backoff_events: dict[str, int] = field(default_factory=dict)
     # Probes the CDN answered with its own origin-error page (runtime only).
@@ -675,7 +690,55 @@ class _DigestReauthenticator:
         return result.success
 
 
+#: The scope of the scan running in this task, if any. Set by ``run_scan`` for its
+#: own task tree (asyncio copies the context into every task it creates), so a
+#: scan's crawler, engines, browser and checks all see ``AppState.scope`` narrowed to
+#: that scan's origins while API handlers and other scans see their own.
+_SCAN_SCOPE: ContextVar[ScanScope | None] = ContextVar("dast_scan_scope", default=None)
+
+
 class AppState(IdentityMixin):
+    @property
+    def scope(self) -> ScopeManager:
+        """The scope gate. Inside a running scan, that scan's :class:`ScanScope`."""
+        return _SCAN_SCOPE.get() or self._global_scope
+
+    @scope.setter
+    def scope(self, manager: ScopeManager) -> None:
+        self._global_scope = manager
+
+    def _scan_hosts(self, record: ScanRecord) -> list[str]:
+        """The hosts this scan may reach: what its audit attestation covers."""
+        hosts = [record.target or host_of(record.seed_url) or ""]
+        for origin in self.scan_origins(record):
+            host = host_of(origin) or ""
+            if host and host not in hosts:
+                hosts.append(host)
+        return hosts
+
+    @staticmethod
+    def scan_origins(record: ScanRecord) -> list[str]:
+        """The origins ``record`` may reach: its seed and additional origins, the
+        addresses its own authentication uses, and what the operator imported."""
+        auth: list[str | None] = []
+        for login in (record.login, record.secondary_login):
+            if login is not None:
+                auth += [login.login_url, login.verify_url]
+        if record.digest is not None:
+            auth.append(record.digest.login_url)
+        if record.oauth is not None:
+            auth.append(record.oauth.token_url)
+        if record.dynamic_token is not None:
+            auth.append(record.dynamic_token.token_url)
+        imported: list[str | None] = [
+            *(record.imported_endpoints or []),
+            *(i.url for i in record.imported_inputs or []),
+            *(o.url for o in record.imported_operations or []),
+            (record.api_definition or {}).get("source_url"),
+            (record.api_summary or {}).get("source_url"),
+        ]
+        return scan_origins(record.seed_url, record.additional_origins, auth, imported)
+
     def __init__(
         self,
         audit_path: str | None = None,
@@ -752,6 +815,7 @@ class AppState(IdentityMixin):
             allow_destructive=bool(pick("allow_destructive", False)),
             profile=str(pick("profile", "deep") or "deep"),
             exclude_paths=d.get("exclude_paths"),
+            additional_origins=d.get("additional_origins") or None,
             owner=d.get("owner"),
             workspace_id=d.get("workspace_id"),
             asset_id=d.get("asset_id"),
@@ -929,6 +993,7 @@ class AppState(IdentityMixin):
         saved_target_id: str | None = None,
         site_type: str = "web",
         endpoint_filter: list[dict] | None = None,
+        additional_origins: list[str] | None = None,
     ) -> ScanRecord:
         """Create (and persist) a queued scan.
 
@@ -1001,6 +1066,7 @@ class AppState(IdentityMixin):
             asset_id=asset["id"] if asset else None,
             rate_limit_rps=rate_limit_rps,
             exclude_paths=exclude_paths,
+            additional_origins=list(dict.fromkeys(additional_origins or [])) or None,
             saved_target_id=saved_target_id,
             api_definition=api_definition,
             api_summary=api_summary,
@@ -1027,6 +1093,7 @@ class AppState(IdentityMixin):
                 "allow_destructive": record.allow_destructive,
                 "profile": record.profile,
                 "exclude_paths": exclude_paths,
+                "additional_origins": record.additional_origins,
                 "saved_target_id": saved_target_id,
                 "api_definition": api_summary,
                 "site_type": site_type,
@@ -1267,6 +1334,7 @@ class AppState(IdentityMixin):
             "api_definition": self.repo.get_target_api_definition(target["id"]),
             "site_type": target.get("site_type") or "web",
             "endpoint_filter": list(target.get("endpoint_filter") or []) or None,
+            "additional_origins": list(target.get("additional_origins") or []) or None,
             "saved_target_id": target["id"],
         }
 
@@ -1731,6 +1799,7 @@ class AppState(IdentityMixin):
                 "allow_destructive": bool(d.get("allow_destructive")),
                 "rate_limit_rps": d.get("rate_limit_rps"),
                 "exclude_paths": list(d.get("exclude_paths") or []),
+                "additional_origins": list(d.get("additional_origins") or []),
             },
             enabled=d["enabled"],
             next_run_at=d["next_run_at"],
@@ -1779,6 +1848,7 @@ class AppState(IdentityMixin):
             rate_limit_rps=cfg.get("rate_limit_rps"),
             exclude_paths=list(cfg.get("exclude_paths") or []) or None,
             target_id=target_id,
+            additional_origins=list(cfg.get("additional_origins") or []) or None,
         )
         sched = self._schedule_from_row(self.repo.get_schedule(row["id"]) or row)
         self.schedules[sched.id] = sched
@@ -1892,6 +1962,7 @@ class AppState(IdentityMixin):
                     allow_destructive=bool(d.get("allow_destructive")),
                     rate_limit_rps=d.get("rate_limit_rps"),
                     exclude_paths=d.get("exclude_paths") or None,
+                    additional_origins=d.get("additional_origins") or None,
                     owner=d.get("owner"),
                     workspace_id=d.get("workspace_id"),
                 )
@@ -1984,6 +2055,22 @@ class AppState(IdentityMixin):
                 f"The target redirected to {', '.join(named)}, which is outside the scan's "
                 "scope, so the browser did not follow and what is there was not tested. "
                 f"To include it, {how_to_allow(named, record.seed_url)}."
+            )
+        if record.declared_origins_skipped:
+            named = record.declared_origins_skipped[:5]
+            warnings.append(
+                f"The app's API definition declares endpoints on {', '.join(named)}, which "
+                "is outside this scan's scope, so they were not tested. A scan reaches only "
+                "its target and the addresses named for it. If it is this app's API, "
+                f"{how_to_allow(named, record.seed_url)}."
+            )
+        if record.linked_origins_skipped:
+            named = record.linked_origins_skipped[:5]
+            warnings.append(
+                f"The pages link to {', '.join(named)}, which is outside this scan's "
+                "scope, so nothing there was tested. A scan reaches only its target and "
+                "the addresses named for it. If it is part of this app, "
+                f"{how_to_allow(named, record.seed_url)}."
             )
         if record.blocked_api_origins:
             named = record.blocked_api_origins[:5]
@@ -2724,6 +2811,12 @@ class AppState(IdentityMixin):
             return inputs, endpoints
         if found is None:
             return inputs, endpoints
+        # Operations on an origin this scan was not started with are left out, like
+        # any other address; say which, so the operator can name the API.
+        for op in found.result.operations:
+            if op.url and not allowed(op.url):
+                note_linked_origin(
+                    self.scope, record.seed_url, op.url, record.declared_origins_skipped)
         record.api_signouts = [op for op in found.result.operations
                                if op.url and allowed(op.url) and ends_session(op.url)]
         if record.allow_destructive:
@@ -2787,7 +2880,12 @@ class AppState(IdentityMixin):
         if not record.active or not browser_checks_enabled():
             return None
         session = self._browser_seed(record, engine) if engine is not None else None
-        renderer = PlaywrightDomRenderer(self.scope, session=session)
+        # An API scan's endpoints are all API calls; a web scan's are what its
+        # script fetched. Neither is a page with script of its own to test.
+        not_pages = list(record.api_calls)
+        if record.site_type == "api":
+            not_pages += list(record.imported_endpoints or [])
+        renderer = PlaywrightDomRenderer(self.scope, session=session, not_pages=not_pages)
         stack.push_async_callback(renderer.aclose)
         return renderer
 
@@ -3658,13 +3756,29 @@ class AppState(IdentityMixin):
         return partial
 
     async def run_scan(self, record: ScanRecord) -> None:
+        """Run ``record`` held to its own origins (:class:`ScanScope`).
+
+        Scope and authorizations are shared by every target, so without this a
+        token from this scan's login reached any other authorized app the crawl
+        found a link to. Everything the scan does reads ``self.scope`` and so runs
+        through the narrowed gate; whatever it is refused is reported as a blocked
+        origin the operator can add."""
+        token = _SCAN_SCOPE.set(ScanScope(self._global_scope, self.scan_origins(record)))
+        try:
+            await self._run_scan(record)
+        finally:
+            _SCAN_SCOPE.reset(token)
+
+    async def _run_scan(self, record: ScanRecord) -> None:
         pre_triage: dict[str, dict] | None = None
         record.status = "running"
         record.started_at = _utcnow()
         # What authorized this test, as it stands now, when the test starts.
         record.attestation = {
             "recorded_at": record.started_at.isoformat(),
-            **self.attestation_for([record.target or host_of(record.seed_url) or ""]),
+            **self.attestation_for(self._scan_hosts(record)),
+            "scan_origins": sorted(self.scope.origins) if isinstance(self.scope, ScanScope)
+            else [],
         }
         self.repo.update_scan(record.id, status="running", started_at=record.started_at,
                               attestation=record.attestation)
@@ -3862,6 +3976,12 @@ class AppState(IdentityMixin):
                         [*crawl.urls_visited, *getattr(crawl, "api_endpoints", [])]
                     ))
                     record.blocked_api_origins = list(getattr(crawl, "blocked_api_origins", []))
+                    record.linked_origins_skipped = list(
+                        getattr(crawl, "linked_origins_skipped", []))
+                    visited = set(crawl.urls_visited)
+                    record.api_calls = [
+                        u for u in getattr(crawl, "api_endpoints", []) if u not in visited
+                    ]
                     record.blocked_redirect_origins = list(
                         getattr(crawl, "blocked_redirect_origins", [])
                     )

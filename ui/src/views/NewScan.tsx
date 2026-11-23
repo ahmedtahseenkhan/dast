@@ -21,13 +21,14 @@ function prefillFromTarget(t: Target): ScanPrefill {
     url: t.seed_url, depth: t.max_depth, pages: t.max_pages, active: t.active, dynamic: t.dynamic,
     profile: t.profile, authorized_by: t.authorized_by, workspace_id: t.workspace_id,
     rate_limit_rps: t.rate_limit_rps, exclude_paths: t.exclude_paths, login: t.login ?? null, target: t,
+    additional_origins: t.additional_origins,
   }
 }
 
 /** An exact origin as a person types one; the server validates it properly. */
 const ORIGIN = /^https?:\/\/[^\s/?#@*]+\/?$/i
 
-const hostOf = (u: string): string => { try { return new URL(u).hostname } catch { return '' } }
+const originOf = (u: string): string => { try { return new URL(u).origin } catch { return '' } }
 
 export function NewScan() {
   const nav = useNavigate()
@@ -146,7 +147,11 @@ export function NewScan() {
   const [notes, setNotes] = useState(editTarget?.notes ?? '')
   // Editing: stored credentials stay unless the operator chooses to replace them.
   const [replaceCreds, setReplaceCreds] = useState(!editTarget)
-  const hostChanged = Boolean(editTarget) && hostOf(url.trim()) !== hostOf(editTarget!.seed_url)
+  // Another host, port or scheme can be another app: it needs the attestation again.
+  const hostChanged = Boolean(editTarget) && originOf(url.trim()) !== originOf(editTarget!.seed_url)
+  // Only addresses the target does not already have need the attestation.
+  const savedOrigins = new Set((editTarget?.additional_origins ?? []).map(originOf))
+  const newOrigins = origins.filter((o) => !savedOrigins.has(originOf(o)))
 
   // Advanced: tenancy, pacing, exclusions, and the admin verification override.
   const isAdmin = hasRole('admin')
@@ -188,7 +193,7 @@ export function NewScan() {
     if (!/^https?:\/\//i.test(url.trim())) { setErr('Enter a full URL, e.g. https://example.com'); return }
     const badOrigin = origins.find((o) => !ORIGIN.test(o))
     if (badOrigin) { setErr(`“${badOrigin}” is not an origin. Use scheme, host and port only, e.g. https://api.example.com or http://10.0.0.5:8000.`); return }
-    const needsAttestation = !editTarget || hostChanged || origins.length > 0
+    const needsAttestation = !editTarget || hostChanged || newOrigins.length > 0
     if (needsAttestation && !confirm) { setErr('You must confirm you are authorized to test this target.'); return }
     if (needsAttestation && !authBy.trim()) { setErr('Enter who is authorizing this scan.'); return }
     if (saveTarget && !targetName.trim()) { setErr('Give the target a name — pipelines and schedules refer to it by name.'); return }
@@ -307,7 +312,8 @@ export function NewScan() {
         ...(workspaceId ? { workspace_id: workspaceId } : {}),
         ...(rps !== undefined ? { rate_limit_rps: rps } : {}),
         ...(excludePaths.length ? { exclude_paths: excludePaths } : {}),
-        ...(origins.length ? { additional_origins: origins } : {}),
+        // Editing a target replaces its list, so an emptied box clears it.
+        ...(origins.length || editTarget ? { additional_origins: origins } : {}),
         ...(isAdmin && verifyDetail && overrideVerification ? { override_verification: true } : {}),
       }
       const apiDefinition = definitionBody()
@@ -402,14 +408,15 @@ export function NewScan() {
               placeholder={'https://api.example.com\nhttp://10.0.0.5:8000'}
               style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
               onChange={(e) => { setOriginsText(e.target.value); setConfirm(false); setVerifyDetail(null); setOverrideVerification(false) }} />
-            {Boolean(pre?.additional_origins?.length) && origins.length > 0 && (
+            {Boolean(pre?.origins_from_block) && origins.length > 0 && (
               <p className="hint" role="status">
                 <strong>Filled in from the scan that was blocked.</strong> Check it is this app's, then tick the
                 authorization box{pre?.login ? ' and enter the password again' : ''}.
               </p>
             )}
             <p className="hint" id="scan-origins-hint">For an app whose API is on another port or subdomain. One exact
-              address per line. They are tested like the target, payloads included, and stay in scope for later scans.</p>
+              address per line. They are tested like the target, payloads included. A scan reaches only its target, these
+              addresses and its login, never your other targets.</p>
           </div>
 
           <div style={{ marginTop: 14 }}>
@@ -425,7 +432,7 @@ export function NewScan() {
             </div>
           </div>
 
-          <div className="row" style={{ marginTop: 14, display: siteType === 'api' ? 'none' : undefined }}>
+          <div className="row row-wrap" style={{ marginTop: 14, display: siteType === 'api' ? 'none' : undefined }}>
             <div>
               <label className="fld">Crawl depth</label>
               <input type="number" min={0} max={10} value={depth}

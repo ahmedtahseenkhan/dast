@@ -109,6 +109,13 @@ async def _server_wrote(prober: Prober | None, url: str, payload: str) -> bool:
     return tx is not None and payload in (tx.text or "")
 
 
+def renders_page(renderer: object, url: str) -> bool:
+    """Whether the browser checks should render ``url``: not one of the app's API
+    calls (a renderer without the distinction renders everything)."""
+    check = getattr(renderer, "renders_page", None)
+    return True if check is None else bool(check(url))
+
+
 _REMEDIATION = (
     "Avoid passing untrusted data from client-side sources (location.hash/search, "
     "postMessage) into dangerous sinks (innerHTML, document.write, eval, "
@@ -137,6 +144,7 @@ class DomXssCheck(FlowCheck):
 
         # 1) Hash-route parameters (/#/search?q=): only the page's script reads them,
         #    so no server-side check can test them. They go first.
+        endpoints = [u for u in endpoints if renders_page(self._renderer, u)]
         for url in endpoints:
             parsed = route_query(url)
             if parsed is None:
@@ -156,7 +164,9 @@ class DomXssCheck(FlowCheck):
 
         # 2) Query-parameter sources on discovered inputs.
         for inp in inputs:
-            if inp.location is not InputLocation.QUERY:
+            if inp.location is not InputLocation.QUERY or not renders_page(
+                self._renderer, inp.url
+            ):
                 continue
             key = f"{canonical_endpoint(inp.url)}?{inp.name}"
             if key in tested or len(tested) >= _MAX_TARGETS:

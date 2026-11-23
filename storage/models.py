@@ -89,6 +89,10 @@ class ScanRow(Base):
     # means every operation the definition declares — which is what a scan created
     # before endpoint selection existed did.
     endpoint_filter: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # Origins beyond the seed's that this scan may reach (an SPA's API on another
+    # port or subdomain), as "scheme://host[:port]". The scan is held to these, its
+    # seed and its own auth endpoints (api/state.py ScanScope), not the global scope.
+    additional_origins: Mapped[list | None] = mapped_column(JSON, nullable=True)
     # The scope rules and authorizations in force when the scan started:
     # {"recorded_at", "scope_rules", "authorizations"}. Written once, at the start, so
     # a report's audit attestation shows what authorized the test, not a later grant.
@@ -142,6 +146,10 @@ class ScanTargetRow(Base):
     api_definition_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
     site_type: Mapped[str] = mapped_column(String(16), default="web", server_default="web")
     endpoint_filter: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # Origins beyond the seed's that this scan may reach (an SPA's API on another
+    # port or subdomain), as "scheme://host[:port]". The scan is held to these, its
+    # seed and its own auth endpoints (api/state.py ScanScope), not the global scope.
+    additional_origins: Mapped[list | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
@@ -531,6 +539,10 @@ class ScheduleRow(Base):
     )
     rate_limit_rps: Mapped[float | None] = mapped_column(Float, nullable=True)
     exclude_paths: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # Origins beyond the seed's that this scan may reach (an SPA's API on another
+    # port or subdomain), as "scheme://host[:port]". The scan is held to these, its
+    # seed and its own auth endpoints (api/state.py ScanScope), not the global scope.
+    additional_origins: Mapped[list | None] = mapped_column(JSON, nullable=True)
     # When set, each fired scan is built from this saved target — its credentials and
     # API definition included — rather than from the columns above.
     target_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)

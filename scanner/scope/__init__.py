@@ -24,6 +24,7 @@ from .models import (
     ScopeRule,
     host_of,
 )
+from .scan_scope import ScanScope, scan_origins
 
 __all__ = [
     "AuditEvent",
@@ -37,6 +38,7 @@ __all__ = [
     "ScopeConfig",
     "ScopeDecision",
     "ScopeError",
+    "ScanScope",
     "ScopeManager",
     "ScopeRule",
     "UnauthorizedTargetError",
@@ -44,4 +46,5 @@ __all__ = [
     "egress_refusal_resolved",
     "host_of",
     "origin_of",
+    "scan_origins",
 ]

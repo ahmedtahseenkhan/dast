@@ -1309,6 +1309,7 @@ class Repository:
             "site_type": r.site_type,
             "endpoint_filter": list(r.endpoint_filter) if r.endpoint_filter else None,
             "attestation": dict(r.attestation) if r.attestation else None,
+            "additional_origins": list(r.additional_origins or []) or None,
         }
 
     # ---------------------------------------------------------- workspaces
@@ -1530,6 +1531,7 @@ class Repository:
         rate_limit_rps: float | None = None,
         exclude_paths: list[str] | None = None,
         target_id: str | None = None,
+        additional_origins: list[str] | None = None,
     ) -> dict:
         with self._db.Session() as s, s.begin():
             row = ScheduleRow(
@@ -1553,6 +1555,7 @@ class Repository:
                 rate_limit_rps=rate_limit_rps,
                 exclude_paths=list(exclude_paths) if exclude_paths else None,
                 target_id=target_id,
+                additional_origins=list(additional_origins or []) or None,
             )
             s.add(row)
             return self._schedule_dict(row)
@@ -1580,6 +1583,7 @@ class Repository:
             "rate_limit_rps": r.rate_limit_rps,
             "exclude_paths": list(r.exclude_paths or []),
             "target_id": r.target_id,
+            "additional_origins": list(r.additional_origins or []),
         }
 
     def get_schedule(self, schedule_id: str) -> dict | None:
@@ -1648,6 +1652,7 @@ class Repository:
         "name", "seed_url", "workspace_id", "authorized_by", "notes", "max_depth",
         "max_pages", "active", "dynamic", "profile", "allow_destructive",
         "rate_limit_rps", "exclude_paths", "site_type", "endpoint_filter",
+        "additional_origins",
     )
 
     def create_target(
@@ -1691,6 +1696,7 @@ class Repository:
                 exclude_paths=list(settings.get("exclude_paths") or []) or None,
                 site_type=str(settings.get("site_type") or "web"),
                 endpoint_filter=list(settings.get("endpoint_filter") or []) or None,
+                additional_origins=list(settings.get("additional_origins") or []) or None,
                 created_at=now,
                 updated_at=now,
             )
@@ -1752,6 +1758,7 @@ class Repository:
             "api_definition": dict(r.api_definition) if r.api_definition else None,
             "site_type": r.site_type or "web",
             "endpoint_filter": list(r.endpoint_filter or []),
+            "additional_origins": list(r.additional_origins or []),
             "created_at": _aware(r.created_at),
             "updated_at": _aware(r.updated_at),
         }
@@ -1793,7 +1800,7 @@ class Repository:
                     settings.get("workspace_id", row.workspace_id), target_id,
                 )
             for key, value in settings.items():
-                if key == "exclude_paths":
+                if key in ("exclude_paths", "additional_origins"):
                     value = list(value or []) or None
                 setattr(row, key, value)
             self._apply_target_secrets(row, credentials, api_definition, api_summary)

@@ -766,6 +766,7 @@ def _scan_out(record: ScanRecord) -> ScanOut:
         exclude_paths=list(record.exclude_paths or []),
         saved_target_id=record.saved_target_id,
         api_definition=record.api_summary,
+        additional_origins=list(record.additional_origins or []),
     )
 
 
@@ -914,6 +915,10 @@ async def start_scan(payload: ScanStartIn, request: Request) -> ScanOut:
         workspace_id=workspace_id,
         rate_limit_rps=payload.rate_limit_rps,
         exclude_paths=payload.exclude_paths,
+        additional_origins=_scoped_origins(
+            payload.additional_origins, payload.seed_url, caller,
+            payload.override_verification,
+        ),
     )
     await _dispatch(record, login)
     return _scan_out(record)
@@ -1337,6 +1342,42 @@ def _checked_origins(
     return list(out)
 
 
+def _scoped_origins(
+    origins: list[str] | None, seed_url: str, caller: dict, override: bool
+) -> list[str]:
+    """POST /scans's additional origins: that path takes no attestation, so each
+    must already be in scope and authorized, like its seed. Refused with 403
+    naming the origin otherwise."""
+    out: dict[str, None] = {}
+    for value in origins or []:
+        origin = origin_of(_apply_gateway(value) or value)
+        if not origin or origin == origin_of(seed_url):
+            continue
+        host = host_of(origin) or ""
+        egress = egress_refusal(host)
+        if egress is not None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"additional origin {origin} refused by egress policy ({egress})",
+            )
+        # The origin itself, whatever path limits its rule sets.
+        decision = state.scope.evaluate(origin + "/")
+        reachable = decision.allowed or decision.reason in {
+            "path_excluded", "path_not_included",
+        }
+        if not reachable or not state.scope.is_authorized(host):
+            raise HTTPException(
+                status_code=403,
+                detail=f"additional origin {origin} is not in scope and authorized: add it "
+                "to scope (POST /scope) and authorize it (POST /authorizations), or use "
+                "POST /quickscan, which scopes it under your attestation",
+            )
+        if host != host_of(seed_url):
+            _enforce_verification(host, caller, override, "scan")
+        out[origin] = None
+    return list(out)
+
+
 def _add_origins(
     origins: list[str], target_url: str, authorized_by: str, method: str,
     caller: dict, exclude_paths: list[str] | None = None,
@@ -1371,8 +1412,27 @@ def _scope_and_authorize(
     exclude_paths: list[str] | None = None,
     additional_origins: list[str] | None = None,
 ) -> str:
+    """:func:`_scope_authorize_origins` for a caller that keeps no origin list."""
+    return _scope_authorize_origins(
+        target_url, authorized_by, confirm, method, caller, override_verification,
+        exclude_paths, additional_origins,
+    )[0]
+
+
+def _scope_authorize_origins(
+    target_url: str,
+    authorized_by: str,
+    confirm: bool,
+    method: str,
+    caller: dict | None = None,
+    override_verification: bool = False,
+    exclude_paths: list[str] | None = None,
+    additional_origins: list[str] | None = None,
+) -> tuple[str, list[str]]:
     """Validate the target, ensure it's in scope, and record the authorization.
-    Returns the (gateway-applied) target URL. Raises HTTPException on bad input.
+    Returns the (gateway-applied) target URL and its checked additional origins,
+    which the scan must keep: a scan reaches only its own origins (ScanScope).
+    Raises HTTPException on bad input.
 
     With DAST_REQUIRE_TARGET_VERIFICATION on, an unverified host is refused (422)
     before anything is recorded, unless an admin passes ``override_verification``."""
@@ -1415,7 +1475,7 @@ def _scope_and_authorize(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     state.authorize(host, authorized_by=authorized_by, method=method)
     _add_origins(origins, target_url, authorized_by, method, caller, exclude_paths)
-    return target_url
+    return target_url, origins
 
 
 @app.post("/quickscan", response_model=ScanOut, status_code=201)
@@ -1423,7 +1483,7 @@ async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
     """Scope + authorize + scan in one call, deriving scope from the target URL."""
     caller = _caller(request)
     workspace_id = _resolve_workspace(caller, payload.workspace_id)
-    target_url = _scope_and_authorize(
+    target_url, origins = _scope_authorize_origins(
         payload.target_url, payload.authorized_by, payload.confirm, "quickscan",
         caller, payload.override_verification, payload.exclude_paths,
         payload.additional_origins,
@@ -1465,6 +1525,7 @@ async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
         workspace_id=workspace_id,
         rate_limit_rps=payload.rate_limit_rps,
         exclude_paths=payload.exclude_paths,
+        additional_origins=origins,
     )
     await _dispatch(record, login)
     return _scan_out(record)
@@ -1522,6 +1583,7 @@ def _schedule_out(sched) -> ScheduleOut:  # type: ignore[no-untyped-def]
         workspace_id=getattr(sched, "workspace_id", None),
         created_at=getattr(sched, "created_at", None),
         target_id=getattr(sched, "target_id", None),
+        additional_origins=list(cfg.get("additional_origins") or []),
     )
 
 
@@ -1566,9 +1628,10 @@ async def create_schedule(payload: ScheduleIn, request: Request) -> ScheduleOut:
         return _schedule_out(sched)
     if not payload.target_url:
         raise HTTPException(status_code=422, detail="target_url or target_id is required")
-    target_url = _scope_and_authorize(
+    target_url, origins = _scope_authorize_origins(
         payload.target_url, payload.authorized_by, payload.confirm, "schedule",
         caller, payload.override_verification, payload.exclude_paths,
+        payload.additional_origins,
     )
     sched = state.add_schedule(
         target_url,
@@ -1582,6 +1645,7 @@ async def create_schedule(payload: ScheduleIn, request: Request) -> ScheduleOut:
             "allow_destructive": payload.allow_destructive,
             "rate_limit_rps": payload.rate_limit_rps,
             "exclude_paths": list(payload.exclude_paths),
+            "additional_origins": origins,
         },
         owner=caller["id"],
         workspace_id=workspace_id,
@@ -1685,6 +1749,7 @@ async def rerun_scan(scan_id: str, request: Request) -> ScanOut:
         workspace_id=old.workspace_id,
         rate_limit_rps=old.rate_limit_rps,
         exclude_paths=old.exclude_paths,
+        additional_origins=old.additional_origins,
     )
     await _dispatch(record, login)
     return _scan_out(record)

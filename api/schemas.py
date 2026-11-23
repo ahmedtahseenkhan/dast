@@ -34,8 +34,9 @@ InScopeOrigin = Annotated[str, Field(min_length=1, max_length=300), AfterValidat
 _ORIGINS_DESCRIPTION = (
     "Other exact origins of the same application, e.g. its API on another port or "
     "subdomain (max 10, no wildcards). Each is scoped and authorized under this "
-    "attestation and is tested like the target. Like the target's own scope rule, "
-    "they stay in scope for later scans."
+    "attestation and is tested like the target. A scan reaches only its target, "
+    "these origins and its own login and token endpoints, never another authorized "
+    "target; a re-run, saved target or schedule keeps the list."
 )
 
 
@@ -475,6 +476,11 @@ class ScanStartIn(BaseModel):
     exclude_paths: list[ExcludePattern] = Field(
         default_factory=list, max_length=50, description=_EXCLUDE_DESCRIPTION
     )
+    additional_origins: list[InScopeOrigin] = Field(
+        default_factory=list, max_length=10,
+        description="Other origins of this app the scan may reach. Each must already be "
+        "in scope and authorized (POST /scope, POST /authorizations).",
+    )
     override_verification: bool = Field(
         default=False,
         description="Admin only: scan an unverified host even when "
@@ -514,6 +520,9 @@ class ScheduleIn(BaseModel):
     )
     exclude_paths: list[ExcludePattern] = Field(
         default_factory=list, max_length=50, description=_EXCLUDE_DESCRIPTION
+    )
+    additional_origins: list[InScopeOrigin] = Field(
+        default_factory=list, max_length=10, description=_ORIGINS_DESCRIPTION
     )
     workspace_id: str | None = None
     override_verification: bool = False
@@ -560,6 +569,9 @@ class ScheduleOut(BaseModel):
     workspace_id: str | None = None
     created_at: datetime | None = None
     target_id: str | None = None
+    # Origins beyond the seed's this scan/target may reach; the scan is held to
+    # these, its seed and its own auth endpoints.
+    additional_origins: list[str] = Field(default_factory=list)
 
 
 class LoginSummaryOut(BaseModel):
@@ -612,6 +624,9 @@ class ScanOut(BaseModel):
     saved_target_id: str | None = None
     # Summary of the imported API definition: format, filename, endpoints, inputs.
     api_definition: dict | None = None
+    # Origins beyond the seed's this scan/target may reach; the scan is held to
+    # these, its seed and its own auth endpoints.
+    additional_origins: list[str] = Field(default_factory=list)
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -750,6 +765,9 @@ class TargetOut(BaseModel):
     api_definition: dict | None = None
     site_type: SiteType = "web"
     endpoint_filter: list[EndpointSelector] = Field(default_factory=list)
+    # Origins beyond the seed's this scan/target may reach; the scan is held to
+    # these, its seed and its own auth endpoints.
+    additional_origins: list[str] = Field(default_factory=list)
     last_scan: TargetLastScanOut | None = None
     schedule_ids: list[str] = Field(default_factory=list)
     created_at: datetime | None = None

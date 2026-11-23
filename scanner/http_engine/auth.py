@@ -26,7 +26,7 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
-from scanner.scope import OutOfScopeError
+from scanner.scope import OutOfScopeError, ScopeError
 from scanner.scope.blocked import fixable_by_adding_origin, how_to_allow, origin_of
 
 from .engine import GuardedHttpEngine, jar_domain
@@ -423,10 +423,26 @@ class FormLoginAuthenticator:
                 pass
         # Follow one redirect so we judge the real landing page, not an empty 302 —
         # a failed login usually 302s back to the login form.
-        judged = await self._follow_once(engine, judged, cfg.verify_url or post_url)
+        judged, refused = await self._land(engine, judged, cfg.verify_url or post_url)
         success, detail = self._judge(judged.status_code, judged.text, new_cookies,
                                       page_url=str(judged.url),
                                       login_paths=_paths(cfg.login_url, post_url))
+        if refused is not None:
+            # Judged on the bare redirect, an empty 302 read as "logged in" and the
+            # scan ran signed out while reporting itself authenticated. The page the
+            # login led to was never seen, so nothing says it worked.
+            origin = origin_of(refused) or "another address"
+            success = False
+            if fixable_by_adding_origin(engine.scope, refused):
+                detail = (
+                    f"signing in went on to {origin}, which was blocked by scope: "
+                    f"{how_to_allow([origin], cfg.login_url)}"
+                )
+            else:
+                detail = (
+                    f"signing in went on to {origin}, which this scan may not reach, so "
+                    "the page the login led to was never seen"
+                )
         if success and bearer:
             detail += "; token from the login response is sent as Authorization"
         elif (
@@ -569,11 +585,18 @@ class FormLoginAuthenticator:
             detail = f"reused a saved browser session ({kept} cookie(s))"
         if cfg.verify_url:
             try:
-                r = await self._follow_once(
+                r, refused = await self._land(
                     engine, await engine.get(cfg.verify_url), cfg.verify_url
                 )
                 status = r.status_code
-                if cfg.success_contains is not None:
+                if refused is not None:
+                    # The protected page sent us off to an address the scan may not
+                    # reach (usually the sign-in page of an expired session).
+                    ok, detail = False, (
+                        f"the verify page redirected to {origin_of(refused) or 'elsewhere'}"
+                        ", which this scan may not reach — the session may have expired"
+                    )
+                elif cfg.success_contains is not None:
                     ok = cfg.success_contains in r.text
                     detail = (
                         "logged in" if ok else "success text NOT found — cookie may be expired"
@@ -594,15 +617,20 @@ class FormLoginAuthenticator:
         )
 
     @staticmethod
-    async def _follow_once(engine: GuardedHttpEngine, resp, base_url: str):  # type: ignore[no-untyped-def]
+    async def _land(engine: GuardedHttpEngine, resp, base_url: str):  # type: ignore[no-untyped-def]
+        """``(response, refused)``: the page one redirect leads to, or the redirect
+        itself with the URL scope refused to follow (``refused``), else None."""
         if resp.status_code in {301, 302, 303, 307, 308}:
             location = resp.headers.get("location")
             if location:
+                target = urljoin(base_url, location)
                 try:
-                    return await engine.get(urljoin(base_url, location))
+                    return await engine.get(target), None
+                except ScopeError:
+                    return resp, target
                 except Exception:  # noqa: BLE001 — keep the redirect response
                     pass
-        return resp
+        return resp, None
 
     def _judge(self, status: int, body: str, new_cookies: list[str], *,
                page_url: str = "", login_paths: frozenset[str] = frozenset()
