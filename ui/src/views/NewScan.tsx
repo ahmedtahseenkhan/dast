@@ -188,12 +188,33 @@ export function NewScan() {
     return { [name]: value }
   }
 
+  // ---- the brief: the form as it stands, in plain words
+  const urlOk = /^https?:\/\//i.test(url.trim())
+  const needsAttestation = !editTarget || hostChanged || newOrigins.length > 0
+  const todo = [
+    !urlOk && 'Enter the target URL',
+    saveTarget && !targetName.trim() && 'Name the target',
+    needsAttestation && !authBy.trim() && 'Say who authorizes this scan',
+    needsAttestation && !confirm && 'Confirm you are authorized to test it',
+  ].filter((t): t is string => Boolean(t))
+  const keepsStored = Boolean(editTarget) && !replaceCreds
+  const signIn = keepsStored
+    ? (editTarget!.auth_kinds.length ? 'Stored credentials kept' : null)
+    : !useLogin ? null
+      : authMode === 'form' ? (browserLogin ? 'Browser login' : 'Form login')
+        : authMode === 'cookie' ? 'Saved browser session'
+          : authMode === 'token' ? (tokenKind === 'dynamic' ? 'API token, refreshed by the scanner' : 'Fixed API token')
+            : authMode === 'digest' ? 'HTTP Digest' : authMode === 'oauth' ? 'OAuth 2.0' : 'HTTP Basic'
+  const signInWho = !keepsStored && useLogin && (authMode === 'form' || authMode === 'digest' || authMode === 'basic')
+    ? login.username.trim() : ''
+  const signInNote = !signIn ? 'Only pages reachable without a login'
+    : keepsStored ? editTarget!.auth_kinds.join(', ') : signInWho ? `as ${signInWho}` : ''
+
   async function start(action: 'scan' | 'save' = 'scan') {
     setErr(null)
     if (!/^https?:\/\//i.test(url.trim())) { setErr('Enter a full URL, e.g. https://example.com'); return }
     const badOrigin = origins.find((o) => !ORIGIN.test(o))
     if (badOrigin) { setErr(`“${badOrigin}” is not an origin. Use scheme, host and port only, e.g. https://api.example.com or http://10.0.0.5:8000.`); return }
-    const needsAttestation = !editTarget || hostChanged || newOrigins.length > 0
     if (needsAttestation && !confirm) { setErr('You must confirm you are authorized to test this target.'); return }
     if (needsAttestation && !authBy.trim()) { setErr('Enter who is authorizing this scan.'); return }
     if (saveTarget && !targetName.trim()) { setErr('Give the target a name — pipelines and schedules refer to it by name.'); return }
@@ -378,8 +399,9 @@ export function NewScan() {
             : 'Paste a target URL — scope and authorization are derived automatically. Active checks send real payloads, so only scan systems you own or are permitted to test.'}</p>
       </div>
 
-      <div className="grid" style={{ maxWidth: 720 }}>
-        <Card title="Target">
+      <div className="scan-layout">
+      <div className="scan-form"><div className="form-grid">
+        <Card title="Target" className="lead">
           <label className="fld">What are you scanning?</label>
           <div className="seg" style={{ display: 'inline-flex' }}>
             <button type="button" className={siteType === 'web' ? 'on' : ''}
@@ -406,7 +428,7 @@ export function NewScan() {
             <label className="fld" htmlFor="scan-origins">Additional in-scope origins (optional)</label>
             <textarea id="scan-origins" rows={2} value={originsText} aria-describedby="scan-origins-hint"
               placeholder={'https://api.example.com\nhttp://10.0.0.5:8000'}
-              style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
+              style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
               onChange={(e) => { setOriginsText(e.target.value); setConfirm(false); setVerifyDetail(null); setOverrideVerification(false) }} />
             {Boolean(pre?.origins_from_block) && origins.length > 0 && (
               <p className="hint" role="status">
@@ -418,8 +440,10 @@ export function NewScan() {
               address per line. They are tested like the target, payloads included. A scan reaches only its target, these
               addresses and its login, never your other targets.</p>
           </div>
+        </Card>
 
-          <div style={{ marginTop: 14 }}>
+        <Card title="Depth">
+          <div>
             <label className="fld">Profile</label>
             <div className="seg" style={{ display: 'inline-flex' }}>
               <button type="button" className={profile === 'deep' ? 'on' : ''} onClick={() => setProfile('deep')}>Deep</button>
@@ -432,7 +456,7 @@ export function NewScan() {
             </div>
           </div>
 
-          <div className="row row-wrap" style={{ marginTop: 14, display: siteType === 'api' ? 'none' : undefined }}>
+          <div className="row row-wrap field-gap" style={{ display: siteType === 'api' ? 'none' : undefined }}>
             <div>
               <label className="fld">Crawl depth</label>
               <input type="number" min={0} max={10} value={depth}
@@ -443,6 +467,8 @@ export function NewScan() {
               <input type="number" min={1} max={2000} value={pages}
                 onChange={(e) => setPages(Number(e.target.value))} />
             </div>
+          </div>
+          <div className="row row-wrap" style={{ display: siteType === 'api' ? 'none' : undefined }}>
             <div>
               <label className="fld">Checks</label>
               <label className="check" style={{ height: 38 }}>
@@ -464,7 +490,7 @@ export function NewScan() {
         </Card>
 
         {(siteType === 'api' || definition || editTarget?.api_definition) && (
-          <ApiDefinitionCard
+          <div className="full"><ApiDefinitionCard
             baseUrl={url}
             definition={definition} setDefinition={setDefinition}
             format={defFormat} setFormat={setDefFormat}
@@ -474,393 +500,352 @@ export function NewScan() {
             storedSummary={editTarget?.api_definition}
             onFileError={setErr}
             sourceUrl={defSourceUrl} setSourceUrl={setDefSourceUrl}
-          />
+          /></div>
         )}
 
-        <Card title={<label className="check" style={{ margin: 0, fontWeight: 600 }}>
-          <input type="checkbox" checked={saveTarget} disabled={Boolean(editTarget)} onChange={(e) => setSaveTarget(e.target.checked)} />
-          Save as a target (for schedules and CI pipelines)
-        </label>}>
-          {!saveTarget ? (
-            <p className="muted" style={{ margin: 0 }}>
-              Saving keeps the URL, settings, login and API definition (encrypted) so a schedule or a pipeline can scan
-              it by name without anyone re-entering credentials.
-            </p>
-          ) : (
-            <>
-              <label className="fld" htmlFor="target-name">Target name</label>
-              <input id="target-name" type="text" value={targetName} placeholder="orders-api"
-                onChange={(e) => setTargetName(e.target.value)} />
-              <p className="hint">Pipelines use it: <code>novascan-ci.py --saved-target {targetName.trim() || 'orders-api'}</code></p>
-              <label className="fld" htmlFor="target-notes">Notes (optional)</label>
-              <input id="target-notes" type="text" value={notes} placeholder="Owner, environment, test account…"
-                onChange={(e) => setNotes(e.target.value)} />
-            </>
+        <div className="wide grid">
+          {editTarget && (
+            <label className="check">
+              <input type="checkbox" checked={replaceCreds} onChange={(e) => setReplaceCreds(e.target.checked)} />
+              Replace the stored credentials ({editTarget.auth_kinds.length ? editTarget.auth_kinds.join(', ') : 'none stored'})
+            </label>
           )}
-        </Card>
-
-        <Card title="Authorization">
-          {editTarget && !hostChanged && !origins.length && (
-            <p className="hint" style={{ marginTop: 0 }}>Authorized by {editTarget.authorized_by || '—'} when the target was saved.
-              Re-attest only if you change the host.</p>
-          )}
-          <label className="fld">Authorized by</label>
-          <input type="text" value={authBy} placeholder="you@example.com"
-            onChange={(e) => setAuthBy(e.target.value)} />
-          <label className="check" style={{ marginTop: 12 }}>
-            <input type="checkbox" checked={confirm} onChange={(e) => setConfirm(e.target.checked)} />
-            {origins.length
-              ? 'I confirm I am authorized to security-test this target and these origins:'
-              : 'I confirm I am authorized to security-test this target.'}
-          </label>
-          {origins.length > 0 && (
-            <ul className="hint mono" style={{ overflowWrap: 'anywhere' }}>
-              {origins.map((o, i) => <li key={`${i}-${o}`}>{o}</li>)}
-            </ul>
-          )}
-        </Card>
-
-        {editTarget && (
-          <label className="check">
-            <input type="checkbox" checked={replaceCreds} onChange={(e) => setReplaceCreds(e.target.checked)} />
-            Replace the stored credentials ({editTarget.auth_kinds.length ? editTarget.auth_kinds.join(', ') : 'none stored'})
-          </label>
-        )}
-        {(!editTarget || replaceCreds) && (
-        <Card title={<label className="check" style={{ margin: 0, fontWeight: 600 }}>
-          <input type="checkbox" checked={useLogin} onChange={(e) => setUseLogin(e.target.checked)} />
-          Authenticated scan (log in first)
-        </label>}>
-          {!useLogin ? (
-            <p className="muted" style={{ margin: 0 }}>
-              Enable to scan pages behind a login: a username and password (session cookie
-              or a token in the login response), a pasted session cookie, an API token the
-              scanner fetches and refreshes itself, OAuth 2.0, HTTP Digest or Basic.
-            </p>
-          ) : (
-            <>
-              {preLogin && (
-                <div className="notice" style={{ marginTop: 0 }}>
-                  Login settings were carried over from the previous scan. For security the{' '}
-                  {preLogin.mode === 'cookie' ? 'session cookie is' : 'password is'} never
-                  sent back to the browser — re-enter it below.
+          {(!editTarget || replaceCreds) && (
+          <Card title={<label className="check" style={{ margin: 0, fontWeight: 600 }}>
+            <input type="checkbox" checked={useLogin} onChange={(e) => setUseLogin(e.target.checked)} />
+            Authenticated scan (log in first)
+          </label>}>
+            {!useLogin ? (
+              <p className="muted" style={{ margin: 0 }}>
+                Enable to scan pages behind a login: a username and password (session cookie
+                or a token in the login response), a pasted session cookie, an API token the
+                scanner fetches and refreshes itself, OAuth 2.0, HTTP Digest or Basic.
+              </p>
+            ) : (
+              <>
+                {preLogin && (
+                  <div className="notice" style={{ marginTop: 0 }}>
+                    Login settings were carried over from the previous scan. For security the{' '}
+                    {preLogin.mode === 'cookie' ? 'session cookie is' : 'password is'} never
+                    sent back to the browser — re-enter it below.
+                  </div>
+                )}
+                <div className="seg seg-grid" style={{ marginBottom: 14 }}>
+                  <button type="button" className={authMode === 'form' ? 'on' : ''}
+                    onClick={() => setAuthMode('form')}>Username &amp; password</button>
+                  <button type="button" className={authMode === 'cookie' ? 'on' : ''}
+                    onClick={() => setAuthMode('cookie')}>Browser session (OTP / 2FA / SSO)</button>
+                  <button type="button" className={authMode === 'token' ? 'on' : ''}
+                    onClick={() => setAuthMode('token')}>API token (Bearer / JWT)</button>
+                  <button type="button" className={authMode === 'digest' ? 'on' : ''}
+                    onClick={() => setAuthMode('digest')}>HTTP Digest</button>
+                  <button type="button" className={authMode === 'oauth' ? 'on' : ''}
+                    onClick={() => setAuthMode('oauth')}>OAuth 2.0</button>
+                  <button type="button" className={authMode === 'basic' ? 'on' : ''}
+                    onClick={() => setAuthMode('basic')}>HTTP Basic</button>
                 </div>
-              )}
-              <div className="seg" style={{ marginBottom: 14 }}>
-                <button type="button" className={authMode === 'form' ? 'on' : ''}
-                  onClick={() => setAuthMode('form')}>Username &amp; password</button>
-                <button type="button" className={authMode === 'cookie' ? 'on' : ''}
-                  onClick={() => setAuthMode('cookie')}>Browser session (OTP / 2FA / SSO)</button>
-                <button type="button" className={authMode === 'token' ? 'on' : ''}
-                  onClick={() => setAuthMode('token')}>API token (Bearer / JWT)</button>
-                <button type="button" className={authMode === 'digest' ? 'on' : ''}
-                  onClick={() => setAuthMode('digest')}>HTTP Digest</button>
-                <button type="button" className={authMode === 'oauth' ? 'on' : ''}
-                  onClick={() => setAuthMode('oauth')}>OAuth 2.0</button>
-                <button type="button" className={authMode === 'basic' ? 'on' : ''}
-                  onClick={() => setAuthMode('basic')}>HTTP Basic</button>
-              </div>
 
-              {authMode === 'token' ? (
-                <>
-                  <div className="seg" style={{ marginBottom: 14 }}>
-                    <button type="button" className={tokenKind === 'fixed' ? 'on' : ''}
-                      onClick={() => setTokenKind('fixed')}>Fixed token</button>
-                    <button type="button" className={tokenKind === 'dynamic' ? 'on' : ''}
-                      onClick={() => setTokenKind('dynamic')}>
-                      Dynamic (fetched &amp; refreshed)
-                    </button>
-                  </div>
-                  {tokenKind === 'dynamic' ? (
-                    <DynamicTokenFields value={dynamicToken} onChange={setDynamicToken} />
-                  ) : (
-                <>
-                  <p className="muted" style={{ marginTop: 0 }}>
-                    For apps that keep a token instead of a session cookie — React / Angular /
-                    Vue front-ends on a JSON API. Log in on your site, open DevTools →
-                    Application → Local Storage, and copy the token value. The scanner sends it
-                    on every request, so it reaches everything behind the login.
-                  </p>
-                  <div className="row">
-                    <div style={{ flex: '0 0 150px' }}>
-                      <label className="fld" htmlFor="tok-where">Send it in</label>
-                      <select id="tok-where" value={tokenWhere}
-                        onChange={(e) => setTokenWhere(e.target.value as TokenWhere)}>
-                        <option value="header">A header</option>
-                        <option value="query">A query parameter</option>
-                        <option value="cookie">A cookie</option>
-                      </select>
+                {authMode === 'token' ? (
+                  <>
+                    <div className="seg" style={{ marginBottom: 14 }}>
+                      <button type="button" className={tokenKind === 'fixed' ? 'on' : ''}
+                        onClick={() => setTokenKind('fixed')}>Fixed token</button>
+                      <button type="button" className={tokenKind === 'dynamic' ? 'on' : ''}
+                        onClick={() => setTokenKind('dynamic')}>
+                        Dynamic (fetched &amp; refreshed)
+                      </button>
                     </div>
-                    <div style={{ flex: '0 0 190px' }}>
-                      <label className="fld">{WHERE_LABEL[tokenWhere]}</label>
-                      <input type="text" value={headerName}
-                        placeholder={tokenWhere === 'header' ? 'Authorization' : 'api_key'}
-                        onChange={(e) => setHeaderName(e.target.value)} />
+                    {tokenKind === 'dynamic' ? (
+                      <DynamicTokenFields value={dynamicToken} onChange={setDynamicToken} />
+                    ) : (
+                  <>
+                    <p className="muted" style={{ marginTop: 0 }}>
+                      For apps that keep a token instead of a session cookie — React / Angular /
+                      Vue front-ends on a JSON API. Log in on your site, open DevTools →
+                      Application → Local Storage, and copy the token value. The scanner sends it
+                      on every request, so it reaches everything behind the login.
+                    </p>
+                    <div className="row">
+                      <div style={{ flex: '0 0 150px' }}>
+                        <label className="fld" htmlFor="tok-where">Send it in</label>
+                        <select id="tok-where" value={tokenWhere}
+                          onChange={(e) => setTokenWhere(e.target.value as TokenWhere)}>
+                          <option value="header">A header</option>
+                          <option value="query">A query parameter</option>
+                          <option value="cookie">A cookie</option>
+                        </select>
+                      </div>
+                      <div style={{ flex: '0 0 190px' }}>
+                        <label className="fld">{WHERE_LABEL[tokenWhere]}</label>
+                        <input type="text" value={headerName}
+                          placeholder={tokenWhere === 'header' ? 'Authorization' : 'api_key'}
+                          onChange={(e) => setHeaderName(e.target.value)} />
+                      </div>
+                      <div>
+                        <label className="fld">Token</label>
+                        <input type="password" value={headerValue} placeholder="eyJhbGciOiJIUzI1NiIs…"
+                          onChange={(e) => setHeaderValue(e.target.value)} />
+                      </div>
                     </div>
-                    <div>
-                      <label className="fld">Token</label>
-                      <input type="password" value={headerValue} placeholder="eyJhbGciOiJIUzI1NiIs…"
-                        onChange={(e) => setHeaderValue(e.target.value)} />
+                    <p className="hint">
+                      Paste the token on its own — <code>Bearer </code> is added automatically for
+                      the <code>Authorization</code> header. For an API key, change the header name
+                      (e.g. <code>X-API-Key</code>) and the value is sent verbatim.
+                    </p>
+                    <div className="notice" style={{ marginTop: 12 }}>
+                      Tokens expire. If yours does mid-scan, every later request comes back 401
+                      and the findings go thin for reasons that look like the app&apos;s — switch
+                      to <strong>Dynamic</strong> above and the scanner mints fresh ones as it goes.
                     </div>
-                  </div>
-                  <p className="hint">
-                    Paste the token on its own — <code>Bearer </code> is added automatically for
-                    the <code>Authorization</code> header. For an API key, change the header name
-                    (e.g. <code>X-API-Key</code>) and the value is sent verbatim.
-                  </p>
-                  <div className="notice" style={{ marginTop: 12 }}>
-                    Tokens expire. If yours does mid-scan, every later request comes back 401
-                    and the findings go thin for reasons that look like the app&apos;s — switch
-                    to <strong>Dynamic</strong> above and the scanner mints fresh ones as it goes.
-                  </div>
-                </>
-                  )}
-                </>
-              ) : authMode === 'basic' ? (
-                <>
-                  <p className="muted" style={{ marginTop: 0 }}>
-                    HTTP Basic — the credential rides on every request. Use this when the API
-                    expects <code>Authorization: Basic …</code>. The scanner encodes it for you,
-                    so there is no base64 to paste and no typo to debug.
-                  </p>
-                  <div className="row">
-                    <div><label className="fld">Username</label>
-                      <input type="text" value={login.username} onChange={set('username')} /></div>
-                    <div><label className="fld">Password</label>
-                      <input type="password" value={login.password} onChange={set('password')} /></div>
-                  </div>
-                </>
-              ) : authMode === 'cookie' ? (
-                <>
-                  <p className="muted" style={{ marginTop: 0 }}>
-                    For logins a script cannot do: a one-time code, SSO, a CAPTCHA. You log in
-                    yourself once, and the scanner reuses that session.
-                  </p>
-                  <ol className="hint" style={{ paddingLeft: 18, marginTop: 0 }}>
-                    <li>
-                      <strong>Easiest:</strong> run <code>dast-scan record-session {url.trim() || 'https://your-app/login'}</code>.
-                      A browser window opens; log in, press Enter, and add the <code>session.json</code> it
-                      saves below. Without NovaScan installed,{' '}
-                      <code>npx playwright codegen --save-storage=session.json {url.trim() || 'https://your-app/login'}</code>{' '}
-                      does the same.
-                    </li>
-                    <li>
-                      Or, logged in in your own browser: DevTools → Console, run{' '}
-                      <code>{'copy(JSON.stringify({localStorage: {...localStorage}, sessionStorage: {...sessionStorage}}))'}</code>{' '}
-                      and paste it below. Add the cookie too (DevTools → Network → any request to the
-                      site → Request Headers → <code>cookie</code>): a page script cannot read the
-                      HttpOnly ones.
-                    </li>
-                  </ol>
-                  <label className="fld" htmlFor="browser-session-file">Session file</label>
-                  <input id="browser-session-file" type="file" accept=".json,application/json"
-                    onChange={async (e) => {
-                      const file = e.target.files?.[0]
-                      if (!file) return
-                      setBrowserState(await file.text())
-                      setBrowserStateName(file.name)
-                    }} />
-                  <label className="fld" htmlFor="browser-session-text">…or paste the browser storage</label>
-                  <textarea id="browser-session-text" rows={3}
-                    value={browserStateName ? `(${browserStateName} — ${browserState.length.toLocaleString()} characters)` : browserState}
-                    readOnly={Boolean(browserStateName)}
-                    placeholder={'{"localStorage": {…}, "sessionStorage": {…}}'}
-                    style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
-                    onChange={(e) => setBrowserState(e.target.value)} />
-                  {browserStateName && (
-                    <button type="button" className="linkish"
-                      onClick={() => { setBrowserState(''); setBrowserStateName(null) }}>Remove the file</button>
-                  )}
-                  {preLogin?.has_browser_state && !browserState && (
-                    <p className="hint">A browser session is stored for this scan; for security it is never shown again. Add a new one to replace it.</p>
-                  )}
-                  <label className="fld">Session cookie header</label>
-                  <textarea rows={3} value={sessionCookie}
-                    placeholder="laravel_session=eyJ…; XSRF-TOKEN=…"
-                    style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
-                    onChange={(e) => setSessionCookie(e.target.value)} />
-                  <div className="row" style={{ marginTop: 12 }}>
-                    <div><label className="fld">Verify URL (a page that needs login; the crawl starts there too)</label>
-                      <input type="text" value={login.verify_url || ''} placeholder="https://…/dashboard"
-                        onChange={set('verify_url')} /></div>
-                    <div><label className="fld">Success text on that page</label>
-                      <input type="text" value={login.success_contains || ''} placeholder="Logout / your name"
-                        onChange={set('success_contains')} /></div>
-                  </div>
-                </>
-              ) : authMode === 'oauth' ? (
-                <>
-                  <p className="muted" style={{ marginTop: 0 }}>
-                    For APIs that mint their own short-lived tokens. The scanner exchanges
-                    these credentials at the token endpoint and refreshes the token when it
-                    expires mid-scan — so a long scan does not silently finish logged out.
-                  </p>
-                  <label className="fld">Token endpoint URL</label>
-                  <input type="text" value={oauth.token_url} placeholder="https://id.example.com/oauth2/token"
-                    onChange={(e) => setOauth({ ...oauth, token_url: e.target.value })} />
-                  <div className="row" style={{ marginTop: 12 }}>
-                    <div><label className="fld">Client ID</label>
-                      <input type="text" value={oauth.client_id}
-                        onChange={(e) => setOauth({ ...oauth, client_id: e.target.value })} /></div>
-                    <div><label className="fld">Client secret</label>
-                      <input type="password" value={oauth.client_secret ?? ''}
-                        onChange={(e) => setOauth({ ...oauth, client_secret: e.target.value })} /></div>
-                  </div>
-                  <div className="row" style={{ marginTop: 12 }}>
-                    <div style={{ flex: '0 0 220px' }}>
-                      <label className="fld" htmlFor="oauth-grant">Grant</label>
-                      <select id="oauth-grant" value={oauth.grant ?? 'client_credentials'}
-                        onChange={(e) => setOauth({ ...oauth, grant: e.target.value as OAuthConfig['grant'] })}>
-                        <option value="client_credentials">Client credentials</option>
-                        <option value="password">Password</option>
-                        <option value="refresh_token">Refresh token</option>
-                      </select>
+                  </>
+                    )}
+                  </>
+                ) : authMode === 'basic' ? (
+                  <>
+                    <p className="muted" style={{ marginTop: 0 }}>
+                      HTTP Basic — the credential rides on every request. Use this when the API
+                      expects <code>Authorization: Basic …</code>. The scanner encodes it for you,
+                      so there is no base64 to paste and no typo to debug.
+                    </p>
+                    <div className="row">
+                      <div><label className="fld">Username</label>
+                        <input type="text" value={login.username} onChange={set('username')} /></div>
+                      <div><label className="fld">Password</label>
+                        <input type="password" value={login.password} onChange={set('password')} /></div>
                     </div>
-                    <div><label className="fld">Scope (optional)</label>
-                      <input type="text" value={oauth.scope ?? ''} placeholder="read write"
-                        onChange={(e) => setOauth({ ...oauth, scope: e.target.value })} /></div>
-                  </div>
-                  {oauth.grant === 'password' && (
+                  </>
+                ) : authMode === 'cookie' ? (
+                  <>
+                    <p className="muted" style={{ marginTop: 0 }}>
+                      For logins a script cannot do: a one-time code, SSO, a CAPTCHA. You log in
+                      yourself once, and the scanner reuses that session.
+                    </p>
+                    <ol className="hint" style={{ paddingLeft: 18, marginTop: 0 }}>
+                      <li>
+                        <strong>Easiest:</strong> run <code>dast-scan record-session {url.trim() || 'https://your-app/login'}</code>.
+                        A browser window opens; log in, press Enter, and add the <code>session.json</code> it
+                        saves below. Without NovaScan installed,{' '}
+                        <code>npx playwright codegen --save-storage=session.json {url.trim() || 'https://your-app/login'}</code>{' '}
+                        does the same.
+                      </li>
+                      <li>
+                        Or, logged in in your own browser: DevTools → Console, run{' '}
+                        <code>{'copy(JSON.stringify({localStorage: {...localStorage}, sessionStorage: {...sessionStorage}}))'}</code>{' '}
+                        and paste it below. Add the cookie too (DevTools → Network → any request to the
+                        site → Request Headers → <code>cookie</code>): a page script cannot read the
+                        HttpOnly ones.
+                      </li>
+                    </ol>
+                    <label className="fld" htmlFor="browser-session-file">Session file</label>
+                    <input id="browser-session-file" type="file" accept=".json,application/json"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0]
+                        if (!file) return
+                        setBrowserState(await file.text())
+                        setBrowserStateName(file.name)
+                      }} />
+                    <label className="fld" htmlFor="browser-session-text">…or paste the browser storage</label>
+                    <textarea id="browser-session-text" rows={3}
+                      value={browserStateName ? `(${browserStateName} — ${browserState.length.toLocaleString()} characters)` : browserState}
+                      readOnly={Boolean(browserStateName)}
+                      placeholder={'{"localStorage": {…}, "sessionStorage": {…}}'}
+                      style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                      onChange={(e) => setBrowserState(e.target.value)} />
+                    {browserStateName && (
+                      <button type="button" className="linkish"
+                        onClick={() => { setBrowserState(''); setBrowserStateName(null) }}>Remove the file</button>
+                    )}
+                    {preLogin?.has_browser_state && !browserState && (
+                      <p className="hint">A browser session is stored for this scan; for security it is never shown again. Add a new one to replace it.</p>
+                    )}
+                    <label className="fld">Session cookie header</label>
+                    <textarea rows={3} value={sessionCookie}
+                      placeholder="laravel_session=eyJ…; XSRF-TOKEN=…"
+                      style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                      onChange={(e) => setSessionCookie(e.target.value)} />
+                    <div className="row" style={{ marginTop: 12 }}>
+                      <div><label className="fld">Verify URL (a page that needs login; the crawl starts there too)</label>
+                        <input type="text" value={login.verify_url || ''} placeholder="https://…/dashboard"
+                          onChange={set('verify_url')} /></div>
+                      <div><label className="fld">Success text on that page</label>
+                        <input type="text" value={login.success_contains || ''} placeholder="Logout / your name"
+                          onChange={set('success_contains')} /></div>
+                    </div>
+                  </>
+                ) : authMode === 'oauth' ? (
+                  <>
+                    <p className="muted" style={{ marginTop: 0 }}>
+                      For APIs that mint their own short-lived tokens. The scanner exchanges
+                      these credentials at the token endpoint and refreshes the token when it
+                      expires mid-scan — so a long scan does not silently finish logged out.
+                    </p>
+                    <label className="fld">Token endpoint URL</label>
+                    <input type="text" value={oauth.token_url} placeholder="https://id.example.com/oauth2/token"
+                      onChange={(e) => setOauth({ ...oauth, token_url: e.target.value })} />
+                    <div className="row" style={{ marginTop: 12 }}>
+                      <div><label className="fld">Client ID</label>
+                        <input type="text" value={oauth.client_id}
+                          onChange={(e) => setOauth({ ...oauth, client_id: e.target.value })} /></div>
+                      <div><label className="fld">Client secret</label>
+                        <input type="password" value={oauth.client_secret ?? ''}
+                          onChange={(e) => setOauth({ ...oauth, client_secret: e.target.value })} /></div>
+                    </div>
+                    <div className="row" style={{ marginTop: 12 }}>
+                      <div style={{ flex: '0 0 220px' }}>
+                        <label className="fld" htmlFor="oauth-grant">Grant</label>
+                        <select id="oauth-grant" value={oauth.grant ?? 'client_credentials'}
+                          onChange={(e) => setOauth({ ...oauth, grant: e.target.value as OAuthConfig['grant'] })}>
+                          <option value="client_credentials">Client credentials</option>
+                          <option value="password">Password</option>
+                          <option value="refresh_token">Refresh token</option>
+                        </select>
+                      </div>
+                      <div><label className="fld">Scope (optional)</label>
+                        <input type="text" value={oauth.scope ?? ''} placeholder="read write"
+                          onChange={(e) => setOauth({ ...oauth, scope: e.target.value })} /></div>
+                    </div>
+                    {oauth.grant === 'password' && (
+                      <div className="row" style={{ marginTop: 12 }}>
+                        <div><label className="fld">Username</label>
+                          <input type="text" value={oauth.username ?? ''}
+                            onChange={(e) => setOauth({ ...oauth, username: e.target.value })} /></div>
+                        <div><label className="fld">Password</label>
+                          <input type="password" value={oauth.password ?? ''}
+                            onChange={(e) => setOauth({ ...oauth, password: e.target.value })} /></div>
+                      </div>
+                    )}
+                    {oauth.grant === 'refresh_token' && (
+                      <>
+                        <label className="fld" style={{ marginTop: 12 }}>Refresh token</label>
+                        <input type="password" value={oauth.refresh_token ?? ''}
+                          onChange={(e) => setOauth({ ...oauth, refresh_token: e.target.value })} />
+                      </>
+                    )}
+                    <label className="check" style={{ marginTop: 12 }}>
+                      <input type="checkbox" checked={Boolean(oauth.use_basic_auth)}
+                        onChange={(e) => setOauth({ ...oauth, use_basic_auth: e.target.checked })} />
+                      Send the client credentials as an HTTP Basic header instead of in the body
+                    </label>
+                    <p className="hint">
+                      The token endpoint is usually a different host from the API. It is
+                      authorized under this scan&apos;s attestation, restricted to that one path.
+                    </p>
+                  </>
+                ) : authMode === 'digest' ? (
+                  <>
+                    <p className="muted" style={{ marginTop: 0 }}>
+                      For sites protected by HTTP Digest access authentication (the browser&apos;s
+                      native username/password dialog, <code>WWW-Authenticate: Digest</code>). The
+                      scanner performs the digest handshake against the URL below and reuses those
+                      credentials on every request.
+                    </p>
+                    <label className="fld">URL requiring Digest auth</label>
+                    <input type="text" value={login.login_url} placeholder="https://…/protected"
+                      onChange={set('login_url')} />
                     <div className="row" style={{ marginTop: 12 }}>
                       <div><label className="fld">Username</label>
-                        <input type="text" value={oauth.username ?? ''}
-                          onChange={(e) => setOauth({ ...oauth, username: e.target.value })} /></div>
+                        <input type="text" value={login.username} onChange={set('username')} /></div>
                       <div><label className="fld">Password</label>
-                        <input type="password" value={oauth.password ?? ''}
-                          onChange={(e) => setOauth({ ...oauth, password: e.target.value })} /></div>
+                        <input type="password" value={login.password} onChange={set('password')} /></div>
                     </div>
-                  )}
-                  {oauth.grant === 'refresh_token' && (
-                    <>
-                      <label className="fld" style={{ marginTop: 12 }}>Refresh token</label>
-                      <input type="password" value={oauth.refresh_token ?? ''}
-                        onChange={(e) => setOauth({ ...oauth, refresh_token: e.target.value })} />
-                    </>
-                  )}
-                  <label className="check" style={{ marginTop: 12 }}>
-                    <input type="checkbox" checked={Boolean(oauth.use_basic_auth)}
-                      onChange={(e) => setOauth({ ...oauth, use_basic_auth: e.target.checked })} />
-                    Send the client credentials as an HTTP Basic header instead of in the body
-                  </label>
-                  <p className="hint">
-                    The token endpoint is usually a different host from the API. It is
-                    authorized under this scan&apos;s attestation, restricted to that one path.
-                  </p>
-                </>
-              ) : authMode === 'digest' ? (
-                <>
-                  <p className="muted" style={{ marginTop: 0 }}>
-                    For sites protected by HTTP Digest access authentication (the browser&apos;s
-                    native username/password dialog, <code>WWW-Authenticate: Digest</code>). The
-                    scanner performs the digest handshake against the URL below and reuses those
-                    credentials on every request.
-                  </p>
-                  <label className="fld">URL requiring Digest auth</label>
-                  <input type="text" value={login.login_url} placeholder="https://…/protected"
-                    onChange={set('login_url')} />
-                  <div className="row" style={{ marginTop: 12 }}>
-                    <div><label className="fld">Username</label>
-                      <input type="text" value={login.username} onChange={set('username')} /></div>
-                    <div><label className="fld">Password</label>
-                      <input type="password" value={login.password} onChange={set('password')} /></div>
-                  </div>
-                  <details className="adv" style={{ marginTop: 12 }}>
-                    <summary>Advanced (refine the success check)</summary>
-                    <label className="fld">Success text (a string the protected page contains)</label>
-                    <input type="text" value={login.success_contains || ''} placeholder="Logout / your name" onChange={set('success_contains')} />
-                    <label className="fld">Failure text (shown when the credentials are wrong)</label>
-                    <input type="text" value={login.failure_contains || ''} placeholder="Unauthorized" onChange={set('failure_contains')} />
-                  </details>
-                </>
-              ) : (
-                <>
-              <label className="check" style={{ marginTop: 0 }}>
-                <input type="checkbox" checked={browserLogin}
-                  onChange={(e) => setBrowserLoginChoice(e.target.checked)} />
-                Log in with a real browser
-              </label>
-              <p className="hint" style={{ marginTop: 4 }}>
-                {browserLogin
-                  ? <>The scanner opens the login page in Chromium, types the details below, presses
-                    Sign in, and keeps everything the app saves: cookies (including secure HttpOnly
-                    ones) and browser storage. For login pages built with React, Vue or Angular, and
-                    logins that ask for the email first.</>
-                  : <>The scanner posts the page&apos;s login form and keeps the session cookie, or a
-                    token the login returns in JSON. Tick the box if the login page is built with
-                    JavaScript.</>}
-              </p>
-              {browserLogin && !dynamic && (
-                <div className="notice">
-                  Also tick <strong>JS / SPA (browser)</strong> rendering above, or the crawl will
-                  not see the app&apos;s pages.
-                </div>
-              )}
-              <label className="fld">Login URL</label>
-              <input type="text" value={login.login_url} placeholder="https://…/login"
-                onChange={set('login_url')} />
-              <div className="row" style={{ marginTop: 12 }}>
-                <div><label className="fld">Username</label>
-                  <input type="text" value={login.username} onChange={set('username')} /></div>
-                <div><label className="fld">Password</label>
-                  <input type="password" value={login.password} onChange={set('password')} /></div>
-              </div>
-              {browserLogin && (
-                <>
-                  <label className="fld" htmlFor="login-other-fields">Other fields on the login page</label>
-                  <input id="login-other-fields" type="text" value={extraStr} placeholder="Organization=acme"
-                    onChange={(e) => setExtraStr(e.target.value)} />
-                  <p className="hint">
-                    The field&apos;s label as it reads on the page, then its value. Separate several
-                    with commas.
-                  </p>
-                </>
-              )}
-              <p className="hint">
-                If the app asks for a one-time code (MFA) or signs in through SSO, use{' '}
-                <button type="button" className="linkish" onClick={() => setAuthMode('cookie')}>Browser session</button>{' '}
-                instead.
-              </p>
-              <details className="adv" style={{ marginTop: 12 }}>
-                <summary>Field names (detected automatically &mdash; override only if login fails)</summary>
-                <div className="row" style={{ marginTop: 10 }}>
-                  <div><label className="fld">Username field name</label>
-                    <input type="text" value={login.username_field} placeholder="auto" onChange={set('username_field')} /></div>
-                  <div><label className="fld">Password field name</label>
-                    <input type="text" value={login.password_field} placeholder="auto" onChange={set('password_field')} /></div>
-                </div>
-                <p className="hint">
-                  The scanner reads the login page and submits the form&apos;s own field names
-                  and hidden tokens, to the URL the form posts to. These are the input
-                  <em>names</em> in the HTML, not the labels on screen &mdash; a page showing
-                  &ldquo;Username:&rdquo; often names the box <code>uid</code>. Anything you put
-                  here is used only if the form really has a field by that name.
-                </p>
-              </details>
-              <details className="adv" style={{ marginTop: 12 }}>
-                <summary>Advanced (CSRF token, cookies, verification)</summary>
-                <div className="row" style={{ marginTop: 10 }}>
-                  <div><label className="fld">CSRF field name</label>
-                    <input type="text" value={login.csrf_field || ''} placeholder="user_token" onChange={set('csrf_field')} /></div>
-                  <div><label className="fld">Verify URL (protected page)</label>
-                    <input type="text" value={login.verify_url || ''} placeholder="https://…/dashboard" onChange={set('verify_url')} /></div>
-                </div>
-                <label className="fld">Success text (on the verify page)</label>
-                <input type="text" value={login.success_contains || ''} placeholder="Logout" onChange={set('success_contains')} />
-                <label className="fld">Pre-login cookies (name=value, comma-sep)</label>
-                <input type="text" value={cookiesStr} placeholder="security=low" onChange={(e) => setCookiesStr(e.target.value)} />
-                {!browserLogin && (
+                    <details className="adv" style={{ marginTop: 12 }}>
+                      <summary>Advanced (refine the success check)</summary>
+                      <label className="fld">Success text (a string the protected page contains)</label>
+                      <input type="text" value={login.success_contains || ''} placeholder="Logout / your name" onChange={set('success_contains')} />
+                      <label className="fld">Failure text (shown when the credentials are wrong)</label>
+                      <input type="text" value={login.failure_contains || ''} placeholder="Unauthorized" onChange={set('failure_contains')} />
+                    </details>
+                  </>
+                ) : (
                   <>
-                    <label className="fld">Extra form fields (name=value, comma-sep)</label>
-                    <input type="text" value={extraStr} placeholder="Login=Login" onChange={(e) => setExtraStr(e.target.value)} />
+                <label className="check" style={{ marginTop: 0 }}>
+                  <input type="checkbox" checked={browserLogin}
+                    onChange={(e) => setBrowserLoginChoice(e.target.checked)} />
+                  Log in with a real browser
+                </label>
+                <p className="hint" style={{ marginTop: 4 }}>
+                  {browserLogin
+                    ? <>The scanner opens the login page in Chromium, types the details below, presses
+                      Sign in, and keeps everything the app saves: cookies (including secure HttpOnly
+                      ones) and browser storage. For login pages built with React, Vue or Angular, and
+                      logins that ask for the email first.</>
+                    : <>The scanner posts the page&apos;s login form and keeps the session cookie, or a
+                      token the login returns in JSON. Tick the box if the login page is built with
+                      JavaScript.</>}
+                </p>
+                {browserLogin && !dynamic && (
+                  <div className="notice">
+                    Also tick <strong>JS / SPA (browser)</strong> rendering above, or the crawl will
+                    not see the app&apos;s pages.
+                  </div>
+                )}
+                <label className="fld">Login URL</label>
+                <input type="text" value={login.login_url} placeholder="https://…/login"
+                  onChange={set('login_url')} />
+                <div className="row" style={{ marginTop: 12 }}>
+                  <div><label className="fld">Username</label>
+                    <input type="text" value={login.username} onChange={set('username')} /></div>
+                  <div><label className="fld">Password</label>
+                    <input type="password" value={login.password} onChange={set('password')} /></div>
+                </div>
+                {browserLogin && (
+                  <>
+                    <label className="fld" htmlFor="login-other-fields">Other fields on the login page</label>
+                    <input id="login-other-fields" type="text" value={extraStr} placeholder="Organization=acme"
+                      onChange={(e) => setExtraStr(e.target.value)} />
+                    <p className="hint">
+                      The field&apos;s label as it reads on the page, then its value. Separate several
+                      with commas.
+                    </p>
                   </>
                 )}
-              </details>
-                </>
-              )}
-            </>
+                <p className="hint">
+                  If the app asks for a one-time code (MFA) or signs in through SSO, use{' '}
+                  <button type="button" className="linkish" onClick={() => setAuthMode('cookie')}>Browser session</button>{' '}
+                  instead.
+                </p>
+                <details className="adv" style={{ marginTop: 12 }}>
+                  <summary>Field names (detected automatically &mdash; override only if login fails)</summary>
+                  <div className="row" style={{ marginTop: 10 }}>
+                    <div><label className="fld">Username field name</label>
+                      <input type="text" value={login.username_field} placeholder="auto" onChange={set('username_field')} /></div>
+                    <div><label className="fld">Password field name</label>
+                      <input type="text" value={login.password_field} placeholder="auto" onChange={set('password_field')} /></div>
+                  </div>
+                  <p className="hint">
+                    The scanner reads the login page and submits the form&apos;s own field names
+                    and hidden tokens, to the URL the form posts to. These are the input
+                    <em>names</em> in the HTML, not the labels on screen &mdash; a page showing
+                    &ldquo;Username:&rdquo; often names the box <code>uid</code>. Anything you put
+                    here is used only if the form really has a field by that name.
+                  </p>
+                </details>
+                <details className="adv" style={{ marginTop: 12 }}>
+                  <summary>Advanced (CSRF token, cookies, verification)</summary>
+                  <div className="row" style={{ marginTop: 10 }}>
+                    <div><label className="fld">CSRF field name</label>
+                      <input type="text" value={login.csrf_field || ''} placeholder="user_token" onChange={set('csrf_field')} /></div>
+                    <div><label className="fld">Verify URL (protected page)</label>
+                      <input type="text" value={login.verify_url || ''} placeholder="https://…/dashboard" onChange={set('verify_url')} /></div>
+                  </div>
+                  <label className="fld">Success text (on the verify page)</label>
+                  <input type="text" value={login.success_contains || ''} placeholder="Logout" onChange={set('success_contains')} />
+                  <label className="fld">Pre-login cookies (name=value, comma-sep)</label>
+                  <input type="text" value={cookiesStr} placeholder="security=low" onChange={(e) => setCookiesStr(e.target.value)} />
+                  {!browserLogin && (
+                    <>
+                      <label className="fld">Extra form fields (name=value, comma-sep)</label>
+                      <input type="text" value={extraStr} placeholder="Login=Login" onChange={(e) => setExtraStr(e.target.value)} />
+                    </>
+                  )}
+                </details>
+                  </>
+                )}
+              </>
+            )}
+          </Card>
           )}
-        </Card>
-        )}
+        </div>
 
         <Card title={<label className="check" style={{ margin: 0, fontWeight: 600 }}>
           <input type="checkbox" checked={useSecondary}
@@ -900,7 +885,29 @@ export function NewScan() {
           )}
         </Card>
 
-        <Card title="Advanced">
+        <Card title={<label className="check" style={{ margin: 0, fontWeight: 600 }}>
+          <input type="checkbox" checked={saveTarget} disabled={Boolean(editTarget)} onChange={(e) => setSaveTarget(e.target.checked)} />
+          Save as a target (for schedules and CI pipelines)
+        </label>}>
+          {!saveTarget ? (
+            <p className="muted" style={{ margin: 0 }}>
+              Saving keeps the URL, settings, login and API definition (encrypted) so a schedule or a pipeline can scan
+              it by name without anyone re-entering credentials.
+            </p>
+          ) : (
+            <>
+              <label className="fld" htmlFor="target-name">Target name</label>
+              <input id="target-name" type="text" value={targetName} placeholder="orders-api"
+                onChange={(e) => setTargetName(e.target.value)} />
+              <p className="hint">Pipelines use it: <code>novascan-ci.py --saved-target {targetName.trim() || 'orders-api'}</code></p>
+              <label className="fld" htmlFor="target-notes">Notes (optional)</label>
+              <input id="target-notes" type="text" value={notes} placeholder="Owner, environment, test account…"
+                onChange={(e) => setNotes(e.target.value)} />
+            </>
+          )}
+        </Card>
+
+        <Card title="Advanced" className="wide">
           <details className="adv" open={advancedPrefilled || undefined}>
             <summary>Workspace, rate limit and excluded paths</summary>
             {workspaces.length > 0 && (
@@ -917,35 +924,118 @@ export function NewScan() {
               placeholder="blank = server default" onChange={(e) => setRateLimit(e.target.value)} style={{ maxWidth: 240 }} />
             <label className="fld" htmlFor="scan-exclude">Exclude paths (one regex per line)</label>
             <textarea id="scan-exclude" rows={3} value={excludeText} placeholder={'^/logout\n^/admin/delete'}
-              style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
+              style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
               onChange={(e) => setExcludeText(e.target.value)} />
             <p className="hint">Matched against the URL path. They are saved to this host's scope, so later scans of the host skip them too.</p>
           </details>
         </Card>
 
-        {verifyDetail && (
-          <div role="alert">
-            <Notice error={verifyDetail} preWrap />
-            <p className="hint">Verify the host under <a href="/org?tab=verification" onClick={(e) => { e.preventDefault(); nav('/org?tab=verification') }}>Organization → Ownership verification</a>, then start the scan again.</p>
-            {isAdmin && (
-              <label className="check" style={{ marginTop: 6 }}>
-                <input type="checkbox" checked={overrideVerification} onChange={(e) => setOverrideVerification(e.target.checked)} />
-                Override ownership verification for this scan (admin; recorded in the audit log)
-              </label>
-            )}
-          </div>
-        )}
-        <Notice error={err} />
-        <div style={{ display: 'flex', gap: 10 }}>
-          <button onClick={() => start('scan')} disabled={busy}>
-            {busy ? <><span className="spinner" /> Starting…</> : <><Icon.scan /> {saveTarget ? 'Save & scan' : 'Start scan'}</>}
-          </button>
+      </div></div>
+
+      {/* The brief: what will be scanned as the form stands, the authorization, and
+          the start button. It stays in view beside the form, so an error shows up
+          next to the button that caused it. */}
+      <aside className="card scan-brief" aria-label="Scan brief">
+        <div className="card-h">Scan brief</div>
+        <dl className="brief-list">
+          <dt>Target</dt>
+          <dd className={urlOk ? 'mono' : 'unset'}>{urlOk ? url.trim() : 'Not set yet'}</dd>
+          {origins.length > 0 && (
+            <>
+              <dt>Also in scope</dt>
+              <dd className="mono">{origins.map((o, i) => <div key={`${i}-${o}`}>{o}</div>)}</dd>
+            </>
+          )}
+          <dt>Method</dt>
+          <dd>
+            {siteType === 'api' ? 'API, from its definition' : `Web app, crawl ${depth} deep, up to ${pages} pages`}
+            {siteType === 'api' && !definitionBody() && !editTarget?.api_definition && <small>No definition added yet</small>}
+          </dd>
+          <dt>Checks</dt>
+          <dd>
+            {profile === 'deep' ? 'Deep profile' : 'Light profile'}
+            <small>{profile === 'light' ? 'Recon and passive checks only' : active ? 'Sends real test payloads' : 'Passive only, no payloads'}</small>
+          </dd>
+          {siteType !== 'api' && (
+            <>
+              <dt>Rendering</dt>
+              <dd className={dynamic ? undefined : 'warn'}>
+                {dynamic ? 'Browser (JS / SPA)' : 'HTTP only'}
+                {!dynamic && <small>A single-page app will crawl as one page</small>}
+              </dd>
+            </>
+          )}
+          <dt>Sign-in</dt>
+          <dd className={signIn ? undefined : 'unset'}>
+            {signIn ?? 'None'}
+            <small>{signInNote}</small>
+          </dd>
+          <dt>2nd account</dt>
+          <dd className={useSecondary ? undefined : 'unset'}>
+            {useSecondary ? (secondary.username.trim() || 'Added') : 'None'}
+            {!useSecondary && <small>BOLA / IDOR checks are skipped</small>}
+          </dd>
           {saveTarget && (
-            <button className="ghost" onClick={() => start('save')} disabled={busy}>
-              {editTarget ? 'Save changes' : 'Save target'}
-            </button>
+            <>
+              <dt>Saved as</dt>
+              <dd className={targetName.trim() ? 'mono' : 'unset'}>{targetName.trim() || 'Not named yet'}</dd>
+            </>
+          )}
+        </dl>
+
+        <div className="brief-sec">
+          <span className="lbl">Authorization</span>
+          {editTarget && !hostChanged && !origins.length && (
+            <p className="hint" style={{ marginTop: 0 }}>Authorized by {editTarget.authorized_by || '—'} when the target was saved.
+              Re-attest only if you change the host.</p>
+          )}
+          <label className="fld" htmlFor="scan-auth-by">Authorized by</label>
+          <input id="scan-auth-by" type="text" value={authBy} placeholder="you@example.com"
+            onChange={(e) => setAuthBy(e.target.value)} />
+          <label className="check" style={{ marginTop: 12, alignItems: 'flex-start' }}>
+            <input type="checkbox" checked={confirm} style={{ marginTop: 3 }} onChange={(e) => setConfirm(e.target.checked)} />
+            {origins.length
+              ? 'I confirm I am authorized to security-test this target and these origins:'
+              : 'I confirm I am authorized to security-test this target.'}
+          </label>
+          {origins.length > 0 && (
+            <ul className="hint mono" style={{ overflowWrap: 'anywhere' }}>
+              {origins.map((o, i) => <li key={`${i}-${o}`}>{o}</li>)}
+            </ul>
           )}
         </div>
+
+        <div className="brief-sec">
+          {todo.length > 0 && (
+            <ul className="todo" aria-label="Still needed before the scan can start">
+              {todo.map((t) => <li key={t}>{t}</li>)}
+            </ul>
+          )}
+          {verifyDetail && (
+            <div role="alert">
+              <Notice error={verifyDetail} preWrap />
+              <p className="hint">Verify the host under <a href="/org?tab=verification" onClick={(e) => { e.preventDefault(); nav('/org?tab=verification') }}>Organization → Ownership verification</a>, then start the scan again.</p>
+              {isAdmin && (
+                <label className="check" style={{ marginTop: 6 }}>
+                  <input type="checkbox" checked={overrideVerification} onChange={(e) => setOverrideVerification(e.target.checked)} />
+                  Override ownership verification for this scan (admin; recorded in the audit log)
+                </label>
+              )}
+            </div>
+          )}
+          <Notice error={err} />
+          <div className="brief-actions">
+            <button className="lg block" onClick={() => start('scan')} disabled={busy}>
+              {busy ? <><span className="spinner" /> Starting…</> : <><Icon.scan /> {saveTarget ? 'Save & scan' : 'Start scan'}</>}
+            </button>
+            {saveTarget && (
+              <button className="ghost block" onClick={() => start('save')} disabled={busy}>
+                {editTarget ? 'Save changes' : 'Save target'}
+              </button>
+            )}
+          </div>
+        </div>
+      </aside>
       </div>
     </>
   )

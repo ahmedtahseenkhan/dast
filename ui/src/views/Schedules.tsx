@@ -317,7 +317,7 @@ function ScheduleForm({ workspaces, targets, onCreated }: {
             onChange={(e) => setRateLimit(e.target.value)} style={{ maxWidth: 240 }} />
           <label className="fld" htmlFor="sch-exclude">Exclude paths (one regex per line)</label>
           <textarea id="sch-exclude" rows={3} value={excludeText} placeholder={'^/logout\n^/admin/delete'}
-            style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }} onChange={(e) => setExcludeText(e.target.value)} />
+            style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }} onChange={(e) => setExcludeText(e.target.value)} />
           <p className="hint">Excluded paths apply to this host's scope, so other scans of the host skip them too.</p>
         </details>
         </>)}

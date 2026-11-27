@@ -24,6 +24,7 @@ const TITLES: Record<string, string> = {
   '/new': 'New scan',
   '/mobile': 'Mobile app scan',
   '/scans': 'Scans',
+  '/targets': 'Targets',
   '/issues': 'Issues',
   '/schedules': 'Schedules',
   '/org': 'Organization',
@@ -170,18 +171,24 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand">
           <span className="logo"><Icon.scan /></span>
-          <div><b>NovaScan</b><span>web app scanner</span></div>
+          <div><b>NovaScan</b><span>Web &amp; API scanner</span></div>
         </div>
-        <nav className="nav">
+        <nav className="nav" aria-label="Main">
           <NavLink to="/" end><Icon.overview /> Overview</NavLink>
-          {hasRole('operator') && <NavLink to="/new"><Icon.scan /> New scan</NavLink>}
-          {hasRole('operator') && <NavLink to="/mobile"><Icon.bug /> Mobile app scan</NavLink>}
-          <NavLink to="/targets"><Icon.report /> Targets</NavLink>
-          <NavLink to="/scans"><Icon.list /> Scans</NavLink>
           <NavLink to="/issues"><Icon.bug /> Issues</NavLink>
+          <NavLink to="/scans"><Icon.list /> Scans</NavLink>
+          {hasRole('operator') && (
+            <>
+              <div className="nav-group" aria-hidden="true">Scan</div>
+              <NavLink to="/new"><Icon.scan /> New scan</NavLink>
+              <NavLink to="/mobile"><Icon.phone /> Mobile app scan</NavLink>
+            </>
+          )}
+          <div className="nav-group" aria-hidden="true">Manage</div>
+          <NavLink to="/targets"><Icon.target /> Targets</NavLink>
           <NavLink to="/schedules"><Icon.clock /> Schedules</NavLink>
           {hasRole('operator') && <NavLink to="/org"><Icon.org /> Organization</NavLink>}
-          {hasRole('admin') && <NavLink to="/admin"><Icon.report /> Administration</NavLink>}
+          {hasRole('admin') && <NavLink to="/admin"><Icon.sliders /> Administration</NavLink>}
         </nav>
         <div className="spacer" />
         <div className="foot">Authorized security testing only.</div>
@@ -192,7 +199,8 @@ export default function App() {
         <header className="topbar">
           <h1>{title}</h1>
           <div className="grow" />
-          {hasRole('operator') && <NavLink to="/new"><button className="sm"><Icon.scan /> New scan</button></NavLink>}
+          {/* Not on the form itself: a button to the page you are on is noise. */}
+          {hasRole('operator') && loc.pathname !== '/new' && <NavLink to="/new"><button className="sm"><Icon.scan /> New scan</button></NavLink>}
           <ThemeToggle />
           <UserMenu />
         </header>

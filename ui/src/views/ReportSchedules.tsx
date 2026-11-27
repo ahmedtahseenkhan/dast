@@ -354,7 +354,7 @@ function ReportScheduleForm({ initial, assets, workspaces, emailIntegrations, in
             <label className="fld" htmlFor="rs-recipients">Recipients (one email per line)</label>
             <textarea id="rs-recipients" rows={4} value={recipients} spellCheck={false} placeholder={'secops@example.com\nciso@example.com'}
               aria-invalid={inv('recipients') || (badRecipients.length > 0 || undefined)} aria-describedby="rs-recipients-hint"
-              style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12.5 }} onChange={(e) => setRecipients(e.target.value)} />
+              style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5 }} onChange={(e) => setRecipients(e.target.value)} />
             <div className="hint" id="rs-recipients-hint" style={badRecipients.length ? { color: 'var(--crit)' } : undefined}>
               {badRecipients.length ? `Check: ${badRecipients.join(', ')}` : `${recipientList.length} recipient${recipientList.length === 1 ? '' : 's'} (max 50).`}
             </div>

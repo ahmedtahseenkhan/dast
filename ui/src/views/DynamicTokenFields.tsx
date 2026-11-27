@@ -73,7 +73,7 @@ export function DynamicTokenFields({
           <label className="fld">Request body</label>
           <input type="text" value={value.body ?? ''}
             placeholder={'{"username":"scanner","password":"…"}'}
-            style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
+            style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
             onChange={(e) => set('body', e.target.value)} />
         </div>
       </div>

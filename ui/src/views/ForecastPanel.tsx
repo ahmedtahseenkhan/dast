@@ -43,8 +43,8 @@ export function ForecastPanel() {
   // The four tiles partition the open issues that have a deadline and a forecast.
   const soon = s.likely_within_horizon ?? 0
   const tiles: { key: string; n: number; label: string; sub?: string; to?: string; tone?: string }[] = [
-    { key: 'overdue', n: s.overdue ?? 0, label: 'Overdue now', to: '/issues?overdue=1', tone: 'var(--crit)' },
-    { key: 'likely', n: s.likely ?? 0, label: 'Likely to miss SLA', tone: 'var(--high)',
+    { key: 'overdue', n: s.overdue ?? 0, label: 'Overdue now', to: '/issues?overdue=1', tone: 'var(--crit-ink)' },
+    { key: 'likely', n: s.likely ?? 0, label: 'Likely to miss SLA', tone: 'var(--high-ink)',
       sub: soon ? `${soon} due in the next ${s.horizon_days ?? 30} days` : undefined },
     { key: 'at_risk', n: s.at_risk ?? 0, label: 'At risk' },
     { key: 'on_track', n: s.on_track ?? 0, label: 'On track' },
@@ -60,17 +60,16 @@ export function ForecastPanel() {
   return (
     <Card title="Remediation forecast" right={<span className="muted" style={{ fontSize: 12 }}>from your own fix history</span>}>
       {f.notes.map((n) => <p key={n} className="hint" style={{ marginTop: 0 }}>{n}</p>)}
-      <div className="grid g-4" style={{ gap: 12 }}>
+      <div className="statline">
         {tiles.map((t) => {
           const body = (
             <>
-              <div className="tile-n" style={{ fontSize: 26, fontWeight: 700, color: t.n && t.tone ? t.tone : undefined }}>{t.n}</div>
-              <div className="muted" style={{ fontSize: 12 }}>{t.label}</div>
-              {t.sub && <div style={{ fontSize: 11.5, marginTop: 2 }}>{t.sub}</div>}
+              <div className="n" style={{ color: t.n ? t.tone : 'var(--ink-3)' }}>{t.n}</div>
+              <div className="lbl l">{t.label}</div>
+              {t.sub && <div className="s">{t.sub}</div>}
             </>
           )
-          return t.to && t.n ? <Link key={t.key} to={t.to} className="kpi card" style={{ textDecoration: 'none', color: 'inherit' }}>{body}</Link>
-            : <div key={t.key} className="kpi card">{body}</div>
+          return t.to && t.n ? <Link key={t.key} to={t.to}>{body}</Link> : <div key={t.key}>{body}</div>
         })}
       </div>
 

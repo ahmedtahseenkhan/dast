@@ -423,7 +423,7 @@ function IntegrationForm({ initial, workspaces, onCancel, onSaved }: {
                 <label className="fld" htmlFor={fid(f.key)}>{f.label}{f.required ? ' *' : ''}</label>
                 {multiline ? (
                   <textarea id={fid(f.key)} rows={2} value={String(v ?? '')} placeholder={f.placeholder}
-                    style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
+                    style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
                     onChange={(e) => setValues({ ...values, [f.key]: e.target.value })} />
                 ) : (
                   <input id={fid(f.key)} type={f.type === 'number' ? 'number' : 'text'} value={String(v ?? '')}

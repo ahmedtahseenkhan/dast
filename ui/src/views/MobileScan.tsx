@@ -110,7 +110,8 @@ export function MobileScan() {
           launch a live scan of the first-party backend APIs the app talks to.</p>
       </div>
 
-      <div className="grid" style={{ maxWidth: 720 }}>
+      <div className="scan-layout">
+      <div className="scan-form"><div className="form-grid">
         <Card title="Package">
           <label className="fld" htmlFor="mobile-file">Application package (.apk / .ipa)</label>
           <input id="mobile-file" ref={fileInput} type="file" accept={ACCEPT} onChange={onPick} />
@@ -121,16 +122,6 @@ export function MobileScan() {
             </p>
           )}
           {!file && <p className="hint">Static analysis only — the app is not installed or run.</p>}
-        </Card>
-
-        <Card title="Authorization">
-          <label className="fld" htmlFor="mobile-authby">Authorized by</label>
-          <input id="mobile-authby" type="text" value={authBy} placeholder="you@example.com"
-            onChange={(e) => setAuthBy(e.target.value)} />
-          <label className="check" style={{ marginTop: 12 }}>
-            <input type="checkbox" checked={confirm} onChange={(e) => setConfirm(e.target.checked)} />
-            I confirm I am authorized to security-test this app.
-          </label>
         </Card>
 
         <Card title="Backend API">
@@ -153,7 +144,21 @@ export function MobileScan() {
             </>
           )}
         </Card>
+      </div></div>
 
+      {/* Authorization and the start button stay in view beside the form. */}
+      <aside className="card scan-brief" aria-label="Authorization and start">
+        <div className="card-h">Authorization</div>
+        <div className="brief-sec" style={{ borderTop: 0, paddingTop: 2 }}>
+          <label className="fld" htmlFor="mobile-authby">Authorized by</label>
+          <input id="mobile-authby" type="text" value={authBy} placeholder="you@example.com"
+            onChange={(e) => setAuthBy(e.target.value)} />
+          <label className="check" style={{ marginTop: 12, alignItems: 'flex-start' }}>
+            <input type="checkbox" checked={confirm} style={{ marginTop: 3 }} onChange={(e) => setConfirm(e.target.checked)} />
+            I confirm I am authorized to security-test this app.
+          </label>
+        </div>
+        <div className="brief-sec">
         {verifyDetail && (
           <div role="alert">
             <Notice error={verifyDetail} preWrap />
@@ -168,11 +173,13 @@ export function MobileScan() {
           </div>
         )}
         <Notice error={err} />
-        <div>
-          <button onClick={start} disabled={busy || !file || tooBig}>
+        <div className="brief-actions">
+          <button className="lg block" onClick={start} disabled={busy || !file || tooBig}>
             {busy ? <><span className="spinner" /> Analysing…</> : <><Icon.scan /> Analyse package</>}
           </button>
         </div>
+        </div>
+      </aside>
       </div>
     </>
   )

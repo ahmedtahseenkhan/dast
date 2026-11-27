@@ -528,7 +528,7 @@ function ApiCoverageTable({ coverage }: { coverage?: ApiCoverage | null }) {
                     {COVERAGE_MEANING[e.status]}
                   </div>
                   {e.detail && (
-                    <div style={{ marginTop: 4, fontFamily: 'ui-monospace, monospace', fontSize: 11.5 }}>
+                    <div style={{ marginTop: 4, fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>
                       {e.detail}
                     </div>
                   )}
