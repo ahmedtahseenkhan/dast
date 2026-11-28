@@ -151,7 +151,7 @@ def needs_manual_check(finding: Any) -> bool:
     Reports rate risk, claim compliance gaps and say "confirmed" from the rest only.
     The ``verified`` flag alone said too much: it means the signal reproduced, and a
     difference between two responses reproduces as well as a working exploit does
-    (app.nexusline.io's report showed "89% verified" and a check mark on 20 LDAP
+    (a FastAPI app's report showed "89% verified" and a check mark on 20 LDAP
     findings that were two validation errors)."""
     if finding.provenance == INFERRED:
         return True

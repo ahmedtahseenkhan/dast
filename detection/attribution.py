@@ -6,7 +6,7 @@ handshakes with whatever DNS returns, which behind Cloudflare is Cloudflare's ed
 whose default minimum version is TLS 1.0. Smuggling probes test the edge-to-origin
 chain, and a poisoned cache is the edge's cache. Reports still titled and targeted
 those findings at the application and never named the edge, so "TLS 1.0 supported"
-on NexusLine read as the application's misconfiguration when it was the CDN zone
+on a GRC app read as the application's misconfiguration when it was the CDN zone
 setting, and the origin's own TLS was never tested (audit root cause RC8).
 
 Each finding now carries ``evidence["observed_at"]``:

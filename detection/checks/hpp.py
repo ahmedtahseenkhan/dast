@@ -49,7 +49,7 @@ def _echoes_query(text: str, name: str, first: str, second: str) -> bool:
     """Whether the page echoes the polluted query itself, in any of the ways a page
     writes a URL — not two values the application used. Next.js puts the request URL
     in its HTML (``&amp;``) and its RSC payload (``\\u0026``); read only verbatim,
-    that echo made every page of analytics.shaheenom.com a "both values consumed"
+    that echo made every page of a Next.js app a "both values consumed"
     finding on its own ``_rsc`` parameter (23 Low)."""
     pair = (re.escape(f"{name}={first}") + _AMPERSAND
             + re.escape(f"{name}={second}"))

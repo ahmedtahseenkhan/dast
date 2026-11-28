@@ -93,7 +93,7 @@ def input_counts(stats: Mapping | None) -> tuple[int, int] | None:
     """``(tested, total)`` inputs of the active pass, or None when it did not run.
 
     ``injectable_inputs`` is what the crawl *found*; reports labelled it "Inputs
-    tested", so app.nexusline.io's read 333 tested beside a banner saying 106 of 273.
+    tested", so a FastAPI app's read 333 tested beside a banner saying 106 of 273.
     The active pass records what it tested (``inputs_tested`` of ``inputs_total``,
     after the per-scan cap). A result stored before it did has neither key; there,
     and only there, the found count is the best the result can say."""

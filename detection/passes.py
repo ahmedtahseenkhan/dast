@@ -3,8 +3,8 @@
 The passes ran in a fixed order (passive, active, flow, site) and a stop anywhere ended
 the scan. The active pass (every input against every check) is the long one, so a
 time-limited scan never reached the flow checks (stored XSS, IDOR, authorization, DOM)
-or the site checks (sensitive files, CORS, server configuration): the hour-long
-NexusLine scan reported fewer issue types than a two-minute one, and re-verification
+or the site checks (sensitive files, CORS, server configuration): an hour-long
+scan of a GRC app reported fewer issue types than a two-minute one, and re-verification
 never ran because the deadline had already passed (scan-reproducibility V3).
 
 Now:

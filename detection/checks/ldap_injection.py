@@ -91,12 +91,12 @@ class LdapInjectionCheck(ActiveCheck):
 
         The wildcard broadens a filter the baseline value already ran, so it must be
         answered the way the baseline was, with a success. Two rejections differ only
-        where each error message echoes its own input: app.nexusline.io answered both
+        where each error message echoes its own input: a FastAPI app answered both
         values of an id parameter with FastAPI's 422 ("found * at 36", "found ) at
         36"), the payloads never reached a query, and 20 ids were reported as LDAP
         injection.
 
-        The endpoint must also be stable: shaheenom.com's balance report re-encrypted
+        The endpoint must also be stable: a Laravel app's balance report re-encrypted
         a field and gained invoices between calls, so wildcard and false diverged
         though both ran the identical query. Require the baseline to reproduce first."""
         if not await reproduces_baseline(inp, prober, base_value, base_norm):
@@ -115,7 +115,7 @@ class LdapInjectionCheck(ActiveCheck):
             if w.transaction.status_code >= 400 or w.transaction.status_code != base_status:
                 return None
             # The false clause must narrow a query that ran, not crash it: a 500 from a
-            # date cast is not an empty filter (analytics.shaheenom.com, see
+            # date cast is not an empty filter (a Next.js app, see
             # answered_as_query).
             if not answered_as_query(f.transaction):
                 return None

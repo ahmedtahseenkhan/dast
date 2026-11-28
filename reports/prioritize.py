@@ -1,6 +1,6 @@
 """Deterministic finding prioritisation — a triage assistant without an LLM.
 
-A scan of a real application returns hundreds of findings (the humnews.pk run
+A scan of a real application returns hundreds of findings (a news site's run
 returned 239). "Which do I fix first?" is the question every operator asks next,
 and the honest answer is not "sort by severity" — a CRITICAL that is unverified,
 behind a login, and already marked *accepted risk* should sit below a verified HIGH
@@ -122,7 +122,7 @@ def prioritize(issue: dict, *, asset_criticality: str = "medium") -> Priority:
     # We never invent danger the evidence does not support. An inferred finding is
     # discounted even when its signal reproduced: a reproducible difference between
     # two responses is still only a difference (20 LDAP "injections" on
-    # app.nexusline.io were two validation errors that reproduced every time).
+    # a FastAPI app were two validation errors that reproduced every time).
     if issue.get("verified") and issue.get("provenance") != "inferred":
         score += 5.0
         factors.append("verified (reproducible evidence)")

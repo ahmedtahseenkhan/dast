@@ -117,7 +117,7 @@ class ContentDiscoveryCheck(SiteCheck):
                 # /login, /dashboard, /portal answering 200 is the product working.
                 continue
             if rel in ambiguous and status in (401, 403) and not is_login:
-                # A denial on a generically-named path says nothing: on shaheenom.com
+                # A denial on a generically-named path says nothing: on a Laravel app
                 # /user/login is the user/{id} route answering 403 for id="login", not
                 # a hidden admin console. For an ambiguous name only a login form or a
                 # 200 that calls itself administrative is reported; a curated admin

@@ -504,7 +504,7 @@ class Crawler:
             action = urljoin(base_url, form.get("action") or base_url)
             # A sign-out form is never an input: its fields carry the page's real
             # token, so the first baseline probe of it signs the scan out (Laravel's
-            # POST /logout on shaheenom.com).
+            # POST /logout on a Laravel app).
             if not self._allowed(action) or self._excluded(action):
                 continue
             location = InputLocation.BODY if method == "POST" else InputLocation.QUERY

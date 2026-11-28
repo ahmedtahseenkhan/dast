@@ -42,7 +42,7 @@ class ControlStatus(StrEnum):
     GAP = "gap"
     #: Every finding mapped to it was inferred, or not confirmed when replayed: a
     #: possible gap for a person to check, not evidence of one. Twenty inferred LDAP
-    #: findings made "gaps" of app.nexusline.io's injection controls, and all were
+    #: findings made "gaps" of a FastAPI app's injection controls, and all were
     #: false (detection/provenance.py, needs_manual_check).
     TO_CONFIRM = "to_confirm"
     #: The scan tested this control's concern and surfaced nothing.

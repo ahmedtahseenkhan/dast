@@ -3,7 +3,7 @@
 Requesting a sign-out URL — following its link, submitting its form, or sending it as
 the baseline of an injection test — destroys the scan's signed-in session, and the
 rest of the scan then tests the application signed out. The crawler never navigated
-to one, but a sign-out *form* still became an attack input: on shaheenom.com (Laravel)
+to one, but a sign-out *form* still became an attack input: on a Laravel app
 the layout's ``<form method="POST" action="/logout">`` with its hidden ``_token`` went
 into the active pass with the page's real token as the value, so the first baseline
 probe was a valid sign-out. This one predicate serves the crawler's navigation gate,

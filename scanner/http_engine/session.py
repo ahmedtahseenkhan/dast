@@ -131,7 +131,7 @@ class SessionKeeper:
         is signed out again after ``max_reauths`` renewals within ``reauth_window``
         probes: something in the probe stream keeps ending it, and logging in again
         would only loop. A scan signed out now and then is renewed whenever it needs
-        to be. (A lifetime cap of 3 gave up a healthy session: analytics.shaheenom.com
+        to be. (A lifetime cap of 3 gave up a healthy session: a Next.js app
         was signed out three times in a two-hour scan, every re-login worked, and the
         fourth sign-out was not even tried.)
         ``max_total_reauths`` — a ceiling on the logins one scan may send, so a

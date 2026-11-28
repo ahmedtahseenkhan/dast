@@ -4,7 +4,7 @@ A check reads a response and decides whether the target is vulnerable. That reas
 is only valid when the response *came from the application*. Behind a CDN, a WAF or a
 rate limiter, many responses do not: a Cloudflare 520 error page, an nginx 503 throttle,
 a "Just a moment..." challenge, a WAF block page. Reading those as application behaviour
-is the single largest source of false positives in the scanner (the NexusLine scan
+is the single largest source of false positives in the scanner (a GRC app's scan
 reported 27 Cloudflare 520 pages as application errors, and lost ~54 of 60 minutes
 treating them as rate limiting).
 

@@ -2,7 +2,7 @@
 
 A check stamps its class's CVSS vector on a finding, and most say PR:N: anyone can
 reach the weakness. In an authenticated scan that is a guess, and often wrong.
-app.nexusline.io's API answers 401 to a request without a session, yet its findings
+A FastAPI app's API answers 401 to a request without a session, yet its findings
 were scored as reachable by anyone (the GRC review of 2026-11-16).
 
 So after an authenticated scan each finding's request is sent once more with no

@@ -329,7 +329,7 @@ def build_brief(report: ScanReport, *, now: datetime | None = None) -> Executive
     total = len(open_findings)
     # The posture and the headline rest on what is settled: an inferred finding is
     # named beside them, as something to confirm, and never sets them. Twenty
-    # inferred LDAP findings made app.nexusline.io "High risk"; all were false.
+    # inferred LDAP findings made a FastAPI app "High risk"; all were false.
     settled = [f for f in open_findings if not _needs_check(f)]
     settled_counts = Counter(str(f.severity) for f in settled)
     unsettled_counts = Counter(str(f.severity) for f in open_findings if _needs_check(f))

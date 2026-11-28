@@ -78,7 +78,7 @@ class SriCheck(PassiveCheck):
         page_host = urlsplit(tx.url).netloc
         # Read the markup with comments (and script/style *contents*) stripped: a
         # <script src=…> inside an HTML comment is not loaded by the browser, so it
-        # carries no SRI risk — select2 commented out on shaheenom.com was reported.
+        # carries no SRI risk — select2 commented out on a Laravel app was reported.
         markup = page_markup(tx)
         scripts = self._collect(_SCRIPT, _SRC, markup, page_host)
         styles = self._collect_styles(markup, page_host)

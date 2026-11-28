@@ -232,7 +232,7 @@ def sets_password(inp: InjectableInput) -> bool:
 #: Query parameters a framework adds to its own requests as a cache key, whose value
 #: the application never reads: Next.js's ``_rsc`` (on every client navigation), and
 #: jQuery's ``_`` timestamp (``cache: false``). Tested as inputs, every check ran
-#: against them on every page — 78 of analytics.shaheenom.com's 337 inputs were
+#: against them on every page — 78 of a Next.js app's 337 inputs were
 #: ``_rsc`` — and they yielded only false findings (23 parameter-pollution Lows).
 _CACHE_BUSTER = re.compile(r"\d{12,14}")
 

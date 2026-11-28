@@ -375,7 +375,7 @@ def drop_session_ending(
 
     Whatever found it — a form, an endpoint mined from a script, an API definition —
     one baseline probe of a sign-out URL ends the session the scan is testing with
-    (scanner.session_ending); on shaheenom.com that probe was Laravel's
+    (scanner.session_ending); on a Laravel app that probe was Laravel's
     ``POST /logout`` with the page's real ``_token``."""
     skipped = list(dict.fromkeys(
         f"{i.method} {urlsplit(i.url).path or '/'}" for i in inputs if input_ends_session(i)))

@@ -135,7 +135,7 @@ class MalformedInputCheck(ActiveCheck):
                         "signal": "stack-trace" if leaked else "5xx",
                         # Say what the error showed: the remediation's stack-trace line,
                         # read on a 500 that showed none, was taken as a claim that one
-                        # leaked (analytics.shaheenom.com's handler returns a generic
+                        # leaked (a Next.js app's handler returns a generic
                         # message and an opaque error id).
                         "note": "The normal value returned cleanly; the malformed value "
                         "produced an unhandled error, reproduced. " + (

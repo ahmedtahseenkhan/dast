@@ -172,7 +172,7 @@ class CsrfTokenStrengthCheck(SiteCheck):
     It needs a *fresh-session* prober (``FreshSessionProber``): one token per session
     is the correct synchronizer-token shape (Laravel, Django, Rails), so two reads
     inside one reused session are identical by design and prove nothing — reporting
-    that was the shaheenom.com false positive (11 Medium). Without a fresh-session
+    that was a Laravel app's false positive (11 Medium). Without a fresh-session
     prober the check cannot tell the two apart, so it stays silent. Only GETs are sent.
     """
 

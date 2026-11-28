@@ -516,7 +516,7 @@ def _risk_posture(findings: list[Finding], complete: bool = True) -> tuple[str, 
     inferred ones that would rate higher ("20 high to confirm"), or "".
 
     An inferred finding needs a person to look before it means anything, so it does
-    not set the posture: twenty inferred LDAP findings made app.nexusline.io "High",
+    not set the posture: twenty inferred LDAP findings made a FastAPI app "High",
     and all were false (detection/provenance.py, needs_manual_check)."""
     settled = Counter(str(f.severity) for f in findings if not needs_manual_check(f))
     word, color = _posture_of(settled, complete)
@@ -583,7 +583,7 @@ def _compliance(summary: dict[str, int], findings: list[Finding], complete: bool
     del summary  # the gaps are read off the findings, settled ones apart
     # A gap is claimed from settled findings only. One that rests on inferred findings
     # alone reads "to confirm": twenty inferred LDAP findings put PCI DSS and GDPR "Gaps
-    # found" on app.nexusline.io's report, and all were false.
+    # found" on a FastAPI app's report, and all were false.
     settled = [f for f in findings if not needs_manual_check(f)]
     unsettled = [f for f in findings if needs_manual_check(f)]
 

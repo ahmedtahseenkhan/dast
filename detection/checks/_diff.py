@@ -71,7 +71,7 @@ def answered_as_query(tx: HttpTransaction) -> bool:
     A server error or a validation rejection is the input breaking something — a
     date cast, a type check — not a false condition being evaluated. Compared with a
     success, it differs completely, and that difference reads as a differential:
-    analytics.shaheenom.com answered ``from=2026-01-01*`` with data and
+    a Next.js app answered ``from=2026-01-01*`` with data and
     ``from=2026-01-01)(!(dast=dast))`` with a 500 from Postgres's date cast, and four
     date parameters were reported as LDAP injection (High). The crash is the
     malformed-input check's finding, not an injection."""
@@ -87,7 +87,7 @@ async def reproduces_baseline(
     endpoint: where the body changes on every request — a per-response nonce, a field
     re-encrypted each call, a list that keeps growing — two *identical* requests
     diverge as much as any payload pair, so a divergence proves nothing about whether
-    the input reached a query. shaheenom.com's balance report re-encrypted a field and
+    the input reached a query. A Laravel app's balance report re-encrypted a field and
     gained new invoices between calls, so two payloads that ran the same query still
     produced different pages and were read as LDAP injection. Resending the baseline
     value and requiring it to reproduce rules that out before a differential is trusted.

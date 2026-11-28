@@ -89,7 +89,7 @@ class SessionTokenQualityCheck(SiteCheck):
         # NEW session and the server mints a fresh identifier. Only then do "the same
         # id came back" or "the ids increment" mean a weak generator. Without it, the
         # scan's own session returns its one identifier repeatedly — which is expected,
-        # so the reused/sequential verdicts are suppressed (the shaheenom.com FP).
+        # so the reused/sequential verdicts are suppressed (a Laravel app's false positive).
         self._fresh = fresh_prober
 
     async def scan(
