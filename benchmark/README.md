@@ -6,17 +6,38 @@ verification-before-reporting claim: numbers, not adjectives.
 
 ## What it is
 
-A labeled corpus of **matched vulnerable / safe endpoint pairs** across the injection
-classes the engine targets, a harness that runs the real detection engine against
-every case, and an OWASP-Benchmark-style scorecard.
+A labeled corpus of **matched vulnerable / safe endpoint pairs**, a harness that runs
+the real detection engine against every case, and an OWASP-Benchmark-style scorecard.
+It measures 26 checks: the nine classic injections (SQLi incl. blind time-based on a
+no-match login, XSS, path traversal, command injection, SSTI, open redirect, CSS and
+mail-header injection, malformed input) and, since 2026-11-28, LDAP and NoSQL
+injection, parameter pollution, SSRF, JWT signature verification, XXE, missing and
+static anti-CSRF tokens, IDOR/BOLA, vertical privilege escalation, out-of-band SQL and
+command injection, stored XSS, CORS, username enumeration, account lockout and
+password-reset abuse (enumeration, Host-header poisoning, rate limit, token quality).
 
-- `target.py` — the labeled app. For each class, a `/vuln` endpoint that is genuinely
-  exploitable and a `/safe` endpoint that takes the same input and defends it
-  correctly. Intentionally vulnerable; localhost only.
-- `corpus.py` — the ground-truth labels: each case's endpoint, class, and whether it
-  is really vulnerable.
-- `harness.py` — runs the injection checks through the scope-guarded engine and
-  reduces the results to a per-category confusion matrix and metrics.
+- `target.py`, `target_injection.py`, `target_access.py`, `target_auth.py`,
+  `target_blind.py` — the labeled app. For each
+  class, a `/vuln` endpoint that is genuinely exploitable and a `/safe` endpoint that
+  defends the same input correctly. Vulnerable endpoints model the real engine (an
+  RFC 4515 LDAP filter, a `$where` expression, a real lxml parser, a real fetch), never
+  the scanner's own payload strings. Intentionally vulnerable; localhost only, with
+  fetches and external entities confined to loopback and a fixture file.
+- `corpus.py` — the ground-truth labels: each case's endpoint, class, shape and
+  whether it is really vulnerable. `precision-*` cases reproduce shapes that produced
+  false findings on client scans (a validation 422 echoing the bad character, a
+  per-request nonce, a Next.js page echoing its URL, a public catalogue, a page both
+  identities are offered, a 200 that refuses in words, a framework-defended form).
+- `harness.py` — runs the measured checks through the scope-guarded engine and
+  reduces the results to a per-category confusion matrix and metrics. A case has one
+  of the four check shapes: `active` (inject into a parameter), `passive` (read a
+  page), `site` (scan the host; the static-token check gets a fresh-session prober)
+  or `flow` (two identities — `alice` the admin as the primary session, `bob` a member
+  as the second — plus a credential-free caller and an in-process OAST collaborator).
+
+**Adding a case is the regression loop.** When a client scan or another vendor's
+report shows a miss or a false finding, reproduce it here as a case *before* fixing
+the check; the gate then keeps it fixed.
 - `scorecard.py` — renders the markdown report (`RESULTS.md`).
 
 Each category is scored as a binary classifier over the **whole** corpus, so a check

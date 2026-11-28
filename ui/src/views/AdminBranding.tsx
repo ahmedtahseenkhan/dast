@@ -1,6 +1,6 @@
 import { type ChangeEvent, type FormEvent, useEffect, useState } from 'react'
 import { api, hasRole } from '../api'
-import type { Branding, BrandingBody, BrandingField } from '../types'
+import type { Branding, BrandingBody, BrandingField, RelatedHostsSetting } from '../types'
 import { Card, errText, Notice } from '../ui'
 
 const MAX_LOGO_BYTES = 200 * 1024
@@ -158,5 +158,43 @@ function BrandingEditor() {
         <p className="hint">Approximate. Reports lay the cover out at page size.</p>
       </Card>
     </div>
+  )
+}
+
+/** Whether a scan of a domain name looks up the domain's other hosts in public
+ *  certificate logs, so the report can name the hosts it did not test. On by default;
+ *  some clients forbid sending their domain to third parties. */
+export function RelatedHostsSettingCard() {
+  const [setting, setSetting] = useState<RelatedHostsSetting | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const admin = hasRole('admin')
+  useEffect(() => { api.getRelatedHostsSetting().then(setSetting).catch((e) => setErr(errText(e))) }, [])
+  const toggle = async () => {
+    if (!setting) return
+    setSaving(true); setErr(null)
+    try { setSetting(await api.putRelatedHostsSetting(!setting.lookup_enabled)) }
+    catch (e) { setErr(errText(e)) }
+    finally { setSaving(false) }
+  }
+  return (
+    <Card title="Other hosts of the target" right={setting &&
+      <span className="muted" style={{ fontSize: 12 }}>{setting.source === 'default' ? 'default' : `set by ${setting.source === 'env' ? 'the deployment' : 'an admin'}`}</span>}>
+      <p className="muted" style={{ margin: '0 0 12px', fontSize: 13 }}>
+        After each scan of a domain name, NovaScan lists the domain's other live hosts in the report as
+        <b> not tested</b>, so nobody reads a clean report as covering them. Hosts the pages link to are always
+        listed. To find hosts nothing links to, it looks the domain up in public certificate logs
+        (crt.sh, Cert Spotter): <b>this sends the client's domain name to those services.</b> IP addresses and
+        localhost are never looked up.
+      </p>
+      <Notice error={err} />
+      {setting && (
+        <label style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+          <input type="checkbox" checked={setting.lookup_enabled} disabled={!admin || saving} onChange={toggle} />
+          <span>Look up other hosts in public certificate logs</span>
+          {!admin && <span className="hint">Only an admin can change this.</span>}
+        </label>
+      )}
+    </Card>
   )
 }

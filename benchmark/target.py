@@ -48,6 +48,43 @@ def sqli_safe(id: str = "1") -> HTMLResponse:
     return HTMLResponse(f"<html><body>Item {html.escape(id)}: Widget</body></html>")
 
 
+_LOGIN_USERS = {"admin", "editor"}
+
+
+def _login_query_seconds(user: str) -> float:
+    """How long MySQL would block running ``SELECT id FROM users WHERE user='<user>'``
+    with ``user`` spliced in unescaped. A SLEEP inside a subquery/derived table runs
+    once while FROM resolves, whatever matches; a bare ``AND SLEEP(n)`` runs only per
+    row the WHERE matches. Capped so a hostile value cannot hang the benchmark."""
+    m = re.search(r"(?i)sleep\(\s*(\d+)", user)
+    if not m:
+        return 0.0
+    seconds = min(int(m.group(1)), 5)
+    if re.search(r"(?i)select[^)]*sleep\(", user):
+        return float(seconds)
+    return float(seconds) if user.split("'", 1)[0] in _LOGIN_USERS else 0.0
+
+
+@app.get("/sqli/blind/vuln", response_class=HTMLResponse)
+def sqli_blind_vuln(user: str = "guest") -> HTMLResponse:
+    # Blind, time-based only: the page never shows an error or the query's result, and
+    # the injected username matches no row — the shape of a client's staff login. Only a
+    # row-independent sleep payload reveals it. (Sync endpoint: runs in a worker thread,
+    # so the sleep does not block the event loop.)
+    import time
+
+    delay = _login_query_seconds(user)
+    if delay:
+        time.sleep(delay)
+    return HTMLResponse("<html><body>Invalid username or password.</body></html>")
+
+
+@app.get("/sqli/blind/safe", response_class=HTMLResponse)
+def sqli_blind_safe(user: str = "guest") -> HTMLResponse:
+    # Parameterised: the username is bound as data, so no payload ever executes.
+    return HTMLResponse("<html><body>Invalid username or password.</body></html>")
+
+
 # ------------------------------------------------------------- reflected XSS
 @app.get("/xss/html/vuln", response_class=HTMLResponse)
 def xss_html_vuln(q: str = "") -> str:
@@ -180,6 +217,26 @@ def redirect_vuln(url: str = "/") -> HTMLResponse:
     return HTMLResponse("", status_code=302, headers={"location": location})
 
 
+_ALLOWED_REDIRECTS = ("https://github.com/acme/app", "https://blog.acme.test/")
+
+
+@app.get("/redirect/allowlist-substring")
+def redirect_allowlist_substring(to: str = "https://github.com/acme/app") -> HTMLResponse:
+    # An allow-list that only checks the URL *contains* an allowed one (Juice Shop's
+    # url.includes(allowed)): https://evil/?x=<allowed> passes.
+    if any(allowed in to for allowed in _ALLOWED_REDIRECTS):
+        return HTMLResponse("", status_code=302, headers={"location": to})
+    return HTMLResponse("Unrecognized target URL for redirect", status_code=406)
+
+
+@app.get("/redirect/allowlist-exact")
+def redirect_allowlist_exact(to: str = "https://github.com/acme/app") -> HTMLResponse:
+    # The same list, compared exactly: nothing but the listed URLs gets through.
+    if to in _ALLOWED_REDIRECTS:
+        return HTMLResponse("", status_code=302, headers={"location": to})
+    return HTMLResponse("Unrecognized target URL for redirect", status_code=406)
+
+
 @app.get("/redirect/safe")
 def redirect_safe(url: str = "/") -> HTMLResponse:
     # Allowlist relative paths only; an absolute/scheme URL is rejected to a default.
@@ -253,3 +310,16 @@ def methods_safe():  # type: ignore[no-untyped-def]
 @app.get("/healthz")
 def healthz() -> dict:
     return {"status": "ok"}
+
+
+# The checks beyond the classic injections: LDAP, NoSQL, parameter pollution, SSRF and
+# XXE; and access control, sessions and tokens. Kept in their own modules by theme.
+from .target_access import router as _access_router  # noqa: E402
+from .target_auth import router as _auth_router  # noqa: E402
+from .target_blind import router as _blind_router  # noqa: E402
+from .target_injection import router as _injection_router  # noqa: E402
+
+app.include_router(_injection_router)
+app.include_router(_access_router)
+app.include_router(_auth_router)
+app.include_router(_blind_router)

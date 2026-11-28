@@ -21,10 +21,40 @@ _SAME = 0.95
 _DIFFERENT = 0.90
 
 
+def echo_forms(injected: str) -> list[str]:
+    """The ways a page writes back a value it was sent: verbatim, HTML-escaped, and
+    percent-encoded as it sat in the request URL (upper- and lower-case hex, and with
+    ``+`` for spaces). Longest first, so a longer form is removed before a shorter
+    form inside it."""
+    from html import escape
+    from urllib.parse import quote, quote_plus
+
+    encoded = quote(injected, safe="")
+    forms = {
+        injected,
+        escape(injected, quote=True),
+        escape(injected, quote=False),
+        encoded,
+        re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), encoded),
+        quote_plus(injected, safe=""),
+        escape(encoded, quote=True),
+    }
+    return sorted((f for f in forms if f), key=len, reverse=True)
+
+
 def normalize(body: str, injected: str) -> str:
     """Strip the injected payload and collapse whitespace so reflection of the
-    payload itself doesn't masquerade as a page difference."""
-    return re.sub(r"\s+", " ", body.replace(injected, "")[:_MAX]).strip()
+    payload itself doesn't masquerade as a page difference.
+
+    Every echoed form is stripped, not only the verbatim one: a page that writes its
+    own URL back — a canonical link, ``og:url``, pagination, a Next.js RSC payload —
+    carries the payload percent-encoded, so two payloads left two different URLs in
+    otherwise identical pages and read as an LDAP filter differential (benchmark case
+    ``precision-hpp-nextjs-url-echo``, 2026-11-28). Removing our own value in any
+    encoding cannot hide the application's answer to it."""
+    for form in echo_forms(injected):
+        body = body.replace(form, "")
+    return re.sub(r"\s+", " ", body[:_MAX]).strip()
 
 
 def ratio(a: str, b: str) -> float:

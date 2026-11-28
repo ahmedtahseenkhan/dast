@@ -21,13 +21,17 @@ well clear of lockout thresholds. Runs once per host.
 
 from __future__ import annotations
 
-import re
-
 from scanner.transport import HttpTransaction, Prober
 
 from ..cvss import INFO_DISCLOSURE
 from ..engine import Finding, Severity
-from ._login_probe import LoginForm, find_login_form, is_lockout_or_throttle, submit
+from ._login_probe import (
+    LoginForm,
+    find_login_form,
+    is_lockout_or_throttle,
+    response_shape,
+    submit,
+)
 from .base import SiteCheck
 
 #: Sentinel returned by an observation when the target locked/throttled/blocked us.
@@ -70,15 +74,11 @@ class UserEnumerationCheck(SiteCheck):
 
     @staticmethod
     def _normalize(tx: HttpTransaction | None, username: str) -> tuple[int, str] | None:
-        if tx is None:
-            return None
-        body = tx.text or ""
         # Strip our own submitted username so its reflection can't fake a difference.
         # Whole-word only: a bare ``replace`` would corrupt substrings (removing
-        # "user" would turn "username" into "name" and cause a false positive).
-        body = re.sub(rf"\b{re.escape(username)}\b", "", body)
-        body = re.sub(r"\s+", " ", body).strip().lower()
-        return (tx.status_code, body)
+        # "user" would turn "username" into "name" and cause a false positive). The
+        # page's anti-CSRF token is masked, or the two baselines never match.
+        return response_shape(tx, strip=username, whole_word=True)
 
     async def _probe_enumeration(self, form: LoginForm, prober: Prober) -> list[Finding]:
         # The first real response is the throttle baseline: a throttle *phrase* already

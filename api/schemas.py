@@ -1666,3 +1666,16 @@ class BrandingOut(BaseModel):
     report_title: str
     prepared_for: str
     source: dict[str, Literal["settings", "env", "default"]]
+
+
+class RelatedHostsSettingIn(BaseModel):
+    """Whether a scan of a domain name looks up the domain's other hosts in public
+    certificate logs (crt.sh, Cert Spotter) to list them as not tested. The lookup
+    sends the target's registrable domain to those services."""
+
+    lookup_enabled: bool
+
+
+class RelatedHostsSettingOut(BaseModel):
+    lookup_enabled: bool
+    source: Literal["settings", "env", "default"]

@@ -22,6 +22,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 from dataclasses import fields, replace
 from datetime import UTC, datetime
@@ -201,7 +202,8 @@ def build_parser() -> argparse.ArgumentParser:
     remote.add_argument("--rate-limit", type=float, metavar="RPS",
                         help="Per-scan request-rate ceiling, 0 < RPS <= 100 (remote only).")
     remote.add_argument("--exclude-path", action="append", default=[], metavar="REGEX",
-                        help="Regex path exclusion (repeatable, remote only).")
+                        help="Regex path exclusion (repeatable): pages to keep the scan "
+                             "away from, such as a sign-out or a reset-the-data button.")
     remote.add_argument("--override-verification", action="store_true",
                         help="Admin only: scan a host the server has not verified "
                              "(audit-logged; remote only).")
@@ -359,10 +361,19 @@ def _dynamic_token_from_opts(opts: argparse.Namespace):  # type: ignore[no-untyp
     return DynamicTokenConfig(**raw)
 
 
-def _scope_from_target(target: str) -> ScopeConfig:
+def _scope_from_target(target: str, exclude_paths: list[str] | tuple[str, ...] = ()) -> ScopeConfig:
+    """One rule for the target's origin. ``exclude_paths`` are regexes (``re.search`` on
+    the path) the scan never requests — the local equivalent of a server scan's
+    exclusions, so a sign-out, a reset-the-database or a change-the-security-level page
+    can be kept out of a scan run from the command line."""
     parts = urlsplit(target)
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         raise ValueError("target must be an http(s) URL")
+    for pattern in exclude_paths:
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"--exclude-path {pattern!r} is not a valid regex: {exc}") from None
     port = parts.port or (443 if parts.scheme == "https" else 80)
     return ScopeConfig(
         rules=(
@@ -370,6 +381,7 @@ def _scope_from_target(target: str) -> ScopeConfig:
                 host=parts.hostname,
                 schemes=frozenset({parts.scheme}),
                 ports=frozenset({port}),
+                exclude_paths=tuple(exclude_paths),
             ),
         )
     )
@@ -473,7 +485,7 @@ async def _run(opts: argparse.Namespace) -> int:
         print("error: a target URL is required", file=sys.stderr)
         return 2
     try:
-        scope = _scope_from_target(opts.target)
+        scope = _scope_from_target(opts.target, opts.exclude_path)
         login = _login_from_opts(opts)
         secondary_login = _secondary_login_from_opts(opts, login)
         auth_headers = _auth_headers_from_opts(opts)
@@ -635,7 +647,7 @@ def _print_findings(findings, summary: dict, *, quiet: bool) -> None:  # type: i
 # Flags with no in-process meaning; a local scan refuses them rather than ignoring them.
 _REMOTE_ONLY = {
     "token": "--token", "ca_bundle": "--ca-bundle", "insecure": "--insecure",
-    "workspace": "--workspace", "rate_limit": "--rate-limit", "exclude_path": "--exclude-path",
+    "workspace": "--workspace", "rate_limit": "--rate-limit",
     "override_verification": "--override-verification", "fail_on_new": "--fail-on-new",
     "include_triaged": "--include-triaged",
     "timeout": "--timeout", "no_cancel_on_timeout": "--no-cancel-on-timeout",

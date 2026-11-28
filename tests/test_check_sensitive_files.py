@@ -64,3 +64,19 @@ async def test_gzip_backup_detected_by_magic() -> None:
     server = _Server({"backup.tar.gz": "\x1f\x8b\x08\x00rest-of-archive"})
     findings = await SensitiveFilesCheck().scan("https://app.example.com/", [], server)
     assert findings and findings[0].title == "Backup archive exposed"
+
+
+async def test_prometheus_metrics_exposure_detected() -> None:
+    # OWASP Juice Shop serves its Prometheus metrics publicly (recall suite, 2026-11-28).
+    server = _Server({"metrics": "# HELP http_requests_total Requests\n"
+                                 "# TYPE http_requests_total counter\n"
+                                 'http_requests_total{route="/rest/user/login"} 42\n'})
+    findings = await SensitiveFilesCheck().scan("https://app.example.com/", [], server)
+    assert [f.title for f in findings] == ["Prometheus metrics endpoint exposed"]
+    assert findings[0].severity == "low"
+
+
+async def test_a_page_called_metrics_is_not_prometheus() -> None:
+    page = "<html><body><h1>Our metrics</h1><p># HELP desk</p></body></html>"
+    server = _Server({"metrics": page})
+    assert await SensitiveFilesCheck().scan("https://app.example.com/", [], server) == []

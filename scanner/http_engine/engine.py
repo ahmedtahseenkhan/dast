@@ -211,6 +211,11 @@ def _shared_host(host: str) -> _SharedHost:
     return _SHARED_HOSTS.setdefault(loop, {}).setdefault(host, _SharedHost())
 
 
+#: Bounds on what :attr:`GuardedHttpEngine.issued_session_cookies` keeps.
+_MAX_ISSUED_COOKIE_NAMES = 20
+_MAX_ISSUED_COOKIE_VALUES = 30
+
+
 class GuardedHttpEngine:
     def __init__(
         self,
@@ -249,6 +254,13 @@ class GuardedHttpEngine:
         self.backoff_events: dict[str, int] = {}
         self.rate_limited_hosts: set[str] = set()
         self.edge_error_events: dict[str, int] = {}
+        #: Session-cookie values the target issued, by cookie name, in the order they
+        #: arrived (distinct consecutive values only; bounded). A session id that counts
+        #: up while the scan clicks through the app is predictable even inside one
+        #: session — DVWA's dvwaSession is issued by a form POST, never by the GET of
+        #: the site root the session check reads (recall suite, 2026-11-28). Held in
+        #: memory for the scan only; read by detection.checks.session_token_quality.
+        self.issued_session_cookies: dict[str, list[str]] = {}
         self._sleep = asyncio.sleep  # patched by tests to avoid real waits
         # Credentials carried in the query string (an API key in the URL). Merged per
         # request rather than set on the client — see ``set_default_query_param``.
@@ -442,7 +454,25 @@ class GuardedHttpEngine:
             self._host_not_before.pop(host, None)  # the one-shot hold is consumed
             shared.last_sent = self._host_last_sent[host] = loop.time()
 
+    def _record_issued_cookies(self, response: httpx.Response) -> None:
+        from scanner.session_cookie import is_session_cookie
+
+        for header in response.headers.get_list("set-cookie"):
+            pair = header.split(";", 1)[0]
+            name, _, value = pair.partition("=")
+            name, value = name.strip(), value.strip()
+            if not value or not is_session_cookie(name):
+                continue
+            seen = self.issued_session_cookies.get(name)
+            if seen is None:
+                if len(self.issued_session_cookies) >= _MAX_ISSUED_COOKIE_NAMES:
+                    continue
+                seen = self.issued_session_cookies[name] = []
+            if (not seen or seen[-1] != value) and len(seen) < _MAX_ISSUED_COOKIE_VALUES:
+                seen.append(value)
+
     def _record_response(self, host: str, response: httpx.Response) -> None:
+        self._record_issued_cookies(response)
         # Only an explicit refusal (429 Too Many Requests, 503 Service Unavailable)
         # means "slow down". Retry-After is honoured *on those* — RFC 6585/9110 define
         # it for 429 and 503. On any other status it is not a rate-limit signal: a CDN

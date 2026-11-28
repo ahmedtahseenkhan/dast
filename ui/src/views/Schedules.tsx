@@ -2,7 +2,7 @@ import { type FormEvent, useCallback, useEffect, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import { api, hasRole } from '../api'
 import type { Schedule, ScheduleBody, Target, Workspace } from '../types'
-import { Card, Empty, Icon, Notice, errText, fmtDateTime, relTime, relWhen } from '../ui'
+import { Card, Empty, Icon, Notice, Site, errText, fmtDateTime, relTime, relWhen } from '../ui'
 import { ReportSchedules } from './ReportSchedules'
 
 function cadence(s: Schedule): string {
@@ -88,7 +88,7 @@ function ScanSchedules() {
                 {items.map((s) => (
                   <tr key={s.id}>
                     <td>
-                      <div style={{ fontWeight: 600 }}>{targetName(s.target_id) ?? s.target ?? s.seed_url}</div>
+                      <div style={{ fontWeight: 600 }}>{targetName(s.target_id) ?? <Site url={s.seed_url} name={s.target} />}</div>
                       <div className="muted mono" style={{ fontSize: 12 }}>{s.seed_url}</div>
                       {s.target_id && <div className="hint">saved target — its login and API definition are used</div>}
                       {wsName(s.workspace_id) && <div className="muted" style={{ fontSize: 12 }}>workspace: {wsName(s.workspace_id)}</div>}

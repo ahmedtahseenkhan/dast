@@ -26,6 +26,30 @@ export const Icon = {
 }
 
 /* ------------------------------------------------------------- primitives */
+
+/** "host:port" of a URL, with the port only when it is not the scheme's default. */
+export function siteOf(url: string | null | undefined): string {
+  if (!url) return ''
+  try { return new URL(url).host } catch { return url }
+}
+
+/** A site's name with its port set apart as a tag, so the app on :3000 and its API
+ *  on :8000 never read as the same thing. A non-default port is always shown, even
+ *  when the scan's stored target name is the bare host. */
+export function Site({ url, name }: { url: string | null | undefined; name?: string | null }) {
+  let host = name || ''
+  let port = ''
+  try {
+    const u = new URL(url ?? '')
+    port = u.port
+    if (!host || host === u.hostname || host === u.host) host = u.hostname
+  } catch { host = host || url || '' }
+  return (
+    <span className="site">
+      {host}{port && <span className="port" title={`Port ${port}`}><span className="sr-only">, port </span>{port}</span>}
+    </span>
+  )
+}
 export function SeverityBadge({ severity }: { severity: string }) {
   const s = severity.toLowerCase()
   return <span className={`badge sev-${s}`}>{s}</span>

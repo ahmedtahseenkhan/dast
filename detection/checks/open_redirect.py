@@ -16,7 +16,7 @@ from scanner.transport import Prober, mutate
 
 from ..cvss import REDIRECT_PHISHING
 from ..engine import Severity
-from ..payloads.redirect import MARKER_HOST, REDIRECT_PAYLOADS
+from ..payloads.redirect import MARKER_HOST, REDIRECT_PAYLOADS, allowlist_bypass_payloads
 from .base import ActiveCheck, Finding, finding_for_input
 
 _REMEDIATION = (
@@ -60,7 +60,7 @@ class OpenRedirectCheck(ActiveCheck):
         return inp.location == InputLocation.HEADER and inp.name.lower() == "x-forwarded-host"
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
-        for payload in REDIRECT_PAYLOADS:
+        for payload in (*REDIRECT_PAYLOADS, *allowlist_bypass_payloads(inp.example_value or "")):
             if await self._redirects(inp, prober, payload) is None:
                 continue
             # Verify: reproduce the redirect.

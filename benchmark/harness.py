@@ -18,39 +18,112 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from detection.checks import (
     CommandInjectionCheck,
+    CorsCheck,
+    CsrfCheck,
+    CsrfTokenStrengthCheck,
     CssInjectionCheck,
+    HttpParameterPollutionCheck,
+    IdorCheck,
+    JwtActiveVerificationCheck,
+    LdapInjectionCheck,
     MailHeaderInjectionCheck,
     MalformedInputCheck,
+    NoSqlInjectionCheck,
+    OobCommandInjectionCheck,
+    OobSqlInjectionCheck,
     OpenRedirectCheck,
+    PasswordResetAbuseCheck,
     PathTraversalCheck,
     ReflectedXssCheck,
     SqlInjectionCheck,
+    SsrfCheck,
     SstiCheck,
+    StoredXssCheck,
+    UserEnumerationCheck,
+    VerticalPrivEscCheck,
+    WeakLockoutCheck,
+    XxeCheck,
 )
-from scanner.executor import Executor
+from oast import InMemoryCollaborator
+from scanner.executor import Executor, FreshSessionProber
 from scanner.http_engine import GuardedHttpEngine
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.scope import Authorization, ScopeConfig, ScopeManager, ScopeRule
+from scanner.transport import ProbeRequest
 
 from .corpus import CORPUS, Case
 
+#: The two identities flow checks run as (benchmark/target_access.py): the scan's
+#: primary session is the administrator, its second identity an ordinary member.
+_PRIMARY = {"Authorization": "Bearer alice"}
+_SECONDARY = {"Authorization": "Bearer bob"}
 
-def _checks() -> list:
-    """The injection checks the benchmark measures. Instantiated fresh per run."""
-    return [
-        SqlInjectionCheck(),
-        ReflectedXssCheck(),
-        PathTraversalCheck(),
-        CommandInjectionCheck(),
-        SstiCheck(),
-        OpenRedirectCheck(),
-        CssInjectionCheck(),
-        MailHeaderInjectionCheck(),
-        MalformedInputCheck(),
-    ]
+_LOCATIONS = {
+    "query": InputLocation.QUERY,
+    "body": InputLocation.BODY,
+    "path": InputLocation.PATH,
+}
+
+
+@dataclass
+class _Probers:
+    """Everything a check may be constructed with, for one case."""
+
+    primary: Executor
+    secondary: Executor
+    fresh: FreshSessionProber
+    oast: InMemoryCollaborator
+
+
+def _checks(kind: str, p: _Probers) -> list:
+    """The checks the benchmark measures for one case shape, built fresh per case.
+
+    Every measured check of a shape runs against every case of that shape, so a check
+    firing on another class's endpoint counts against it as a false positive."""
+    if kind == "active":
+        return [
+            SqlInjectionCheck(),
+            ReflectedXssCheck(),
+            PathTraversalCheck(),
+            CommandInjectionCheck(),
+            SstiCheck(),
+            OpenRedirectCheck(),
+            CssInjectionCheck(),
+            MailHeaderInjectionCheck(),
+            MalformedInputCheck(),
+            LdapInjectionCheck(),
+            NoSqlInjectionCheck(),
+            HttpParameterPollutionCheck(),
+            SsrfCheck(p.oast, poll_attempts=3, poll_delay=0.15),
+            OobSqlInjectionCheck(p.oast, poll_attempts=3, poll_delay=0.15),
+            OobCommandInjectionCheck(p.oast, poll_attempts=3, poll_delay=0.15),
+            JwtActiveVerificationCheck(),
+        ]
+    if kind == "passive":
+        return [CsrfCheck()]
+    if kind == "site":
+        # User enumeration before lockout: the lockout burst locks the probed account,
+        # and a locked account answers every username alike.
+        return [
+            CsrfTokenStrengthCheck(fresh_prober=p.fresh),
+            CorsCheck(),
+            UserEnumerationCheck(),
+            WeakLockoutCheck(),
+            PasswordResetAbuseCheck(),
+        ]
+    if kind == "flow":
+        return [
+            XxeCheck(p.oast, poll_attempts=3, poll_delay=0.15),
+            StoredXssCheck(),
+            # The fresh-session prober carries no credentials: the anonymous caller.
+            IdorCheck(secondary=p.secondary, anonymous=p.fresh),
+            VerticalPrivEscCheck(secondary=p.secondary),
+        ]
+    raise ValueError(f"unknown case kind {kind!r}")
 
 
 @dataclass(frozen=True)
@@ -158,31 +231,71 @@ def _manager(base: str) -> ScopeManager:
     return manager
 
 
-async def _run_case(base: str, case: Case, checks: list) -> CaseResult:
+def _engine(base: str, headers: dict[str, str] | None = None) -> GuardedHttpEngine:
+    # per_host_interval 0: localhost, no politeness pacing needed — keeps the run fast.
+    return GuardedHttpEngine(_manager(base), per_host_interval_seconds=0.0, headers=headers)
+
+
+def _about_case(finding, case: Case) -> bool:  # type: ignore[no-untyped-def]
+    """Whether a finding is about this case's subject: its parameter for an input
+    check, its page for a page, host or flow check (which report no parameter)."""
+    if case.kind == "active":
+        return finding.param == case.param
+    # A flow check may report where the effect lands (stored XSS: the page that serves
+    # the payload), so any of the case's own pages counts.
+    return urlsplit(finding.target_url).path in {case.path, *case.pages}
+
+
+async def _run_case(base: str, case: Case, oast: InMemoryCollaborator) -> CaseResult:
+    url = f"{base}{case.path}"
     inp = InjectableInput(
-        url=f"{base}{case.path}",
-        method="GET",
-        location=InputLocation.QUERY,
+        url=url,
+        method=case.method,
+        location=_LOCATIONS[case.location],
         name=case.param,
         example_value=case.example_value,
     )
+    pages = [f"{base}{p}" for p in (case.pages or (case.path,))]
     fired: set[str] = set()
-    # per_host_interval 0: localhost, no politeness pacing needed — keeps the run fast.
-    async with GuardedHttpEngine(_manager(base), per_host_interval_seconds=0.0) as engine:
-        prober = Executor(engine)
-        for check in checks:
-            if not check.applies_to(inp):
-                continue
-            findings = await check.run(inp, prober)
-            if any(f.param == case.param for f in findings):
-                fired.add(check.check_id)
+    async with (
+        _engine(base, _PRIMARY) as primary,
+        _engine(base, _SECONDARY) as secondary,
+        _engine(base) as fresh,
+    ):
+        probers = _Probers(Executor(primary), Executor(secondary),
+                           FreshSessionProber(fresh), oast)
+        for check in _checks(case.kind, probers):
+            if case.kind == "active":
+                if not check.applies_to(inp):
+                    continue
+                findings = await check.run(inp, probers.primary)
+            elif case.kind == "passive":
+                page = await probers.primary.send(ProbeRequest("GET", url))
+                findings = check.inspect(page.transaction) if page.transaction else []
+            elif case.kind == "site":
+                findings = await check.scan(base, pages, probers.primary)
+            else:
+                inputs = [inp] if case.param else []
+                findings = await check.run(inputs, pages, probers.primary)
+            # By the ids the findings carry: one check may report several kinds
+            # (password-reset-enumeration, -rate-limit, …), each its own category.
+            fired |= {f.check_id for f in findings if _about_case(f, case)}
     return CaseResult(case, frozenset(fired))
 
 
 async def run_benchmark(base: str) -> Scorecard:
-    """Run every case against the injection checks and score the results."""
-    checks = _checks()
-    results = [await _run_case(base, case, checks) for case in CORPUS]
+    """Run every case against the measured checks and score the results."""
+    from . import target_auth, target_blind, target_injection
+
+    # Logins count failures and the guestbook keeps entries; start every run clean.
+    target_auth.reset()
+    target_blind.reset()
+    oast = InMemoryCollaborator(f"{base}/oast")
+    target_injection.COLLABORATOR = oast  # the target records callbacks into it
+    try:
+        results = [await _run_case(base, case, oast) for case in CORPUS]
+    finally:
+        target_injection.COLLABORATOR = None
     return _score(results)
 
 

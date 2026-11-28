@@ -4,7 +4,7 @@ import { api, ApiError } from '../api'
 import type { ApiToken, AuditEvent, IntelRefreshResult, IntelSourceStatus, Role, SessionInfo, User } from '../types'
 import { Card, ConfirmDialog, CopyButton, Empty, fmtDateTime, Icon, Notice, relTime, relWhen } from '../ui'
 import { AUTH_SOURCE_LABEL, SessionTable } from './Account'
-import { AdminBranding } from './AdminBranding'
+import { AdminBranding, RelatedHostsSettingCard } from './AdminBranding'
 import { AdminSso } from './AdminSso'
 import { Integrations } from './Integrations'
 
@@ -28,14 +28,14 @@ export function Admin() {
       <div className="seg" role="tablist" style={{ marginBottom: 16 }}>
         {TABS.map((t) => (
           <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? 'on' : ''} onClick={() => setTab(t)}>
-            {t === 'users' ? 'Users' : t === 'tokens' ? 'API tokens' : t === 'sso' ? 'Single sign-on' : t === 'branding' ? 'Branding' : t === 'integrations' ? 'Integrations' : t === 'intel' ? 'Intel feed' : 'Audit log'}
+            {t === 'users' ? 'Users' : t === 'tokens' ? 'API tokens' : t === 'sso' ? 'Single sign-on' : t === 'branding' ? 'Reports & branding' : t === 'integrations' ? 'Integrations' : t === 'intel' ? 'Intel feed' : 'Audit log'}
           </button>
         ))}
       </div>
       {tab === 'users' && <Users />}
       {tab === 'tokens' && <Tokens />}
       {tab === 'sso' && <AdminSso />}
-      {tab === 'branding' && <AdminBranding />}
+      {tab === 'branding' && <div style={{ display: 'grid', gap: 16 }}><RelatedHostsSettingCard /><AdminBranding /></div>}
       {tab === 'integrations' && <Integrations />}
       {tab === 'intel' && <IntelFeed />}
       {tab === 'audit' && <Audit />}

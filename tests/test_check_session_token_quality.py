@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import json
 
+import pytest
+
 from detection.checks import SessionTokenQualityCheck
 from scanner.transport import HttpTransaction, ProbeRequest, ProbeResult
 
@@ -128,3 +130,62 @@ async def test_reused_id_in_one_session_is_not_predictability() -> None:
         "session-token-entropy",
     )
     assert findings == []
+
+
+async def test_same_set_cookie_twice_in_one_response_is_not_reuse() -> None:
+    # PHP often sends one session's Set-Cookie twice in the same response (DVWA does:
+    # httpx joins them with ", "). Counted twice, each fresh session looked like an id
+    # "reused across sessions" — a verified Medium on unique 128-bit ids (recall scan of
+    # DVWA, 2026-11-28). One identifier per session.
+    import secrets
+
+    def doubled(_n: int) -> str:
+        sid = secrets.token_hex(13)
+        return f"PHPSESSID={sid}; path=/, PHPSESSID={sid}; path=/"
+
+    assert _by_id(await _run(doubled), "session-token-entropy") == []
+
+
+async def test_reuse_across_sessions_still_proven_when_doubled() -> None:
+    same = "PHPSESSID=ab12cd34ef56ab12cd34ef56; path=/"
+    findings = _by_id(await _run(lambda _n: f"{same}, {same}"), "session-token-entropy")
+    assert findings and findings[0].evidence["issue"] == "reused"
+
+
+# ---------------------------------------------------- ids issued while the app is used
+def test_a_session_id_that_counts_up_is_predictable() -> None:
+    # DVWA's dvwaSession: issued by a form POST, 1, 2, 3 … (recall suite, 2026-11-28).
+    from detection.checks.session_token_quality import counting_session_ids
+
+    found = counting_session_ids({"dvwaSession": ["1", "2", "3", "4"]}, _BASE)
+    assert len(found) == 1
+    f = found[0]
+    assert f.param == "dvwaSession" and f.evidence["issue"] == "sequential"
+    assert f.verified is True and f.severity.value == "high"
+
+
+@pytest.mark.parametrize("values", [
+    ["7"],                                    # one id, seen once
+    ["7", "7", "7"],                          # one session's id, re-observed
+    ["12", "40000"],                          # two values prove no pattern
+    ["Zk7Qw3Vx9Lp2Rn8T", "Ab1Cd2Ef3Gh4Ij5K", "Wx2Yz3A4b5C6d7E8"],  # random
+    ["100", "90", "80"],                      # not rising
+    ["1000", "50000", "900000"],              # large jumps: not a counter
+])
+def test_no_counter_no_finding(values) -> None:  # type: ignore[no-untyped-def]
+    from detection.checks.session_token_quality import counting_session_ids
+
+    assert counting_session_ids({"sid": values}, _BASE) == []
+
+
+def test_the_engine_keeps_issued_session_ids_in_order() -> None:
+    import httpx
+
+    from scanner.http_engine.engine import GuardedHttpEngine
+    from scanner.scope import ScopeConfig, ScopeManager
+
+    engine = GuardedHttpEngine(ScopeManager(ScopeConfig(rules=())))
+    for n in ("1", "1", "2", "3"):
+        engine._record_issued_cookies(httpx.Response(200, headers=[
+            ("set-cookie", f"dvwaSession={n}; path=/"), ("set-cookie", "security=low")]))
+    assert engine.issued_session_cookies == {"dvwaSession": ["1", "2", "3"]}

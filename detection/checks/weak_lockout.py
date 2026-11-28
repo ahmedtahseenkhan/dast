@@ -28,6 +28,7 @@ from ._login_probe import (
     body_phrase_emerged,
     find_login_form,
     is_refusal_response,
+    response_shape,
     submit,
 )
 from .base import SiteCheck
@@ -41,9 +42,6 @@ _LOCKOUT_SIGNS = re.compile(
     r"|exceeded|slow down|captcha|attempts? (?:remaining|left)|remaining attempts",
     re.IGNORECASE,
 )
-#: A per-response value: an anti-CSRF token, a nonce, a request id. Long runs only, so
-#: a short counter ("3 attempts remaining" → "2") still makes two responses differ.
-_VOLATILE = re.compile(r"[A-Za-z0-9_\-+/=]{16,}")
 
 _REMEDIATION = (
     "Enforce progressive delays, account lockout, or CAPTCHA after a small number of "
@@ -95,11 +93,7 @@ class WeakLockoutCheck(SiteCheck):
         # CSRF token on every render, so comparing raw bodies made every response
         # "different" and the check could never fire on exactly the apps that do CSRF
         # properly.
-        shapes = {
-            (tx.status_code,
-             _VOLATILE.sub("<v>", re.sub(r"\s+", " ", (tx.text or "")).strip().lower()))
-            for tx in responses
-        }
+        shapes = {response_shape(tx) for tx in responses}
         return len(shapes) == 1
 
     def _finding(self, form: LoginForm, attempts: int) -> Finding:

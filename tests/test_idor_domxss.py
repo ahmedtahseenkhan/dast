@@ -71,6 +71,30 @@ async def test_idor_noop_without_second_identity() -> None:
     assert await IdorCheck(None).run([ID_INPUT], [], _ObjectApp(enforce=False)) == []
 
 
+class _SignInRequired:
+    """A caller with no credentials: the app sends it to sign in."""
+
+    async def send(self, probe) -> ProbeResult:
+        return ProbeResult(probe, _tx("please sign in to continue", status=401))
+
+
+async def test_public_object_not_flagged_when_anonymous_reads_it_too() -> None:
+    # A catalogue entry: both identities read object 5, a random id 404s (so the
+    # random-id control passes), and a visitor with no credentials reads it as well.
+    # Anyone may read it — public by design, not a broken authorization.
+    anyone = _ObjectApp(enforce=False)
+    findings = await IdorCheck(_ObjectApp(enforce=False), anonymous=anyone).run(
+        [ID_INPUT], [], _ObjectApp(enforce=False))
+    assert findings == []
+
+
+async def test_bola_still_reported_when_anonymous_is_refused() -> None:
+    findings = await IdorCheck(_ObjectApp(enforce=False), anonymous=_SignInRequired()).run(
+        [ID_INPUT], [], _ObjectApp(enforce=False))
+    assert findings and findings[0].check_id == "idor-bola"
+    assert findings[0].evidence["anonymous_caller"] == "refused or different (HTTP 401)"
+
+
 # ------------------------------------------------------------------- DOM XSS
 class _FakeRenderer:
     """Fires the sentinel only for fragment-injected payloads (a hash-sink app)."""

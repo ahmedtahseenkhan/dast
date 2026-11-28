@@ -123,6 +123,7 @@ from scanner.websocket import (
 from scheduling import Schedule, ScheduleSpec
 from storage import Database, Repository
 
+from . import related_hosts
 from .auth_identity import IdentityMixin
 
 # Legacy home of dynamic / allow_destructive / profile: the scan's ``result`` JSON
@@ -708,6 +709,19 @@ class AppState(IdentityMixin):
     @scope.setter
     def scope(self, manager: ScopeManager) -> None:
         self._global_scope = manager
+
+    async def _related_hosts(self, record: ScanRecord, lookup: asyncio.Task) -> dict:
+        """The related-hosts listing for ``record``'s result: the lookup started with
+        the scan, joined with the same-site origins its pages linked to."""
+        try:
+            looked_up = await lookup
+        except BaseException as exc:  # noqa: BLE001 — a listing never fails a scan
+            if isinstance(exc, asyncio.CancelledError) and not lookup.cancelled():
+                raise  # the scan itself is being cancelled
+            looked_up = {"root": related_hosts.lookup_root(record.seed_url),
+                         "status": f"failed: {type(exc).__name__}", "hosts": []}
+        return related_hosts.assemble(
+            self._scan_hosts(record), record.linked_origins_skipped, looked_up)
 
     def _scan_hosts(self, record: ScanRecord) -> list[str]:
         """The hosts this scan may reach: what its audit attestation covers."""
@@ -3646,6 +3660,23 @@ class AppState(IdentityMixin):
         )
 
     @staticmethod
+    def _counting_session_ids(
+        record: ScanRecord, engine: Any, findings: list[Finding]
+    ) -> list[Finding]:
+        """Session cookies the target issued with counting values. Never fails a scan,
+        and skips a cookie the site check already reported as predictable."""
+        from detection.checks.session_token_quality import counting_session_ids
+
+        try:
+            issued = getattr(engine, "issued_session_cookies", None) or {}
+            already = {f.param for f in findings if f.check_id == "session-token-entropy"
+                       and (f.evidence or {}).get("issue") in {"sequential", "reused"}}
+            return [f for f in counting_session_ids(issued, record.seed_url)
+                    if f.param not in already]
+        except Exception:  # noqa: BLE001 — an extra verdict must never fail a scan
+            return []
+
+    @staticmethod
     def _detect_stack(crawl_stack: list[dict], engine: Any, findings: list[Finding]) -> list[dict]:
         """Merge the stack evidence of one scan. Never fails a scan."""
         from scanner.stack import StackObserver
@@ -3798,6 +3829,12 @@ class AppState(IdentityMixin):
         # The detection engine while it runs: a hard stop or a queue-level kill reads
         # what it had found so far from it, instead of losing the whole scan.
         live: dict[str, Any] = {"engine": None, "saved": False}
+        # The target domain's other hosts, from the public certificate logs: started
+        # now so the logs answer while the crawl runs, read when the result is built
+        # (api/related_hosts.py). Never fails the scan.
+        related_lookup = asyncio.create_task(related_hosts.lookup(
+            record.seed_url, enabled=related_hosts.lookup_setting(self)["enabled"],
+            timeout=related_hosts.LOOKUP_TIMEOUT_SECONDS))
         try:
             if record.definition_error:
                 record.status = "failed"
@@ -4126,6 +4163,16 @@ class AppState(IdentityMixin):
                         anonymous_prober = RetryingProber(
                             anonymous_prober, throttle, "anonymous-caller"
                         )
+                    # IDOR's public-object control: when a second identity is set, the
+                    # same object is also asked for with no credentials at all. Its own
+                    # engine (fresh jar, no token), as for the anonymous API caller.
+                    idor_anonymous: Prober | None = None
+                    if idor_secondary is not None:
+                        idor_anonymous = anonymous_prober or RetryingProber(
+                            Executor(await extra.enter_async_context(
+                                self._engine_for(record))),
+                            throttle, "anonymous-caller",
+                        )
                     # A prober that opens a new session per request (own engine, own
                     # jar), for the session-id and anti-CSRF-token checks that must
                     # compare a value across independent sessions. Active web scans
@@ -4151,6 +4198,7 @@ class AppState(IdentityMixin):
                             fresh_prober=fresh_prober,
                             graphql_schema=record.graphql_schema,
                             resolve_cname=resolve_cname_chain,
+                            idor_anonymous=idor_anonymous,
                         )
                         if record.active
                         else LocalDetectionEngine(
@@ -4243,6 +4291,10 @@ class AppState(IdentityMixin):
                         record, post, "authenticated-coverage comparison",
                         lambda: self._auth_coverage_finding(record, scan_endpoints), []),
                         *findings]
+                # A session id the target re-issued counting up while the scan used
+                # the app: read off every response the engine received, which the
+                # site check (one GET of the root) never sees.
+                findings = [*findings, *self._counting_session_ids(record, engine, findings)]
                 record.findings = findings
                 # What the target runs on, for fixes written in its own syntax: the
                 # crawl's signals, the session's cookie names, and the proving
@@ -4323,6 +4375,9 @@ class AppState(IdentityMixin):
                     "use your host's address)." if unreachable else None
                 ),
                 "coverage_warnings": self.coverage_warnings(record),
+                # The hosts of the target's domain this scan did not test: where it
+                # stopped, stated in the report (api/related_hosts.py).
+                "related_hosts": await self._related_hosts(record, related_lookup),
                 "oast": self.oast_status(record),
                 "reverified": reverified,
                 "backoff_events": dict(record.backoff_events),
@@ -4401,6 +4456,8 @@ class AppState(IdentityMixin):
             }
             raise
         finally:
+            if not related_lookup.done():
+                related_lookup.cancel()  # a failed or cancelled scan stops the lookup
             record.finished_at = _utcnow()
             self.repo.update_scan(
                 record.id,

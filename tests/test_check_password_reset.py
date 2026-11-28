@@ -129,3 +129,20 @@ async def test_noisy_endpoint_does_not_enumerate() -> None:
         return 200, f"Request received. ref={counter['n']}", {}
 
     assert "enumeration" not in _subtypes(await _run(responder))
+
+
+def test_the_forms_own_action_is_not_a_reset_token() -> None:
+    # A reset form posting to /reset/password re-renders with that action; the
+    # "/reset/<token>" pattern read "password" as the token, and the same "token" on
+    # every response was reported as reused (benchmark, 2026-11-28).
+    from detection.checks.password_reset import PasswordResetAbuseCheck
+    from scanner.transport import HttpTransaction
+
+    html = ('<form method="post" action="/reset/password"><input type="email" '
+            'name="email"></form><p>If an account exists, we sent a link.</p>')
+    tx = HttpTransaction("POST", "https://app.example.com/reset/password", 200, {}, html, 1.0)
+    action = "https://app.example.com/reset/password"
+    assert PasswordResetAbuseCheck._extract_tokens(tx, action) == []
+    shown = html + '<a href="/reset/confirm?token=Q9f3Kx">Continue</a>'
+    tx2 = HttpTransaction("POST", "https://app.example.com/reset/password", 200, {}, shown, 1.0)
+    assert PasswordResetAbuseCheck._extract_tokens(tx2, action) == ["Q9f3Kx"]

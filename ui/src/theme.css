@@ -102,6 +102,12 @@ a { color: var(--link); text-decoration: none; }
 a:hover { color: var(--accent-2); }
 :root[data-theme='light'] a:hover { color: #9a330a; }
 code, .mono { font-family: var(--font-mono); }
+/* A site's port, set apart: two apps on one address differ only here. */
+.site { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; max-width: 100%; }
+.port { font: 600 0.82em/1 var(--font-mono); color: var(--ink); padding: 2px 5px; border: 1px solid var(--ink-3);
+  border-radius: var(--r-sm); flex: none; letter-spacing: 0.02em; align-self: center; }
+.port::before { content: ':'; color: var(--ink-3); margin-right: 1px; }
+h2 .port { font-size: 0.6em; padding: 3px 7px; }
 code { font-size: 0.92em; }
 ::selection { background: color-mix(in srgb, var(--accent) 34%, transparent); }
 
@@ -840,4 +846,17 @@ a.cell:hover { outline: 2px solid var(--ink); outline-offset: 1px; }
 @media (max-width: 1080px) {
   .scan-layout { grid-template-columns: minmax(0, 1fr); }
   .scan-brief { position: static; max-height: none; }
+}
+
+/* Related hosts: below a phone width each row stacks — host and its button on one
+   line, where it was found and its addresses under it — instead of scrolling sideways. */
+@media (max-width: 640px) {
+  table.rel-hosts thead { display: none; }
+  table.rel-hosts tr { display: grid; grid-template-columns: minmax(0, 1fr) auto;
+    border-bottom: 1px solid var(--line-2); padding: 8px 0; }
+  table.rel-hosts tbody tr:last-child { border-bottom: 0; }
+  table.rel-hosts td { border: 0; padding: 2px 4px; min-width: 0; overflow-wrap: anywhere; }
+  table.rel-hosts td.rel-host { grid-column: 1; grid-row: 1; }
+  table.rel-hosts td.rel-act { grid-column: 2; grid-row: 1; }
+  table.rel-hosts td.rel-src, table.rel-hosts td.rel-addr { grid-column: 1 / -1; font-size: 12px; }
 }

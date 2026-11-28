@@ -4,7 +4,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { api, hasRole } from '../api'
 import type { Scan } from '../types'
 import {
-  Card, Empty, Icon, Notice, SevChips, StatusPill, clickableProps, friendlyError, relTime, usePolling,
+  Card, Empty, Icon, Notice, SevChips, Site, StatusPill, clickableProps, friendlyError, relTime, siteOf, usePolling,
 } from '../ui'
 
 const RUNNING = new Set(['queued', 'running', 'cancelling'])
@@ -73,9 +73,9 @@ export function Scans() {
                 const reason = friendlyError(s.error) || friendlyError(s.result?.stop_reason)
                 return (
                   <tr key={s.id} className="clickable"
-                    {...clickableProps(() => nav(`/scans/${s.id}`), `Open scan of ${s.target ?? s.seed_url}`)}>
+                    {...clickableProps(() => nav(`/scans/${s.id}`), `Open scan of ${siteOf(s.seed_url)}`)}>
                     <td>
-                      <div style={{ fontWeight: 600 }}>{s.target ?? s.seed_url}</div>
+                      <div style={{ fontWeight: 600 }}><Site url={s.seed_url} name={s.target} /></div>
                       <div className="muted mono" style={{ fontSize: 12 }}>{s.seed_url}</div>
                     </td>
                     <td>

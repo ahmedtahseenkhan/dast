@@ -675,12 +675,15 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     fresh_prober: Prober | None = None,
     graphql_schema: dict | None = None,
     resolve_cname=None,
+    idor_anonymous: Prober | None = None,
 ) -> LocalDetectionEngine:
     """The default check catalog.
 
     ``oast`` enables the out-of-band checks (SSRF, blind cmdi, blind SQLi, blind XXE).
     ``idor_secondary`` — a prober authenticated as a *second* identity — enables the
-    IDOR/BOLA differential. ``dom_renderer`` — a browser renderer — enables DOM XSS.
+    IDOR/BOLA differential; ``idor_anonymous`` — a prober with no credentials — lets it
+    rule out objects anyone may read (a public catalogue is not BOLA). ``dom_renderer``
+    — a browser renderer — enables DOM XSS.
     Each is omitted when its collaborator is absent.
 
     ``allow_destructive`` — when True, adds the DESTRUCTIVE checks (default-credential
@@ -771,7 +774,7 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     flow_checks: list[FlowCheck] = [
         StoredXssCheck(),
         XxeCheck(oast),
-        IdorCheck(idor_secondary),
+        IdorCheck(idor_secondary, idor_anonymous),
         AuthorizationBypassCheck(),
         VerticalPrivEscCheck(idor_secondary, api_operations),
         DomXssCheck(dom_renderer),

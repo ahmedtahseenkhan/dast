@@ -119,8 +119,16 @@ class SessionTokenQualityCheck(SiteCheck):
                 res = await self._fresh.send(ProbeRequest("GET", base_url))
                 if not res.ok or res.transaction is None:
                     continue
+                # One identifier per session: the last Set-Cookie of each name, which
+                # is the one a browser keeps. PHP often sends the same Set-Cookie twice
+                # in one response (DVWA does), and counting both read one session's id
+                # as "reused across sessions" — a verified Medium on unique ids (recall
+                # scan of DVWA, 2026-11-28).
+                this_session: dict[str, str] = {}
                 for setcookie in _session_setcookies(res.transaction):
                     name, _ = _cookie_value(setcookie)
+                    this_session[name] = setcookie
+                for name, setcookie in this_session.items():
                     observed.setdefault(name, []).append(setcookie)
                     proof_tx = res.transaction
             return observed, proof_tx, True
@@ -298,3 +306,56 @@ class SessionTokenQualityCheck(SiteCheck):
         if not isinstance(header, dict) or "alg" not in header or not isinstance(claims, dict):
             return False
         return "exp" not in claims
+
+
+def counting_session_ids(
+    issued: dict[str, list[str]], base_url: str
+) -> list[Finding]:
+    """A session identifier the target re-issued with values that count up.
+
+    ``issued`` is what the scan's engine saw (``issued_session_cookies``): each name's
+    values in arrival order, distinct consecutive values only. A per-session id the
+    framework mints once is seen once (or the same value again), so this never reads
+    one session's id as many — the false positive :meth:`SessionTokenQualityCheck._collect`
+    guards against. Three or more distinct numeric values rising in small steps are a
+    counter, and a counter is guessable: an attacker who sees their own id knows the
+    next user's. DVWA's ``dvwaSession`` (weak_id) is issued this way, by a form POST."""
+    out: list[Finding] = []
+    for name, values in issued.items():
+        distinct = list(dict.fromkeys(values))
+        if len(distinct) < 3 or not all(v.isdigit() for v in distinct):
+            continue
+        nums = [int(v) for v in distinct]
+        steps = [b - a for a, b in zip(nums, nums[1:], strict=False)]
+        if not all(0 < s <= 1000 for s in steps):
+            continue
+        out.append(Finding(
+            check_id="session-token-entropy",
+            title="Predictable or low-entropy session identifier",
+            severity=Severity.HIGH,
+            confidence=0.85,
+            cwe="CWE-330",
+            cvss=CREDENTIAL_ATTACK_ENABLER,
+            target_url=base_url,
+            param=name,
+            location="cookie",
+            method="GET",
+            owasp="A07:2021 Identification and Authentication Failures",
+            evidence={
+                "subtype": "entropy",
+                "cookie": name,
+                "issue": "sequential",
+                "values_observed": distinct[:6],
+                "detail": (
+                    f"The target issued {name} with values that rise by small steps "
+                    f"({', '.join(distinct[:6])}) as the scan used the application, so "
+                    "the next value — another user's session — can be guessed."
+                ),
+            },
+            remediation=(
+                "Generate session identifiers with a cryptographically secure random "
+                "generator (at least 128 bits), never a counter, timestamp or hash of one."
+            ),
+            verified=True,
+        ))
+    return out

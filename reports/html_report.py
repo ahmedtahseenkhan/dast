@@ -701,6 +701,59 @@ def _coverage_panel(report: ScanReport) -> str:
   </div>"""
 
 
+def _related_hosts_panel(report: ScanReport) -> str:
+    """The target domain's other hosts, which this scan did not test.
+
+    A report states where the scan stopped, not only what it found: in a client
+    engagement (2026-11-28) another vendor's critical finding on a subdomain read as a
+    contradiction of a report that never said the host was out of scope. Listing a
+    host here tests nothing on it (api/related_hosts.py)."""
+    related = (report.stats or {}).get("related_hosts") or {}
+    hosts = related.get("hosts") or []
+    root = str(related.get("root") or "")
+    lookup = str(related.get("lookup") or "")
+    if not hosts and not root:
+        return ""  # an IP or localhost target with no linked hosts: nothing to say
+    tested = escape(report.target or report.seed_url)
+    if lookup == "off":
+        how = ("The public certificate-log lookup is switched off for this deployment, so "
+               "only hosts the scanned pages link to are listed.")
+    elif lookup.startswith(("failed", "partial")):
+        how = (f"The public certificate logs could not be fully read ({escape(lookup)}), so "
+               "this list may be incomplete.")
+    else:
+        how = ("Found in links on the scanned pages, public certificate logs and DNS; only "
+               "hosts that resolve today are listed.")
+    if not hosts:
+        return f"""
+  <div class="panel">
+    <h2 class="sec">Other hosts of {escape(root)}</h2>
+    <p class="desc" style="margin:0">No other live host of <b>{escape(root)}</b> was found.
+      {how}</p>
+  </div>"""
+    rows = "".join(
+        f"<tr><td class='mono'>{escape(h.get('host', ''))}</td>"
+        f"<td>{escape(', '.join(h.get('sources') or []))}</td>"
+        f"<td class='mono' style='font-size:12px'>"
+        f"{escape(', '.join((h.get('addresses') or [])[:3]))}</td></tr>"
+        for h in hosts)
+    more = int(related.get("more") or 0)
+    more_html = (f"<p class='muted' style='font-size:12px;margin:8px 0 0'>…and {more} more "
+                 "not listed.</p>" if more else "")
+    domain = escape(root) if root else "this site"
+    return f"""
+  <div class="panel">
+    <h2 class="sec">Other hosts of {domain} — not tested</h2>
+    <p class="desc" style="margin:0 0 12px">This scan tested <b>{tested}</b> only. The
+      hosts below belong to the same domain but were outside its scope, so
+      <b>nothing on them was tested</b>: this report says nothing about their security,
+      and a finding reported elsewhere for one of them does not contradict it. To assess
+      one, scan it as its own target with authorization for it. {how}</p>
+    <table class="brk"><tr><th>Host</th><th>How it was found</th><th>Addresses</th></tr>
+      {rows}</table>{more_html}
+  </div>"""
+
+
 def _analysis(report: ScanReport, findings: list[Finding], summary: dict[str, int]) -> str:
     total = summary.get("total", 0)
     seed = escape(report.target or report.seed_url)
@@ -1530,6 +1583,7 @@ def render_html(report: ScanReport) -> str:
   {_network_panel(report)}
   {compliance_html}
   {_coverage_panel(report)}
+  {_related_hosts_panel(report)}
   {filters_html}
 
   {_masvs_panel(report)}

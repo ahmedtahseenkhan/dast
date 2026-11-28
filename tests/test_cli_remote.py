@@ -570,3 +570,18 @@ def test_remote_cancel(capsys) -> None:  # type: ignore[no-untyped-def]
 def test_remote_subcommand_requires_server(capsys) -> None:  # type: ignore[no-untyped-def]
     assert main(["remote", "status", SID]) == 2
     assert "NOVASCAN_SERVER" in capsys.readouterr().err
+
+
+def test_exclude_path_applies_to_a_local_scan() -> None:
+    # A local scan keeps away from the paths it is told to (DVWA's setup.php resets
+    # the database; security.php changes the level under test).
+    from cli.main import _scope_from_target
+
+    scope = _scope_from_target("http://127.0.0.1:27313/", ["^/setup\\.php", "^/logout"])
+    assert scope.rules[0].exclude_paths == ("^/setup\\.php", "^/logout")
+
+
+def test_bad_exclude_path_is_a_clean_error(capsys) -> None:  # type: ignore[no-untyped-def]
+    code = main([TARGET, "--authorized-by", "t", "--exclude-path", "([", "--quiet"])
+    assert code == 2
+    assert "not a valid regex" in capsys.readouterr().err

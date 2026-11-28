@@ -1,7 +1,8 @@
-"""Organisation settings edited from the dashboard: report branding.
+"""Organisation settings edited from the dashboard: report branding, and whether
+scans look up the target domain's other hosts in public certificate logs.
 
-Roles (``_required_role``): ``GET /settings/branding`` is any signed-in user (the
-report preview shows it); ``PUT`` is admin.
+Roles (``_required_role``): ``GET /settings/*`` is any signed-in user (the report
+preview shows the branding); ``PUT`` is admin.
 
 Precedence per field: a non-empty stored value, else the ``DAST_REPORT_*``
 environment variable, else empty. ``source`` in the response says which one won, so
@@ -18,7 +19,13 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
-from .schemas import BrandingIn, BrandingOut
+from . import related_hosts
+from .schemas import (
+    BrandingIn,
+    BrandingOut,
+    RelatedHostsSettingIn,
+    RelatedHostsSettingOut,
+)
 
 router = APIRouter()
 
@@ -128,3 +135,27 @@ async def put_branding(payload: BrandingIn, request: Request) -> BrandingOut:
         fields=sorted(k for k, v in value.items() if v),
     )
     return BrandingOut(**effective_branding(m.state))
+
+
+def _related_hosts_out(st: Any) -> RelatedHostsSettingOut:
+    setting = related_hosts.lookup_setting(st)
+    return RelatedHostsSettingOut(lookup_enabled=setting["enabled"], source=setting["source"])
+
+
+@router.get("/settings/related-hosts", response_model=RelatedHostsSettingOut)
+async def get_related_hosts_setting() -> RelatedHostsSettingOut:
+    return _related_hosts_out(_m().state)
+
+
+@router.put("/settings/related-hosts", response_model=RelatedHostsSettingOut)
+async def put_related_hosts_setting(
+    payload: RelatedHostsSettingIn, request: Request
+) -> RelatedHostsSettingOut:
+    m = _m()
+    actor = m._caller(request)["id"]
+    m.state.repo.set_setting(related_hosts.SETTING_KEY,
+                             {"lookup_enabled": payload.lookup_enabled}, updated_by=actor)
+    # Audited: switching it on starts sending client domains to third-party logs.
+    m.state.audit.record("settings.related_hosts_updated", actor=actor,
+                         lookup_enabled=payload.lookup_enabled)
+    return _related_hosts_out(m.state)

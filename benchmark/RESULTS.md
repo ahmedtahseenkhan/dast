@@ -2,20 +2,37 @@
 
 True-positive / false-positive rates against a labeled corpus of matched **vulnerable** and **safe** endpoints. Each category is scored as a binary classifier over the whole corpus, so a check firing on the wrong class counts as a false positive. The **Youden score** (recall − false-positive rate) is the same summary OWASP Benchmark reports: 1.0 is perfect, 0.0 is guessing.
 
-_Generated 2026-07-28._
+_Generated 2026-11-28._
 
 | Category | Cases | TP | FN | FP | TN | Recall | FP rate | Precision | Youden |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| command-injection | 24 | 1 | 0 | 0 | 23 | 100.0% | 0.0% | 100.0% | 1.000 |
-| css-injection | 24 | 1 | 0 | 0 | 23 | 100.0% | 0.0% | 100.0% | 1.000 |
-| mail-injection | 24 | 1 | 0 | 0 | 23 | 100.0% | 0.0% | 100.0% | 1.000 |
-| malformed-input | 24 | 1 | 0 | 0 | 23 | 100.0% | 0.0% | 100.0% | 1.000 |
-| open-redirect | 24 | 1 | 0 | 0 | 23 | 100.0% | 0.0% | 100.0% | 1.000 |
-| path-traversal | 24 | 1 | 0 | 0 | 23 | 100.0% | 0.0% | 100.0% | 1.000 |
-| sqli | 24 | 1 | 0 | 0 | 23 | 100.0% | 0.0% | 100.0% | 1.000 |
-| ssti | 24 | 1 | 0 | 0 | 23 | 100.0% | 0.0% | 100.0% | 1.000 |
-| xss | 24 | 4 | 0 | 0 | 20 | 100.0% | 0.0% | 100.0% | 1.000 |
-| **overall** | 216 | 12 | 0 | 0 | 204 | 100.0% | 0.0% | 100.0% | **1.000** |
+| command-injection | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| command-injection-oob | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| cors | 79 | 2 | 0 | 0 | 77 | 100.0% | 0.0% | 100.0% | 1.000 |
+| csrf-missing | 79 | 2 | 0 | 0 | 77 | 100.0% | 0.0% | 100.0% | 1.000 |
+| csrf-static | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| css-injection | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| idor | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| jwt | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| ldap-injection | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| mail-injection | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| malformed-input | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| nosql-injection | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| open-redirect | 79 | 2 | 0 | 0 | 77 | 100.0% | 0.0% | 100.0% | 1.000 |
+| parameter-pollution | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| password-reset | 79 | 3 | 0 | 0 | 76 | 100.0% | 0.0% | 100.0% | 1.000 |
+| path-traversal | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| privilege-escalation | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| sqli | 79 | 2 | 0 | 0 | 77 | 100.0% | 0.0% | 100.0% | 1.000 |
+| sqli-oob | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| ssrf | 79 | 2 | 0 | 0 | 77 | 100.0% | 0.0% | 100.0% | 1.000 |
+| ssti | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| stored-xss | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| user-enumeration | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| weak-lockout | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| xss | 79 | 4 | 0 | 0 | 75 | 100.0% | 0.0% | 100.0% | 1.000 |
+| xxe | 79 | 1 | 0 | 0 | 78 | 100.0% | 0.0% | 100.0% | 1.000 |
+| **overall** | 2054 | 36 | 0 | 0 | 2018 | 100.0% | 0.0% | 100.0% | **1.000** |
 
 **Mean Youden score across categories: 1.000**
 

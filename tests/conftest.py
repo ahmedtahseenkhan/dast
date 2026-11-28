@@ -18,6 +18,10 @@ os.environ.setdefault("DAST_EGRESS_RESOLVE", "0")
 # The checks that drive a real browser would open the fictional hosts for real;
 # tests that want them set DAST_BROWSER_CHECKS=1 against a local server.
 os.environ.setdefault("DAST_BROWSER_CHECKS", "0")
+# A scan of a domain name looks up its sibling hosts in public certificate logs
+# (api/related_hosts.py); the fictional hosts must never reach crt.sh. The module's own
+# tests inject a fake discover().
+os.environ.setdefault("DAST_RELATED_HOST_LOOKUP", "0")
 
 import pytest  # noqa: E402
 
@@ -117,3 +121,19 @@ def _scores_agree_with_severity(monkeypatch):  # type: ignore[no-untyped-def]
     yield
     assert not misses, ("findings whose CVSS contradicts their severity; give the branch a "
                         "vector in detection/scoring.py:\n  " + "\n  ".join(sorted(set(misses))))
+
+
+@pytest.fixture(autouse=True)
+def _no_live_host_discovery(monkeypatch):  # type: ignore[no-untyped-def]
+    """The related-hosts lookup (api/related_hosts.py) queries crt.sh, Cert Spotter and
+    DNS. DAST_RELATED_HOST_LOOKUP=0 is not enough on its own: a stored setting wins
+    over the environment, so a test that switches it on must not send a later test's
+    fictional hosts to the internet. Every test gets a discover() that fails at once;
+    tests of the lookup install their own fake over it."""
+
+    async def _offline(root: str, **_kw):  # type: ignore[no-untyped-def]
+        raise RuntimeError("network discovery is disabled in tests")
+
+    # Only the package-level name the lookup imports: tests of recon.discovery itself
+    # call the module's own discover() with stubbed sources.
+    monkeypatch.setattr("recon.discover", _offline)

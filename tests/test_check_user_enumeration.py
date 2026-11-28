@@ -98,3 +98,32 @@ async def test_username_reflection_is_normalized_away() -> None:
         return 200, f"Login failed for {username}. Please try again."
 
     assert await _run(responder) == []
+
+
+def _with_fresh_token(message: str) -> str:
+    """A framework login re-rendered with a fresh anti-CSRF token, as Laravel, Django
+    and Rails do on every response."""
+    import secrets
+
+    return (f"<form method='post' action='/login'><input type='hidden' name='_token' "
+            f"value='{secrets.token_urlsafe(24)}'><p>{message}</p></form>")
+
+
+async def test_enumeration_detected_despite_fresh_csrf_token_per_response() -> None:
+    # Regression (benchmark case user-enum-distinct-messages, 2026-11-28): the token
+    # made the two unknown-user baselines differ, so the check judged the endpoint
+    # noisy and never compared a real account — on exactly the apps that do CSRF right.
+    def responder(username):
+        if username.lower() in _EXISTING:
+            return 200, _with_fresh_token("Incorrect password.")
+        return 200, _with_fresh_token("No such user.")
+
+    findings = await _run(responder)
+    assert findings and findings[0].check_id == "user-enumeration"
+
+
+async def test_fresh_csrf_token_alone_is_not_enumeration() -> None:
+    def responder(_username):
+        return 200, _with_fresh_token("Invalid username or password.")
+
+    assert await _run(responder) == []

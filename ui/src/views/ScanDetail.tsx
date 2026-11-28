@@ -8,7 +8,7 @@ import type {
 } from '../types'
 import { TRIAGE_STATUSES } from '../types'
 import {
-  Card, CopyButton, Empty, Icon, Notice, SevBar, SeverityBadge, StatusPill, SEV_RANK, friendlyError,
+  Card, CopyButton, Empty, Icon, Notice, SEV_RANK, SevBar, SeverityBadge, Site, StatusPill, friendlyError,
 } from '../ui'
 import { SharePanel } from './SharePanel'
 import { definitionLabel } from './Targets'
@@ -131,7 +131,7 @@ export function ScanDetail() {
     <>
       <div className="page-head" style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
         <div style={{ flex: 1 }}>
-          <h2 style={{ marginBottom: 6 }}>{scan.target ?? scan.seed_url}</h2>
+          <h2 style={{ marginBottom: 6 }}><Site url={scan.seed_url} name={scan.target} /></h2>
           <p className="mono" style={{ fontSize: 13 }}>{scan.seed_url}</p>
           {(scan.api_definition || scan.saved_target_id) && (
             <p className="hint" style={{ marginTop: 2 }}>
@@ -245,6 +245,7 @@ export function ScanDetail() {
       )}
 
       {!running && <CoveragePanel scan={scan} />}
+      {!running && <RelatedHostsPanel scan={scan} />}
 
       {!running && (
         <>
@@ -297,6 +298,51 @@ export function ScanDetail() {
         </>
       )}
     </>
+  )
+}
+
+/** The target domain's other hosts, which this scan did not test. Says where the
+ *  scan stopped: in a client engagement another vendor's critical finding was on
+ *  a subdomain the report never named. Each can be scanned as its own
+ *  target (it needs its own authorization; credentials are not carried over). */
+function RelatedHostsPanel({ scan }: { scan: Scan }) {
+  const nav = useNavigate()
+  const rel = scan.result?.related_hosts
+  if (!rel || (!rel.hosts.length && !rel.root)) return null
+  const scanHost = (host: string) => nav('/new', { state: { prefill: {
+    url: `${new URL(scan.seed_url).protocol}//${host}/`, active: scan.active, profile: scan.profile,
+    authorized_by: scan.authorized_by, workspace_id: scan.workspace_id,
+  } } })
+  const note = rel.lookup === 'off'
+    ? 'Certificate-log lookup is switched off in Settings; only hosts the pages link to are listed.'
+    : rel.lookup.startsWith('failed') || rel.lookup.startsWith('partial')
+      ? `The certificate logs could not be fully read (${rel.lookup}); the list may be incomplete.`
+      : 'From links on the scanned pages, public certificate logs and DNS. Only hosts that resolve today.'
+  return (
+    <Card title={`Other hosts of ${rel.root || 'this site'} — not tested`}
+      right={<span className="muted" style={{ fontSize: 12 }}>{rel.hosts.length + rel.more} found</span>}>
+      <p className="muted" style={{ margin: '0 0 10px', fontSize: 13 }}>
+        This scan tested only its own target. Nothing on these hosts was tested. {note}
+      </p>
+      {rel.hosts.length === 0 ? <p className="muted" style={{ margin: 0 }}>No other live host found.</p> : (
+        <table className="tbl rel-hosts">
+          <thead><tr><th>Host</th><th>Found in</th><th>Addresses</th><th /></tr></thead>
+          <tbody>
+            {rel.hosts.map((h) => (
+              <tr key={h.host}>
+                <td className="mono rel-host">{h.host}</td>
+                <td className="rel-src">{h.sources.join(', ')}</td>
+                <td className="mono muted rel-addr" style={{ fontSize: 12 }}>{h.addresses.slice(0, 3).join(', ')}</td>
+                <td className="rel-act" style={{ textAlign: 'right' }}>
+                  <button className="ghost sm" onClick={() => scanHost(h.host)}><Icon.scan /> Scan this host</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {rel.more > 0 && <p className="muted" style={{ margin: '8px 0 0', fontSize: 12 }}>…and {rel.more} more not listed.</p>}
+    </Card>
   )
 }
 

@@ -8,8 +8,7 @@ import type {
   Verification, VerificationCheck, VerificationMethod, Workspace, WorkspaceMember,
   IntelStatus, IntelRefreshResult, MobileScanResult, MobileScanOptions, SurfaceDiff,
   ApiDefinitionBody, ApiDefinitionPreview, ApiInferResult, Target, TargetBody, TargetPatch, TargetScanBody,
-  SuppressionRule, SuppressionRuleBody, SuppressionRuleCreated, Forecast,
-} from './types'
+  SuppressionRule, SuppressionRuleBody, SuppressionRuleCreated, Forecast, RelatedHostsSetting } from './types'
 
 export type LicenseStatus = {
   ok: boolean
@@ -446,6 +445,9 @@ export const api = {
   // ---- organisation settings
   getBranding: () => req<Branding>('/settings/branding'),
   putBranding: (body: BrandingBody) => req<Branding>('/settings/branding', json('PUT', body)),
+  getRelatedHostsSetting: () => req<RelatedHostsSetting>('/settings/related-hosts'),
+  putRelatedHostsSetting: (lookup_enabled: boolean) =>
+    req<RelatedHostsSetting>('/settings/related-hosts', json('PUT', { lookup_enabled })),
 
   // ---- compliance / diff exports
   downloadComplianceCsv: (id: string) =>

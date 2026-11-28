@@ -134,8 +134,15 @@ class IdorCheck(FlowCheck):
     severity = Severity.HIGH
     cvss = BROKEN_ACCESS_CONTROL
 
-    def __init__(self, secondary: Prober | None = None) -> None:
+    def __init__(
+        self, secondary: Prober | None = None, anonymous: Prober | None = None
+    ) -> None:
         self._secondary = secondary
+        # A caller with no credentials at all. An object an anonymous visitor reads
+        # just as the owner does is public — a catalogue entry, an article, a shared
+        # document — and two identities reading it alike is the design, not a missing
+        # authorization (benchmark case ``precision-idor-public-catalogue``).
+        self._anonymous = anonymous
 
     async def run(
         self, inputs: list[InjectableInput], endpoints: list[str], prober: Prober
@@ -194,6 +201,16 @@ class IdorCheck(FlowCheck):
         if _ratio(b_norm, ctrl_norm) >= _DIFFERENT:
             return None  # random id returns the same page → public, not IDOR
 
+        anonymous_note = "not tested (no credential-free caller)"
+        if self._anonymous is not None:
+            anon = await self._anonymous.send(mutate(inp, value))
+            if anon.ok and anon.transaction is not None and all_application(anon.transaction):
+                tx = anon.transaction
+                if (tx.status_code == 200 and refusal_in_page(tx) is None
+                        and _ratio(a_norm, _norm(tx.text, value)) >= _SAME):
+                    return None  # anyone may read this object: public, not IDOR
+                anonymous_note = f"refused or different (HTTP {tx.status_code})"
+
         return Finding(
             check_id=self.check_id,
             title="IDOR / BOLA — second identity read another user's object",
@@ -210,6 +227,7 @@ class IdorCheck(FlowCheck):
                 "similarity_A_vs_B": round(_ratio(a_norm, b_norm), 3),
                 "similarity_B_vs_control": round(_ratio(b_norm, ctrl_norm), 3),
                 "control_id": alt,
+                "anonymous_caller": anonymous_note,
                 "note": "A second, distinct identity retrieved the same object as the "
                 "first, but a random id returned a different page — object-level "
                 "authorization is missing.",

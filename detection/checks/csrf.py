@@ -10,6 +10,7 @@ which are invisible to a passive HTML read (noted in the evidence).
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 
 from scanner.inputs import canonical_endpoint
 from scanner.transport import HttpTransaction, Prober, ProbeRequest
@@ -60,10 +61,22 @@ class CsrfCheck(PassiveCheck):
         if "html" not in tx.response_headers.get("content-type", "html").lower():
             return []
         forms: dict[str, None] = {}
+        get_password_forms: dict[str, None] = {}
         # Comments stripped: a <form> inside an HTML comment is not rendered, so it is
         # not a real form a browser would submit.
         for form in _FORM.findall(page_markup(tx)):
             if not _METHOD_POST.search(form):
+                # A GET form that sets a password changes the account from a plain link
+                # or <img>, which SameSite=Lax cookies still accompany (a top-level
+                # GET). DVWA's CSRF exercise (recall suite, 2026-11-28) was missed
+                # because only POST forms were read. Login and search forms are left
+                # alone: one password field signs in, it changes nothing.
+                if _sets_password(form):
+                    names = _INPUT_NAME.findall(form)
+                    if not any(_TOKEN_HINT.search(n) for n in names):
+                        fields = ", ".join(sorted(set(names))) or "no named fields"
+                        get_password_forms.setdefault(
+                            f"GET {_form_action(form) or '(this page)'} [{fields}]")
                 continue
             names = _INPUT_NAME.findall(form)
             if any(_TOKEN_HINT.search(n) for n in names):
@@ -73,7 +86,30 @@ class CsrfCheck(PassiveCheck):
                 continue  # the framework checks the Origin of every submission
             fields = ", ".join(sorted({n for n in names})) or "no named fields"
             forms.setdefault(f"POST {action or '(this page)'} [{fields}]")
-        return [self._finding(tx, form) for form in forms]
+        return [*(self._finding(tx, form) for form in forms),
+                *(self._get_finding(tx, form) for form in get_password_forms)]
+
+    def _get_finding(self, tx: HttpTransaction, form: str) -> Finding:
+        return replace(
+            self._finding(tx, form),
+            title="Form changes a password over GET, with no anti-CSRF token",
+            confidence=0.6,
+            evidence={
+                "form": form,
+                "note": (
+                    "The form sets a password and submits with GET, so the change rides "
+                    "in a URL: a link or an <img> on any site triggers it, and "
+                    "SameSite=Lax cookies are sent with a top-level GET. No token field "
+                    "is present."
+                ),
+                "verification": "Open the form's URL with new-password values from "
+                "another origin while signed in, and confirm the password changed.",
+            },
+            remediation=(
+                "Change a password only with POST, require the current password, and "
+                "validate a per-session anti-CSRF token server-side."
+            ),
+        )
 
     def _finding(self, tx: HttpTransaction, form: str) -> Finding:
         return (
@@ -105,6 +141,21 @@ class CsrfCheck(PassiveCheck):
                 verified=False,  # absence of a field is not absence of a defense
             )
         )
+
+
+_PASSWORD_INPUT = re.compile(r"""<input\b[^>]*\btype\s*=\s*['"]?password""", re.IGNORECASE)
+#: A field that holds the *new* password: ``password_new``, ``new_password``,
+#: ``newPassword``, ``password_conf``, ``confirm_password``.
+_NEW_PASSWORD = re.compile(
+    r"(?:new|conf(?:irm)?)[\W_]*pass|pass(?:word)?[\W_]*(?:new|conf(?:irm)?)", re.IGNORECASE)
+
+
+def _sets_password(form: str) -> bool:
+    """Whether a form sets a password: two password inputs (new + confirm), or a field
+    named for the new password. A sign-in form has one password field and no such name."""
+    if len(_PASSWORD_INPUT.findall(form)) >= 2:
+        return True
+    return any(_NEW_PASSWORD.search(n) for n in _INPUT_NAME.findall(form))
 
 
 def _form_action(form: str) -> str:

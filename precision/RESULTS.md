@@ -2,7 +2,7 @@
 
 Every app here is built correctly on its framework's defaults; any finding at Medium or above is a false positive. A scan must also sign in and reach the app, or its clean result means nothing.
 
-_Generated 2026-11-23._
+_Generated 2026-11-28._
 
 | App | Framework | Pages | Inputs | Medium+ | Low/info | Result |
 |---|---|--:|--:|--:|--:|---|
@@ -12,7 +12,7 @@ _Generated 2026-11-23._
 | nextjs | Next.js 15 App Router + Auth.js v5 | 11 | 52 | 0 | 12 | pass |
 | express | Express 4 (express-session, helmet, EJS) | 11 | 40 | 0 | 6 | pass |
 | rails | Rails 8 (the built-in authentication generator) | 11 | 49 | 0 | 6 | pass |
-| wordpress | WordPress 7.1 (official image, stock install) | 60 | 10 | 0 | 18 | pass |
+| wordpress | WordPress 7.1 (official image, stock install) | 60 | 13 | 0 | 18 | pass |
 
 ## fastapi
 - No false finding at Medium or above.

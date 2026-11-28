@@ -42,6 +42,7 @@ from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
 from ..cvss import CREDENTIAL_ATTACK_ENABLER, INFO_DISCLOSURE, RESET_LINK_POISONING
 from ..engine import Finding, RiskClass, Severity
+from ._login_probe import response_shape
 from ._timing import interleaved, separated
 from .base import SiteCheck
 from .jwt_flaws import _decode_json
@@ -111,6 +112,9 @@ _RESET_TOKEN_RE = re.compile(
 )
 _MIN_TOKEN_LEN = 16
 _TOKEN_SAMPLES = 4
+#: A reset token taken from a URL path: one segment, and random-looking — a digit in
+#: it, or long. Route words (/reset/confirm, /reset/password) are not tokens.
+_PATH_TOKEN = re.compile(r"(?=[^/]*\d)[A-Za-z0-9._~+\-]{6,}|[A-Za-z0-9._~+\-]{16,}")
 
 
 @dataclass(frozen=True)
@@ -244,13 +248,9 @@ class PasswordResetAbuseCheck(SiteCheck):
     # ---------------------------------------------------------------- sub-test 1
     @staticmethod
     def _normalize(tx: HttpTransaction | None, email: str) -> tuple[int, str] | None:
-        if tx is None:
-            return None
-        body = tx.text or ""
-        # Strip our own submitted address so its reflection can't fake a difference.
-        body = re.sub(re.escape(email), "", body, flags=re.IGNORECASE)
-        body = re.sub(r"\s+", " ", body).strip().lower()
-        return (tx.status_code, body)
+        # Strip our own submitted address so its reflection can't fake a difference,
+        # and mask the form's fresh anti-CSRF token (see response_shape).
+        return response_shape(tx, strip=email)
 
     async def _observe(
         self, form: ResetForm, email: str, prober: Prober
@@ -502,7 +502,7 @@ class PasswordResetAbuseCheck(SiteCheck):
             res = await prober.send(form.build_probe(_throwaway_email()))
             if not res.ok or res.transaction is None:
                 break
-            found = self._extract_tokens(res.transaction)
+            found = self._extract_tokens(res.transaction, form.action)
             if found:
                 tokens.extend(found)
                 proof_tx = res.transaction
@@ -553,14 +553,28 @@ class PasswordResetAbuseCheck(SiteCheck):
         ]
 
     @staticmethod
-    def _extract_tokens(tx: HttpTransaction) -> list[str]:
+    def _extract_tokens(tx: HttpTransaction, form_action: str = "") -> list[str]:
+        """Reset tokens the response shows. A candidate that is part of the form's own
+        address is not a token: a reset form posting to ``/reset/password`` re-renders
+        with that action, the ``/reset/…`` pattern read "password" as the token, and
+        the same "token" on every response was reported as a reused one — a verified
+        High on a page that shows no token at all (benchmark, 2026-11-28)."""
         haystack = (tx.text or "") + " " + " ".join(
             v for k, v in tx.response_headers.items() if k.lower() == "location"
         )
+        own = urlsplit(form_action).path if form_action else ""
         out: list[str] = []
         for match in _RESET_TOKEN_RE.finditer(haystack):
-            token = next((g for g in match.groups() if g), None)
-            if token:
+            query_value, *path_values = match.groups()
+            if query_value:
+                token = query_value  # named outright: token=…, code=…
+            else:
+                # From a path (/reset/<x>): only a value shaped like a token, not a
+                # route word — "confirm" in /reset/confirm?token=… is the route.
+                token = next((g for g in path_values if g), "")
+                if not _PATH_TOKEN.fullmatch(token):
+                    continue
+            if token and not (own and token in own):
                 out.append(token)
         return out
 
@@ -613,8 +627,5 @@ class PasswordResetAbuseCheck(SiteCheck):
 
     @staticmethod
     def _all_similar(responses: list[HttpTransaction]) -> bool:
-        shapes = {
-            (tx.status_code, re.sub(r"\s+", " ", (tx.text or "")).strip().lower())
-            for tx in responses
-        }
+        shapes = {response_shape(tx) for tx in responses}
         return len(shapes) == 1

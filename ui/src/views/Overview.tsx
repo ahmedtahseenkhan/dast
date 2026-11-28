@@ -7,7 +7,7 @@ import { ForecastPanel } from './ForecastPanel'
 import { TrendPanel } from './TrendChart'
 import { phasePercent } from './ScanDetail'
 import {
-  Empty, Icon, Notice, SEV_RANK, SeverityBadge, StatusPill, clickableProps, errText, fmtDateTime, friendlyError,
+  Empty, Icon, Notice, SEV_RANK, SeverityBadge, Site, StatusPill, clickableProps, errText, fmtDateTime, friendlyError,
   relWhen, usePolling,
 } from '../ui'
 
@@ -330,10 +330,10 @@ export function Overview() {
         <section className="card runs" aria-label="Scans in progress">
           {running.map((s) => {
             const pct = phasePercent(s.result)
-            const name = s.target ?? hostOf(s.seed_url)
+            const name = hostOf(s.seed_url)
             return (
               <Link key={s.id} to={`/scans/${s.id}`} className="run-row">
-                <b>{name}</b>
+                <b><Site url={s.seed_url} /></b>
                 <div className="progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}
                   aria-label={`Scan of ${name}`}>
                   <div style={{ width: `${pct}%` }} />
@@ -420,9 +420,9 @@ export function Overview() {
                 const live = RUNNING.has(s.status)
                 return (
                   <div key={s.id} className="log-row"
-                    {...clickableProps(() => nav(`/scans/${s.id}`), `Open scan of ${s.target ?? s.seed_url}`)}>
+                    {...clickableProps(() => nav(`/scans/${s.id}`), `Open scan of ${hostOf(s.seed_url)}`)}>
                     <span className="when" title={fmtDateTime(s.started_at)}>{shortDay(s.started_at)}</span>
-                    <span className="who">{s.target ?? s.seed_url}</span>
+                    <span className="who"><Site url={s.seed_url} /></span>
                     {live ? <span className="pill running"><span className="spinner" /> {s.status}</span> : <StatusPill status={s.status} />}
                     {/* Second line: what it found and how long it took, or why it stopped. */}
                     <span className="sub">
@@ -497,7 +497,7 @@ export function Overview() {
                       <td>
                         <div className="name">
                           <span className={`cell s-${fr}${lastFailed ? ' failed' : ''}`} aria-hidden="true" />
-                          {s.name} <span className="chip">{s.kind === 'api' ? 'API' : 'Web'}</span>
+                          {s.targetId ? s.name : <Site url={s.url} name={s.name} />} <span className="chip">{s.kind === 'api' ? 'API' : 'Web'}</span>
                         </div>
                         <div className="url mono">{s.url}</div>
                       </td>

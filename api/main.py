@@ -39,6 +39,7 @@ Endpoints:
   *    /report-schedules, /metrics/trend, /exports/findings.ndjson   reporting
        (see api/routes_reporting.py)
   GET|PUT /settings/branding    report branding (see api/routes_settings.py)
+  GET|PUT /settings/related-hosts  certificate-log lookup of the target's other hosts
 
 Tenancy: every scan/campaign/schedule records its creator (``owner``) and optional
 ``workspace_id``. Admins see everything; anyone else sees what they own plus what

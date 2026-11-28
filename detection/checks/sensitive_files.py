@@ -101,6 +101,13 @@ _PATHS: tuple[SensitivePath, ...] = (
                   _sig(r"^PK\x03\x04"), Severity.MEDIUM),
     SensitivePath("server-status", "Apache server-status exposed",
                   _sig(r"Apache Server Status"), Severity.MEDIUM),
+    # Prometheus metrics left public: process, runtime and request counters, often
+    # with route names and internal labels (OWASP Juice Shop, recall suite 2026-11-28).
+    # The signature is the exposition format's own comment lines, so a page that is
+    # merely called "metrics" does not match.
+    SensitivePath("metrics", "Prometheus metrics endpoint exposed",
+                  re.compile(r"(?m)^# (?:HELP|TYPE) [a-zA-Z_:][a-zA-Z0-9_:]* "),
+                  Severity.LOW),
 )
 
 _REMEDIATION = (

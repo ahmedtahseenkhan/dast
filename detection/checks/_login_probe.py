@@ -37,6 +37,34 @@ _LOCKOUT_PHRASES = re.compile(
 )
 
 
+#: A per-response value: an anti-CSRF token, a nonce, a request id. Long runs only, so
+#: a short counter ("3 attempts remaining" → "2") still makes two responses differ.
+_VOLATILE = re.compile(r"[A-Za-z0-9_\-+/=]{16,}")
+
+
+def response_shape(
+    tx: HttpTransaction | None, *, strip: str = "", whole_word: bool = False
+) -> tuple[int, str] | None:
+    """A response reduced to what two answers to the same question share: its status
+    and its body, lower-cased, whitespace collapsed, ``strip`` (our own submitted
+    value) removed, and per-response values masked.
+
+    The masking is what lets an auth check compare two responses at all. A framework
+    login or reset form re-renders with a fresh anti-CSRF token every time (Laravel's
+    ``_token``, Django's ``csrfmiddlewaretoken``, Rails' ``authenticity_token``), so
+    raw bodies always differ: user enumeration read the two unknown-user baselines as
+    "noisy" and gave up, on exactly the apps that do CSRF properly (benchmark case
+    ``user-enum-distinct-messages``, 2026-11-28)."""
+    if tx is None:
+        return None
+    body = tx.text or ""
+    if strip:
+        pattern = rf"\b{re.escape(strip)}\b" if whole_word else re.escape(strip)
+        body = re.sub(pattern, "", body, flags=re.IGNORECASE)
+    body = re.sub(r"\s+", " ", body).strip().lower()
+    return tx.status_code, _VOLATILE.sub("<v>", body)
+
+
 def is_refusal_response(tx: HttpTransaction | None) -> bool:
     """True when the target refused the attempt by *status, header or intermediary*: a
     423/429/503, a ``Retry-After``, a bot challenge, a WAF block, or a 403 whose body

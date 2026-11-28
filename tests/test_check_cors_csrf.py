@@ -129,3 +129,31 @@ def test_csrf_quiet_when_token_present() -> None:
 def test_csrf_ignores_get_forms() -> None:
     html = "<html><body><form method='get' action='/search'><input name='q'></form></body></html>"
     assert _csrf(html) == []
+
+
+def test_csrf_flags_a_get_form_that_changes_the_password() -> None:
+    # DVWA's CSRF exercise (recall suite, 2026-11-28): the password change is a GET
+    # form, so a link or <img> on any site changes the password.
+    html = ("<html><body><form action='#' method='GET'>"
+            "<input type='password' name='password_new'>"
+            "<input type='password' name='password_conf'>"
+            "<input type='submit' name='Change' value='Change'></form></body></html>")
+    findings = _csrf(html)
+    assert len(findings) == 1
+    assert findings[0].check_id == "missing-csrf-token"
+    assert "over GET" in findings[0].title
+
+
+def test_csrf_leaves_a_get_sign_in_form_alone() -> None:
+    # One password field signs in; it changes nothing (a password in the URL is the
+    # secret-in-url check's to report).
+    html = ("<html><body><form method='get' action='/login'><input name='username'>"
+            "<input type='password' name='password'></form></body></html>")
+    assert _csrf(html) == []
+
+
+def test_csrf_get_password_form_with_a_token_is_quiet() -> None:
+    html = ("<html><body><form method='get'><input type='password' name='password_new'>"
+            "<input type='password' name='password_conf'>"
+            "<input type='hidden' name='user_token' value='abc'></form></body></html>")
+    assert _csrf(html) == []

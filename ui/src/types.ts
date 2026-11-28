@@ -47,6 +47,8 @@ export interface ScanResult {
   spa_suspected?: boolean
   waf_challenge?: string | null
   coverage_warnings?: string[]
+  /** The target domain's other hosts, which this scan did not test (api/related_hosts.py). */
+  related_hosts?: RelatedHosts | null
   /** Per-endpoint result of the API baseline pass: which endpoints the scan could
    *  actually reach, so "no findings" can be read as tested rather than skipped. */
   api_coverage?: ApiCoverage | null
@@ -1295,4 +1297,20 @@ export interface SurfaceDiff {
   removed: SurfaceDiffRow[]
   unchanged: SurfaceDiffRow[]
   baseline_scan_id: string | null
+}
+
+/** Hosts of the scanned domain outside this scan's scope: linked from its pages, or
+ *  found in public certificate logs / DNS. Nothing on them was tested. */
+export interface RelatedHosts {
+  root: string
+  /** "done" | "partial: …" | "off" | "not applicable" | "failed: …" */
+  lookup: string
+  hosts: { host: string; sources: string[]; addresses: string[] }[]
+  more: number
+}
+
+/** Whether scans look up the target domain's other hosts in public certificate logs. */
+export interface RelatedHostsSetting {
+  lookup_enabled: boolean
+  source: 'settings' | 'env' | 'default'
 }
