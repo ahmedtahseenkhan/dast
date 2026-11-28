@@ -21,7 +21,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from detection import Finding, cvss, reverify
 from detection.aggregation import find_fingerprint, normalize
@@ -709,6 +709,71 @@ class AppState(IdentityMixin):
     @scope.setter
     def scope(self, manager: ScopeManager) -> None:
         self._global_scope = manager
+
+    async def _follow_www_alias(self, record: ScanRecord) -> None:
+        """When the target answers with a redirect to its own ``www.`` twin (or from
+        ``www.`` to the bare domain), add that origin to this scan.
+
+        ``example.com`` and ``www.example.com`` are one site behind one owner, and a
+        site moving from one to the other is routine: a client site that switched to a
+        301 to ``www.`` overnight left every rescan at 0 pages, each one asking the
+        operator to add the address by hand. Only the exact twin is followed, from the
+        target's first response; anything else — another subdomain, another domain —
+        still needs its own authorization. The twin is authorized in the target's name
+        and audited, so the scan's attestation names it. Not done when ownership
+        verification is required (DAST_REQUIRE_TARGET_VERIFICATION): the twin then
+        needs its own proof. Never fails a scan."""
+        from recon.psl import registrable_domain
+        from scanner.scope.blocked import origin_of
+        from scanner.scope.egress import egress_refusal
+
+        from . import origins as origins_scope
+
+        try:
+            if os.environ.get("DAST_REQUIRE_TARGET_VERIFICATION", "").strip().lower() in {
+                    "1", "true", "yes", "on"}:
+                return
+            seed = urlsplit(record.seed_url)
+            host = (seed.hostname or "").lower()
+            apex = registrable_domain(host)
+            if not apex or host not in {apex, f"www.{apex}"}:
+                return  # an IP, localhost, or a subdomain other than www.
+            twin = apex if host != apex else f"www.{apex}"
+            if any(host_of(o) == twin for o in self.scan_origins(record)):
+                return  # already part of this scan
+            async with self._engine_for(record, headers=record.auth_headers or None) as engine:
+                response = await engine.get(record.seed_url)
+            if not 300 <= response.status_code < 400:
+                return
+            location = urljoin(record.seed_url, response.headers.get("location", ""))
+            parts = urlsplit(location)
+            if (parts.hostname or "").lower() != twin or parts.scheme not in {
+                    seed.scheme, "https"}:
+                return
+            origin = origin_of(location)
+            if egress_refusal(twin) or origins_scope.restriction(self.scope.config, origin):
+                return
+            config = origins_scope.with_origin(self.scope.config, origin)
+            if config is not self.scope.config:
+                self.set_scope_config(config)
+            if record.exclude_paths:
+                self.apply_exclusions(origin, list(record.exclude_paths))
+            granted = next((a for a in self.scope.authorizations() if a.target == host), None)
+            authorized_by = granted.authorized_by if granted else "unknown"
+            if not self.scope.is_authorized(twin):
+                self.authorize(
+                    twin, authorized_by=authorized_by, method="www-alias",
+                    note=f"the www. alias of {origin_of(record.seed_url)}, which redirects to it",
+                )
+            record.additional_origins = [*(record.additional_origins or []), origin]
+            self.repo.update_scan(record.id, additional_origins=record.additional_origins)
+            self.audit.record(
+                "scope.www_alias_followed", target=twin, origin=origin, scan_id=record.id,
+                of=origin_of(record.seed_url), authorized_by=authorized_by,
+            )
+        except Exception as exc:  # noqa: BLE001 — the scan reports the redirect as before
+            self.audit.record("scope.www_alias_failed", scan_id=record.id,
+                              error=f"{type(exc).__name__}: {exc}")
 
     async def _related_hosts(self, record: ScanRecord, lookup: asyncio.Task) -> dict:
         """The related-hosts listing for ``record``'s result: the lookup started with
@@ -3805,6 +3870,7 @@ class AppState(IdentityMixin):
         found a link to. Everything the scan does reads ``self.scope`` and so runs
         through the narrowed gate; whatever it is refused is reported as a blocked
         origin the operator can add."""
+        await self._follow_www_alias(record)
         token = _SCAN_SCOPE.set(ScanScope(self._global_scope, self.scan_origins(record)))
         try:
             await self._run_scan(record)
