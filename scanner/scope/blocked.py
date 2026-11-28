@@ -134,8 +134,9 @@ def how_to_allow(origins: Iterable[str], page: str) -> str:
     steps = []
     if addable:
         steps.append(
-            f"add {', '.join(addable)} to '{ORIGINS_FIELD}' on New scan, if it is this "
-            "app's API and you are authorized to test it"
+            f"add {', '.join(addable)} to '{ORIGINS_FIELD}' on New scan, if it belongs to "
+            "this app (its API, or the site's other address such as www.) and you are "
+            "authorized to test it"
         )
     if local:
         steps.append(

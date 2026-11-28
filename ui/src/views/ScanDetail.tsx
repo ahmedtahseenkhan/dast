@@ -8,7 +8,7 @@ import type {
 } from '../types'
 import { TRIAGE_STATUSES } from '../types'
 import {
-  Card, CopyButton, Empty, Icon, Notice, SEV_RANK, SevBar, SeverityBadge, Site, StatusPill, friendlyError,
+  Card, ConfirmDialog, CopyButton, Empty, Icon, Notice, SEV_RANK, SevBar, SeverityBadge, Site, StatusPill, friendlyError,
 } from '../ui'
 import { SharePanel } from './SharePanel'
 import { definitionLabel } from './Targets'
@@ -307,23 +307,77 @@ export function ScanDetail() {
  *  target (it needs its own authorization; credentials are not carried over). */
 function RelatedHostsPanel({ scan }: { scan: Scan }) {
   const nav = useNavigate()
+  const canOperate = hasRole('operator')
+  const [asking, setAsking] = useState(false)
+  const [authBy, setAuthBy] = useState(scan.authorized_by ?? '')
+  const [attested, setAttested] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [formErr, setFormErr] = useState<string | null>(null)
+  const [results, setResults] = useState<{ host: string; id?: string; error?: string }[]>([])
   const rel = scan.result?.related_hosts
   if (!rel || (!rel.hosts.length && !rel.root)) return null
+  const proto = new URL(scan.seed_url).protocol
   const scanHost = (host: string) => nav('/new', { state: { prefill: {
-    url: `${new URL(scan.seed_url).protocol}//${host}/`, active: scan.active, profile: scan.profile,
+    url: `${proto}//${host}/`, active: scan.active, profile: scan.profile,
     authorized_by: scan.authorized_by, workspace_id: scan.workspace_id,
   } } })
+  /** One scan per listed host, through the same /quickscan call New scan makes (it
+   *  records the authorization and starts the scan). This scan's settings carry over;
+   *  its login does not — each host is a different application. */
+  const scanAll = async () => {
+    setBusy(true)
+    const out: { host: string; id?: string; error?: string }[] = []
+    for (const h of rel.hosts) {
+      try {
+        const started = await api.quickscan({
+          target_url: `${proto}//${h.host}/`, authorized_by: authBy.trim(), confirm: true,
+          max_depth: scan.max_depth ?? 2, max_pages: scan.max_pages ?? 50,
+          active: scan.active ?? true, dynamic: scan.dynamic ?? false,
+          profile: scan.profile === 'light' ? 'light' : 'deep',
+          ...(scan.workspace_id ? { workspace_id: scan.workspace_id } : {}),
+          ...(scan.rate_limit_rps ? { rate_limit_rps: scan.rate_limit_rps } : {}),
+        })
+        out.push({ host: h.host, id: started.id })
+      } catch (e) {
+        out.push({ host: h.host, error: friendlyError(e instanceof Error ? e.message : String(e)) ?? 'refused' })
+      }
+      setResults([...out])
+    }
+    setBusy(false)
+    setAsking(false)
+  }
   const note = rel.lookup === 'off'
     ? 'Certificate-log lookup is switched off in Settings; only hosts the pages link to are listed.'
     : rel.lookup.startsWith('failed') || rel.lookup.startsWith('partial')
       ? `The certificate logs could not be fully read (${rel.lookup}); the list may be incomplete.`
       : 'From links on the scanned pages, public certificate logs and DNS. Only hosts that resolve today.'
+  const n = rel.hosts.length
   return (
     <Card title={`Other hosts of ${rel.root || 'this site'} — not tested`}
-      right={<span className="muted" style={{ fontSize: 12 }}>{rel.hosts.length + rel.more} found</span>}>
+      right={<span style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+        <span className="muted" style={{ fontSize: 12 }}>{n + rel.more} found</span>
+        {canOperate && n > 1 && (
+          <button className="sm" onClick={() => { setAttested(false); setFormErr(null); setAsking(true) }} disabled={busy}>
+            <Icon.scan /> Scan all {n}
+          </button>
+        )}
+      </span>}>
       <p className="muted" style={{ margin: '0 0 10px', fontSize: 13 }}>
         This scan tested only its own target. Nothing on these hosts was tested. {note}
       </p>
+      {results.length > 0 && (
+        <div style={{ margin: '0 0 12px' }}>
+          <Notice ok={`Started ${results.filter((r) => r.id).length} of ${results.length} scans.`} />
+          <ul style={{ margin: '8px 0 0', paddingLeft: 18, fontSize: 13 }}>
+            {results.map((r) => (
+              <li key={r.host}>
+                <span className="mono">{r.host}</span>{' — '}
+                {r.id ? <Link to={`/scans/${r.id}`}>open scan</Link> : <span className="muted">not started: {r.error}</span>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {rel.hosts.length === 0 ? <p className="muted" style={{ margin: 0 }}>No other live host found.</p> : (
         <table className="tbl rel-hosts">
           <thead><tr><th>Host</th><th>Found in</th><th>Addresses</th><th /></tr></thead>
@@ -342,6 +396,30 @@ function RelatedHostsPanel({ scan }: { scan: Scan }) {
         </table>
       )}
       {rel.more > 0 && <p className="muted" style={{ margin: '8px 0 0', fontSize: 12 }}>…and {rel.more} more not listed.</p>}
+      <ConfirmDialog open={asking} title={`Scan all ${n} hosts of ${rel.root || 'this site'}?`}
+        confirmLabel={`Start ${n} scans`} busy={busy}
+        error={formErr}
+        onCancel={() => setAsking(false)}
+        onConfirm={() => {
+          if (!authBy.trim()) setFormErr('Enter who authorized the testing.')
+          else if (!attested) setFormErr('Tick the box to confirm the owner authorized all these hosts.')
+          else { setFormErr(null); void scanAll() }
+        }}>
+        <p style={{ marginTop: 0 }}>
+          Each host gets its own scan with this scan's settings ({scan.active ? 'active' : 'passive'}, {scan.profile ?? 'deep'} profile).
+          Logins are not carried over: each host is a different application.
+        </p>
+        <p className="mono" style={{ fontSize: 12.5, overflowWrap: 'anywhere' }}>{rel.hosts.map((h) => h.host).join(', ')}</p>
+        <label style={{ display: 'block', margin: '10px 0 6px', fontSize: 13 }}>Authorized by
+          <input value={authBy} onChange={(e) => setAuthBy(e.target.value)} placeholder="name or email of who authorized it"
+            style={{ display: 'block', width: '100%', marginTop: 4 }} />
+        </label>
+        <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 13 }}>
+          <input type="checkbox" checked={attested} onChange={(e) => setAttested(e.target.checked)} />
+          <span>The owner of <b>all</b> these hosts has authorized me to test them. A subdomain can belong to another
+            company (a hosting provider, a SaaS vendor); leave it out if you are not sure.</span>
+        </label>
+      </ConfirmDialog>
     </Card>
   )
 }
