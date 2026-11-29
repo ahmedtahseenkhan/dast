@@ -294,6 +294,14 @@ def body_inputs(
     elif "form-urlencoded" in ctype:
         fields = dict(parse_qsl(body, keep_blank_values=True))
         location = InputLocation.BODY
+    elif "multipart/form-data" in ctype:
+        # What ``new FormData(form)`` sends. Text fields only (a file part is the
+        # file-upload check's); replayed form-encoded, which the frameworks that
+        # read multipart fields (PHP's $_POST, Express, Django, Rails) read alike.
+        fields = multipart_fields(content_type, body)
+        if not fields:
+            return []
+        location = InputLocation.BODY
     else:
         return []
     names = list(fields)[:MAX_BODY_FIELDS]
@@ -305,6 +313,28 @@ def body_inputs(
         )
         for name in names
     ]
+
+
+def multipart_fields(content_type: str, body: str) -> dict[str, str]:
+    """The text fields of a ``multipart/form-data`` body, in order. File parts and
+    anything unparsable are left out."""
+    match = re.search(r'boundary="?([^";]+)"?', content_type or "", re.IGNORECASE)
+    if not match:
+        return {}
+    fields: dict[str, str] = {}
+    for part in body.split("--" + match.group(1)):
+        head, sep, value = part.partition("\r\n\r\n")
+        if not sep:
+            head, sep, value = part.partition("\n\n")
+        if not sep:
+            continue
+        disposition = next((line for line in head.splitlines()
+                            if line.lower().startswith("content-disposition:")), "")
+        name = re.search(r'\bname="([^"]*)"', disposition)
+        if not name or re.search(r"\bfilename\*?=", disposition):
+            continue
+        fields[name.group(1)] = value.removesuffix("\r\n").removesuffix("\n")
+    return fields
 
 
 def _stringify(value: Any) -> str:

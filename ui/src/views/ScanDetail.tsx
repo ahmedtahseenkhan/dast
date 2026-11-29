@@ -316,7 +316,9 @@ function RelatedHostsPanel({ scan }: { scan: Scan }) {
   const [results, setResults] = useState<{ host: string; id?: string; error?: string }[]>([])
   const rel = scan.result?.related_hosts
   if (!rel || (!rel.hosts.length && !rel.root)) return null
-  const proto = new URL(scan.seed_url).protocol
+  // Hosts come from certificate logs and links: they serve HTTPS. Copying this
+  // scan's scheme sent http:// targets that stopped at their own upgrade redirect.
+  const proto = 'https:'
   const scanHost = (host: string) => nav('/new', { state: { prefill: {
     url: `${proto}//${host}/`, active: scan.active, profile: scan.profile,
     authorized_by: scan.authorized_by, workspace_id: scan.workspace_id,

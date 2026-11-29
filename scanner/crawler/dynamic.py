@@ -145,6 +145,9 @@ _FORM_EXTRACT_JS = """
 () => Array.from(document.querySelectorAll('form')).map(f => ({
   action: f.action || location.href,
   method: (f.getAttribute('method') || 'GET').toUpperCase(),
+  // No address of its own: the page's script sends it (see _SCRIPT_SUBMIT_JS).
+  scripted: (() => { const a = (f.getAttribute('action') || '').trim();
+                     return a === '' || a === '#' || /^javascript:/i.test(a); })(),
   fields: Array.from(f.querySelectorAll('input,textarea,select'))
     .filter(el => el.name)
     .map(el => {
@@ -209,6 +212,33 @@ _SEARCH_JS = r"""
 }
 """
 _SEARCH_TERM = "test"
+
+#: Fill form ``index`` with ``values`` and submit it the way a person does, so the
+#: page's own submit handler runs. Returns whether the form was found.
+_SCRIPT_SUBMIT_JS = r"""
+([index, values]) => {
+  const f = document.querySelectorAll('form')[index];
+  if (!f) return false;
+  const skip = ['hidden', 'checkbox', 'radio', 'file', 'submit', 'button', 'image', 'reset'];
+  for (const el of f.querySelectorAll('input,textarea,select')) {
+    if (!el.name || !(el.name in values) || el.disabled) continue;
+    if (el.tagName === 'INPUT' && skip.includes((el.type || 'text').toLowerCase())) continue;
+    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype
+      : el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, values[el.name]);
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+    el.dispatchEvent(new Event('change', {bubbles: true}));
+  }
+  // requestSubmit runs validation and fires 'submit' as a click would; a form our
+  // values do not satisfy gets the event directly, which handlers see the same way.
+  if (typeof f.requestSubmit === 'function' && f.checkValidity()) f.requestSubmit();
+  else f.dispatchEvent(new Event('submit', {bubbles: true, cancelable: true}));
+  return true;
+}
+"""
+#: Script-run forms submitted per crawl, and how long each may take to send.
+_MAX_SCRIPT_FORMS = 20
+_SCRIPT_SUBMIT_IDLE_MS = 2_000
 
 
 #: localStorage keys a token-based SPA is likely to read on boot. We seed the bearer
@@ -376,6 +406,12 @@ class DynamicCrawler:
         seeded = False
         searched: set[str] = set()  # search boxes already tried (a top bar is on every page)
         self._last_status: int | None = None
+        # While a script-run form is being submitted, every request is read for its
+        # endpoint and fields and then aborted: the crawl learns where the form goes
+        # without ever sending it (no login attempt, no sign-up, no message posted).
+        holding: list = [False, 0]  # [holding now, requests held so far]
+        self._scripted_forms: list[tuple[int, dict[str, str], str]] = []
+        submitted_forms: set[str] = set()
 
         def add_input(inp: InjectableInput) -> None:
             if inp.key not in seen_inputs:
@@ -456,7 +492,11 @@ class DynamicCrawler:
                                 add_input(inp)
                         for inp in path_inputs(req.url, req.method):
                             add_input(inp)
-                    await route.continue_()
+                    if holding[0]:
+                        holding[1] += 1
+                        await route.abort()  # read, never sent (see ``holding``)
+                    else:
+                        await route.continue_()
                 else:
                     host = urlsplit(req.url).hostname or ""
                     if host and host not in blocked_hosts:
@@ -558,6 +598,8 @@ class DynamicCrawler:
                         if searched_to is not None and not self._excluded(searched_to):
                             self._enqueue_urls([searched_to], visited, discovered, queue,
                                                depth, result, add_input)
+                    if self._config.submit_script_forms:
+                        await self._submit_scripted_forms(page, holding, submitted_forms)
                     if not seeded:
                         # robots.txt and sitemap candidates follow the seed page's own
                         # links, as in the static crawler. The browser crawl never read
@@ -643,6 +685,43 @@ class DynamicCrawler:
             return None
         return after
 
+    async def _submit_scripted_forms(  # type: ignore[no-untyped-def]
+        self, page, holding: list, submitted: set[str]
+    ) -> None:
+        """Submit each form on the page that the page's script sends, and read the
+        request it makes.
+
+        A form with no address of its own (``<form id="login_form">``) is posted by
+        a submit handler — ``$.ajax({url: "/handlers/auth.php", data: new
+        FormData(this)})`` — to an endpoint that appears nowhere else. Read as HTML,
+        it looked like a GET to the page itself, so its fields were tested where the
+        page ignores them, and a blind SQL injection in the real login endpoint of a
+        PHP app was never reached (client engagement, 2026-11-29). Every request the
+        submission causes is captured and then aborted (``holding``), so nothing is
+        sent: the active pass tests the endpoint under the scan's usual rules. Each
+        form once per crawl, at most :data:`_MAX_SCRIPT_FORMS`. Runs after the page's
+        links are read, because a submission may navigate."""
+        for index, values, signature in self._scripted_forms:
+            if signature in submitted or len(submitted) >= _MAX_SCRIPT_FORMS:
+                continue
+            submitted.add(signature)
+            holding[0], before = True, holding[1]
+            try:
+                if await page.evaluate(_SCRIPT_SUBMIT_JS, [index, values]):
+                    # The handler may validate or wait on a timer before it sends;
+                    # wait until it does, up to the cap, then a moment for a second
+                    # request (a token fetch, then the post).
+                    waited = 0
+                    while holding[1] == before and waited < _SCRIPT_SUBMIT_IDLE_MS:
+                        await page.wait_for_timeout(100)
+                        waited += 100
+                    await page.wait_for_timeout(300)
+            except Exception:  # noqa: BLE001 — the page navigated or has no DOM
+                pass
+            finally:
+                holding[0] = False
+        self._scripted_forms = []
+
     async def _extract_forms(self, page, add_input) -> list[str]:  # type: ignore[no-untyped-def]
         """Record each form's inputs; return the URLs its GET forms lead to (see
         scanner.formfill.get_submission_url) for the caller to queue."""
@@ -651,7 +730,8 @@ class DynamicCrawler:
         except Exception:  # noqa: BLE001
             return []
         submissions: list[str] = []
-        for form in forms or []:
+        self._scripted_forms = []
+        for index, form in enumerate(forms or []):
             action = form.get("action") or page.url
             # A sign-out form is never an input (see scanner.session_ending).
             if not self._allowed(action) or self._excluded(action):
@@ -675,6 +755,11 @@ class DynamicCrawler:
                     all_fields[f["name"]] = f.get("value") or ""
                 else:
                     all_fields[f["name"]] = formfill.value_for(f)
+            if form.get("scripted") and any(
+                    f.get("injectable") and str(f.get("type") or "") != "hidden" for f in fields):
+                signature = canonical_endpoint(page.url) + "|" + ",".join(
+                    sorted(str(f["name"]) for f in fields))
+                self._scripted_forms.append((index, all_fields, signature))
             if self._config.submit_get_forms:
                 target = formfill.get_submission_url(action, method, fields)
                 if target is not None:

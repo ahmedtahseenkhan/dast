@@ -1,5 +1,5 @@
 """A target that redirects to its own www. twin is followed (api/state.py
-_follow_www_alias); any other redirect still needs its own authorization.
+_follow_own_redirect); any other redirect still needs its own authorization.
 
 A client site switched its bare domain to a 301 onto www. overnight, and every
 rescan crawled 0 pages and asked the operator to add the address by hand."""
@@ -16,10 +16,10 @@ _PAGE = ("<html><body><h1>News</h1><a href='/world'>World</a>"
          "<form action='/search'><input name='q'></form></body></html>")
 
 
-def _state(host: str) -> AppState:
+def _state(host: str, scheme: str = "https") -> AppState:
     state = AppState(audit_path=None)
     state.set_scope_config(ScopeConfig(rules=(
-        ScopeRule(host=host, schemes=frozenset({"https"})),)))
+        ScopeRule(host=host, schemes=frozenset({scheme})),)))
     state.authorize(host, authorized_by="ops@client.example")
     return state
 
@@ -79,3 +79,46 @@ async def test_not_followed_when_ownership_verification_is_required(monkeypatch)
     await state.run_scan(record)
     assert not www.called and not record.additional_origins
     assert not state.scope.is_authorized("www.newsroom.example")
+
+
+@respx.mock
+async def test_http_upgraded_to_https_on_the_same_host_is_followed() -> None:
+    # A subdomain scanned from http:// whose first answer is its own upgrade.
+    respx.route(scheme="http", host="cms.newsroom.example").mock(
+        return_value=httpx.Response(301, headers={"location": "https://cms.newsroom.example/"}))
+    secure = respx.route(scheme="https", host="cms.newsroom.example").mock(
+        return_value=httpx.Response(200, text=_PAGE, headers={"content-type": "text/html"}))
+    state = _state("cms.newsroom.example", scheme="http")
+    record = state.create_scan("http://cms.newsroom.example/", max_depth=1, active=False)
+    await state.run_scan(record)
+    assert "https://cms.newsroom.example" in (record.additional_origins or [])
+    assert "https://cms.newsroom.example" in record.attestation["scan_origins"]
+    assert secure.called  # the site's pages were reached and tested
+
+
+@respx.mock
+async def test_upgrade_then_www_two_hops_are_followed() -> None:
+    respx.route(scheme="http", host="newsroom.example").mock(
+        return_value=httpx.Response(301, headers={"location": "https://newsroom.example/"}))
+    respx.route(scheme="https", host="newsroom.example").mock(
+        return_value=httpx.Response(301, headers={"location": "https://www.newsroom.example/"}))
+    www = respx.route(host="www.newsroom.example").mock(return_value=httpx.Response(
+        200, text=_PAGE, headers={"content-type": "text/html"}))
+    state = _state("newsroom.example", scheme="http")
+    record = state.create_scan("http://newsroom.example/", max_depth=1, active=False)
+    await state.run_scan(record)
+    assert www.called
+    assert {"https://newsroom.example", "https://www.newsroom.example"} <= set(
+        record.additional_origins or [])
+
+
+@respx.mock
+async def test_a_downgrade_to_http_is_not_followed() -> None:
+    respx.route(scheme="https", host="newsroom.example").mock(
+        return_value=httpx.Response(301, headers={"location": "http://newsroom.example/"}))
+    plain = respx.route(scheme="http", host="newsroom.example").mock(
+        return_value=httpx.Response(200, text=_PAGE, headers={"content-type": "text/html"}))
+    state = _state("newsroom.example")
+    record = state.create_scan("https://newsroom.example/", max_depth=1, active=False)
+    await state.run_scan(record)
+    assert not plain.called and not record.additional_origins

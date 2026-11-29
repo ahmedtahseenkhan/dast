@@ -83,6 +83,10 @@ class CrawlConfig:
     # Submit GET forms (search, filters) with realistic values to reach the pages
     # they lead to. POST forms are never submitted — see scanner.formfill.
     submit_get_forms: bool = True
+    # Browser crawl: submit forms the page's script sends (no action of their own)
+    # to learn the endpoint they post to. The request is read and aborted, never
+    # sent — see DynamicCrawler._submit_scripted_forms.
+    submit_script_forms: bool = True
 
 
 @dataclass
