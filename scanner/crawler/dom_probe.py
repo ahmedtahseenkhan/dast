@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 from scanner.scope import ScopeManager
 
+from . import library_cdns
 from .guarded_browser import GuardedBrowser, browser_may_fetch
 
 #: The origin the postMessage probe sends from. ``.invalid`` never resolves (RFC 6761);
@@ -104,10 +105,7 @@ class PlaywrightDomRenderer:
         await page.expose_function("__dastdom", _record)
 
         async def _guard(route):  # type: ignore[no-untyped-def]
-            if self._in_scope(route.request.url):
-                await route.continue_()
-            else:
-                await route.abort()
+            await self._scope_guard(route)
 
         await page.route("**/*", _guard)
         try:
@@ -203,8 +201,13 @@ class PlaywrightDomRenderer:
         return fired["hit"]
 
     async def _scope_guard(self, route):  # type: ignore[no-untyped-def]
-        if self._in_scope(route.request.url):
+        req = route.request
+        if self._in_scope(req.url):
             await route.continue_()
+        elif library_cdns.library_request(req.url, req.method, req.resource_type):
+            # The page's own libraries (jQuery from a CDN): without them its sinks
+            # never run. GET only, no credentials — see scanner.crawler.library_cdns.
+            await route.continue_(headers=library_cdns.library_headers(req.headers))
         else:
             await route.abort()
 

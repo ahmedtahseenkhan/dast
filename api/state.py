@@ -47,6 +47,7 @@ from reports import ScanDiff, compute_diff
 from reports.comparability import Retest, comparability
 from reports.completeness import scan_completeness
 from scanner.crawler import CrawlConfig, Crawler, DynamicCrawler
+from scanner.crawler import library_cdns
 from scanner.crawler.dom_probe import PlaywrightDomRenderer
 from scanner.crawler.dom_probe import available as dom_available
 from scanner.crawler.dynamic import (
@@ -123,7 +124,7 @@ from scanner.websocket import (
 from scheduling import Schedule, ScheduleSpec
 from storage import Database, Repository
 
-from . import related_hosts
+from . import library_cdn_setting, related_hosts
 from .auth_identity import IdentityMixin
 
 # Legacy home of dynamic / allow_destructive / profile: the scan's ``result`` JSON
@@ -762,7 +763,8 @@ class AppState(IdentityMixin):
                 if not self.scope.is_authorized(target):
                     self.authorize(
                         target, authorized_by=authorized_by, method="www-alias",
-                        note=f"the www. alias of {origin_of(record.seed_url)}, which redirects to it",
+                        note=(f"the site's own address: {origin_of(record.seed_url)} "
+                              "redirects to it"),
                     )
                 record.additional_origins = [*(record.additional_origins or []), origin]
                 known.add(origin)
@@ -3922,6 +3924,10 @@ class AppState(IdentityMixin):
         # The target domain's other hosts, from the public certificate logs: started
         # now so the logs answer while the crawl runs, read when the result is built
         # (api/related_hosts.py). Never fails the scan.
+        # Whether this scan's browsers may load the pages' own libraries from public
+        # CDNs (scanner/crawler/library_cdns.py); every browser below reads it.
+        library_cdns.set_enabled(library_cdn_setting.effective(self)["enabled"])
+        library_used: list[str] = []
         related_lookup = asyncio.create_task(related_hosts.lookup(
             record.seed_url, enabled=related_hosts.lookup_setting(self)["enabled"],
             timeout=related_hosts.LOOKUP_TIMEOUT_SECONDS))
@@ -4124,6 +4130,7 @@ class AppState(IdentityMixin):
                         getattr(crawl, "blocked_redirect_origins", [])
                     )
                     pages_seen, skipped = crawl.pages_crawled, crawl.skipped_out_of_scope
+                    library_used = list(getattr(crawl, "library_cdns", None) or [])
                     record.discovered_websockets = list(getattr(crawl, "websockets", []))
                     record.storage_refs = list(getattr(crawl, "storage_refs", None) or [])
                     record.spa_suspected = bool(getattr(crawl, "spa_suspected", False))
@@ -4427,6 +4434,8 @@ class AppState(IdentityMixin):
                 "pages_crawled": pages_seen,
                 "injectable_inputs": len(scan_inputs),
                 "skipped_out_of_scope": skipped,
+                # Public CDNs the browser loaded page libraries from (never tested).
+                "library_cdns": library_used,
                 "links_found": record.links_found,
                 "requests_sent": governed.requests_sent,
                 "stop_reason": stop_reason,

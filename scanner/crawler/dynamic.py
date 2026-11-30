@@ -58,7 +58,7 @@ from scanner.scope.blocked import (
 from scanner.stack import StackObserver
 from scanner.storage_refs import bucket_refs
 
-from . import discovery
+from . import discovery, library_cdns
 from .crawler import _TEMPLATE_SAMPLES, CrawlConfig, CrawlResult
 from .guarded_browser import GuardedBrowser, Refusal, browser_may_fetch
 from .page_signals import detect_challenge
@@ -497,6 +497,10 @@ class DynamicCrawler:
                         await route.abort()  # read, never sent (see ``holding``)
                     else:
                         await route.continue_()
+                elif not holding[0] and library_cdns.library_request(
+                        req.url, req.method, req.resource_type):
+                    await route.continue_(
+                        headers=library_cdns.library_headers(req.headers))
                 else:
                     host = urlsplit(req.url).hostname or ""
                     if host and host not in blocked_hosts:
@@ -626,6 +630,7 @@ class DynamicCrawler:
         result.storage_refs = sorted(storage)
         result.blocked_api_origins = list(blocked_origins)
         result.blocked_redirect_origins = list(blocked_redirects)
+        result.library_cdns = sorted(guarded.library_hosts)
 
         if self._config.emit_header_and_cookie_inputs:
             # Same synthesized header inputs as the static crawler, so a dynamic scan

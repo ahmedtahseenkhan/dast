@@ -17,6 +17,10 @@ operator's Authorization header along. So two layers sit beneath the routes:
   refuse is closed in the page before it reaches the server. (A worker's socket is
   not a page's; the connection gate still holds it to in-scope host:port pairs.)
 
+One exception, to both gates: a page's scripts, stylesheets and fonts from a fixed
+list of public library CDNs, GET only and without the target's credentials (see
+scanner.crawler.library_cdns). Without it most pages do not run in the crawl.
+
 Callers keep their routes for what they record; enforcement does not depend on them.
 """
 
@@ -33,6 +37,8 @@ from urllib.parse import urlsplit
 from scanner.scope import ScopeManager, egress_refusal, egress_refusal_resolved, origin_of
 from scanner.scope.egress import pinned_address
 from scanner.websocket import http_twin
+
+from . import library_cdns
 
 _CONNECT_TIMEOUT_S = 15.0
 #: Schemes with nothing on the wire.
@@ -114,11 +120,13 @@ class _ScopeProxy:
 
     async def _address(self, host: str, port: int) -> str | None:
         """Where to connect for ``host:port``, or None to refuse. The scheme and the
-        path are the URL gate's to judge; a tunnel does not show them."""
-        if not self._scope.is_authorized(host) or not any(
+        path are the URL gate's to judge; a tunnel does not show them. A library CDN
+        is reachable on 443; what may be fetched from it is the URL gate's call."""
+        in_scope = self._scope.is_authorized(host) and any(
             rule.host_matches(host) and port in rule.effective_ports()
             for rule in self._scope.config.rules
-        ):
+        )
+        if not in_scope and not library_cdns.library_host(host, port):
             return None
         if await egress_refusal_resolved(host):
             return None
@@ -193,6 +201,8 @@ class GuardedBrowser:
         self._audited: set[str] = set()
         self._cdp: Any = None
         self.browser: Any = None
+        #: Library CDNs this browser loaded from (scanner.crawler.library_cdns).
+        self.library_hosts: set[str] = set()
 
     async def start(self, playwright: Any) -> GuardedBrowser:
         try:
@@ -269,6 +279,14 @@ class GuardedBrowser:
             headers = {k.lower(): v for k, v in (request.get("headers") or {}).items()}
             method = request.get("method") or "GET"
             resource = (event.get("resourceType") or "other").lower()
+            if library_cdns.library_request(url, method, resource):
+                await self._cdp.send("Fetch.continueRequest", {
+                    "requestId": event["requestId"],
+                    "headers": [{"name": k, "value": v}
+                                for k, v in library_cdns.library_headers(headers).items()],
+                })
+                self._library_used(url)
+                return
             if method == "OPTIONS" and headers.get("access-control-request-method"):
                 # A preflight stands for the request it asks about.
                 method, resource = headers["access-control-request-method"], "fetch"
@@ -284,6 +302,15 @@ class GuardedBrowser:
             await self._cdp.send(
                 "Fetch.failRequest",
                 {"requestId": event["requestId"], "errorReason": "BlockedByClient"},
+            )
+
+    def _library_used(self, url: str) -> None:
+        host = urlsplit(url).hostname or ""
+        if host and host not in self.library_hosts:
+            self.library_hosts.add(host)
+            self._scope.audit.record(
+                "request.library_cdn", target=host, url=origin_of(url),
+                reason="page_library_loaded",
             )
 
     def _report(self, refusal: Refusal) -> None:

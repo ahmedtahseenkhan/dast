@@ -102,6 +102,9 @@ class CrawlResult:
     blocked_api_origins: list[str] = field(default_factory=list)
     # Where the target's pages redirected and scope stopped the browser.
     blocked_redirect_origins: list[str] = field(default_factory=list)
+    # Public library CDNs the browser loaded scripts/styles/fonts from (browser crawl
+    # only; scanner.crawler.library_cdns).
+    library_cdns: list[str] = field(default_factory=list)
     # Other origins of the same site the pages link to, skipped because they are not
     # this scan's (``note_linked_origin``): reported so the operator can add them.
     linked_origins_skipped: list[str] = field(default_factory=list)

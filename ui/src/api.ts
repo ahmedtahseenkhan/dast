@@ -8,7 +8,7 @@ import type {
   Verification, VerificationCheck, VerificationMethod, Workspace, WorkspaceMember,
   IntelStatus, IntelRefreshResult, MobileScanResult, MobileScanOptions, SurfaceDiff,
   ApiDefinitionBody, ApiDefinitionPreview, ApiInferResult, Target, TargetBody, TargetPatch, TargetScanBody,
-  SuppressionRule, SuppressionRuleBody, SuppressionRuleCreated, Forecast, RelatedHostsSetting } from './types'
+  SuppressionRule, SuppressionRuleBody, SuppressionRuleCreated, Forecast, RelatedHostsSetting, LibraryCdnSetting } from './types'
 
 export type LicenseStatus = {
   ok: boolean
@@ -448,6 +448,9 @@ export const api = {
   getRelatedHostsSetting: () => req<RelatedHostsSetting>('/settings/related-hosts'),
   putRelatedHostsSetting: (lookup_enabled: boolean) =>
     req<RelatedHostsSetting>('/settings/related-hosts', json('PUT', { lookup_enabled })),
+  getLibraryCdnSetting: () => req<LibraryCdnSetting>('/settings/browser-library-cdns'),
+  putLibraryCdnSetting: (enabled: boolean) =>
+    req<LibraryCdnSetting>('/settings/browser-library-cdns', json('PUT', { enabled })),
 
   // ---- compliance / diff exports
   downloadComplianceCsv: (id: string) =>

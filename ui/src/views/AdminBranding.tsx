@@ -1,6 +1,6 @@
 import { type ChangeEvent, type FormEvent, useEffect, useState } from 'react'
 import { api, hasRole } from '../api'
-import type { Branding, BrandingBody, BrandingField, RelatedHostsSetting } from '../types'
+import type { Branding, BrandingBody, BrandingField, LibraryCdnSetting, RelatedHostsSetting } from '../types'
 import { Card, errText, Notice } from '../ui'
 
 const MAX_LOGO_BYTES = 200 * 1024
@@ -192,6 +192,44 @@ export function RelatedHostsSettingCard() {
         <label style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
           <input type="checkbox" checked={setting.lookup_enabled} disabled={!admin || saving} onChange={toggle} />
           <span>Look up other hosts in public certificate logs</span>
+          {!admin && <span className="hint">Only an admin can change this.</span>}
+        </label>
+      )}
+    </Card>
+  )
+}
+
+/** Whether the scan's browser may load a page's own scripts, stylesheets and fonts
+ *  from public library CDNs. On by default: without it, pages that load jQuery and
+ *  the like from a CDN do not run in the crawl, and their forms go untested. */
+export function LibraryCdnSettingCard() {
+  const [setting, setSetting] = useState<LibraryCdnSetting | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const admin = hasRole('admin')
+  useEffect(() => { api.getLibraryCdnSetting().then(setSetting).catch((e) => setErr(errText(e))) }, [])
+  const toggle = async () => {
+    if (!setting) return
+    setSaving(true); setErr(null)
+    try { setSetting(await api.putLibraryCdnSetting(!setting.enabled)) }
+    catch (e) { setErr(errText(e)) }
+    finally { setSaving(false) }
+  }
+  return (
+    <Card title="Page libraries from public CDNs" right={setting &&
+      <span className="muted" style={{ fontSize: 12 }}>{setting.source === 'default' ? 'default' : `set by ${setting.source === 'env' ? 'the deployment' : 'an admin'}`}</span>}>
+      <p className="muted" style={{ margin: '0 0 12px', fontSize: 13 }}>
+        Many sites load jQuery, Bootstrap or fonts from a public CDN. If the scan&apos;s browser cannot fetch them,
+        the page&apos;s scripts never run and the forms they send are never found or tested. When this is on, the
+        browser may download <b>scripts, stylesheets and fonts only</b> from the CDNs below, without the
+        target&apos;s cookies or login headers. Nothing is ever tested on them, and each report lists the ones used.
+      </p>
+      {setting && <p className="mono" style={{ margin: '0 0 12px', fontSize: 12 }}>{setting.hosts.join(' · ')}</p>}
+      <Notice error={err} />
+      {setting && (
+        <label style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+          <input type="checkbox" checked={setting.enabled} disabled={!admin || saving} onChange={toggle} />
+          <span>Let the scan browser load page libraries from these CDNs</span>
           {!admin && <span className="hint">Only an admin can change this.</span>}
         </label>
       )}

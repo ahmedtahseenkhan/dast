@@ -4,7 +4,7 @@ import { api, ApiError } from '../api'
 import type { ApiToken, AuditEvent, IntelRefreshResult, IntelSourceStatus, Role, SessionInfo, User } from '../types'
 import { Card, ConfirmDialog, CopyButton, Empty, fmtDateTime, Icon, Notice, relTime, relWhen } from '../ui'
 import { AUTH_SOURCE_LABEL, SessionTable } from './Account'
-import { AdminBranding, RelatedHostsSettingCard } from './AdminBranding'
+import { AdminBranding, LibraryCdnSettingCard, RelatedHostsSettingCard } from './AdminBranding'
 import { AdminSso } from './AdminSso'
 import { Integrations } from './Integrations'
 
@@ -35,7 +35,7 @@ export function Admin() {
       {tab === 'users' && <Users />}
       {tab === 'tokens' && <Tokens />}
       {tab === 'sso' && <AdminSso />}
-      {tab === 'branding' && <div style={{ display: 'grid', gap: 16 }}><RelatedHostsSettingCard /><AdminBranding /></div>}
+      {tab === 'branding' && <div style={{ display: 'grid', gap: 16 }}><RelatedHostsSettingCard /><LibraryCdnSettingCard /><AdminBranding /></div>}
       {tab === 'integrations' && <Integrations />}
       {tab === 'intel' && <IntelFeed />}
       {tab === 'audit' && <Audit />}

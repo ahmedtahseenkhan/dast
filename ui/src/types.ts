@@ -1314,3 +1314,10 @@ export interface RelatedHostsSetting {
   lookup_enabled: boolean
   source: 'settings' | 'env' | 'default'
 }
+
+/** Whether the scan's browser loads a page's libraries from public CDNs. */
+export interface LibraryCdnSetting {
+  enabled: boolean
+  source: 'settings' | 'env' | 'default'
+  hosts: string[]
+}

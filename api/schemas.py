@@ -1679,3 +1679,18 @@ class RelatedHostsSettingIn(BaseModel):
 class RelatedHostsSettingOut(BaseModel):
     lookup_enabled: bool
     source: Literal["settings", "env", "default"]
+
+
+class LibraryCdnSettingIn(BaseModel):
+    """Whether the scan's browser may load a page's scripts, stylesheets and fonts
+    from a fixed list of public library CDNs (GET only, without the target's
+    credentials). Off holds the browser to the scan's scope alone, and pages that
+    load jQuery and the like from a CDN then do not run in the crawl."""
+
+    enabled: bool
+
+
+class LibraryCdnSettingOut(BaseModel):
+    enabled: bool
+    source: Literal["settings", "env", "default"]
+    hosts: list[str]

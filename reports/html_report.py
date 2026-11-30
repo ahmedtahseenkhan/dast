@@ -1363,6 +1363,11 @@ def _metadata_panel(report: ScanReport) -> str:
     ]
     if detected:
         cells.append(("Technology detected", escape(", ".join(d["label"] for d in detected))))
+    if stats.get("library_cdns"):
+        # Public CDNs the browser loaded the pages' own libraries from: contacted for
+        # those files only, never tested (scanner/crawler/library_cdns.py).
+        cells.append(("Page libraries loaded from (not tested)",
+                      escape(", ".join(str(h) for h in stats["library_cdns"]))))
     body = "".join(f"<div><span>{escape(lab)}</span><b>{val}</b></div>" for lab, val in cells)
     return f"""
   <div class="panel">

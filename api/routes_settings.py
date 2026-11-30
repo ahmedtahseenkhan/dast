@@ -19,10 +19,12 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
-from . import related_hosts
+from . import library_cdn_setting, related_hosts
 from .schemas import (
     BrandingIn,
     BrandingOut,
+    LibraryCdnSettingIn,
+    LibraryCdnSettingOut,
     RelatedHostsSettingIn,
     RelatedHostsSettingOut,
 )
@@ -159,3 +161,22 @@ async def put_related_hosts_setting(
     m.state.audit.record("settings.related_hosts_updated", actor=actor,
                          lookup_enabled=payload.lookup_enabled)
     return _related_hosts_out(m.state)
+
+
+@router.get("/settings/browser-library-cdns", response_model=LibraryCdnSettingOut)
+async def get_library_cdn_setting() -> LibraryCdnSettingOut:
+    return LibraryCdnSettingOut(**library_cdn_setting.effective(_m().state))
+
+
+@router.put("/settings/browser-library-cdns", response_model=LibraryCdnSettingOut)
+async def put_library_cdn_setting(
+    payload: LibraryCdnSettingIn, request: Request
+) -> LibraryCdnSettingOut:
+    m = _m()
+    actor = m._caller(request)["id"]
+    m.state.repo.set_setting(library_cdn_setting.SETTING_KEY,
+                             {"enabled": payload.enabled}, updated_by=actor)
+    # Audited: it decides whether scans contact hosts outside the target's scope.
+    m.state.audit.record("settings.browser_library_cdns_updated", actor=actor,
+                         enabled=payload.enabled)
+    return LibraryCdnSettingOut(**library_cdn_setting.effective(m.state))

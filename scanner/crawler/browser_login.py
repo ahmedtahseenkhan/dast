@@ -45,6 +45,7 @@ from scanner.scope.blocked import (
     origin_of,
 )
 
+from . import library_cdns
 from .dynamic import _settle as settle_page
 from .guarded_browser import GuardedBrowser, Refusal, browser_may_fetch
 
@@ -425,6 +426,11 @@ async def browser_login(
                     if submitted[0] and route.request.resource_type in {"xhr", "fetch"}:
                         app_requests.append(route.request)
                     await route.continue_()
+                elif library_cdns.library_request(
+                        url, route.request.method, route.request.resource_type):
+                    # The login page's own libraries; GET only, no credentials.
+                    await route.continue_(
+                        headers=library_cdns.library_headers(route.request.headers))
                 else:
                     req = route.request
                     if (
