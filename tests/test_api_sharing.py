@@ -97,7 +97,9 @@ def test_api_public_url_wins_and_json_format(env: Env, monkeypatch) -> None:  # 
     assert out["url"].startswith("https://api.example.com/share/")
     r = env.client.get(f"/share/{_token(out['url'])}")
     assert r.status_code == 200 and r.json()["scan"]["id"] == "s1"
-    assert r.headers["content-disposition"] == 'attachment; filename="novascan-report-s1.json"'
+    disp = r.headers["content-disposition"]  # novascan-<target>-report-<started>.json
+    assert disp.startswith('attachment; filename="novascan-') and disp.endswith('.json"')
+    assert "-report-" in disp and "dast" not in disp
 
 
 def test_pdf_share_503_without_chromium(env: Env, monkeypatch) -> None:  # type: ignore[no-untyped-def]

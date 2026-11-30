@@ -40,7 +40,7 @@ Endpoints:
        (see api/routes_reporting.py)
   GET|PUT /settings/branding    report branding (see api/routes_settings.py)
   GET|PUT /settings/related-hosts  certificate-log lookup of the target's other hosts
-  GET|PUT /settings/browser-library-cdns  whether the scan browser loads page libraries from public CDNs
+  GET|PUT /settings/browser-library-cdns  scan browser may load page libraries from CDNs
 
 Tenancy: every scan/campaign/schedule records its creator (``owner``) and optional
 ``workspace_id``. Admins see everything; anyone else sees what they own plus what
@@ -1788,22 +1788,35 @@ async def get_scan_inputs(scan_id: str, request: Request) -> list[InjectableInpu
     ]
 
 
+def _named(report: object, what: str, ext: str, *, attachment: bool = False) -> dict[str, str]:
+    """The Content-Disposition naming a scan export (reports/filenames.py). Inline
+    unless ``attachment``: a report opened in the browser stays viewable, and the UI
+    saves it under this name."""
+    from reports.filenames import disposition, export_filename
+
+    return {"Content-Disposition": disposition(export_filename(report, what, ext),
+                                               attachment=attachment)}
+
+
 @app.get("/scans/{scan_id}/report.json")
 async def get_report_json(scan_id: str, request: Request) -> JSONResponse:
-    return JSONResponse(to_json(_build_report(_require_scan(scan_id, request))))
+    report = _build_report(_require_scan(scan_id, request))
+    return JSONResponse(to_json(report), headers=_named(report, "report", "json"))
 
 
 @app.get("/scans/{scan_id}/report.sarif")
 async def get_report_sarif(scan_id: str, request: Request) -> JSONResponse:
+    report = _build_report(_require_scan(scan_id, request))
     return JSONResponse(
-        to_sarif(_build_report(_require_scan(scan_id, request))),
-        media_type="application/sarif+json",
+        to_sarif(report), media_type="application/sarif+json",
+        headers=_named(report, "report", "sarif"),
     )
 
 
 @app.get("/scans/{scan_id}/report.html", response_class=HTMLResponse)
 async def get_report_html(scan_id: str, request: Request) -> HTMLResponse:
-    return HTMLResponse(render_html(_build_report(_require_scan(scan_id, request))))
+    report = _build_report(_require_scan(scan_id, request))
+    return HTMLResponse(render_html(report), headers=_named(report, "report", "html"))
 
 
 @app.get("/scans/{scan_id}/report/executive.html", response_class=HTMLResponse)
@@ -1813,7 +1826,9 @@ async def get_executive_html(scan_id: str, request: Request) -> HTMLResponse:
     fixed templates over the scan's data (reports/executive.py)."""
     from reports.executive import render_executive_html
 
-    return HTMLResponse(render_executive_html(_build_report(_require_scan(scan_id, request))))
+    report = _build_report(_require_scan(scan_id, request))
+    return HTMLResponse(render_executive_html(report),
+                        headers=_named(report, "executive-summary", "html"))
 
 
 @app.get("/scans/{scan_id}/report/executive.pdf")
@@ -1835,7 +1850,7 @@ async def get_executive_pdf(scan_id: str, request: Request) -> Response:
     )
     return Response(
         content=pdf, media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="executive-{scan_id}.pdf"'},
+        headers=_named(report, "executive-summary", "pdf", attachment=True),
     )
 
 
@@ -1843,8 +1858,9 @@ async def get_executive_pdf(scan_id: str, request: Request) -> Response:
 async def get_report_junit(scan_id: str, request: Request) -> Response:
     from reports import to_junit
 
-    xml = to_junit(_build_report(_require_scan(scan_id, request)))
-    return Response(content=xml, media_type="application/xml")
+    report = _build_report(_require_scan(scan_id, request))
+    return Response(content=to_junit(report), media_type="application/xml",
+                    headers=_named(report, "junit", "xml"))
 
 
 @app.get("/scans/{scan_id}/report/diff")
@@ -1893,7 +1909,8 @@ async def get_compliance_html(
         compliance = build_compliance_report(report, _compliance_standards_param(standards))
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
-    return HTMLResponse(render_compliance_html(compliance, main_report_href="report.html"))
+    return HTMLResponse(render_compliance_html(compliance, main_report_href="report.html"),
+                        headers=_named(report, "compliance", "html"))
 
 
 @app.get("/scans/{scan_id}/report/compliance.csv")
@@ -1909,7 +1926,7 @@ async def get_compliance_csv(
         return JSONResponse(status_code=400, content={"detail": str(exc)})
     return Response(
         content=to_csv(compliance), media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="compliance-{scan_id}.csv"'},
+        headers=_named(report, "compliance", "csv", attachment=True),
     )
 
 
@@ -1935,7 +1952,7 @@ async def get_compliance_pdf(
     pdf = await render_compliance_pdf(compliance, main_report_href="report.html")
     return Response(
         content=pdf, media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="compliance-{scan_id}.pdf"'},
+        headers=_named(report, "compliance", "pdf", attachment=True),
     )
 
 
@@ -1945,13 +1962,13 @@ async def get_report_diff_html(
 ) -> Response:
     from reports import render_diff_html
 
-    _require_scan(scan_id, request)
+    record = _require_scan(scan_id, request)
     if baseline is not None:
         _require_scan(baseline, request)
     diff = state.compute_scan_diff(scan_id, baseline_id=baseline)
     if diff is None:
         return JSONResponse(status_code=404, content={"detail": "scan not found"})
-    return HTMLResponse(render_diff_html(diff))
+    return HTMLResponse(render_diff_html(diff), headers=_named(record, "changes", "html"))
 
 
 def _surface_entries(scan_id: str) -> list[dict]:
@@ -2005,11 +2022,12 @@ async def get_report_surface_diff_html(
 ) -> Response:
     from reports.diff import render_surface_diff_html
 
-    _require_scan(scan_id, request)  # 404 if unknown / not visible
+    record = _require_scan(scan_id, request)  # 404 if unknown / not visible
     if baseline is not None:
         _require_scan(baseline, request)
     _, diff = _compute_surface_diff(scan_id, baseline)
-    return HTMLResponse(render_surface_diff_html(diff))
+    return HTMLResponse(render_surface_diff_html(diff),
+                        headers=_named(record, "attack-surface-changes", "html"))
 
 
 @app.get("/scans/{scan_id}/report.pdf")
@@ -2027,7 +2045,7 @@ async def get_report_pdf(scan_id: str, request: Request) -> Response:
     pdf = await pdf_report.render_pdf(report)
     return Response(
         content=pdf, media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="scan-{scan_id}.pdf"'},
+        headers=_named(report, "report", "pdf", attachment=True),
     )
 
 

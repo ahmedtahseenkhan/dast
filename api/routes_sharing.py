@@ -231,8 +231,13 @@ async def open_share(token: str, request: Request) -> Response:
         return _not_found()
 
     fmt = share["format"]
-    headers = share_response_headers(fmt, filename=f"novascan-report-{record.id}")
     report = m._build_report(record)
+    # Named for the scanned target and when (reports/filenames.py); the share
+    # helper adds the extension.
+    from reports.filenames import export_filename
+
+    headers = share_response_headers(
+        fmt, filename=export_filename(report, "report", fmt).rsplit(".", 1)[0])
     if fmt == "pdf":
         from reports import pdf_report
 

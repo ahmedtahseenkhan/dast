@@ -197,8 +197,10 @@ async function openHtml(path: string, title: string): Promise<void> {
   }
   const w = window.open('', '_blank')
   if (!w) throw new Error('Allow pop-ups for this site to open the report.')
+  // The server's name for it (novascan-<target>-…), so "Save as PDF" offers it.
+  const named = dispositionFilename(res)?.replace(/\.[a-z]+$/i, '')
   w.document.write(await res.text())
-  w.document.title = title
+  w.document.title = named ?? title
   w.document.close()
 }
 
@@ -312,7 +314,7 @@ export const api = {
     req<SurfaceDiff>(`/scans/${id}/report/surface-diff${baseline ? `?baseline=${encodeURIComponent(baseline)}` : ''}`),
   /** Open the surface-diff HTML fragment in a new tab (fetched with the token). */
   openSurfaceDiffHtml: (id: string, baseline?: string) =>
-    openHtml(`/scans/${id}/report/surface-diff.html${baseline ? `?baseline=${encodeURIComponent(baseline)}` : ''}`, `dast-surface-diff-${id}`),
+    openHtml(`/scans/${id}/report/surface-diff.html${baseline ? `?baseline=${encodeURIComponent(baseline)}` : ''}`, `novascan-attack-surface-changes-${id}`),
 
   // ---- administration (admin role)
   listUsers: () => req<User[]>('/users'),
@@ -342,10 +344,11 @@ export const api = {
       throw new Error(
         res.status === 401 ? 'Set a valid API token first.' : `Report failed (${res.status})`,
       )
+    const named = dispositionFilename(res)?.replace(/\.[a-z]+$/i, '')
     const w = window.open('', '_blank')
     if (!w) throw new Error('Allow pop-ups for this site to open the report.')
     w.document.write(await res.text())
-    w.document.title = `dast-compliance-${id}`
+    w.document.title = named ?? `novascan-compliance-${id}`
     w.document.close()
   },
   listIssues: (f: IssueFilters = {}) => {
@@ -454,11 +457,11 @@ export const api = {
 
   // ---- compliance / diff exports
   downloadComplianceCsv: (id: string) =>
-    saveDownload(`/scans/${id}/report/compliance.csv`, `compliance-${id}.csv`),
+    saveDownload(`/scans/${id}/report/compliance.csv`, `novascan-compliance-${id}.csv`),
   downloadCompliancePdf: (id: string) =>
-    saveDownload(`/scans/${id}/report/compliance.pdf`, `compliance-${id}.pdf`),
+    saveDownload(`/scans/${id}/report/compliance.pdf`, `novascan-compliance-${id}.pdf`),
   openDiffHtml: (id: string, baseline?: string) =>
-    openHtml(`/scans/${id}/report/diff.html${baseline ? `?baseline=${encodeURIComponent(baseline)}` : ''}`, `dast-diff-${id}`),
+    openHtml(`/scans/${id}/report/diff.html${baseline ? `?baseline=${encodeURIComponent(baseline)}` : ''}`, `novascan-changes-${id}`),
 
   // ---- vulnerability intel feed (admin)
   intelStatus: () => req<IntelStatus>('/intel/status'),
@@ -561,33 +564,25 @@ export const api = {
   deleteSchedule: (id: string) => req<null>(`/schedules/${id}`, { method: 'DELETE' }),
 
   // Download a report as a file (fetched with the API token, then saved to disk).
-  downloadReport: async (id: string, fmt: 'json' | 'html' | 'sarif'): Promise<void> => {
-    const res = await fetch(`${BASE}/scans/${id}/report.${fmt}`, { headers: authHeaders() })
-    if (!res.ok)
-      throw new Error(res.status === 401 ? 'Set a valid API token first.' : `Report failed (${res.status})`)
-    const url = URL.createObjectURL(await res.blob())
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `dast-scan-${id}.${fmt}`
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
-    setTimeout(() => URL.revokeObjectURL(url), 10_000)
-  },
+  // Saved under the server's name for it: novascan-<target>-report-<when>.<fmt>.
+  downloadReport: (id: string, fmt: 'json' | 'html' | 'sarif'): Promise<void> =>
+    saveDownload(`/scans/${id}/report.${fmt}`, `novascan-report-${id}.${fmt}`),
   /** The one-page management summary, opened in a new tab (print it to save a PDF). */
   openExecutiveSummary: (id: string): Promise<void> =>
-    openHtml(`/scans/${id}/report/executive.html`, `executive-summary-${id}`),
+    openHtml(`/scans/${id}/report/executive.html`, `novascan-executive-summary-${id}`),
   // Generate a PDF: render the self-contained HTML report and hand it to the
   // browser's own print engine (choose "Save as PDF"). No server-side browser needed.
   printPdf: async (id: string): Promise<void> => {
     const res = await fetch(`${BASE}/scans/${id}/report.html`, { headers: authHeaders() })
     if (!res.ok)
       throw new Error(res.status === 401 ? 'Set a valid API token first.' : `Report failed (${res.status})`)
+    const named = dispositionFilename(res)?.replace(/\.[a-z]+$/i, '')
     const html = await res.text()
     const w = window.open('', '_blank')
     if (!w) throw new Error('Allow pop-ups for this site to export a PDF.')
     w.document.write(html)
-    w.document.title = `dast-scan-${id}`
+    // The browser offers the page title as the PDF's file name.
+    w.document.title = named ?? `novascan-report-${id}`
     w.document.close()
     const go = () => {
       w.focus()

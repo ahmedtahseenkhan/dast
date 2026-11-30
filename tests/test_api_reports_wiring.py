@@ -100,7 +100,8 @@ def test_compliance_csv_pdf_and_diff_html_routes(client, monkeypatch) -> None:  
 
     r = client.get("/scans/s2/report/compliance.csv")
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/csv")
-    assert 'attachment; filename="compliance-s2.csv"' == r.headers["content-disposition"]
+    assert r.headers["content-disposition"] == (
+        'attachment; filename="novascan-app.example.com-compliance-2026-01-03-0000.csv"')
     assert r.text.strip()
     assert client.get("/scans/s2/report/compliance.csv?standards=nope").status_code == 400
     assert client.get("/scans/nope/report/compliance.csv").status_code == 404

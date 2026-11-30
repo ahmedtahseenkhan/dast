@@ -345,17 +345,19 @@ async def _render_attachments(
     st: Any, row: Mapping, record: Any, report: Any, notes: list[str]
 ) -> list[tuple[str, bytes, str]]:
     from reports import pdf_report, render_html
+    from reports.filenames import export_filename
 
-    stamp = (_aware(record.finished_at) or _utcnow()).strftime("%Y%m%d")
-    stem = f"novascan-{record.target or 'report'}-{stamp}"
+    def name(what: str, ext: str) -> str:  # one naming rule for every export
+        return export_filename(report, what, ext)
+
     pdf_ok = pdf_report.available()
     out: list[tuple[str, bytes, str]] = []
     if row["format"] == "pdf" and pdf_ok:
-        out.append((f"{stem}.pdf", await pdf_report.render_pdf(report), "application/pdf"))
+        out.append((name("report", "pdf"), await pdf_report.render_pdf(report), "application/pdf"))
     else:
         if row["format"] == "pdf":
             notes.append("PDF rendering unavailable on this server; attached HTML instead")
-        out.append((f"{stem}.html", render_html(report).encode("utf-8"), "text/html"))
+        out.append((name("report", "html"), render_html(report).encode("utf-8"), "text/html"))
     if row.get("include_compliance"):
         from reports.compliance import build_compliance_report, render_compliance_html
 
@@ -364,10 +366,10 @@ async def _render_attachments(
             from reports import render_compliance_pdf
 
             data = await render_compliance_pdf(compliance, main_report_href="report.html")
-            out.append((f"{stem}-compliance.pdf", data, "application/pdf"))
+            out.append((name("compliance", "pdf"), data, "application/pdf"))
         else:
             html = render_compliance_html(compliance, main_report_href="report.html")
-            out.append((f"{stem}-compliance.html", html.encode("utf-8"), "text/html"))
+            out.append((name("compliance", "html"), html.encode("utf-8"), "text/html"))
     return out
 
 
