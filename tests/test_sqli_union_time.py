@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from detection.checks import SqlInjectionCheck
+from detection.provenance import gate_by_evidence, needs_manual_check
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import HttpTransaction, ProbeResult
 
@@ -114,6 +115,45 @@ async def test_time_based_detected_on_no_match_login_field() -> None:
     assert findings and findings[0].title == "SQL injection (time-based blind)"
     # The detecting payload must be a row-independent one, not a bare AND SLEEP.
     assert "SELECT" in findings[0].evidence["payload"].upper()
+
+
+class _FixedPenaltyServer:
+    """Any non-zero injected sleep adds the SAME fixed delay (it does not scale with
+    the number); a zero sleep is fast. Detection fires — the control is fast — but
+    the delay is NOT attacker-controlled, so it must not be promoted past the gate."""
+
+    async def send(self, probe) -> ProbeResult:
+        v = _value(probe)
+        m = _SLEEP.search(v)
+        seconds = int(next(g for g in m.groups() if g)) if m else 0
+        return ProbeResult(probe, _tx(probe.url, elapsed_ms=50.0 + (4000.0 if seconds else 0.0)))
+
+
+async def test_time_based_scaling_delay_is_confirmed_and_keeps_its_severity() -> None:
+    # The response time tracks the requested sleep (SLEEP(2)→~2s, SLEEP(4)→~4s), which
+    # demonstrates execution. The finding is confirmed, not inferred, so the evidence
+    # gate leaves it at its real severity instead of holding it at Medium.
+    findings = await SqlInjectionCheck().run(INP, _TimeServer())
+    f = findings[0]
+    assert f.evidence.get("timing_confirmed") is True
+    assert f.provenance == "confirmed" and not needs_manual_check(f)
+    (gated,) = gate_by_evidence([f])
+    assert str(gated.severity) == str(f.severity) == "critical"
+    assert "severity_before_gate" not in (gated.evidence or {})
+
+
+async def test_fixed_delay_penalty_is_detected_but_held_at_medium() -> None:
+    # A delay that does not scale with the number could be a tarpit or a fixed penalty,
+    # not attacker-controlled timing. It is still reported, but stays inferred and the
+    # gate holds it at Medium pending a manual check — no false Critical.
+    findings = await SqlInjectionCheck().run(INP, _FixedPenaltyServer())
+    assert findings and findings[0].title == "SQL injection (time-based blind)"
+    f = findings[0]
+    assert not f.evidence.get("timing_confirmed")
+    assert f.provenance == "inferred" and needs_manual_check(f)
+    (gated,) = gate_by_evidence([f])
+    assert str(gated.severity) == "medium"
+    assert gated.evidence["severity_before_gate"] == "critical"
 
 
 def test_bare_and_sleep_alone_would_miss_no_match_field() -> None:

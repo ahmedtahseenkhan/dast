@@ -27,6 +27,7 @@ from ..engine import Finding, Severity
 from ..payloads.sqli import (
     BALANCED_QUOTE,
     BOOLEAN_PAIRS,
+    CONFIRM_DELAY_SECONDS,
     QUOTE,
     TIME_DELAY_SECONDS,
     has_sql_error,
@@ -227,7 +228,7 @@ class SqlInjectionCheck(ActiveCheck):
         delay = TIME_DELAY_SECONDS
         threshold = base_ms + delay * 1000 * 0.7
         fast_ceiling = base_ms + delay * 1000 * 0.5
-        for payload in time_payloads(delay):
+        for index, payload in enumerate(time_payloads(delay)):
             r = await prober.send(mutate(inp, payload))
             if not r.ok or r.transaction is None or r.transaction.elapsed_ms < threshold:
                 continue
@@ -244,27 +245,63 @@ class SqlInjectionCheck(ActiveCheck):
                 control.transaction.elapsed_ms < fast_ceiling
                 and reinject.transaction.elapsed_ms >= threshold
             ):
+                evidence = {
+                    "technique": "time-based blind",
+                    "payload": payload,
+                    "delay_seconds": delay,
+                    "baseline_ms": round(base_ms),
+                    "delayed_ms": round(r.transaction.elapsed_ms),
+                    "control_ms": round(control.transaction.elapsed_ms),
+                    "note": "Injected delay moved response time; zero-delay control "
+                    "stayed fast; delay reproduced.",
+                }
+                # Prove the delay is attacker-controlled by changing the requested
+                # sleep: a demonstration of execution lifts the finding out of the
+                # evidence gate (detection.provenance), which otherwise holds every
+                # timing result at Medium pending a manual check.
+                scaled = await self._confirm_scaling(
+                    inp, prober, index, base_ms, r.transaction.elapsed_ms
+                )
+                if scaled is not None:
+                    evidence["timing_confirmed"] = True
+                    evidence["confirm_delay_seconds"] = CONFIRM_DELAY_SECONDS
+                    evidence["confirm_delayed_ms"] = round(scaled)
+                    evidence["note"] = (
+                        f"Response time tracked the requested sleep: ~{CONFIRM_DELAY_SECONDS}s "
+                        f"for SLEEP({CONFIRM_DELAY_SECONDS}) and ~{delay}s for SLEEP({delay}), "
+                        "while the zero-delay control stayed fast. The delay is "
+                        "attacker-controlled, which demonstrates the injected SQL ran."
+                    )
                 return finding_for_input(
                     self,
                     inp,
                     title="SQL injection (time-based blind)",
-                    confidence=0.9,
-                    evidence={
-                        "technique": "time-based blind",
-                        "payload": payload,
-                        "delay_seconds": delay,
-                        "baseline_ms": round(base_ms),
-                        "delayed_ms": round(r.transaction.elapsed_ms),
-                        "control_ms": round(control.transaction.elapsed_ms),
-                        "note": "Injected delay moved response time; zero-delay control "
-                        "stayed fast; delay reproduced.",
-                    },
+                    confidence=0.95 if scaled is not None else 0.9,
+                    evidence=evidence,
                     remediation=_REMEDIATION,
                     # The reproduction probe: its elapsed_ms is the proof, so it is
                     # the transaction a reviewer should replay.
                     transaction=reinject.transaction,
                 )
         return None
+
+    async def _confirm_scaling(self, inp, prober, index, base_ms, delayed_ms):  # type: ignore[no-untyped-def]
+        """Whether a second, shorter sleep produces a correspondingly shorter — but
+        still clearly present — delay, returning its elapsed ms or None.
+
+        One slow response can be a fixed slow path, a tarpit, or jitter. A delay that
+        *tracks* the number we send cannot: the application evaluated our SLEEP(n).
+        The confirmation sleep is the same payload at a different delay, so it exercises
+        the identical injection point."""
+        payload = time_payloads(CONFIRM_DELAY_SECONDS)[index]
+        r = await prober.send(mutate(inp, payload))
+        if not r.ok or r.transaction is None or not is_application(r.transaction):
+            return None
+        t = r.transaction.elapsed_ms
+        gap = (TIME_DELAY_SECONDS - CONFIRM_DELAY_SECONDS) * 1000 * 0.5
+        did_delay = t >= base_ms + CONFIRM_DELAY_SECONDS * 1000 * 0.6
+        clearly_shorter = delayed_ms - t >= gap
+        return t if did_delay and clearly_shorter else None
 
     async def _boolean_based(self, inp, prober, base_value, base_text):  # type: ignore[no-untyped-def]
         base_norm = _norm(base_text, base_value)

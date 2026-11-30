@@ -16,6 +16,35 @@ from scanner.http_engine import GuardedHttpEngine
 from scanner.scope import ScopeError
 from scanner.transport import HttpTransaction, ProbeRequest, ProbeResult, merge_query
 
+#: Cap on the request body kept for the report. The evidence layer truncates again
+#: for display; this only bounds what a single transaction holds in memory.
+_MAX_CAPTURED_BODY = 8192
+
+
+def _sent_body(resp: object) -> str | None:
+    """The request body httpx actually sent, decoded for the report, or None.
+
+    Captured, not left blank: the proving transaction is what the report's "HTTP
+    request" box and the ``curl`` reproduction are built from, and a transaction with
+    no body made every POST/JSON/XML finding reproduce as a bodyless request —
+    ``content-length: 103`` in the headers, nothing to send (a real blind SQL
+    injection in a form field, client engagement 2026-11-30). A binary body (a file
+    upload) is left out: it does not decode, and the file-upload check keeps its own
+    evidence."""
+    request = getattr(resp, "request", None)
+    if request is None:
+        return None
+    try:
+        raw = request.content  # already read for a non-streaming request
+    except Exception:  # noqa: BLE001 — a streaming/unavailable body is just "no body"
+        return None
+    if not raw:
+        return None
+    try:
+        return raw[:_MAX_CAPTURED_BODY].decode("utf-8")
+    except UnicodeDecodeError:
+        return None  # binary (e.g. a multipart file upload)
+
 
 class Executor:
     def __init__(self, engine: GuardedHttpEngine) -> None:
@@ -121,7 +150,7 @@ class Executor:
             text=resp.text,
             elapsed_ms=elapsed_ms,
             request_headers=dict(resp.request.headers) if resp.request is not None else {},
-            request_body=None,
+            request_body=_sent_body(resp),
         )
         return ProbeResult(request=probe, transaction=tx)
 

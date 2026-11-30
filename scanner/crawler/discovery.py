@@ -151,6 +151,72 @@ def mine_js_endpoints(script: str, page_url: str) -> list[str]:
     return _dedupe(out)[:MAX_JS_ENDPOINTS_PER_SCRIPT]
 
 
+# ----------------------------------------------- forms a page's script posts
+
+_JS_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+_JS_LINE_COMMENT = re.compile(r"(?m)^[ \t]*//.*$")
+_AJAX_CALL = re.compile(r"(?:\$|jQuery)\.ajax\s*\(")
+_FETCH_CALL = re.compile(r"""\bfetch\s*\(\s*["']([^"'\s]+)["']""")
+_SHORTHAND_POST = re.compile(r"""(?:\$|jQuery|axios)\.post\s*\(\s*["']([^"'\s]+)["']""")
+_XHR_OPEN = re.compile(
+    r"""\.open\s*\(\s*["'](?:POST|PUT|PATCH)["']\s*,\s*["']([^"'\s]+)["']""", re.IGNORECASE)
+_URL_KEY = re.compile(r"""\burl\s*:\s*["']([^"'\s]+)["']""")
+_WRITE_KEY = re.compile(r"""\b(?:type|method)\s*:\s*["'](?:POST|PUT|PATCH)["']""", re.IGNORECASE)
+_CALL_WINDOW = 700  # how far past ``$.ajax(`` / ``fetch(`` its options are read
+
+
+def script_write_endpoints(scripts: list[str], page_url: str) -> list[str]:
+    """Same-origin URLs the page's own inline scripts send a write to: ``$.ajax`` with
+    ``type: "POST"``, ``$.post``/``axios.post``, ``fetch`` with ``method: "POST"`` and
+    ``xhr.open("POST", …)``. Comments are dropped first: the page of a real login had
+    an older, commented-out ``$.ajax`` pointing at a different URL above the live one,
+    and reading both would have made the endpoint ambiguous (or wrong)."""
+    origin = _origin(page_url)
+    found: list[str] = []
+
+    def add(raw: str) -> None:
+        if raw.startswith(("#", "javascript:", "data:", "mailto:")):
+            return
+        url = urljoin(page_url, raw)
+        if _origin(url) == origin and urlsplit(url).scheme in {"http", "https"}:
+            found.append(canonical_endpoint(url))
+
+    for script in scripts:
+        code = _JS_LINE_COMMENT.sub("", _JS_BLOCK_COMMENT.sub("", script))
+        for m in _AJAX_CALL.finditer(code):
+            window = code[m.end(): m.end() + _CALL_WINDOW]
+            url, write = _URL_KEY.search(window), _WRITE_KEY.search(window)
+            if url and write:
+                add(url.group(1))
+        for m in _FETCH_CALL.finditer(code):
+            if _WRITE_KEY.search(code[m.end(): m.end() + _CALL_WINDOW]):
+                add(m.group(1))
+        for pattern in (_SHORTHAND_POST, _XHR_OPEN):
+            for m in pattern.finditer(code):
+                add(m.group(1))
+    return _dedupe(found)
+
+
+def scripted_form_endpoint(
+    form_ids: list[str], scripts: list[str], page_url: str, *, scripted_forms: int
+) -> str | None:
+    """Where a form with no ``action`` of its own is really sent, when the page's
+    scripts say so unambiguously, else None.
+
+    ``<form id="login_form">`` with a ``$.ajax({url: "/handlers/auth.php", …})`` submit
+    handler posts to that URL, not to the page: reading it as a GET to the page tested
+    its fields where nothing reads them, reported its password as a credential in the
+    URL, and never reached the endpoint where another vendor found a SQL injection
+    (client engagement, 2026-11-30). Only one write endpoint may be on the page, and
+    the form must be the one the script means: its id or name appears in the scripts,
+    or it is the page's only script-handled form."""
+    endpoints = script_write_endpoints(scripts, page_url)
+    if len(endpoints) != 1:
+        return None
+    named = any(ident and ident in script for ident in form_ids for script in scripts)
+    return endpoints[0] if named or scripted_forms == 1 else None
+
+
 def is_asset_path(path: str) -> bool:
     low = path.lower()
     return any(low.endswith(ext) for ext in _ASSET_EXTENSIONS)

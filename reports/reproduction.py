@@ -174,11 +174,23 @@ def reproduction_notes(finding: Finding) -> list[str]:
         ]
 
     notes: list[str] = []
-    if any(
-        _REDACTION_MARKER in v
+    masked = {
+        k.lower()
         for k, v in tx.request_headers.items()
-        if k.lower() in CREDENTIAL_HEADERS
-    ):
+        if k.lower() in CREDENTIAL_HEADERS and _REDACTION_MARKER in v
+    }
+    if masked == {"cookie"}:
+        # Only a cookie was masked, and a scan's cookie is often just the anonymous
+        # session every visitor is handed (a login page's PHPSESSID). Saying the
+        # command "will return 401/403" without a real one was false for a public
+        # endpoint (blind SQL injection on a login form, client engagement 2026-11-30).
+        notes.append(
+            f"The scan's session cookie is masked in this report. Replace {_PLACEHOLDER} "
+            "with your own session if the endpoint requires sign-in; for a public page "
+            "(a login form, a search) delete that -H line, as it was only the anonymous "
+            "session the scan was given."
+        )
+    elif masked:
         notes.append(
             f"Credentials are masked in this report. Replace {_PLACEHOLDER} with a "
             "valid session before running the command, or it will return 401/403."

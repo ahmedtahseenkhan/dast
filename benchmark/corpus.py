@@ -39,6 +39,12 @@ class Case:
     location: str = "query"  # "query" | "body"
     #: The crawled pages a site/flow check sees, in crawl order; defaults to ``path``.
     pages: tuple[str, ...] = ()
+    #: The lowest rating the finding may carry in the *report*, after the scan's
+    #: evidence gate (detection.provenance.gate_by_evidence). Empty = not asserted.
+    #: Detection alone is not the product: a true blind SQL injection that the report
+    #: rates Medium reads as a scanner that is wrong, and the benchmark scored only
+    #: "a check fired" until the 2026-11-30 engagement report did exactly that.
+    min_rating: str = ""
 
 
 # Category → the check_ids that count as a correct detection for it. Kept explicit so
@@ -101,12 +107,19 @@ def _jwt(sub: str) -> str:
 # only meaningful when there is a real chance to be wrong.
 CORPUS: list[Case] = [
     # SQL injection
-    _case("sqli-error-based", "sqli", "/sqli/vuln", "id", True, "1"),
+    _case("sqli-error-based", "sqli", "/sqli/vuln", "id", True, "1", min_rating="high"),
     _case("sqli-parameterised", "sqli", "/sqli/safe", "id", False, "1"),
     # Blind, time-based, on a login username that matches no row (client engagement,
     # 2026-11-28): only a row-independent sleep payload can find it.
-    _case("sqli-blind-no-match-login", "sqli", "/sqli/blind/vuln", "user", True, "guest"),
+    _case("sqli-blind-no-match-login", "sqli", "/sqli/blind/vuln", "user", True, "guest",
+          min_rating="high"),
     _case("sqli-blind-parameterised", "sqli", "/sqli/blind/safe", "user", False, "guest"),
+    # The same flaw in a POST form field, as a PHP login handler receives it. The
+    # reproduction and evidence must carry the form body (the executor dropped it).
+    _case("sqli-blind-post-login-form", "sqli", "/sqli/blind-post/vuln", "username", True,
+          "guest", method="POST", location="body", min_rating="high"),
+    _case("sqli-blind-post-parameterised", "sqli", "/sqli/blind-post/safe", "username", False,
+          "guest", method="POST", location="body"),
     # Reflected XSS across contexts (the S2 coverage) — vulnerable and encoded pairs
     _case("xss-html-context", "xss", "/xss/html/vuln", "q", True, "hello"),
     _case("xss-html-encoded", "xss", "/xss/html/safe", "q", False, "hello"),

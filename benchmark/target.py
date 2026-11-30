@@ -22,8 +22,8 @@ import os
 import re
 from urllib.parse import unquote, urlsplit
 
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 app = FastAPI()
 
@@ -83,6 +83,29 @@ def sqli_blind_vuln(user: str = "guest") -> HTMLResponse:
 def sqli_blind_safe(user: str = "guest") -> HTMLResponse:
     # Parameterised: the username is bound as data, so no payload ever executes.
     return HTMLResponse("<html><body>Invalid username or password.</body></html>")
+
+
+@app.post("/sqli/blind-post/vuln")
+async def sqli_blind_post_vuln(request: Request) -> JSONResponse:
+    # The blind flaw above, in a POST form field answered with JSON the way a PHP login
+    # handler does: the page is one constant answer, only the timing differs.
+    import asyncio
+
+    from .target_auth import form_fields
+
+    fields = await form_fields(request)
+    delay = _login_query_seconds(fields.get("username", ""))
+    if delay:
+        await asyncio.sleep(delay)
+    return JSONResponse({"msg": "Username Or Password incorrect", "msg_code": 1})
+
+
+@app.post("/sqli/blind-post/safe")
+async def sqli_blind_post_safe(request: Request) -> JSONResponse:
+    from .target_auth import form_fields
+
+    await form_fields(request)  # bound as data: nothing in it ever executes
+    return JSONResponse({"msg": "Username Or Password incorrect", "msg_code": 1})
 
 
 # ------------------------------------------------------------- reflected XSS

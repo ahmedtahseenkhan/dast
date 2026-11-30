@@ -27,9 +27,25 @@ class SensitivePath:
     title: str
     signature: re.Pattern
     severity: Severity
+    #: What makes this file worse than its name suggests. When set, ``severity`` is the
+    #: rating for a file that holds this (credentials, keys), and a copy that does not
+    #: is rated Low: ``web.config`` was Medium whatever it held, so one that served only
+    #: URL-rewrite rules was rated above ``.htaccess`` holding the same (a client
+    #: report, 2026-11-30). The rating follows what the file exposes, not its filename.
+    secret_signature: re.Pattern | None = None
+
+    def severity_for(self, text: str) -> Severity:
+        """This file's rating given what it actually contains."""
+        if self.secret_signature is not None and not self.secret_signature.search(text):
+            return Severity.LOW
+        return self.severity
 
     @property
     def cvss(self) -> CvssMetrics:
+        return self.cvss_for(self.severity)
+
+    @staticmethod
+    def cvss_for(severity: Severity) -> CvssMetrics:
         """Metrics for *this* file, not for the check as a whole.
 
         The list spans key material (total confidentiality loss) and layout hints
@@ -38,7 +54,7 @@ class SensitivePath:
         to anyone who checks the arithmetic — and clients do check.
         """
         return {Severity.HIGH: REMOTE_FILE_READ,
-                Severity.LOW: MINOR_EXPOSURE}.get(self.severity, CONFIG_FILE_READ)
+                Severity.LOW: MINOR_EXPOSURE}.get(severity, CONFIG_FILE_READ)
 
 
 def _sig(pattern: str) -> re.Pattern:
@@ -66,7 +82,10 @@ _PATHS: tuple[SensitivePath, ...] = (
     SensitivePath("config.php.bak", "Source/config backup exposed",
                   _sig(r"<\?php|password|db_"), Severity.HIGH),
     SensitivePath("web.config", "IIS configuration exposed",
-                  _sig(r"<configuration|<system\.web"), Severity.MEDIUM),
+                  _sig(r"<configuration|<system\.web"), Severity.MEDIUM,
+                  secret_signature=_sig(
+                      r"connectionString|machineKey|validationKey|decryptionKey"
+                      r"|(?:password|pwd|secret|apikey|api[-_]key)\s*=\s*[\"'][^\"']+")),
     SensitivePath(".htaccess", "Apache .htaccess exposed",
                   _sig(r"RewriteEngine|AuthType|Deny from|Require "), Severity.LOW),
     SensitivePath(".DS_Store", "macOS .DS_Store exposed",
@@ -151,12 +170,13 @@ class SensitiveFilesCheck(SiteCheck):
                 continue  # the host's answer to every path, not this file
             if not entry.signature.search(tx.text):
                 continue
+            severity = entry.severity_for(tx.text)
             findings.append(
                 Finding(
                     check_id=self.check_id,
                     title=entry.title,
-                    severity=entry.severity,
-                    cvss=entry.cvss,
+                    severity=severity,
+                    cvss=entry.cvss_for(severity),
                     confidence=0.9,
                     cwe=self.cwe,
                     target_url=url,

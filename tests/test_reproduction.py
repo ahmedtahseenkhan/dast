@@ -175,6 +175,23 @@ def test_notes_warn_when_a_credential_must_be_substituted() -> None:
     assert any("Replace" in n for n in notes)
 
 
+def test_a_masked_session_cookie_alone_does_not_claim_a_login_is_needed() -> None:
+    """A scan's cookie is often the anonymous session every visitor gets; saying the
+    command "will return 401/403" without a real one was false for a public login form
+    (a blind SQL injection, client engagement 2026-11-30)."""
+    notes = reproduction_notes(
+        _finding(tx={"request_headers": {"Cookie": "PHPSESSID=abcdef123456"}}))
+    text = " ".join(notes)
+    assert "401" not in text and "403" not in text
+    assert "delete that -H line" in text and "Replace" in text
+
+
+def test_a_masked_authorization_header_still_needs_a_real_one() -> None:
+    notes = reproduction_notes(
+        _finding(tx={"request_headers": {"Authorization": "Bearer tok123456789"}}))
+    assert any("401/403" in n for n in notes)
+
+
 def test_notes_state_the_expected_status() -> None:
     notes = reproduction_notes(_finding(tx={"status_code": 500}))
     assert any("HTTP 500" in n for n in notes)

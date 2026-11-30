@@ -29,6 +29,7 @@ from __future__ import annotations
 import textwrap
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from scanner.stack import IMPLIES, PLATFORM_ORDER, TECHNOLOGIES
 
@@ -1120,6 +1121,24 @@ def _snippet(topic: str, tech: str, finding: Any) -> Snippet | None:
     return _LIB.get(topic, {}).get(tech)
 
 
+def _sqli_context(finding: Any) -> str:
+    """Which request and field the SQL example is about. The library's example binds
+    ``id`` in an ``orders`` query, which a reader fixing a login form's ``username`` had
+    to translate unaided; naming the real input says what to bind, whatever the table."""
+    param = str(getattr(finding, "param", "") or "")
+    if not param:
+        return ""
+    method = str(getattr(finding, "method", "") or "GET").upper()
+    path = urlsplit(str(getattr(finding, "target_url", "") or "")).path or "/"
+    where = {"query": "query parameter", "body": "form or body field",
+             "json_pointer": "JSON field", "header": "header", "cookie": "cookie",
+             "path": "path segment"}.get(str(getattr(finding, "location", "") or "").lower(),
+                                         "input")
+    return (f"The vulnerable input is the `{param}` {where} of {method} {path}: bind that "
+            "value as a parameter exactly as the example binds `id` (the table and column "
+            "names are placeholders).")
+
+
 def _because(entry: dict) -> str:
     evidence = [str(e) for e in entry.get("evidence") or []]
     if not evidence:
@@ -1151,6 +1170,8 @@ def fixes_for(finding: Any, stack: list[dict], limit: int = 3) -> list[Fix]:
                 if found is None:
                     continue
                 where, language, code, note = found
+                if topic == "sqli":
+                    note = " ".join(x for x in (_sqli_context(finding), note) if x)
                 source = by_tech.get(tech) or {}
                 because = _because(source)
                 if candidate != tech:

@@ -351,15 +351,28 @@ def _by_owasp(findings: list[Finding]) -> list[tuple[str, int]]:
 
 def _by_cwe(findings: list[Finding]) -> list[tuple[str, int]]:
     counts: dict[str, int] = {}
-    labels: dict[str, str] = {}
+    titles: dict[str, list[str]] = {}
     for f in findings:
         key = f.cwe or "CWE (unclassified)"
         counts[key] = counts.get(key, 0) + 1
-        labels.setdefault(key, f"{key} · {f.title}")
+        titles.setdefault(key, []).append(f.title or "")
     return sorted(
-        ((labels[k], n) for k, n in counts.items()),
+        ((f"{k} · {_cwe_label(ts)}", n) for k, n in counts.items() for ts in [titles[k]]),
         key=lambda kv: (-kv[1], kv[0].lower()),
     )
+
+
+def _cwe_label(titles: list[str]) -> str:
+    """A label for a CWE group. One title is used as-is; several (six missing-header
+    findings under CWE-693) take their shared lead text so the group is not named
+    after whichever finding happened to come first ("…: Content-Security-Policy")."""
+    unique = list(dict.fromkeys(titles))
+    if len(unique) == 1:
+        return unique[0]
+    lead = unique[0].split(":", 1)[0].strip()
+    if lead and all(t.split(":", 1)[0].strip() == lead for t in unique):
+        return f"{lead} ({len(unique)} types)"
+    return f"{len(unique)} types"
 
 
 def _stride_labels(f: Finding) -> str:
@@ -800,18 +813,21 @@ def _analysis(report: ScanReport, findings: list[Finding], summary: dict[str, in
         parts.append(f"The dominant category is <b>{escape(top[0])}</b> ({top[1]}).")
     by = Counter(f.provenance for f in findings)
     check = sum(1 for f in findings if needs_manual_check(f))
-    bits = [f"{n} {label}" for n, label in (
-        (by[CONFIRMED] - sum(1 for f in findings
-                             if f.provenance == CONFIRMED and needs_manual_check(f)),
-         "confirmed"),
-        (by[OBSERVED], "observed directly"),
-    ) if n]
-    settled_txt = (_join_and(bits) if bits else "None") + " of the findings"
-    parts.append(f"{settled_txt[0].upper()}{settled_txt[1:]} "
-                 f"{'carries' if total == 1 else 'carry'} the evidence that establishes "
-                 f"{'it' if total == 1 else 'them'}" + (
-                     f"; <b>{check}</b> {'was' if check == 1 else 'were'} inferred or not "
-                     "confirmed when replayed, and need a manual check." if check else "."))
+    confirmed = by[CONFIRMED] - sum(1 for f in findings
+                                    if f.provenance == CONFIRMED and needs_manual_check(f))
+    observed = by[OBSERVED]
+    settled = confirmed + observed
+    if settled:
+        kinds = _join_and([f"{n} {label}" for n, label in (
+            (confirmed, "confirmed by the target"), (observed, "observed directly")) if n])
+        parts.append(
+            f"<b>{settled}</b> of the {total} finding{'' if total == 1 else 's'} "
+            f"{'carries' if settled == 1 else 'carry'} the evidence that establishes "
+            f"{'it' if settled == 1 else 'them'} ({kinds}).")
+    if check:
+        parts.append(
+            f"<b>{check}</b> {'was' if check == 1 else 'were'} inferred or not confirmed "
+            f"when replayed, and {'needs' if check == 1 else 'need'} a manual check.")
     return " ".join(parts)
 
 

@@ -497,6 +497,19 @@ class Crawler:
             for inp in discovery.cookie_inputs(endpoint, state.cookies_set):
                 state.add_input(inp)
 
+    def _scripted_endpoint(
+        self, form, scripts: list[str], base_url: str, scripted_forms: int  # type: ignore[no-untyped-def]
+    ) -> str | None:
+        """Where the page's script posts this action-less form, when it says so
+        unambiguously and the address is in scope (see
+        :func:`discovery.scripted_form_endpoint`)."""
+        idents = [str(form.get(k)) for k in ("id", "name") if form.get(k)]
+        target = discovery.scripted_form_endpoint(
+            idents, scripts, base_url, scripted_forms=scripted_forms)
+        if target is None or not self._allowed(target) or self._excluded(target):
+            return None
+        return target
+
     def _extract_forms(
         self,
         base_url: str,
@@ -506,9 +519,19 @@ class Crawler:
         depth: int | None = None,
         state: _CrawlState | None = None,
     ) -> None:
-        for form in soup.find_all("form"):
+        # Inline scripts, for the forms a script posts (see _scripted_endpoint).
+        scripts = [t.get_text() for t in soup.find_all("script") if not t.get("src")]
+        forms = soup.find_all("form")
+        scripted = [f for f in forms if _has_no_action(f) and _may_be_posted_by_script(f)]
+        for form in forms:
             method = (form.get("method") or "GET").upper()
             action = urljoin(base_url, form.get("action") or base_url)
+            posted_to = (
+                self._scripted_endpoint(form, scripts, base_url, len(scripted))
+                if form in scripted else None
+            )
+            if posted_to is not None:
+                action, method = posted_to, "POST"
             # A sign-out form is never an input: its fields carry the page's real
             # token, so the first baseline probe of it signs the scan out (Laravel's
             # POST /logout on a Laravel app).
@@ -579,6 +602,19 @@ class Crawler:
                 target = formfill.get_submission_url(action, method, infos)
                 if target is not None and not self._excluded(target):
                     self._consider(target, depth, state)
+
+
+def _has_no_action(form) -> bool:  # type: ignore[no-untyped-def]
+    """A form with no address of its own: ``action`` absent, blank, ``#`` or a
+    ``javascript:`` URL. The browser would send it to the page itself."""
+    action = (form.get("action") or "").strip().lower()
+    return action in {"", "#"} or action.startswith("javascript:")
+
+
+def _may_be_posted_by_script(form) -> bool:  # type: ignore[no-untyped-def]
+    """An explicit ``method="get"`` is a form meant to go to the page as a query
+    (a search box); anything else with no action may be one the page's script sends."""
+    return (form.get("method") or "").strip().lower() != "get"
 
 
 def _field_info(el, soup: BeautifulSoup) -> dict:  # type: ignore[no-untyped-def]

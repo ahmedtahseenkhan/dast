@@ -760,11 +760,20 @@ class DynamicCrawler:
                     all_fields[f["name"]] = f.get("value") or ""
                 else:
                     all_fields[f["name"]] = formfill.value_for(f)
-            if form.get("scripted") and any(
-                    f.get("injectable") and str(f.get("type") or "") != "hidden" for f in fields):
-                signature = canonical_endpoint(page.url) + "|" + ",".join(
-                    sorted(str(f["name"]) for f in fields))
-                self._scripted_forms.append((index, all_fields, signature))
+            if form.get("scripted"):
+                # No action of its own: the page's script posts it (handled by
+                # _submit_scripted_forms, which records where it really goes). Its
+                # fields are NOT query parameters of this page — treating them as a GET
+                # put a password form's fields in a fictional URL and reported
+                # "credential in URL" (client engagement, 2026-11-30). Skip the GET
+                # submission and the per-field emission below; the real request is
+                # captured when the form is submitted.
+                if any(f.get("injectable") and str(f.get("type") or "") != "hidden"
+                       for f in fields):
+                    signature = canonical_endpoint(page.url) + "|" + ",".join(
+                        sorted(str(f["name"]) for f in fields))
+                    self._scripted_forms.append((index, all_fields, signature))
+                continue
             if self._config.submit_get_forms:
                 target = formfill.get_submission_url(action, method, fields)
                 if target is not None:

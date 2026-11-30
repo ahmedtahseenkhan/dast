@@ -127,9 +127,25 @@ def _checks(kind: str, p: _Probers) -> list:
 
 
 @dataclass(frozen=True)
+class Reported:
+    """One finding as the *report* would carry it: its rating after the scan's evidence
+    gate, and whether its reproduction command can actually be run.
+
+    Detection was the only thing scored, so a true positive rated Medium by the gate,
+    or a POST finding whose ``curl`` had no body, passed every run (client engagement
+    report, 2026-11-30). Both are measured here, on the same finding objects."""
+
+    check_id: str
+    severity: str  # after gate_by_evidence
+    held_by_gate: bool
+    repro_has_body: bool | None  # None: not a write with a payload, nothing to check
+
+
+@dataclass(frozen=True)
 class CaseResult:
     case: Case
     fired_check_ids: frozenset[str]  # checks that reported a finding on this case
+    reported: tuple[Reported, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -257,6 +273,7 @@ async def _run_case(base: str, case: Case, oast: InMemoryCollaborator) -> CaseRe
     )
     pages = [f"{base}{p}" for p in (case.pages or (case.path,))]
     fired: set[str] = set()
+    about: list = []  # the findings about this case, for the report-side measures
     async with (
         _engine(base, _PRIMARY) as primary,
         _engine(base, _SECONDARY) as secondary,
@@ -280,7 +297,27 @@ async def _run_case(base: str, case: Case, oast: InMemoryCollaborator) -> CaseRe
             # By the ids the findings carry: one check may report several kinds
             # (password-reset-enumeration, -rate-limit, …), each its own category.
             fired |= {f.check_id for f in findings if _about_case(f, case)}
-    return CaseResult(case, frozenset(fired))
+            about += [f for f in findings if _about_case(f, case)]
+    return CaseResult(case, frozenset(fired), tuple(_reported(about)))
+
+
+def _reported(findings: list) -> list[Reported]:  # type: ignore[type-arg]
+    """The findings as the report presents them: through the scan's evidence gate, then
+    the reproduction command."""
+    from detection.provenance import gate_by_evidence
+    from reports.reproduction import curl_command
+
+    out: list[Reported] = []
+    for f in gate_by_evidence(findings):
+        tx = f.transaction
+        sends_body = tx is not None and tx.method.upper() in {"POST", "PUT", "PATCH"}
+        out.append(Reported(
+            check_id=f.check_id,
+            severity=str(f.severity).lower(),
+            held_by_gate="severity_before_gate" in (f.evidence or {}),
+            repro_has_body=("--data-raw" in curl_command(f)) if sends_body else None,
+        ))
+    return out
 
 
 async def run_benchmark(base: str) -> Scorecard:

@@ -137,7 +137,11 @@ def provenance_for(check_id: str, *, kind: str = "", title: str = "",
     if kind == "note":
         return OBSERVED
     level = _BY_ID.get(check_id, INFERRED)
-    if proof_shape(evidence) is not None:
+    # A timing or differential branch of a confirming check is normally an inference —
+    # unless the check demonstrated the effect was attacker-controlled (a delay that
+    # tracked the requested sleep). That is the "executed payload" the gate keeps
+    # High/Critical for, so it is not downgraded.
+    if proof_shape(evidence) is not None and not (evidence or {}).get("timing_confirmed"):
         level = INFERRED
     if (title or "").lower().startswith(_TENTATIVE_TITLES):
         level = INFERRED

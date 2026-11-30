@@ -80,3 +80,29 @@ async def test_a_page_called_metrics_is_not_prometheus() -> None:
     page = "<html><body><h1>Our metrics</h1><p># HELP desk</p></body></html>"
     server = _Server({"metrics": page})
     assert await SensitiveFilesCheck().scan("https://app.example.com/", [], server) == []
+
+
+_REWRITE_ONLY = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n<configuration>\n  <system.webServer>\n'
+    '    <rewrite><rules><clear /><rule name="r"><match url=".*" /></rule></rules></rewrite>\n'
+    "  </system.webServer>\n</configuration>")
+_WITH_SECRETS = (
+    '<configuration><connectionStrings><add name="db" '
+    'connectionString="Server=x;User Id=sa;Password=hunter2;" /></connectionStrings>'
+    "</configuration>")
+
+
+async def test_web_config_is_rated_by_what_it_holds() -> None:
+    """The rating follows the content, not the filename: a web.config that serves only
+    rewrite rules is a layout disclosure like .htaccess (Low); one holding a connection
+    string or key is a credential leak (Medium). It was Medium whatever it held, so the
+    same rewrite rules read Medium in one file and Low in the other (client report,
+    2026-11-30)."""
+    plain = await SensitiveFilesCheck().scan(
+        "https://app.example.com/", [], _Server({"web.config": _REWRITE_ONLY}))
+    leaky = await SensitiveFilesCheck().scan(
+        "https://app.example.com/", [], _Server({"web.config": _WITH_SECRETS}))
+    assert [f.severity for f in plain] == ["low"]
+    assert [f.severity for f in leaky] == ["medium"]
+    # The CVSS vector follows the rating, so score and band never disagree.
+    assert plain[0].cvss != leaky[0].cvss

@@ -129,3 +129,25 @@ async def test_script_forms_are_not_submitted_when_switched_off(scripted_login_s
     config = CrawlConfig(max_depth=0, max_pages=1, submit_script_forms=False)
     result = await DynamicCrawler(_manager(port), config).crawl(f"http://localhost:{port}/login.php")
     assert not any(i.url.endswith("/handlers/auth.php") for i in result.inputs)
+
+
+async def test_a_script_posted_form_is_not_reported_as_a_credential_in_the_url(
+        scripted_login_site) -> None:  # type: ignore[no-untyped-def]
+    """The form has no action; its script posts it. Its fields are not query parameters
+    of the page, so the password must not become a "credential in a GET URL" finding
+    (a client login page, 2026-11-30)."""
+    pytest.importorskip("playwright")
+    from detection.checks.transport_security import SecretInLinkCheck
+    from scanner.crawler import DynamicCrawler
+
+    port, _received = scripted_login_site
+    base = f"http://localhost:{port}/login.php"
+    result = await DynamicCrawler(_manager(port), CrawlConfig(max_depth=0, max_pages=1)).crawl(base)
+
+    on_page = [(i.name, str(i.location)) for i in result.inputs
+               if i.url.endswith("/login.php") and str(i.location) == "query"]
+    assert ("password", "query") not in on_page and ("username", "query") not in on_page
+    assert await SecretInLinkCheck().run(result.inputs, [], prober=None) == []  # type: ignore[arg-type]
+    # The real endpoint is still found and tested.
+    assert any(i.url.endswith("/handlers/auth.php") and i.name == "password"
+               for i in result.inputs)

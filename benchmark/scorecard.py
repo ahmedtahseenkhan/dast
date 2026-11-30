@@ -47,6 +47,7 @@ def render_markdown(scorecard: Scorecard, *, generated_at: str = "") -> str:
     lines.append("")
     lines.append(f"**Mean Youden score across categories: {scorecard.mean_youden:.3f}**")
     lines.append("")
+    lines.extend(_report_quality(scorecard))
     lines.append("## Scope of this benchmark")
     lines.append("")
     lines.append(
@@ -60,3 +61,43 @@ def render_markdown(scorecard: Scorecard, *, generated_at: str = "") -> str:
     )
     lines.append("")
     return "\n".join(lines)
+
+
+_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+def _report_quality(scorecard: Scorecard) -> list[str]:
+    """What the report says about the true positives, not only that a check fired:
+    the rating after the scan's evidence gate, and whether a write finding's
+    reproduction command carries the request body. Detection scored well while a real
+    blind SQL injection was reported Medium with a bodyless ``curl`` (client
+    engagement, 2026-11-30); this is the part of the product the client reads."""
+    rated = held = bodyless = writes = ok_body = 0
+    for r in scorecard.results:
+        mine = [x for x in r.reported if x.check_id in r.case.detects]
+        if not r.case.vulnerable or not mine:
+            continue
+        if r.case.min_rating:
+            rated += 1
+            if max(_RANK[x.severity] for x in mine) < _RANK[r.case.min_rating]:
+                held += 1
+        for x in mine:
+            if x.repro_has_body is not None:
+                writes += 1
+                ok_body += bool(x.repro_has_body)
+                bodyless += not x.repro_has_body
+    return [
+        "## Report quality",
+        "",
+        "| Measure | Result |",
+        "|---|--:|",
+        f"| True positives with an asserted minimum rating | {rated} |",
+        f"| ...rated below it after the evidence gate | {held} |",
+        f"| Write findings whose reproduction command carries the body | {ok_body} of {writes} |",
+        "",
+        "Both must be clean: a true positive rated below what its evidence supports reads "
+        "as a scanner that is wrong, and a reproduction command with no body does not "
+        "reproduce.",
+        "",
+    ]
+

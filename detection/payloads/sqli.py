@@ -53,6 +53,11 @@ def has_sql_error(text: str) -> str | None:
 # only delays the response when it actually executes, so non-vulnerable inputs stay
 # fast — time-based probing is cheap except on a real hit.
 TIME_DELAY_SECONDS = 4
+#: A second, shorter sleep used to confirm the delay is attacker-controlled: the same
+#: payload with a different number, so a scan can show the response time tracks it
+#: (detection.checks.sqli._confirm_scaling). Distinct enough from TIME_DELAY_SECONDS
+#: that network jitter cannot blur the two.
+CONFIRM_DELAY_SECONDS = 2
 
 
 def time_payloads(delay: int) -> tuple[str, ...]:
