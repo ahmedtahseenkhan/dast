@@ -227,9 +227,13 @@ class _SilentProber:
 
 
 def _inputs(n: int) -> list[InjectableInput]:
+    # Distinct routes (``/page0``, ``/page1``…), not ``/0``, ``/1``: a numeric segment
+    # with the same parameter is one route, and with DAST_ROUTE_INPUT_SAMPLES set the
+    # active pass tests only that many instances of a route (detection/orchestrator.py
+    # ``_budget``), so six of those would be two ticks, not six.
     return [
         InjectableInput(
-            url=f"https://app.example.com/{i}", method="GET",
+            url=f"https://app.example.com/page{i}", method="GET",
             location=InputLocation.QUERY, name="q", example_value="1",
         )
         for i in range(n)

@@ -9,12 +9,12 @@ pages). This factors that logic so each check only supplies its own payload pair
 from __future__ import annotations
 
 import re
-from difflib import SequenceMatcher
 
 from scanner.inputs import InjectableInput
 from scanner.transport import HttpTransaction, Prober, mutate
 
 from ..responder import is_application
+from ..similarity import similarity
 
 _MAX = 20000
 _SAME = 0.95
@@ -58,10 +58,12 @@ def normalize(body: str, injected: str) -> str:
 
 
 def ratio(a: str, b: str) -> float:
-    # autojunk=False: on bodies over ~200 chars the default "junk" heuristic collapses
-    # the ratio (a single changed nonce can drop it from ~0.99 to ~0.33), so the
-    # 0.95/0.90 thresholds would not mean what they say on real pages.
-    return SequenceMatcher(None, a, b, autojunk=False).ratio()
+    # Not difflib's default ratio: on bodies over ~200 chars its "junk" heuristic
+    # collapses (a single changed nonce can drop it from ~0.99 to ~0.33), so the
+    # 0.95/0.90 thresholds would not mean what they say on real pages. And not
+    # SequenceMatcher(autojunk=False) either, which is right but takes seconds per
+    # page and stopped the whole scan while it ran (detection/similarity.py).
+    return similarity(a, b)
 
 
 def answered_as_query(tx: HttpTransaction) -> bool:

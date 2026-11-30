@@ -2,12 +2,12 @@
 
 Each target is a published, deliberately vulnerable application. Every vulnerability listed as expected was confirmed by hand on the running target and must be found; a known gap is listed with its reason and never fails the suite.
 
-_Generated 2026-11-28._
+_Generated 2026-11-30._
 
 | Target | Pages | Inputs | Expected found | Known gaps | Result |
 |---|--:|--:|--:|--:|---|
 | DVWA 1.10 (security: low) | 31 | 58 | 14/14 | 2 | pass |
-| OWASP Juice Shop 20.4 (not signed in, browser crawl) | 20 | 48 | 7/7 | 1 | pass |
+| OWASP Juice Shop 20.4 (not signed in, browser crawl) | 20 | 52 | 7/7 | 1 | pass |
 
 ## DVWA 1.10 (security: low)
 

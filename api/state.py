@@ -2371,7 +2371,8 @@ class AppState(IdentityMixin):
 
         if not self.oast_status(record)["reachable_by_target"]:
             warnings.append(
-                "Out-of-band checks (blind SSRF, blind RCE, blind SQLi) could not run: "
+                "Out-of-band checks (blind SSRF, blind RCE, blind SQLi, remote file "
+                "inclusion, blind XXE) were not run: "
                 "the target is remote but the OAST collaborator is "
                 f"'{self.oast_base_url}', which the target cannot reach. Set "
                 "DAST_OAST_BASE_URL to a publicly reachable URL to enable them."
@@ -4282,9 +4283,15 @@ class AppState(IdentityMixin):
                             ),
                             throttle, "fresh-session",
                         )
+                    # A remote target cannot call back to a localhost collaborator,
+                    # so its out-of-band payloads could only ever be wasted requests
+                    # (a news-site scan sent hundreds, to a site that rate-limited
+                    # it, 2026-11-30), and the coverage warning says these checks
+                    # did not run: make that true.
+                    oast_reachable = self.oast_status(record)["reachable_by_target"]
                     engine_det = (
                         build_default_engine(
-                            oast=self.oast,
+                            oast=self.oast if oast_reachable else None,
                             idor_secondary=idor_secondary,
                             dom_renderer=dom_renderer,
                             allow_destructive=record.allow_destructive,

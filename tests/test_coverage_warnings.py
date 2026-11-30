@@ -189,3 +189,45 @@ def test_refused_crawl_pages_are_reported() -> None:
     record.pages_refused = 4
     assert any(w.startswith("4 page(s) the crawler fetched were still refused")
                for w in state.coverage_warnings(record))
+
+
+# ------------------------------------------- out-of-band checks the target can't reach
+async def _built_oob_checks(monkeypatch, oast: str) -> set[str]:  # type: ignore[no-untyped-def]
+    import api.state as state_module
+
+    built: list[set[str]] = []
+    real = state_module.build_default_engine
+
+    def spy(**kwargs):  # type: ignore[no-untyped-def]
+        engine = real(**kwargs)
+        built.append({c.check_id for c in engine.active_checks})
+        return engine
+
+    monkeypatch.setattr(state_module, "build_default_engine", spy)
+    state = _state(oast)
+    state.set_scope_config(
+        ScopeConfig(rules=(ScopeRule(host="news.example.com", schemes=frozenset({"https"})),)))
+    state.authorize("news.example.com", authorized_by="tester@corp")
+    with respx.mock:
+        respx.route(host="news.example.com").mock(return_value=httpx.Response(
+            200, text="<html><body><a href='/?id=1'>x</a></body></html>",
+            headers={"content-type": "text/html"}))
+        record = state.create_scan("https://news.example.com/?id=1", max_depth=0,
+                                   max_pages=1, active=True, dynamic=False)
+        await state.run_scan(record)
+    assert record.status == "completed", record.error
+    (ids,) = built
+    return ids & {"ssrf", "command-injection-oob", "sql-injection-oob",
+                  "remote-file-inclusion"}
+
+
+async def test_remote_target_with_local_collaborator_sends_no_oob_payloads(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    # The warning says these checks were not run; before 2026-11-30 they ran anyway and
+    # sent a localhost callback URL the remote target could never call — hundreds of
+    # wasted requests to a site that was rate-limiting the scan.
+    assert await _built_oob_checks(monkeypatch, "http://localhost:8010/oast") == set()
+
+
+async def test_reachable_collaborator_keeps_the_oob_checks(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    oob = await _built_oob_checks(monkeypatch, "https://oast.scanner.example/oast")
+    assert oob == {"ssrf", "command-injection-oob", "sql-injection-oob", "remote-file-inclusion"}

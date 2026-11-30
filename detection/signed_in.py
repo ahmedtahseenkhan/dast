@@ -15,11 +15,11 @@ per-user content), the answer is "can't tell", never "signed in".
 from __future__ import annotations
 
 import re
-from difflib import SequenceMatcher
 
 from scanner.transport import HttpTransaction
 
 from .responder import is_application
+from .similarity import similarity as _text_similarity
 
 #: Long opaque runs — CSRF tokens, nonces, session ids, asset hashes — differ on every
 #: render and say nothing about which view this is.
@@ -41,8 +41,7 @@ def similarity(a: HttpTransaction, b: HttpTransaction) -> float:
     different status is a different view."""
     if a.status_code != b.status_code:
         return 0.0
-    return SequenceMatcher(None, _comparable(a.text), _comparable(b.text),
-                           autojunk=False).ratio()
+    return _text_similarity(_comparable(a.text), _comparable(b.text))
 
 
 def shows_login_form(tx: HttpTransaction) -> bool:

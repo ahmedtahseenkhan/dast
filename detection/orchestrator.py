@@ -30,7 +30,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from scanner.importers import Operation
-from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
+from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint, route_shape
 from scanner.transport import Prober, ProbeRequest, ScanStopped
 
 from .aggregation import normalize
@@ -176,15 +176,47 @@ def _max_header_input_endpoints() -> int:
     return value if value >= 0 else _DEFAULT_MAX_HEADER_INPUT_ENDPOINTS
 
 
-def _budgeted_inputs(inputs: list[InjectableInput]) -> list[InjectableInput]:
-    """``inputs`` with HEADER inputs kept only for the first N distinct endpoints
-    that carry them, in canonical order (shallow paths first, so the same N on every
-    run of the same site, whatever order the browser saw them in); every non-header
-    input is kept as-is.
+#: How many inputs of one route the active pass tests. 0, the default, tests every
+#: one. Sampling is opt-in (``DAST_ROUTE_INPUT_SAMPLES=2`` matches the crawler's two
+#: pages per template) because no test target on hand has the route shape it acts
+#: on — a slug after an identifier — so its effect on detection is reasoned, not
+#: measured, and the owner chose coverage over time until it is (2026-11-30).
+_DEFAULT_ROUTE_INPUT_SAMPLES = 0
 
-    N is :func:`_max_header_input_endpoints`. This is the single source of truth the
-    active pass and :meth:`LocalDetectionEngine.work_units` both apply, so the
-    progress total always matches the work actually done."""
+
+def _route_input_samples() -> int:
+    """How many inputs of one route (same method, location, name and
+    :func:`~scanner.inputs.route_shape`) are tested. ``DAST_ROUTE_INPUT_SAMPLES``
+    sets it; 0 (the default) tests every one."""
+    raw = os.environ.get("DAST_ROUTE_INPUT_SAMPLES")
+    try:
+        value = int(raw) if raw is not None else _DEFAULT_ROUTE_INPUT_SAMPLES
+    except ValueError:
+        return _DEFAULT_ROUTE_INPUT_SAMPLES
+    return value if value >= 0 else _DEFAULT_ROUTE_INPUT_SAMPLES
+
+
+def _budget(
+    inputs: list[InjectableInput],
+) -> tuple[list[InjectableInput], int, int]:
+    """``(kept, over_header_limit, route_repeats)``.
+
+    Two limits, each counted so the report can say what was left out and why:
+
+    * HEADER inputs are kept only for the first N distinct endpoints that carry them,
+      in canonical order (shallow paths first, so the same N on every run of the same
+      site, whatever order the browser saw them in). N is
+      :func:`_max_header_input_endpoints`.
+    * When ``DAST_ROUTE_INPUT_SAMPLES`` is set, every other input is kept for the
+      first that many instances of its route; by default all are kept. Thirty author
+      pages of one news site are one handler; testing each sent the whole payload
+      set to the same code thirty times, and on a site that rate-limits that is
+      hours (client engagement, 2026-11-30) — but the same shape *could* dispatch
+      to different code, so the cut is the operator's call, not the default.
+
+    The single source of truth the active pass and
+    :meth:`LocalDetectionEngine.work_units` both apply, so the progress total always
+    matches the work actually done."""
     budget = _max_header_input_endpoints()
     header_endpoints: list[str] = []
     for inp in inputs:
@@ -193,11 +225,37 @@ def _budgeted_inputs(inputs: list[InjectableInput]) -> list[InjectableInput]:
             if endpoint not in header_endpoints:
                 header_endpoints.append(endpoint)
     allowed = set(sorted(header_endpoints, key=endpoint_order_key)[:budget])
-    return [
-        inp
-        for inp in inputs
-        if inp.location != InputLocation.HEADER or canonical_endpoint(inp.url) in allowed
-    ]
+
+    samples = _route_input_samples()
+    chosen: set[int] = set()
+    if samples:
+        by_route: dict[tuple[str, str, str, str], list[int]] = {}
+        for index, inp in enumerate(inputs):
+            if inp.location != InputLocation.HEADER:
+                key = (inp.method.upper(), str(inp.location), inp.name, route_shape(inp.url))
+                by_route.setdefault(key, []).append(index)
+        for indexes in by_route.values():
+            ordered = sorted(indexes, key=lambda i: (endpoint_order_key(inputs[i].url), i))
+            chosen.update(ordered[:samples])
+
+    kept: list[InjectableInput] = []
+    over_header = repeats = 0
+    for index, inp in enumerate(inputs):
+        if inp.location == InputLocation.HEADER:
+            if canonical_endpoint(inp.url) in allowed:
+                kept.append(inp)
+            else:
+                over_header += 1
+        elif not samples or index in chosen:
+            kept.append(inp)
+        else:
+            repeats += 1
+    return kept, over_header, repeats
+
+
+def _budgeted_inputs(inputs: list[InjectableInput]) -> list[InjectableInput]:
+    """The inputs the active pass tests (see :func:`_budget`)."""
+    return _budget(inputs)[0]
 
 
 _SEVERITY_ORDER = {
@@ -358,6 +416,7 @@ class LocalDetectionEngine:
         self._records: dict[str, PassRecord] = {}
         self._input_last_unit: list[int] = []
         self._inputs_capped = 0
+        self._inputs_route_repeats = 0
         #: Findings the end-of-scan OOB sweep attributed (late callbacks).
         self.late_callbacks = 0
 
@@ -501,6 +560,7 @@ class LocalDetectionEngine:
             "inputs_tested": active["done"] if active else 0,
             "inputs_total": active["total"] if active else 0,
             "inputs_capped": self._inputs_capped,
+            "inputs_route_repeats": self._inputs_route_repeats,
             "late_callbacks": self.late_callbacks,
         }
 
@@ -577,8 +637,7 @@ class LocalDetectionEngine:
         for check in self._flow:
             units[FLOW].append(partial(self._flow_unit, check, inputs, endpoints,
                                        self._prober_for(check, retrying)))
-        budgeted = _budgeted_inputs(inputs)
-        self._inputs_capped = len(inputs) - len(budgeted)
+        budgeted, self._inputs_capped, self._inputs_route_repeats = _budget(inputs)
         self._input_last_unit = []
         for inp in budgeted:
             applicable = [c for c in self._active if c.applies_to(inp)]

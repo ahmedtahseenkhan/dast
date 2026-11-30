@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 
 class InputLocation(StrEnum):
@@ -179,6 +179,49 @@ def template_url(url: str) -> str:
     for index, kind, _ in path_placeholders(url):
         segments[index] = _placeholder_segment(segments[index], kind)
     return urlunsplit((parts.scheme, parts.netloc, "/".join(segments), parts.query, parts.fragment))
+
+
+#: A human-readable slug: words joined by ``-`` or ``_``, in any script
+#: (``ahmed-hussain``, ``محمد-ظریف``).
+_SLUG_RE = re.compile(r"^[^\W_]+(?:[-_][^\W_]+)+$")
+
+
+def _is_slug(segment: str) -> bool:
+    text = unquote(segment)
+    return bool(_SLUG_RE.match(text)) or any(ord(c) > 127 and c.isalpha() for c in text)
+
+
+def route_shape(url: str) -> str:
+    """The route ``url`` is an instance of: its host and path with identifiers as
+    ``{kind}`` and a slug that follows an identifier as ``{slug}``.
+
+    ``/authors/48/محمد-ظریف`` and ``/authors/11/ahmed-hussain`` are one route, one
+    handler: the author's id, then the name the site prints in the URL for people.
+    :func:`template_url` keeps the name, so every author was a route of its own, and
+    a news site's 21 author-page inputs were each sent the whole payload set (client
+    engagement, 2026-11-30). A slug only counts as variable *after* an identifier:
+    ``/users/{id}/edit`` and ``/users/{id}/delete`` are different handlers, and
+    neither is a slug. Placeholders already in the URL (``{id2}``) are kept as they
+    are, so the input a path input probes stays part of its route."""
+    parts = urlsplit(canonical_endpoint(url))
+    shaped: list[str] = []
+    after_identifier = False
+    for segment in parts.path.split("/"):
+        if segment.startswith("{") and "}" in segment:
+            shaped.append(segment)
+            after_identifier = True
+            continue
+        kind = classify_segment(segment)
+        if kind is not None:
+            shaped.append("{" + kind + "}" + _split_extension(segment)[1])
+            after_identifier = True
+        elif after_identifier and _is_slug(segment):
+            shaped.append("{slug}")
+            after_identifier = False
+        else:
+            shaped.append(segment)
+            after_identifier = False
+    return f"{parts.netloc.lower()}{'/'.join(shaped)}"
 
 
 def path_inputs(url: str, method: str = "GET") -> list[InjectableInput]:

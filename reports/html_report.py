@@ -1362,8 +1362,16 @@ def _metadata_panel(report: ScanReport) -> str:
     if counts is not None and "inputs_total" in stats:
         tested, of = counts
         capped = int(stats.get("inputs_capped") or 0)
+        repeats = int(stats.get("inputs_route_repeats") or 0)
+        left_out = []
+        if repeats:
+            # Further instances of a route already tested twice (another author's
+            # page of the same handler), not untested code.
+            left_out.append(f"{repeats} more on routes already tested")
+        if capped:
+            left_out.append(f"{capped} more over the per-scan limit")
         cells.append(("Inputs tested", escape(
-            f"{tested} of {of}" + (f" ({capped} more over the per-scan limit)" if capped else ""))))
+            f"{tested} of {of}" + (f" ({'; '.join(left_out)})" if left_out else ""))))
     if stats.get("stop_reason"):
         reason = escape(str(stats["stop_reason"]))
         cells.append(("Stop reason", f'<span style="color:#d03b3b">{reason}</span>'))
