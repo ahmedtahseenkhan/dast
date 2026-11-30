@@ -49,6 +49,12 @@ class GovernedProber:
             return "cancelled by user"
         return None
 
+    def exhausted(self) -> bool:
+        """Whether the next send would be refused (time, budget or cancel). For work
+        that never sends through this prober — a browser load — to stop at the same
+        limits (detection/passes.py ``out_of_time``)."""
+        return self._limit_hit() is not None
+
     @property
     def requests_sent(self) -> int:
         return self._count

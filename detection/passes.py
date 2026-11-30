@@ -103,6 +103,52 @@ class PassClock:
         return await self.inner.send(probe)
 
 
+_CHAIN_LINKS = ("_inner", "inner", "_prober", "prober", "_engine", "engine")
+
+
+def _chain(prober: object, depth: int = 8) -> list[object]:
+    """``prober`` and the wrappers under it (retry → pass clock → governor → …)."""
+    out: list[object] = []
+    seen: set[int] = set()
+    queue = [prober]
+    while queue and len(out) < depth:
+        current = queue.pop(0)
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        out.append(current)
+        queue.extend(getattr(current, name, None) for name in _CHAIN_LINKS)
+    return out
+
+
+def out_of_time(prober: object) -> bool:
+    """Whether the current pass's share, or the scan itself, is out of time.
+
+    The limits are enforced where a check *sends* (:class:`PassClock`, the governed
+    prober), and a browser load sends nothing through them. A DOM check therefore ran
+    past both: 136 page loads, the whole 120 s of a scan, with every input test left
+    unrun — and on a slow server, hours past the scan's limit (2026-11-30). A check
+    that does work outside the prober asks this before each piece of it."""
+    for link in _chain(prober):
+        if isinstance(link, PassClock) and link.expired():
+            return True
+        exhausted = getattr(link, "exhausted", None)
+        if callable(exhausted) and exhausted():
+            return True
+    return False
+
+
+def yield_pass(prober: object) -> None:
+    """End this unit early without losing what it found: the engine keeps the
+    returned findings, does not count the unit done, and runs it again in the
+    catch-up turn (``LocalDetectionEngine._turn``). The same signal a refused send
+    gives."""
+    for link in _chain(prober):
+        if isinstance(link, PassClock):
+            link.tripped = True
+            return
+
+
 @dataclass
 class PassRecord:
     """How far one pass got: ``done`` of ``total`` units (see :data:`UNITS`)."""

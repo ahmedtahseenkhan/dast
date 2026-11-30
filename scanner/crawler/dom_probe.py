@@ -13,6 +13,7 @@ actually runs. ``available()`` lets callers skip DOM XSS gracefully when it's ab
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
@@ -58,6 +59,7 @@ class PlaywrightDomRenderer:
         self._pw = None
         self._guarded = None
         self._browser = None
+        self._starting: asyncio.Lock | None = None
 
     async def _context(self):  # type: ignore[no-untyped-def]
         from scanner.crawler.dynamic import SessionSeed, open_session_context
@@ -73,12 +75,20 @@ class PlaywrightDomRenderer:
         await _settle(page, idle_ms=2_000, stable=stable)
 
     async def _ensure(self) -> None:
-        if self._browser is None:
-            from playwright.async_api import async_playwright
+        # The browser checks load several pages at once (detection/checks/_browser.py):
+        # the first of them launches the browser, the others wait for it rather than
+        # each launching their own.
+        if self._browser is not None:
+            return
+        if self._starting is None:
+            self._starting = asyncio.Lock()
+        async with self._starting:
+            if self._browser is None:
+                from playwright.async_api import async_playwright
 
-            self._pw = await async_playwright().start()
-            self._guarded = await GuardedBrowser(self._scope).start(self._pw)
-            self._browser = self._guarded.browser
+                self._pw = await async_playwright().start()
+                self._guarded = await GuardedBrowser(self._scope).start(self._pw)
+                self._browser = self._guarded.browser
 
     def _in_scope(self, url: str) -> bool:
         return browser_may_fetch(self._scope, url) and self.renders_page(url)

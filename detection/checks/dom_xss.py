@@ -23,7 +23,8 @@ server, so this is the only check that can test them.
 from __future__ import annotations
 
 import uuid
-from typing import Protocol, runtime_checkable
+from functools import partial
+from typing import Any, Protocol, runtime_checkable
 from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
 from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
@@ -31,6 +32,7 @@ from scanner.transport import Prober, ProbeRequest
 
 from ..cvss import REFLECTED_XSS
 from ..engine import Finding, Severity
+from ._browser import TargetMemo, run_targets
 from .base import FlowCheck
 
 _MAX_TARGETS = 40
@@ -133,14 +135,25 @@ class DomXssCheck(FlowCheck):
 
     def __init__(self, renderer: DomRenderer | None = None) -> None:
         self._renderer = renderer
+        self._memo = TargetMemo()
 
     async def run(
         self, inputs: list[InjectableInput], endpoints: list[str], prober: Prober
     ) -> list[Finding]:
         if self._renderer is None:
             return []
-        findings: list[Finding] = []
+        # Each target: (key, job, where the finding is reported, its source, the
+        # input whose server echo rules out a DOM finding). Built in the order and
+        # under the cap they always were; detection/checks/_browser.py runs them a
+        # few at a time and within the scan's limits.
+        targets: list[tuple[str, Any, str, str, InjectableInput | None]] = []
         tested: set[str] = set()
+
+        def add(key, make_url, report_url, source, server_input=None):  # type: ignore[no-untyped-def]
+            if key in tested or len(tested) >= _MAX_TARGETS:
+                return
+            tested.add(key)
+            targets.append((key, make_url, report_url, source, server_input))
 
         # 1) Hash-route parameters (/#/search?q=): only the page's script reads them,
         #    so no server-side check can test them. They go first.
@@ -152,15 +165,10 @@ class DomXssCheck(FlowCheck):
             route, pairs = parsed
             endpoint = canonical_endpoint(url)
             for name in dict(pairs):
-                key = f"{endpoint}#{route}?{name}"
-                if key in tested or len(tested) >= _MAX_TARGETS:
-                    continue
-                tested.add(key)
-                hit = await self._probe(
+                add(f"{endpoint}#{route}?{name}",
                     lambda p, e=endpoint, r=route, ps=pairs, n=name:
-                    _with_route_param(e, r, ps, n, p))
-                if hit is not None:
-                    findings.append(self._finding(f"{endpoint}#{route}", f"route:{name}", hit[0]))
+                    _with_route_param(e, r, ps, n, p),
+                    f"{endpoint}#{route}", f"route:{name}")
 
         # 2) Query-parameter sources on discovered inputs.
         for inp in inputs:
@@ -168,24 +176,28 @@ class DomXssCheck(FlowCheck):
                 self._renderer, inp.url
             ):
                 continue
-            key = f"{canonical_endpoint(inp.url)}?{inp.name}"
-            if key in tested or len(tested) >= _MAX_TARGETS:
-                continue
-            tested.add(key)
-            hit = await self._probe(lambda p, i=inp: _with_param(i.url, i.name, p))
-            if hit is not None and not await _server_wrote(prober, *hit):
-                findings.append(self._finding(inp.url, f"query:{inp.name}", hit[0]))
+            add(f"{canonical_endpoint(inp.url)}?{inp.name}",
+                lambda p, i=inp: _with_param(i.url, i.name, p),
+                inp.url, f"query:{inp.name}", inp)
 
         # 3) Fragment source (location.hash) on each unique endpoint.
         for url in endpoints:
             endpoint = canonical_endpoint(url)
-            key = f"{endpoint}#"
-            if key in tested or len(tested) >= _MAX_TARGETS:
+            add(f"{endpoint}#", lambda p, e=endpoint: _with_fragment(e, p),
+                endpoint, "fragment")
+
+        jobs = [(key, partial(self._probe, make_url)) for key, make_url, *_ in targets]
+        results, _ = await run_targets(jobs, prober, self._memo)
+        by_key = {key: (report_url, source, server_input)
+                  for key, _, report_url, source, server_input in targets}
+        findings: list[Finding] = []
+        for key, hit in results:
+            if hit is None:
                 continue
-            tested.add(key)
-            hit = await self._probe(lambda p, e=endpoint: _with_fragment(e, p))
-            if hit is not None:
-                findings.append(self._finding(endpoint, "fragment", hit[0]))
+            report_url, source, server_input = by_key[key]
+            if server_input is not None and await _server_wrote(prober, *hit):
+                continue  # the server wrote it into the page: reflected, not DOM
+            findings.append(self._finding(report_url, source, hit[0]))
         return findings
 
     async def _probe(self, make_url) -> tuple[str, str] | None:  # type: ignore[no-untyped-def]

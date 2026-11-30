@@ -26,6 +26,7 @@ from scanner.transport import HttpTransaction, Prober
 
 from ..cvss import SCRIPT_READABLE_SECRET, CvssMetrics, Impact, Scope, UserInteraction
 from ..engine import Finding, Severity
+from ._browser import TargetMemo, run_targets
 from .base import FlowCheck
 from .dom_xss import renders_page
 from .info_disclosure import SensitiveDataExposureCheck
@@ -78,20 +79,23 @@ class ClientStorageCheck(FlowCheck):
     def __init__(self, renderer: ClientRenderer | None = None) -> None:
         self._renderer = renderer
         self._secrets = SensitiveDataExposureCheck()
+        self._memo = TargetMemo()
 
     async def run(
         self, inputs: list, endpoints: list[str], prober: Prober
     ) -> list[Finding]:
-        del inputs, prober
+        del inputs
         if self._renderer is None or not hasattr(self._renderer, "read_storage"):
             return []
+        renderer = self._renderer
         findings: list[Finding] = []
-        for url in _endpoints(endpoints, self._renderer):
-            try:
-                storage = await self._renderer.read_storage(url)
-            except Exception:  # noqa: BLE001 — a render error is just "no data"
-                continue
-            if not storage:
+        # A few pages at a time, within the scan's limits (detection/checks/_browser.py).
+        results, _ = await run_targets(
+            [(url, lambda u=url: renderer.read_storage(u))
+             for url in _endpoints(endpoints, renderer)],
+            prober, self._memo)
+        for url, storage in results:
+            if not storage:  # None: a render error is just "no data"
                 continue
             # Reuse the proven secret/PII matchers by scanning the stored values as if
             # they were a response body.
@@ -141,21 +145,24 @@ class PostMessageCheck(FlowCheck):
 
     def __init__(self, renderer: ClientRenderer | None = None) -> None:
         self._renderer = renderer
+        self._memo = TargetMemo()
 
     async def run(
         self, inputs: list, endpoints: list[str], prober: Prober
     ) -> list[Finding]:
-        del inputs, prober
+        del inputs
         if self._renderer is None or not hasattr(self._renderer, "probe_postmessage"):
             return []
+        renderer = self._renderer
         findings: list[Finding] = []
-        for url in _endpoints(endpoints, self._renderer):
-            sentinel = "dastpm" + uuid.uuid4().hex[:10]
-            try:
-                fired = await self._renderer.probe_postmessage(url, sentinel)
-            except Exception:  # noqa: BLE001
-                continue
-            if not fired:
+        # A few pages at a time, within the scan's limits (detection/checks/_browser.py).
+        results, _ = await run_targets(
+            [(url, lambda u=url: renderer.probe_postmessage(
+                u, "dastpm" + uuid.uuid4().hex[:10]))
+             for url in _endpoints(endpoints, renderer)],
+            prober, self._memo)
+        for url, fired in results:
+            if not fired:  # None: a render error is "not fired"
                 continue
             findings.append(
                 Finding(
