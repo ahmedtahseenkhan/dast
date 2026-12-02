@@ -110,3 +110,15 @@ def test_rollup_counts_severities_across_scans() -> None:
     assert rollup["findings_by_severity"]["high"] == 2
     assert rollup["findings_by_severity"]["low"] == 1
     assert rollup["running"] == 0
+
+
+def test_one_refused_target_stops_the_campaign_before_any_scan_starts(client: TestClient) -> None:
+    # The metadata address is refused by the egress policy. Checked target by target
+    # inside the dispatch loop, the first target was already scanning when the
+    # second was refused, though the docstring promised a check before any traffic.
+    targets = ["https://a.example.com/", "http://169.254.169.254/"]
+    resp = client.post("/campaigns", json=_campaign_body(targets))
+    assert resp.status_code == 422 and "169.254.169.254" in resp.json()["detail"]
+    assert client.get("/scans").json() == []
+    assert client.get("/campaigns").json() == []
+    assert "a.example.com" not in {a["target"] for a in client.get("/authorizations").json()}

@@ -2446,12 +2446,47 @@ def _require_campaign(request: Request, campaign_id: str) -> dict:
     return campaign
 
 
+def _precheck_target(
+    target_url: str, authorized_by: str, confirm: bool, caller: dict, override_verification: bool
+) -> None:
+    """The refusals of :func:`_scope_authorize_origins` (bad URL, no attestation,
+    egress policy, unverified host), run without recording anything. A campaign runs
+    this over every target first, so one refused target stops the whole campaign
+    before any scan starts instead of after the earlier targets are already running."""
+    target_url = _apply_gateway(target_url) or target_url
+    parts = urlsplit(target_url)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise HTTPException(status_code=422, detail=f"target must be an http(s) URL: {target_url}")
+    if not confirm or not authorized_by.strip():
+        raise HTTPException(status_code=400, detail="authorization attestation required")
+    egress = egress_refusal(parts.hostname)
+    if egress is not None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"target {parts.hostname} refused by egress policy ({egress}); "
+            "see DAST_ALLOW_PRIVATE_TARGETS",
+        )
+    if override_verification:
+        # The override itself is checked and audit-logged once, when the target is
+        # recorded; here only its precondition.
+        if _verification_required() and not _host_verified(parts.hostname) and not _is_admin(caller):
+            raise HTTPException(
+                status_code=403, detail="override_verification requires the admin role"
+            )
+    else:
+        _enforce_verification(parts.hostname, caller, False, "campaign")
+
+
 @app.post("/campaigns", response_model=CampaignOut, status_code=201)
 async def create_campaign(payload: CampaignIn, request: Request) -> CampaignOut:
-    """Scan many targets as one engagement. Every target is scope-checked and
-    authorization-attested individually before any traffic is sent."""
+    """Scan many targets as one engagement. Every target is checked (URL,
+    attestation, egress policy, ownership verification) before any is recorded or
+    scanned; then each is put in scope, authorized and dispatched."""
     caller = _caller(request)
     workspace_id = _resolve_workspace(caller, payload.workspace_id)
+    for target in payload.targets:
+        _precheck_target(target, payload.authorized_by, payload.confirm, caller,
+                         payload.override_verification)
     login = None
     scan_ids: list[str] = []
     for target in payload.targets:
