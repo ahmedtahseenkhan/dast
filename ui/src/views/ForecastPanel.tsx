@@ -26,15 +26,15 @@ function fixTime(m: ForecastModel, which: 'median_days' | 'p80_days'): string {
 /** Kaplan–Meier forecast over the organisation's own triage history: typical fix
  *  times, which open issues will likely miss their SLA, and where the backlog is
  *  heading. Statistics, not a model — the footnote says how. */
-export function ForecastPanel() {
+export function ForecastPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const [f, setF] = useState<Forecast | null>(null)
   const [err, setErr] = useState<string | null>(null)
   useEffect(() => {
     let alive = true
-    api.forecast().then((x) => { if (alive) { setF(x); setErr(null) } })
+    api.forecast(workspaceId || undefined).then((x) => { if (alive) { setF(x); setErr(null) } })
       .catch((e) => { if (alive) setErr(errText(e)) })
     return () => { alive = false }
-  }, [])
+  }, [workspaceId])
 
   if (err) return <Card title="Remediation forecast"><Notice error={err} /></Card>
   if (!f) return null

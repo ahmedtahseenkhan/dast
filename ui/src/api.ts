@@ -1,5 +1,5 @@
 import type {
-  ApiToken, Asset, AssetBody, AuditEvent, BulkTriageBody, ComplianceReport, Finding, HistoryEntry, Issue,
+  ApiToken, Asset, AssetBody, AuditEvent, BulkTriageBody, ComplianceReport, ExecutiveBrief, Finding, HistoryEntry, Issue,
   IssueFilters, QuickScanBody, RetestResult, Role, Scan, ScanDiff, Schedule, ScheduleBody, SchedulePatch,
   Integration, IntegrationBody, IntegrationPatch, IntegrationTestResult, LoginResp, Me, MfaEnrollment,
   OidcConfig, OidcConfigBody, SamlConfig, SamlConfigBody, ScimToken, SessionInfo, SsoProviders,
@@ -8,7 +8,7 @@ import type {
   Verification, VerificationCheck, VerificationMethod, Workspace, WorkspaceMember,
   IntelStatus, IntelRefreshResult, MobileScanResult, MobileScanOptions, SurfaceDiff,
   ApiDefinitionBody, ApiDefinitionPreview, ApiInferResult, Target, TargetBody, TargetPatch, TargetScanBody,
-  SuppressionRule, SuppressionRuleBody, SuppressionRuleCreated, Forecast, RelatedHostsSetting, LibraryCdnSetting } from './types'
+  SuppressionRule, SuppressionRuleBody, SuppressionRuleCreated, Forecast, RelatedHostsSetting, LibraryCdnSetting, Technology, Campaign, CampaignBody } from './types'
 
 export type LicenseStatus = {
   ok: boolean
@@ -542,6 +542,14 @@ export const api = {
 
   // ---- saved targets (writes: operator). `ref` is the id or the exact name.
   listTargets: () => req<Target[]>('/targets'),
+  // ---- group scans (campaigns)
+  listCampaigns: () => req<Campaign[]>('/campaigns'),
+  createCampaign: (body: CampaignBody) => req<Campaign>('/campaigns', json('POST', body)),
+  deleteCampaign: (id: string) => req<null>(`/campaigns/${id}`, { method: 'DELETE' }),
+  openCampaignReport: (id: string) => openHtml(`/campaigns/${id}/report.html`, `novascan-group-${id}`),
+  /** Technologies across visible hosts, from each host's newest finished scan. */
+  technologies: (workspaceId?: string) =>
+    req<Technology[]>(`/technologies${workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : ''}`),
   getTarget: (ref: string) => req<Target>(`/targets/${encodeURIComponent(ref)}`),
   createTarget: (body: TargetBody) => req<Target>('/targets', json('POST', body)),
   updateTarget: (ref: string, patch: TargetPatch) =>
@@ -567,6 +575,14 @@ export const api = {
   // Saved under the server's name for it: novascan-<target>-report-<when>.<fmt>.
   downloadReport: (id: string, fmt: 'json' | 'html' | 'sarif'): Promise<void> =>
     saveDownload(`/scans/${id}/report.${fmt}`, `novascan-report-${id}.${fmt}`),
+  /** Any scan report file by its path under /scans/{id}/ (report.junit, report/executive.pdf…). */
+  downloadScanFile: (id: string, path: string, fallbackName: string): Promise<void> =>
+    saveDownload(`/scans/${id}/${path}`, fallbackName),
+  /** Open any HTML report under /scans/{id}/ in a new tab. */
+  openScanHtml: (id: string, path: string, title: string): Promise<void> =>
+    openHtml(`/scans/${id}/${path}`, title),
+  /** The executive brief as data, for the scan page. */
+  executiveBrief: (id: string) => req<ExecutiveBrief>(`/scans/${id}/report/executive.json`),
   /** The one-page management summary, opened in a new tab (print it to save a PDF). */
   openExecutiveSummary: (id: string): Promise<void> =>
     openHtml(`/scans/${id}/report/executive.html`, `novascan-executive-summary-${id}`),

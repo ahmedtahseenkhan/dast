@@ -50,17 +50,28 @@ function useWidth<T extends HTMLElement>(): [React.RefObject<T>, number] {
   return [ref, w]
 }
 
-export function TrendPanel() {
-  const [days, setDays] = useState<(typeof RANGES)[number]>(90)
-  const [workspace, setWorkspace] = useState('')
+/** Standalone, the panel carries its own range and workspace controls. The
+ *  dashboard drives both from its scope bar instead (`days`, `workspaceId`) and
+ *  asks for `compact`: no totals and no time-to-fix line, since the dashboard
+ *  shows those in panels of its own. */
+export function TrendPanel({ days: fixedDays, workspaceId, compact = false }: {
+  days?: number; workspaceId?: string; compact?: boolean
+} = {}) {
+  const [ownDays, setDays] = useState<(typeof RANGES)[number]>(90)
+  const [ownWorkspace, setWorkspace] = useState('')
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
+  const days = fixedDays ?? ownDays
+  const workspace = workspaceId ?? ownWorkspace
+  const ownScope = fixedDays === undefined && workspaceId === undefined
   const [trend, setTrend] = useState<Trend | null>(null)
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState<string | null>(null)
   const [view, setView] = useState<View>('open')
   const [asTable, setAsTable] = useState(false)
 
-  useEffect(() => { api.listWorkspaces().then(setWorkspaces).catch(() => setWorkspaces([])) }, [])
+  useEffect(() => {
+    if (ownScope) api.listWorkspaces().then(setWorkspaces).catch(() => setWorkspaces([]))
+  }, [ownScope])
   useEffect(() => {
     let alive = true
     setLoading(true)
@@ -82,14 +93,16 @@ export function TrendPanel() {
       <div className="card-b">
         {/* One filter row above everything it scopes. */}
         <div className="toolbar" style={{ marginBottom: 12 }}>
-          <div className="seg" role="radiogroup" aria-label="Time range">
-            {RANGES.map((r) => (
-              <button key={r} type="button" role="radio" aria-checked={days === r} className={days === r ? 'on' : ''} onClick={() => setDays(r)}>
-                {r} days
-              </button>
-            ))}
-          </div>
-          {workspaces.length > 0 && (
+          {ownScope && (
+            <div className="seg" role="radiogroup" aria-label="Time range">
+              {RANGES.map((r) => (
+                <button key={r} type="button" role="radio" aria-checked={days === r} className={days === r ? 'on' : ''} onClick={() => setDays(r)}>
+                  {r} days
+                </button>
+              ))}
+            </div>
+          )}
+          {ownScope && workspaces.length > 0 && (
             <>
               <label className="sr-only" htmlFor="trend-ws">Workspace</label>
               <select id="trend-ws" value={workspace} onChange={(e) => setWorkspace(e.target.value)} style={{ width: 'auto' }}>
@@ -111,17 +124,17 @@ export function TrendPanel() {
         <Notice error={err} />
         {!trend ? (!err && <p className="muted" role="status"><span className="spinner" /> Loading…</p>) : (
           <div style={{ opacity: loading ? 0.55 : 1, transition: 'opacity .15s' }}>
-            <Totals trend={trend} />
+            {!compact && <Totals trend={trend} />}
             {!hasHistory ? (
               <Empty>No findings history yet. The trend fills in as scans complete and issues are triaged.</Empty>
             ) : asTable ? (
               <TrendTable days={trend.days} view={view} />
             ) : view === 'open' ? (
-              <OpenChart days={trend.days} />
+              <OpenChart days={trend.days} plotH={compact ? 300 : undefined} />
             ) : (
-              <FlowChart days={trend.days} />
+              <FlowChart days={trend.days} plotH={compact ? 300 : undefined} />
             )}
-            <Mttr mttr={trend.mttr_days} />
+            {!compact && <Mttr mttr={trend.mttr_days} />}
           </div>
         )}
       </div>
@@ -176,8 +189,8 @@ function xTicks(days: TrendDay[]): number[] {
   return Array.from({ length: count }, (_, k) => Math.round((k / (count - 1)) * (n - 1)))
 }
 
-function Axes({ days, max, step, y, x, plotW }: {
-  days: TrendDay[]; max: number; step: number; y: (v: number) => number; x: (i: number) => number; plotW: number
+function Axes({ days, max, step, y, x, plotW, plotH }: {
+  days: TrendDay[]; max: number; step: number; y: (v: number) => number; x: (i: number) => number; plotW: number; plotH: number
 }) {
   const ticks: number[] = []
   for (let v = 0; v <= max + 1e-9; v += step) ticks.push(v)
@@ -191,7 +204,7 @@ function Axes({ days, max, step, y, x, plotW }: {
         </g>
       ))}
       {xt.map((i, k) => (
-        <text key={i} x={x(i)} y={PAD_T + PLOT_H + 18} textAnchor={k === 0 ? 'start' : k === xt.length - 1 ? 'end' : 'middle'}>
+        <text key={i} x={x(i)} y={PAD_T + plotH + 18} textAnchor={k === 0 ? 'start' : k === xt.length - 1 ? 'end' : 'middle'}>
           {fmtDay(days[i].date)}
         </text>
       ))}
@@ -281,12 +294,12 @@ function EndLabels({ items, xEnd }: { items: { key: string; y: number; text: str
 
 /* ------------------------------------------------------------ open view */
 
-function OpenChart({ days }: { days: TrendDay[] }) {
+function OpenChart({ days, plotH = PLOT_H }: { days: TrendDay[]; plotH?: number }) {
   const [wrapRef, width] = useWidth<HTMLDivElement>()
   const n = days.length
   const { plotW, x, indexAt } = useXScale(n, width)
   const { max, step } = niceMax(Math.max(...days.map(openTotal)))
-  const y = (v: number) => PAD_T + PLOT_H - (v / max) * PLOT_H
+  const y = (v: number) => PAD_T + plotH - (v / max) * plotH
   const { idx, bind } = useHover(n, indexAt)
 
   // Cumulative stack, most severe at the baseline.
@@ -309,9 +322,9 @@ function OpenChart({ days }: { days: TrendDay[] }) {
     <figure className="trend-figure" ref={wrapRef}>
       <Legend items={SEVERITIES.map((s) => ({ key: s, cls: `sev-${s}`, label: `${SEV_LETTER[s]} · ${SEV_LABEL[s]}` }))} />
       <div style={{ position: 'relative' }}>
-        <svg viewBox={`0 0 ${width} ${PAD_T + PLOT_H + AXIS_H}`} width="100%" height={PAD_T + PLOT_H + AXIS_H}
+        <svg viewBox={`0 0 ${width} ${PAD_T + plotH + AXIS_H}`} width="100%" height={PAD_T + plotH + AXIS_H}
           role="img" aria-label={`${summary} Use the left and right arrow keys to read each day.`} className="trend-svg" {...bind}>
-          <Axes days={days} max={max} step={step} y={y} x={x} plotW={plotW} />
+          <Axes plotH={plotH} days={days} max={max} step={step} y={y} x={x} plotW={plotW} />
           {bands.map((b) => b.hasAny && <path key={`a-${b.s}`} d={b.area} className={`trend-wash sev-${b.s}`} />)}
           {/* Edges top-down so each band's line sits on its own wash; the surface
               underlay is the 2px gap between touching bands. */}
@@ -328,7 +341,7 @@ function OpenChart({ days }: { days: TrendDay[] }) {
           })} />
           {idx !== null && (
             <g aria-hidden="true">
-              <line x1={x(idx)} x2={x(idx)} y1={PAD_T} y2={PAD_T + PLOT_H} className="trend-crosshair" />
+              <line x1={x(idx)} x2={x(idx)} y1={PAD_T} y2={PAD_T + plotH} className="trend-crosshair" />
               {SEVERITIES.map((s, si) => (days[idx].open[s] ?? 0) > 0 && (
                 <circle key={s} cx={x(idx)} cy={y(stacks[idx][si][1])} r={4} className={`trend-dot sev-${s}`} />
               ))}
@@ -348,12 +361,12 @@ function OpenChart({ days }: { days: TrendDay[] }) {
 
 /* ------------------------------------------------------------ flow view */
 
-function FlowChart({ days }: { days: TrendDay[] }) {
+function FlowChart({ days, plotH = PLOT_H }: { days: TrendDay[]; plotH?: number }) {
   const [wrapRef, width] = useWidth<HTMLDivElement>()
   const n = days.length
   const { plotW, x, indexAt } = useXScale(n, width)
   const { max, step } = niceMax(Math.max(...days.map((d) => Math.max(d.new, d.fixed))))
-  const y = (v: number) => PAD_T + PLOT_H - (v / max) * PLOT_H
+  const y = (v: number) => PAD_T + plotH - (v / max) * plotH
   const { idx, bind } = useHover(n, indexAt)
   const series = [
     { key: 'new', cls: 'flow-new', label: 'New', get: (d: TrendDay) => d.new },
@@ -369,15 +382,15 @@ function FlowChart({ days }: { days: TrendDay[] }) {
     <figure className="trend-figure" ref={wrapRef}>
       <Legend items={series.map((s) => ({ key: s.key, cls: s.cls, label: `${s.label} per day`, line: true }))} />
       <div style={{ position: 'relative' }}>
-        <svg viewBox={`0 0 ${width} ${PAD_T + PLOT_H + AXIS_H}`} width="100%" height={PAD_T + PLOT_H + AXIS_H}
+        <svg viewBox={`0 0 ${width} ${PAD_T + plotH + AXIS_H}`} width="100%" height={PAD_T + plotH + AXIS_H}
           role="img" aria-label={`${summary} Use the left and right arrow keys to read each day.`} className="trend-svg" {...bind}>
-          <Axes days={days} max={max} step={step} y={y} x={x} plotW={plotW} />
+          <Axes plotH={plotH} days={days} max={max} step={step} y={y} x={x} plotW={plotW} />
           {series.map((s) => <path key={s.key} d={line(s.get)} className={`trend-line ${s.cls}`} />)}
           {series.map((s) => <circle key={`end-${s.key}`} cx={x(n - 1)} cy={y(s.get(last))} r={4} className={`trend-dot ${s.cls}`} />)}
           <EndLabels xEnd={PAD_L + plotW} items={series.map((s) => ({ key: s.key, y: y(s.get(last)), text: `${s.label} ${s.get(last)}` }))} />
           {idx !== null && (
             <g aria-hidden="true">
-              <line x1={x(idx)} x2={x(idx)} y1={PAD_T} y2={PAD_T + PLOT_H} className="trend-crosshair" />
+              <line x1={x(idx)} x2={x(idx)} y1={PAD_T} y2={PAD_T + plotH} className="trend-crosshair" />
               {series.map((s) => <circle key={s.key} cx={x(idx)} cy={y(s.get(days[idx]))} r={4} className={`trend-dot ${s.cls}`} />)}
             </g>
           )}

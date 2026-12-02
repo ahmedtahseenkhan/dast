@@ -1831,6 +1831,17 @@ async def get_executive_html(scan_id: str, request: Request) -> HTMLResponse:
                         headers=_named(report, "executive-summary", "html"))
 
 
+@app.get("/scans/{scan_id}/report/executive.json")
+async def get_executive_json(scan_id: str, request: Request) -> JSONResponse:
+    """The executive brief as data: posture, headline, business-impact categories and
+    the first actions. The scan page shows it inline; the HTML/PDF render the same
+    brief (reports/executive.py), so the three never disagree."""
+    from reports.executive import build_brief
+
+    report = _build_report(_require_scan(scan_id, request))
+    return JSONResponse(build_brief(report).to_dict())
+
+
 @app.get("/scans/{scan_id}/report/executive.pdf")
 async def get_executive_pdf(scan_id: str, request: Request) -> Response:
     from reports import pdf_report

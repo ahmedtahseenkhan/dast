@@ -18,6 +18,8 @@ import { Issues } from './views/Issues'
 import { Organization } from './views/Organization'
 import { Schedules } from './views/Schedules'
 import { Targets } from './views/Targets'
+import { Technologies } from './views/Technologies'
+import { GroupScans } from './views/GroupScans'
 
 const TITLES: Record<string, string> = {
   '/': 'Overview',
@@ -25,6 +27,8 @@ const TITLES: Record<string, string> = {
   '/mobile': 'Mobile app scan',
   '/scans': 'Scans',
   '/targets': 'Targets',
+  '/technologies': 'Technologies',
+  '/groups': 'Group scans',
   '/issues': 'Issues',
   '/schedules': 'Schedules',
   '/org': 'Organization',
@@ -186,6 +190,7 @@ export default function App() {
           )}
           <div className="nav-group" aria-hidden="true">Manage</div>
           <NavLink to="/targets"><Icon.target /> Targets</NavLink>
+          <NavLink to="/technologies"><Icon.stack /> Technologies</NavLink>
           <NavLink to="/schedules"><Icon.clock /> Schedules</NavLink>
           {hasRole('operator') && <NavLink to="/org"><Icon.org /> Organization</NavLink>}
           {hasRole('admin') && <NavLink to="/admin"><Icon.sliders /> Administration</NavLink>}
@@ -217,6 +222,8 @@ export default function App() {
             <Route path="/issues" element={<Issues />} />
             <Route path="/schedules" element={<Schedules />} />
             <Route path="/targets" element={<Targets />} />
+            <Route path="/technologies" element={<Technologies />} />
+            <Route path="/groups" element={<GroupScans />} />
             <Route path="/org" element={hasRole('operator') ? <Organization /> : <Navigate to="/" replace />} />
             <Route path="/admin" element={hasRole('admin') ? <Admin /> : <Navigate to="/" replace />} />
             <Route path="/account" element={<Account />} />

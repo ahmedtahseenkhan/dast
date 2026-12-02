@@ -7,8 +7,10 @@ import type {
   Scan, ScanDiff, ScanPrefill, ScanResult, SurfaceDiff, SurfaceDiffRow,
 } from '../types'
 import { TRIAGE_STATUSES } from '../types'
+import { ExportMenu } from './ExportMenu'
+import { PosturePanel } from './PosturePanel'
 import {
-  Card, ConfirmDialog, CopyButton, Empty, Icon, Notice, SEV_RANK, SevBar, SeverityBadge, Site, StatusPill, friendlyError,
+  Card, ConfirmDialog, CopyButton, Empty, Icon, Notice, SEV_RANK, SeverityBadge, Site, StatusPill, fmtDuration, friendlyError,
 } from '../ui'
 import { SharePanel } from './SharePanel'
 import { definitionLabel } from './Targets'
@@ -16,16 +18,6 @@ import { TicketControl, useTrackers } from './Tickets'
 import type { Integration } from '../types'
 
 const TERMINAL = new Set(['completed', 'failed', 'refused', 'stopped', 'cancelled'])
-
-function fmtDuration(start: string | null, end: string | null): string {
-  if (!start || !end) return '—'
-  const ms = new Date(end).getTime() - new Date(start).getTime()
-  if (!Number.isFinite(ms) || ms < 0) return '—'
-  const s = Math.round(ms / 1000)
-  if (s < 60) return `${s}s`
-  const m = Math.floor(s / 60)
-  return m < 60 ? `${m}m ${s % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`
-}
 
 /** The HTTP status of the response that proved a finding, when the check recorded one. */
 function httpStatus(f: Finding): number | null {
@@ -157,6 +149,7 @@ export function ScanDetail() {
           {running
             ? <span className="pill running"><span className="spinner" style={{ marginRight: 6, verticalAlign: -2 }} />{r?.phase ?? scan.status}</span>
             : <StatusPill status={scan.status} />}
+          {!running && <ExportMenu scanId={scan.id} onError={setActionErr} />}
           {!running && canOperate && (
             <>
               <button className="ghost sm" aria-expanded={sharing} aria-controls="share-panel"
@@ -249,43 +242,7 @@ export function ScanDetail() {
 
       {!running && (
         <>
-          <Card title="Severity" right={
-            <span style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              {(['html', 'json', 'sarif'] as const).map((f) => (
-                <button
-                  key={f}
-                  className="ghost sm"
-                  title={`Download ${f.toUpperCase()} report`}
-                  onClick={() => api.downloadReport(scan.id, f).catch(fail)}
-                >
-                  <Icon.download /> {f.toUpperCase()}
-                </button>
-              ))}
-              <button
-                className="subtle sm"
-                title="Open a print-ready report and save it as PDF"
-                onClick={() => api.printPdf(scan.id).catch(fail)}
-              >
-                <Icon.report /> PDF
-              </button>
-              <button
-                className="subtle sm"
-                title="One-page summary for management: posture, impact, what to fix first"
-                onClick={() => api.openExecutiveSummary(scan.id).catch(fail)}
-              >
-                <Icon.report /> Executive summary
-              </button>
-            </span>
-          }>
-            <SevBar counts={sev} />
-            <div style={{ display: 'flex', gap: 16, marginTop: 12, flexWrap: 'wrap' }}>
-              {(['critical', 'high', 'medium', 'low', 'info'] as const).map((s) => (
-                <span key={s} style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                  <span className={`dot sev-${s}`} /> <b>{sev[s] || 0}</b> <span className="muted">{s}</span>
-                </span>
-              ))}
-            </div>
-          </Card>
+          <PosturePanel scanId={scan.id} counts={sev} />
 
           <div style={{ height: 16 }} />
           <DiffPanel scanId={scan.id} />

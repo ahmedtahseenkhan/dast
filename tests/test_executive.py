@@ -163,6 +163,10 @@ def test_routes(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     client = TestClient(apimain.app)
     r = client.get("/scans/s1/report/executive.html")
     assert r.status_code == 200 and "Executive summary" in r.text and "High risk" in r.text
+    j = client.get("/scans/s1/report/executive.json")
+    assert j.status_code == 200
+    assert j.json()["posture"] == "high" and j.json()["actions"][0]["check_id"] == "sql-injection"
+    assert client.get("/scans/nope/report/executive.json").status_code == 404
     monkeypatch.setattr(pdf_report, "available", lambda: False)
     assert client.get("/scans/s1/report/executive.pdf").status_code == 501
     assert client.get("/scans/nope/report/executive.html").status_code == 404

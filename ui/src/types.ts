@@ -688,6 +688,8 @@ export interface Issue {
   first_seen?: string | null
   last_seen?: string | null
   age_days?: number | null
+  /** ISO date the SLA runs out, from the severity's deadline or a set due date. */
+  sla_due?: string | null
   sla_breached?: boolean
   updated_by?: string
   updated_at?: string | null
@@ -976,6 +978,27 @@ export interface ComplianceStandard {
   }
   controls: ComplianceControl[]
   unmapped_findings: { title: string; cwe: string; severity: string }[]
+}
+
+/** The executive brief of one scan (GET /scans/{id}/report/executive.json). */
+export interface ExecutiveBrief {
+  target: string
+  scan_id: string
+  generated_at: string
+  /** critical | high | medium | low | clean | incomplete */
+  posture: string
+  posture_label: string
+  headline: string
+  overview: string[]
+  categories: { key: string; title: string; impact: string; count: number; worst: string; verified: number }[]
+  actions: {
+    check_id: string; title: string; severity: string; count: number; priority: number; band: string
+    where: string[]; what: string; due: string | null; overdue: boolean; reasons: string[]
+  }[]
+  change: string | null
+  not_covered: string[]
+  owasp: string[]
+  counts: Record<string, number>
 }
 
 export interface ComplianceReport {
@@ -1320,4 +1343,66 @@ export interface LibraryCdnSetting {
   enabled: boolean
   source: 'settings' | 'env' | 'default'
   hosts: string[]
+}
+
+/* ------------------------------------------------------------ technologies */
+
+export interface TechnologyHost {
+  host: string
+  scan_id: string
+  scanned_at: string | null
+  evidence: string[]
+  /** Versions a response disclosed; empty when none did. */
+  versions: string[]
+  /** outdated: known CVEs at the disclosed version. unconfirmed: a distribution build. */
+  status: 'outdated' | 'unconfirmed' | null
+  cves: number
+  worst: string | null
+  open_counts: Record<string, number>
+}
+
+export interface Technology {
+  tech: string
+  label: string
+  layer: 'server' | 'cdn' | 'platform' | 'frontend' | 'library' | string
+  host_count: number
+  outdated_hosts: number
+  unconfirmed_hosts: number
+  versions: string[]
+  worst: string | null
+  open_counts: Record<string, number>
+  hosts: TechnologyHost[]
+}
+
+/* --------------------------------------------------------------- campaigns */
+
+/** A group scan: one scan per target, one rolled-up report. */
+export interface Campaign {
+  id: string
+  name: string
+  client: string
+  authorized_by: string
+  created_at: string
+  scan_ids: string[]
+  rollup: {
+    targets: number; finished: number; running: number; findings: number
+    findings_by_severity: Record<string, number>; scans_by_status: Record<string, number>
+  }
+  scans: Scan[]
+  owner?: string | null
+  workspace_id?: string | null
+}
+
+export interface CampaignBody {
+  name: string
+  client?: string
+  targets: string[]
+  authorized_by: string
+  confirm: boolean
+  max_depth?: number
+  max_pages?: number
+  active?: boolean
+  dynamic?: boolean
+  rate_limit_rps?: number | null
+  workspace_id?: string | null
 }

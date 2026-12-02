@@ -1,21 +1,21 @@
-import { useMemo, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { api, hasRole } from '../api'
-import type { Issue, Scan, Schedule, Severity, Target, Trend, TrendDay } from '../types'
+import type { Issue, Scan, Schedule, Severity, Target, Technology, Trend, TrendDay, Workspace } from '../types'
 import { SEVERITIES } from '../types'
 import { ForecastPanel } from './ForecastPanel'
 import { TrendPanel } from './TrendChart'
 import { phasePercent } from './ScanDetail'
 import {
-  Empty, Icon, Notice, SEV_RANK, SeverityBadge, Site, StatusPill, clickableProps, errText, fmtDateTime, friendlyError,
-  relWhen, usePolling,
+  Empty, Icon, Notice, SEV_RANK, SeverityBadge, Site, StatusPill, clickableProps, errText, fmtDateTime, fmtDuration, fmtMs,
+  friendlyError, relWhen, usePolling,
 } from '../ui'
 
 /* The overview opens with a sentence, not a title: the worst thing that is true
- * right now. Then one exposure scale (how much is open and how bad), the trend,
- * where to look first, and the fleet (how fresh the picture is). A section with
- * nothing to say is not drawn. Every mark is backed by a visible number, so
- * colour is never the only channel. */
+ * right now. A scope bar beside it narrows every panel to one group and one
+ * activity window. Then one band of four readouts, and a grid of panels, each a
+ * list with its numbers in view (a bar is read beside its count, never instead of
+ * it). Sections with nothing to say are not drawn. */
 
 const SEV_LABEL: Record<Severity, string> = { critical: 'Critical', high: 'High', medium: 'Medium', low: 'Low', info: 'Info' }
 const SEV_LETTER: Record<Severity, string> = { critical: 'C', high: 'H', medium: 'M', low: 'L', info: 'I' }
@@ -25,6 +25,9 @@ const FAILED = new Set(['failed', 'refused', 'stopped', 'cancelled'])
 const DAY_MS = 86_400_000
 /** Squares drawn in the fleet map before it says "+N more". */
 const MAX_CELLS = 160
+/** Activity windows the scope bar offers. */
+const RANGES = [30, 90, 180, 365] as const
+type Range = (typeof RANGES)[number]
 
 type Fresh = 'fresh' | 'aging' | 'stale' | 'never'
 const FRESH_LABEL: Record<Fresh, string> = { fresh: 'Under 7 days', aging: '7–30 days', stale: 'Over 30 days', never: 'Never scanned' }
@@ -62,17 +65,6 @@ function freshness(at: string | null | undefined): Fresh {
   return d < 7 ? 'fresh' : d < 30 ? 'aging' : 'stale'
 }
 
-function fmtDuration(start: string | null | undefined, end: string | null | undefined): string {
-  if (!start || !end) return '—'
-  const ms = new Date(end).getTime() - new Date(start).getTime()
-  if (!Number.isFinite(ms) || ms < 0) return '—'
-  const s = Math.round(ms / 1000)
-  if (s < 60) return `${s}s`
-  const m = Math.floor(s / 60)
-  if (m < 60) return `${m}m ${String(s % 60).padStart(2, '0')}s`
-  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`
-}
-
 const fmtAge = (days: number | null | undefined): string =>
   days === null || days === undefined ? '—' : days < 1 ? 'today' : `${Math.floor(days)}d`
 
@@ -102,34 +94,58 @@ function sinceText(iso: string | null | undefined): string {
 export function Overview() {
   const nav = useNavigate()
   const canOperate = hasRole('operator')
+  const [params, setParams] = useSearchParams()
+  // Scope: one group (workspace) and one activity window, kept in the URL so a
+  // filtered view can be bookmarked or sent on.
+  const ws = params.get('ws') ?? ''
+  const range: Range = (RANGES as readonly number[]).includes(Number(params.get('range'))) ? Number(params.get('range')) as Range : 90
+  const setScope = (next: { ws?: string; range?: Range }) => {
+    const p = new URLSearchParams(params)
+    if (next.ws !== undefined) { if (next.ws) p.set('ws', next.ws); else p.delete('ws') }
+    if (next.range !== undefined) { if (next.range !== 90) p.set('range', String(next.range)); else p.delete('range') }
+    setParams(p, { replace: true })
+  }
+
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([])
   const [scans, setScans] = useState<Scan[]>([])
   const [issues, setIssues] = useState<Issue[]>([])
   const [targets, setTargets] = useState<Target[]>([])
   const [schedules, setSchedules] = useState<Schedule[]>([])
   const [trend, setTrend] = useState<Trend | null>(null)
+  const [techs, setTechs] = useState<Technology[] | null>(null)
   const [loaded, setLoaded] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const [actionErr, setActionErr] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
 
+  useEffect(() => { api.listWorkspaces().then(setWorkspaces).catch(() => setWorkspaces([])) }, [])
   // Live things poll fast; the inventory and history refresh on a slower beat.
   usePolling(async () => {
     try {
-      const [s, i] = await Promise.all([api.listScans(), api.listIssues()])
-      setScans(s); setIssues(i); setErr(null)
+      const [s, i] = await Promise.all([api.listScans(), api.listIssues(ws ? { workspace_id: ws } : {})])
+      setScans(ws ? s.filter((x) => x.workspace_id === ws) : s); setIssues(i); setErr(null)
     } catch (e) { setErr(errText(e)) } finally { setLoaded(true) }
-  }, 4000)
+  }, 4000, [ws])
   usePolling(async () => {
     const [t, sch] = await Promise.all([
       api.listTargets().catch(() => null),
       api.listSchedules().catch(() => null),
     ])
-    if (t) setTargets(t)
-    if (sch) setSchedules(sch)
-  }, 15000)
-  usePolling(async () => { try { setTrend(await api.trend(30)) } catch { /* sparklines are optional */ } }, 60000)
+    if (t) setTargets(ws ? t.filter((x) => x.workspace_id === ws) : t)
+    if (sch) setSchedules(ws ? sch.filter((x) => x.workspace_id === ws) : sch)
+  }, 15000, [ws])
+  usePolling(async () => {
+    const [t, tech] = await Promise.all([
+      api.trend(range, ws || undefined).catch(() => null),
+      api.technologies(ws || undefined).catch(() => null),
+    ])
+    if (t) setTrend(t)
+    if (tech) setTechs(tech)
+  }, 60000, [ws, range])
 
   /* ---- derived */
+  const since = Date.now() - range * DAY_MS
+  const inRange = (iso: string | null | undefined) => !!iso && new Date(iso).getTime() >= since
   const open = useMemo(() => issues.filter((i) => !CLOSED.has(i.status)), [issues])
   const counts = useMemo(() => {
     const c: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 }
@@ -139,14 +155,17 @@ export function Overview() {
   const running = useMemo(() => scans.filter((s) => RUNNING.has(s.status)), [scans])
   const failed7d = useMemo(() => scans.filter((s) => FAILED.has(s.status) && (ageDays(s.started_at) ?? 99) < 7).length, [scans])
   const overdue = useMemo(() => open.filter((i) => i.sla_breached).length, [open])
+  const dueSoon = useMemo(() => open.filter((i) => !i.sla_breached && i.sla_due
+    && (new Date(i.sla_due).getTime() - Date.now()) / DAY_MS <= 7).length, [open])
   const enabledSchedules = schedules.filter((s) => s.enabled).length
   const upNext = useMemo(() => schedules
     .filter((s) => s.enabled && s.next_run_at)
     .sort((a, b) => new Date(a.next_run_at!).getTime() - new Date(b.next_run_at!).getTime())
-    .slice(0, 3), [schedules])
+    .slice(0, 4), [schedules])
   const targetName = (id?: string | null) => (id ? targets.find((t) => t.id === id)?.name ?? null : null)
+  const groupName = ws ? workspaces.find((w) => w.id === ws)?.name ?? null : null
 
-  // Deltas vs a week ago and the 30-day sparkline come from the trend history.
+  // Deltas vs a week ago and the sparkline come from the trend history.
   const week = useMemo(() => {
     const days = trend?.days ?? []
     if (days.length < 2) return null
@@ -154,7 +173,7 @@ export function Overview() {
     const prev = days[Math.max(0, days.length - 8)]
     const delta: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 }
     for (const s of SEVERITIES) delta[s] = (last.open[s] ?? 0) - (prev.open[s] ?? 0)
-    return { delta, series: days.map(openTotal), from: openTotal(prev), to: openTotal(last) }
+    return { delta, series: days.slice(-30).map(openTotal), from: openTotal(prev), to: openTotal(last) }
   }, [trend])
 
   const surfaces = useMemo<Surface[]>(() => {
@@ -228,6 +247,53 @@ export function Overview() {
     .sort((a, b) => new Date(b.last?.at ?? 0).getTime() - new Date(a.last?.at ?? 0).getTime())
     .slice(0, 8), [surfaces])
 
+  // Scanning in the window: completed scans, how long they take, how many fell
+  // over. The average counts completed scans only; a scan cut short would pull it
+  // down and say nothing about how long a real scan takes.
+  const ops = useMemo(() => {
+    const recent = scans.filter((s) => inRange(s.finished_at ?? s.started_at))
+    const done = recent.filter((s) => s.status === 'completed' && s.started_at && s.finished_at)
+    const spans = done.map((s) => new Date(s.finished_at!).getTime() - new Date(s.started_at!).getTime())
+      .filter((ms) => Number.isFinite(ms) && ms >= 0)
+    return {
+      completed: done.length,
+      avgMs: spans.length ? spans.reduce((n, ms) => n + ms, 0) / spans.length : null,
+      failed: recent.filter((s) => FAILED.has(s.status)).length,
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scans, range])
+
+  // Each target counted once, under the worst severity open on its own host:port.
+  // "No open issues" is not "clean": its last scan may have been partial.
+  const byWorst = useMemo(() => {
+    const worst = new Map<string, Severity>()
+    for (const i of open) {
+      const h = hostOf(i.target_url)
+      const cur = worst.get(h)
+      if (!cur || (SEV_RANK[i.severity] ?? 9) < (SEV_RANK[cur] ?? 9)) worst.set(h, i.severity as Severity)
+    }
+    const c: Record<Severity | 'none' | 'never', number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0, none: 0, never: 0 }
+    for (const s of surfaces) {
+      if (!s.last) { c.never++; continue }
+      const w = worst.get(hostOf(s.url))
+      if (w && w in c) c[w]++
+      else c.none++
+    }
+    return c
+  }, [open, surfaces])
+  const atRisk = byWorst.critical + byWorst.high
+
+  // Fixed inside the window, by severity: an issue whose verdict is "fixed" and
+  // whose verdict was set within the window. (The verdict date is the only date
+  // a fix leaves behind.)
+  const fixed = useMemo(() => {
+    const c: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 }
+    let total = 0
+    for (const i of issues) if (i.status === 'fixed' && inRange(i.updated_at) && i.severity in c) { c[i.severity as Severity]++; total++ }
+    return { c, total }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [issues, range])
+
   // One row per finding per site. A header check fires once per URL and the row
   // shows no path, so without this the same title and host filled all six slots.
   const topRisks = useMemo(() => {
@@ -241,8 +307,24 @@ export function Overview() {
       if (cur) cur.urls++
       else seen.set(key, { ...i, urls: 1 })
     }
-    return [...seen.values()].slice(0, 8)
+    return [...seen.values()].slice(0, 6)
   }, [open])
+
+  // Open issues by kind: the same title across every host, most common first.
+  const byType = useMemo(() => {
+    const m = new Map<string, { title: string; n: number; hosts: Set<string>; worst: Severity }>()
+    for (const i of open) {
+      const cur = m.get(i.title)
+      if (cur) {
+        cur.n++; cur.hosts.add(hostOf(i.target_url))
+        if ((SEV_RANK[i.severity] ?? 9) < (SEV_RANK[cur.worst] ?? 9)) cur.worst = i.severity as Severity
+      } else m.set(i.title, { title: i.title, n: 1, hosts: new Set([hostOf(i.target_url)]), worst: i.severity as Severity })
+    }
+    return [...m.values()].sort((a, b) => b.n - a.n || (SEV_RANK[a.worst] ?? 9) - (SEV_RANK[b.worst] ?? 9)).slice(0, 6)
+  }, [open])
+
+  const topTechs = useMemo(() => (techs ?? []).slice(0, 6), [techs])
+  const outdatedTechs = (techs ?? []).filter((t) => t.outdated_hosts > 0).length
 
   const scanNow = async (s: Surface) => {
     if (!s.targetId) return
@@ -268,45 +350,53 @@ export function Overview() {
   const noun = targets.length ? 'target' : 'host'
   const weekDelta = week ? week.to - week.from : 0
   const today = new Date().toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })
+  const mttr = trend?.mttr_days ?? {}
+  const maxFixed = Math.max(1, ...SEVERITIES.map((s) => fixed.c[s]))
 
   return (
     <div className="dash">
-      {/* ---- briefing: the state of things in a sentence */}
+      {/* ---- briefing: the state of things in a sentence; the scope beside it */}
       <header className="brief">
         <div>
           <p className="eyebrow">
             <span>{today}</span>
+            {groupName && <span>{groupName}</span>}
             <span>{count(surfaces.length, noun)}</span>
             {lastActivity && <span>last scan {sinceText(lastActivity)}</span>}
           </p>
           <h2 className="brief-h">
             <Headline loaded={loaded} nothingYet={nothingYet} total={total} counts={counts} overdue={overdue} />
           </h2>
-          {loaded && !nothingYet && (
-            <p className="brief-sub">
-              <b>{total.toLocaleString()}</b> open across <b>{surfaces.length.toLocaleString()}</b> {noun}{surfaces.length === 1 ? '' : 's'}
-              {week && weekDelta !== 0 && <>, {weekDelta > 0 ? 'up' : 'down'} from <b>{week.from.toLocaleString()}</b> a week ago</>}.
-              {failedSurfaces > 0 && <> <b>{failedSurfaces}</b> {noun}{failedSurfaces === 1 ? '' : 's'} failed {failedSurfaces === 1 ? 'its' : 'their'} last scan.</>}
-            </p>
-          )}
           {(overdue > 0 || failed7d > 0 || freshCounts.never > 0) && (
             <nav className="flags" aria-label="Needs attention">
               {overdue > 0 && <Link to="/issues?overdue=1" className="flag bad"><b>{overdue}</b> past {overdue === 1 ? 'its' : 'their'} SLA <span className="go" aria-hidden="true">→</span></Link>}
-              {failed7d > 0 && <Link to="/scans" className="flag warn"><b>{failed7d}</b> scan{failed7d === 1 ? '' : 's'} failed this week <span className="go" aria-hidden="true">→</span></Link>}
+              {failed7d > 0 && <Link to="/scans?status=failed" className="flag warn"><b>{failed7d}</b> scan{failed7d === 1 ? '' : 's'} failed this week <span className="go" aria-hidden="true">→</span></Link>}
               {freshCounts.never > 0 && <Link to="/targets" className="flag warn"><b>{freshCounts.never}</b> target{freshCounts.never === 1 ? '' : 's'} never scanned <span className="go" aria-hidden="true">→</span></Link>}
             </nav>
           )}
         </div>
         <div className="brief-side">
+          <div className="scope" role="group" aria-label="Dashboard scope">
+            {workspaces.length > 0 && (
+              <>
+                <label className="sr-only" htmlFor="dash-ws">Group</label>
+                <select id="dash-ws" value={ws} onChange={(e) => setScope({ ws: e.target.value })}>
+                  <option value="">All groups</option>
+                  {workspaces.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+                </select>
+              </>
+            )}
+            <div className="seg" role="radiogroup" aria-label="Activity window: scans, trend and fixes">
+              {RANGES.map((r) => (
+                <button key={r} type="button" role="radio" aria-checked={range === r} className={range === r ? 'on' : ''}
+                  onClick={() => setScope({ range: r })}>{r}d</button>
+              ))}
+            </div>
+          </div>
           <div className={`live${running.length ? ' on' : ''}`} role="status" aria-live="polite">
             <span className={`pulse${running.length ? ' on' : ''}`} aria-hidden="true" />
             {running.length ? `${count(running.length, 'scan')} running` : 'Scanner idle'}
-          </div>
-          <div className="next-line">
-            {upNext[0]
-              ? <>Next: <b>{targetName(upNext[0].target_id) ?? upNext[0].target ?? hostOf(upNext[0].seed_url)}</b> {relWhen(upNext[0].next_run_at)}{upNext.length > 1 && <> · <Link to="/schedules">{enabledSchedules} scheduled</Link></>}</>
-              : enabledSchedules ? <Link to="/schedules">{count(enabledSchedules, 'schedule')}, nothing due</Link>
-                : <Link to="/schedules">No recurring scans yet</Link>}
+            {enabledSchedules > 0 && <> · <Link to="/schedules">{count(enabledSchedules, 'schedule')}</Link></>}
           </div>
         </div>
       </header>
@@ -345,40 +435,142 @@ export function Overview() {
         </section>
       )}
 
-      {/* ---- exposure: one scale, read left to right */}
-      <section className="card exposure" aria-label="Open issues by severity">
-        <div className="exp-total">
-          <div className="lbl l"><span id="dash-open">Open issues</span><Link to="/issues">All issues</Link></div>
-          <div className="big" aria-labelledby="dash-open">{total.toLocaleString()}</div>
-          <div className="foot">
-            <span>{week ? (weekDelta === 0 ? 'No change in 7 days' : <><Delta value={weekDelta} /> in 7 days</>) : <>&nbsp;</>}</span>
-            {week && week.series.some((v) => v > 0) && <Sparkline values={week.series} label={`Open issues over the last ${week.series.length} days`} />}
-          </div>
-        </div>
-        <div className="exp-scale">
-          <div className="top">
-            <div className="lbl">Share by severity</div>
+      {/* ---- four readouts in one band: what is open, where, how much scanning, what is due */}
+      {loaded && !nothingYet && (
+        <section className="card kpis" aria-label="Key figures">
+          <Link to="/issues" className="kpi-cell">
+            <div className="lbl">Open issues</div>
+            <div className="n">{total.toLocaleString()}</div>
             <SegBar parts={SEVERITIES.map((s) => ({ key: s, cls: `s-${s}`, label: SEV_LABEL[s], value: counts[s] }))} />
-          </div>
-          <div className="exp-cols" role="list">
-            {SEVERITIES.map((s) => {
-              const d = week?.delta[s] ?? 0
-              return (
-                <Link key={s} role="listitem" to={`/issues?severity=${s}`} className={`exp-col${counts[s] ? '' : ' zero'}`}
-                  aria-label={`${counts[s]} open ${SEV_LABEL[s].toLowerCase()} issue${counts[s] === 1 ? '' : 's'}${
-                    week ? `, ${d === 0 ? 'unchanged' : `${d > 0 ? 'up' : 'down'} ${Math.abs(d)}`} since last week` : ''}`}>
-                  <div className="lbl l"><span className={`key s-${s}`} aria-hidden="true" />{SEV_LABEL[s]}</div>
-                  <div className="n">{counts[s].toLocaleString()}</div>
-                  <div className="d" aria-hidden="true">{week && (d === 0 ? '—' : <><Delta value={d} /> 7d</>)}</div>
-                </Link>
-              )
-            })}
-          </div>
-        </div>
-      </section>
+            <div className="s row">
+              <span>{week ? (weekDelta === 0 ? 'No change in 7 days' : <><Delta value={weekDelta} /> in 7 days</>) : <>&nbsp;</>}</span>
+              {week && week.series.some((v) => v > 0) && <Sparkline values={week.series} label={`Open issues over the last ${week.series.length} days`} />}
+            </div>
+          </Link>
+          <Link to="/targets" className="kpi-cell">
+            <div className="lbl">{noun === 'target' ? 'Targets' : 'Hosts'}</div>
+            <div className="n">{surfaces.length.toLocaleString()}</div>
+            <div className="s">
+              {atRisk > 0 ? <><b className="bad">{atRisk}</b> with a critical or high issue</> : 'none with a critical or high issue'}
+              {freshCounts.never > 0 && <> · <b>{freshCounts.never}</b> never scanned</>}
+            </div>
+          </Link>
+          <Link to="/scans" className="kpi-cell">
+            <div className="lbl">Scans completed · {range}d</div>
+            <div className="n">{ops.completed.toLocaleString()}</div>
+            <div className="s">
+              {ops.avgMs !== null ? <>average <b>{fmtMs(ops.avgMs)}</b></> : 'none completed yet'}
+              {ops.failed > 0 && <> · <b className="bad">{ops.failed}</b> failed or stopped</>}
+            </div>
+          </Link>
+          <Link to="/issues?overdue=1" className="kpi-cell">
+            <div className="lbl">Past SLA</div>
+            <div className={`n${overdue ? ' bad' : ''}`}>{overdue.toLocaleString()}</div>
+            <div className="s">
+              {dueSoon > 0 ? <><b>{dueSoon}</b> more due within 7 days</> : 'nothing due within 7 days'}
+              {fixed.total > 0 && <> · <b>{fixed.total}</b> fixed in {range}d</>}
+            </div>
+          </Link>
+        </section>
+      )}
 
       <div className="dash-grid">
-        <div className="a-trend"><TrendPanel /></div>
+        <div className="a-trend"><TrendPanel days={range} workspaceId={ws} compact /></div>
+
+        {/* ---- the rail: what runs next, what just ran */}
+        <div className="a-rail">
+          <section className="card" aria-labelledby="dash-next">
+            <div className="card-h"><span id="dash-next" style={{ flex: 1 }}>Up next</span><Link to="/schedules">Schedules</Link></div>
+            {upNext.length === 0 ? (
+              <p className="list-empty">{enabledSchedules ? 'Nothing due.' : 'No recurring scans yet.'}</p>
+            ) : (
+              <ul className="rail-list">
+                {upNext.map((x) => (
+                  <li key={x.id} title={fmtDateTime(x.next_run_at)}>
+                    <span className="who">{targetName(x.target_id) ?? x.target ?? hostOf(x.seed_url)}</span>
+                    <span className="when">{relWhen(x.next_run_at)}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+          <section className="card grow" aria-labelledby="dash-log">
+            <div className="card-h"><span id="dash-log" style={{ flex: 1 }}>Recent scans</span><Link to="/scans">All scans</Link></div>
+            {scans.length === 0 ? (
+              <p className="list-empty">No scans yet. {canOperate && <Link to="/new">Run the first one →</Link>}</p>
+            ) : (
+              <div>
+                {[...scans].reverse().slice(0, 6).map((s) => {
+                  const reason = FAILED.has(s.status) ? (friendlyError(s.error) || friendlyError(s.result?.stop_reason)) : null
+                  const live = RUNNING.has(s.status)
+                  return (
+                    <div key={s.id} className="log-row"
+                      {...clickableProps(() => nav(`/scans/${s.id}`), `Open scan of ${hostOf(s.seed_url)}`)}>
+                      <span className="when" title={fmtDateTime(s.started_at)}>{shortDay(s.started_at)}</span>
+                      <span className="who"><Site url={s.seed_url} /></span>
+                      {live ? <span className="pill running"><span className="spinner" /> {s.status}</span> : <StatusPill status={s.status} />}
+                      <span className="sub">
+                        {!live && hasCounts(s.result?.findings_by_severity) && <FindingCounts counts={s.result!.findings_by_severity!} bar={false} />}
+                        {s.finished_at && <span>{fmtDuration(s.started_at, s.finished_at)}</span>}
+                        {reason && <span className="why" title={reason}>{reason}</span>}
+                      </span>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* ---- open issues by severity */}
+        <section className="card a-sev" aria-labelledby="dash-sev">
+          <div className="card-h"><span id="dash-sev" style={{ flex: 1 }}>Open by severity</span><Link to="/issues">All issues</Link></div>
+          <BarList rows={SEVERITIES.map((s) => ({
+            key: s, cls: `s-${s}`, label: SEV_LABEL[s], value: counts[s], to: `/issues?severity=${s}`,
+            note: week ? (week.delta[s] === 0 ? <span className="muted">—</span> : <Delta value={week.delta[s]} />) : null,
+          }))} empty={loaded ? 'No open issues.' : 'Loading…'} />
+        </section>
+
+        {/* ---- targets by their worst open issue */}
+        <section className="card a-worst" aria-labelledby="dash-worst">
+          <div className="card-h"><span id="dash-worst" style={{ flex: 1 }}>{noun === 'target' ? 'Targets' : 'Hosts'} by worst open issue</span><Link to="/targets">All {noun}s</Link></div>
+          <BarList rows={[
+            ...SEVERITIES.map((s) => ({ key: s, cls: `s-${s}`, label: SEV_LABEL[s], value: byWorst[s], to: `/issues?severity=${s}` })),
+            { key: 'none', cls: 's-none', label: 'No open issues', value: byWorst.none },
+            { key: 'never', cls: 's-never', label: 'Never scanned', value: byWorst.never, to: '/targets' },
+          ]} empty={loaded ? `No ${noun}s yet.` : 'Loading…'} />
+        </section>
+
+        {/* ---- remediation: fixed in the window, and how long a fix takes */}
+        <section className="card a-fix" aria-labelledby="dash-fix">
+          <div className="card-h"><span id="dash-fix" style={{ flex: 1 }}>Remediation · {range}d</span></div>
+          <table className="tbl fixtbl" aria-describedby="dash-fix">
+            <thead><tr><th scope="col">Severity</th><th scope="col" className="num">Fixed</th><th scope="col" className="bar"><span className="sr-only">Share</span></th><th scope="col" className="num">Time to fix</th></tr></thead>
+            <tbody>
+              {SEVERITIES.map((s) => {
+                const d = mttr[s]
+                return (
+                  <tr key={s}>
+                    <td><span className={`key s-${s}`} aria-hidden="true" /> {SEV_LABEL[s]}</td>
+                    <td className="num">{fixed.c[s]}</td>
+                    <td className="bar"><span className="bl-track" aria-hidden="true"><span className={`bl-bar s-${s}`} style={{ width: fixed.c[s] ? `max(3px, ${(100 * fixed.c[s]) / maxFixed}%)` : 0 }} /></span></td>
+                    <td className="num">{d == null ? <span className="muted">—</span> : `${d < 10 ? d.toFixed(1) : Math.round(d)} d`}</td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+          <p className="foot-note">Fixed: closed as fixed inside the window. Time to fix: mean over all history.</p>
+        </section>
+
+        {/* ---- open issues by kind */}
+        <section className="card a-types" aria-labelledby="dash-types">
+          <div className="card-h"><span id="dash-types" style={{ flex: 1 }}>Most common issues</span><Link to="/issues">All issues</Link></div>
+          <BarList rows={byType.map((t) => ({
+            key: t.title, cls: `s-${t.worst}`, label: t.title, value: t.n, to: `/issues?q=${encodeURIComponent(t.title)}`,
+            sub: count(t.hosts.size, noun), badge: t.worst,
+          }))} empty={loaded ? 'No open issues.' : 'Loading…'} />
+        </section>
 
         {/* ---- where to look first */}
         <section className="card a-risks" aria-labelledby="dash-risks">
@@ -405,35 +597,19 @@ export function Overview() {
           )}
         </section>
 
-        {/* ---- scan log */}
-        <section className="card a-log" aria-labelledby="dash-log">
+        {/* ---- technologies */}
+        <section className="card a-tech" aria-labelledby="dash-tech">
           <div className="card-h">
-            <span id="dash-log" style={{ flex: 1 }}>Scan log</span>
-            <Link to="/scans">All scans</Link>
+            <span id="dash-tech" style={{ flex: 1 }}>Technologies</span>
+            {outdatedTechs > 0 && <span className="count bad">{outdatedTechs} with known CVEs</span>}
+            <Link to="/technologies">All</Link>
           </div>
-          {scans.length === 0 ? (
-            <p className="list-empty">No scans yet. {canOperate && <Link to="/new">Run the first one →</Link>}</p>
-          ) : (
-            <div>
-              {[...scans].reverse().slice(0, 7).map((s) => {
-                const reason = FAILED.has(s.status) ? (friendlyError(s.error) || friendlyError(s.result?.stop_reason)) : null
-                const live = RUNNING.has(s.status)
-                return (
-                  <div key={s.id} className="log-row"
-                    {...clickableProps(() => nav(`/scans/${s.id}`), `Open scan of ${hostOf(s.seed_url)}`)}>
-                    <span className="when" title={fmtDateTime(s.started_at)}>{shortDay(s.started_at)}</span>
-                    <span className="who"><Site url={s.seed_url} /></span>
-                    {live ? <span className="pill running"><span className="spinner" /> {s.status}</span> : <StatusPill status={s.status} />}
-                    {/* Second line: what it found and how long it took, or why it stopped. */}
-                    <span className="sub">
-                      {!live && hasCounts(s.result?.findings_by_severity) && <FindingCounts counts={s.result!.findings_by_severity!} bar={false} />}
-                      {s.finished_at && <span>{fmtDuration(s.started_at, s.finished_at)}</span>}
-                      {reason && <span className="why" title={reason}>{reason}</span>}
-                    </span>
-                  </div>
-                )
-              })}
-            </div>
+          {techs === null ? <p className="list-empty">Loading…</p> : topTechs.length === 0 ? <p className="list-empty">Nothing detected yet.</p> : (
+            <BarList rows={topTechs.map((t) => ({
+              key: t.tech, cls: t.outdated_hosts ? 's-high' : 's-neutral', label: t.label, value: t.host_count,
+              sub: t.layer, to: '/technologies',
+              note: t.outdated_hosts ? <span className="bad">{t.outdated_hosts} outdated</span> : t.unconfirmed_hosts ? <span className="muted">{t.unconfirmed_hosts} to check</span> : null,
+            }))} unit={noun} />
           )}
         </section>
 
@@ -534,7 +710,7 @@ export function Overview() {
           )}
         </section>
 
-        <div className="a-fore"><ForecastPanel /></div>
+        <div className="a-fore"><ForecastPanel workspaceId={ws} /></div>
       </div>
     </div>
   )
@@ -573,6 +749,54 @@ function SegBar({ parts }: { parts: { key: string; cls: string; label: string; v
         <span key={p.key} className={p.cls} style={{ flex: `${p.value} 1 0%` }} />
       ))}
     </div>
+  )
+}
+
+interface BarRow {
+  key: string
+  cls: string
+  label: string
+  value: number
+  /** Where the row leads. */
+  to?: string
+  /** Second line under the label (host count, layer). */
+  sub?: string
+  /** A severity badge before the label, instead of the colour key. */
+  badge?: string
+  /** Right of the number: a delta, "3 outdated". */
+  note?: ReactNode
+}
+
+/** Rows of label, bar and count. The bar's length is the count's share of the
+ *  longest row, so the list reads as a ranking; the count is always printed. */
+function BarList({ rows, empty, unit }: { rows: BarRow[]; empty?: string; unit?: string }) {
+  if (!rows.some((r) => r.value > 0)) return <p className="list-empty">{empty ?? 'Nothing yet.'}</p>
+  const max = Math.max(1, ...rows.map((r) => r.value))
+  return (
+    <ul className="bl" role="list">
+      {rows.map((r) => {
+        const body = (
+          <>
+            <span className="bl-l">
+              {r.badge ? <SeverityBadge severity={r.badge} /> : <span className={`key ${r.cls}`} aria-hidden="true" />}
+              <span className="bl-t">
+                <span className="bl-name" title={r.label}>{r.label}</span>
+                {r.sub && <small>{r.sub}</small>}
+              </span>
+            </span>
+            <span className="bl-track" aria-hidden="true"><span className={`bl-bar ${r.cls}`} style={{ width: r.value ? `max(3px, ${(100 * r.value) / max}%)` : 0 }} /></span>
+            <span className={`bl-n${r.value ? '' : ' zero'}`}>{r.value.toLocaleString()}{unit ? <small> {unit}{r.value === 1 ? '' : 's'}</small> : null}</span>
+            <span className="bl-note">{r.note ?? null}</span>
+          </>
+        )
+        const label = `${r.label}: ${r.value}${unit ? ` ${unit}${r.value === 1 ? '' : 's'}` : ''}`
+        return (
+          <li key={r.key}>
+            {r.to ? <Link to={r.to} className="bl-row" aria-label={label}>{body}</Link> : <span className="bl-row" aria-label={label}>{body}</span>}
+          </li>
+        )
+      })}
+    </ul>
   )
 }
 
