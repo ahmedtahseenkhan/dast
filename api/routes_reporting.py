@@ -40,6 +40,7 @@ from .schemas import (
     ReportScheduleIn,
     ReportScheduleOut,
     ReportSchedulePatchIn,
+    TechnologyOut,
     TrendOut,
 )
 
@@ -535,6 +536,51 @@ async def run_due_report_schedules(st: Any, *, now: datetime | None = None) -> l
         st.repo.update_report_schedule(row["id"], next_run_at=next_run)
         out.append(await send_report_schedule(st, row, now=now, actor="report-scheduler"))
     return out
+
+
+# =============================================================== technologies
+@router.get("/technologies", response_model=list[TechnologyOut])
+async def technologies(request: Request, workspace_id: str | None = None) -> list[TechnologyOut]:
+    """Technologies across the hosts the caller can see, from each host's newest
+    finished scan: which hosts run each one, the versions disclosed, and how many
+    run a version with known CVEs (reports/technologies.py)."""
+    from detection.aggregation import normalize
+    from reports.fixes import stack_from_findings
+    from reports.technologies import HostScan, build_inventory
+    from reports.trends import OPEN_STATUSES
+
+    m = _m()
+    caller = m._caller(request)
+    scans = m._visible_scan_rows(caller)
+    if workspace_id is not None:
+        scans = [d for d in scans if d.get("workspace_id") == workspace_id]
+    # Oldest first, so the last finished scan of a host is its newest.
+    newest: dict[str, dict] = {}
+    for d in scans:
+        if d.get("status") in _FINISHED:
+            newest[host_of(d.get("seed_url") or "") or d.get("seed_url") or d["id"]] = d
+    issues = m.state.list_issues(list(newest.values()))
+    open_fps = {i["fingerprint"] for i in issues if str(i["status"]).lower() in OPEN_STATUSES}
+    by_host: dict[str, dict[str, int]] = {}
+    for i in issues:
+        if i["fingerprint"] in open_fps:
+            counts = by_host.setdefault(host_of(i["target_url"]) or "", {})
+            sev = str(i["severity"]).lower()
+            counts[sev] = counts.get(sev, 0) + 1
+    hosts: list[HostScan] = []
+    for host, d in newest.items():
+        findings = normalize(m.state.repo.get_findings(d["id"]))
+        stack = (d.get("result") or {}).get("stack")
+        if not isinstance(stack, list):
+            stack = stack_from_findings(findings)
+        at = d.get("finished_at") or d.get("created_at")
+        hosts.append(HostScan(
+            host=host, scan_id=d["id"],
+            scanned_at=at.isoformat() if hasattr(at, "isoformat") else (str(at) if at else None),
+            stack=stack, findings=[f for f in findings if f.fingerprint in open_fps],
+            open_counts=by_host.get(host, {}),
+        ))
+    return [TechnologyOut(**t) for t in build_inventory(hosts)]
 
 
 # ====================================================================== trend

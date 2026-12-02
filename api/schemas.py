@@ -1623,6 +1623,34 @@ class TrendTotalsOut(BaseModel):
     fixed_last_7d: int
 
 
+class TechnologyHostOut(BaseModel):
+    host: str
+    scan_id: str
+    scanned_at: str | None
+    evidence: list[str] = Field(description="What named the technology on this host.")
+    versions: list[str] = Field(description="Versions a response disclosed; empty when none did.")
+    status: str | None = Field(
+        description="outdated (known CVEs at the disclosed version), unconfirmed (a "
+        "distribution build: fixes may be backported), or null."
+    )
+    cves: int
+    worst: str | None
+    open_counts: dict[str, int] = Field(description="Open issues on this host, by severity.")
+
+
+class TechnologyOut(BaseModel):
+    tech: str
+    label: str
+    layer: str = Field(description="server, cdn, platform, frontend or library.")
+    host_count: int
+    outdated_hosts: int
+    unconfirmed_hosts: int
+    versions: list[str]
+    worst: str | None
+    open_counts: dict[str, int]
+    hosts: list[TechnologyHostOut]
+
+
 class TrendOut(BaseModel):
     generated_at: datetime
     days: list[dict[str, Any]] = Field(
