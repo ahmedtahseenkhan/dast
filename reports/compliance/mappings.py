@@ -384,9 +384,167 @@ OWASP_API_TOP10 = Standard(
 )
 
 
+def _scope(name: str) -> str:
+    return (
+        "Scope: technical web-surface controls only, as observable by dynamic "
+        f"testing. A clean table is not a {name} compliance determination — policy, "
+        "process and organisational controls are out of scope of a scan."
+    )
+
+
+# --------------------------------------------- ISO/IEC 27001:2022 Annex A ------
+# Only Annex A controls a web scan can produce evidence for. The organisational,
+# people and physical themes (A.5 bar access control and privacy, A.6, A.7) have
+# no row: leaving them out says "not tested", a row with no CWEs would say "clean".
+ISO_27001 = Standard(
+    key="iso-27001",
+    name="ISO/IEC 27001:2022 Annex A",
+    note="Technological and access controls of ISO/IEC 27001:2022 Annex A that a web "
+    "scan can evidence. Supports a risk assessment or an auditor's sampling; it is not "
+    "a certification finding.",
+    scope_note=_scope("ISO/IEC 27001"),
+    controls=(
+        _c("A.5.15", "Access control", *_ACCESS_CONTROL,
+           requires=_ACT_AUTH),
+        _c("A.5.34", "Privacy and protection of PII",
+           "CWE-200", "CWE-213", "CWE-598", "CWE-922", "CWE-525"),
+        _c("A.8.5", "Secure authentication", *_AUTH,
+           requires=_ACT_AUTH),
+        _c("A.8.8", "Management of technical vulnerabilities", *_COMPONENTS),
+        _c("A.8.9", "Configuration management", *_MISCONFIG, "CWE-1004", "CWE-1275", "CWE-444"),
+        _c("A.8.12", "Data leakage prevention", *_INFO_EXPOSURE, "CWE-213"),
+        _c("A.8.20", "Networks security", "CWE-668", "CWE-918"),
+        _c("A.8.24", "Use of cryptography", *_CRYPTO_TRANSIT, "CWE-330", "CWE-347"),
+        _c("A.8.26", "Application security requirements",
+           "CWE-352", "CWE-345", "CWE-346", "CWE-353", "CWE-840", "CWE-837", "CWE-915",
+           "CWE-770", "CWE-650"),
+        _c("A.8.28", "Secure coding", *_INJECTION, *_DESERIALIZE, *_UPLOAD, *_SSRF_REDIRECT,
+           requires=_ACT),
+    ),
+)
+
+# ------------------------------------------------------ OWASP ASVS 4.0.3 --------
+# Chapter level (V1–V14). V1 (architecture) and V10 (malicious code) have no row:
+# neither is observable from outside the application.
+OWASP_ASVS = Standard(
+    key="owasp-asvs",
+    name="OWASP ASVS 4.0.3",
+    note="Application Security Verification Standard, by chapter. A scan evidences "
+    "failures against Level 1 requirements; Levels 2 and 3 need source and design review.",
+    scope_note=_scope("OWASP ASVS"),
+    controls=(
+        _c("V2", "Authentication",
+           "CWE-307", "CWE-521", "CWE-640", "CWE-204", "CWE-1392", "CWE-306",
+           requires=_ACT),
+        _c("V3", "Session Management",
+           "CWE-613", "CWE-384", "CWE-614", "CWE-1004", "CWE-1275", "CWE-330", "CWE-347"),
+        _c("V4", "Access Control",
+           "CWE-639", "CWE-284", "CWE-269", "CWE-352", "CWE-915",
+           requires=_ACT_AUTH),
+        _c("V5", "Validation, Sanitization and Encoding",
+           *_INJECTION, *_DESERIALIZE, "CWE-601",
+           requires=_ACT),
+        _c("V6", "Stored Cryptography", "CWE-330"),
+        _c("V7", "Error Handling and Logging", "CWE-209", "CWE-388"),
+        _c("V8", "Data Protection",
+           "CWE-200", "CWE-213", "CWE-525", "CWE-598", "CWE-922"),
+        _c("V9", "Communication", "CWE-319", "CWE-327", "CWE-295"),
+        _c("V11", "Business Logic", "CWE-840", "CWE-837", "CWE-770",
+           requires=_ACT),
+        _c("V12", "Files and Resources", "CWE-22", "CWE-434", "CWE-98", "CWE-918",
+           requires=_ACT),
+        _c("V13", "API and Web Service", "CWE-650", "CWE-1059"),
+        _c("V14", "Configuration",
+           "CWE-16", "CWE-693", "CWE-942", "CWE-1021", "CWE-353", "CWE-350", "CWE-548",
+           "CWE-538", "CWE-615", "CWE-1035", "CWE-444", "CWE-668", "CWE-345", "CWE-346"),
+    ),
+)
+
+# ------------------------------------------------ NIST SP 800-53 Rev. 5 ---------
+NIST_800_53 = Standard(
+    key="nist-800-53",
+    name="NIST SP 800-53 Rev. 5",
+    note="Security and privacy controls, at control level, for the AC, IA, CM, SC and "
+    "SI families a web scan can evidence. Not a control assessment under SP 800-53A.",
+    scope_note=_scope("NIST SP 800-53"),
+    controls=(
+        _c("AC-3", "Access Enforcement",
+           "CWE-639", "CWE-284", "CWE-269", "CWE-22", "CWE-915", "CWE-213", "CWE-840", "CWE-837",
+           requires=_ACT_AUTH),
+        _c("AC-6", "Least Privilege", "CWE-269", "CWE-284",
+           requires=_ACT_AUTH),
+        _c("AC-7", "Unsuccessful Logon Attempts", "CWE-307",
+           requires=_ACT),
+        _c("IA-2", "Identification and Authentication (Organizational Users)",
+           "CWE-306", "CWE-1392", "CWE-204", "CWE-347",
+           requires=_ACT),
+        _c("IA-5", "Authenticator Management", "CWE-521", "CWE-640", "CWE-1392",
+           requires=_ACT),
+        _c("CM-6", "Configuration Settings",
+           "CWE-16", "CWE-693", "CWE-1021", "CWE-353", "CWE-345", "CWE-538", "CWE-615",
+           "CWE-1004", "CWE-1275"),
+        _c("CM-7", "Least Functionality", "CWE-548", "CWE-650", "CWE-1059", "CWE-668"),
+        _c("SC-5", "Denial-of-Service Protection", "CWE-770"),
+        _c("SC-7", "Boundary Protection", "CWE-918", "CWE-668", "CWE-942", "CWE-350", "CWE-444"),
+        _c("SC-8", "Transmission Confidentiality and Integrity", *_CRYPTO_TRANSIT),
+        _c("SC-13", "Cryptographic Protection", "CWE-327", "CWE-330", "CWE-347"),
+        _c("SC-23", "Session Authenticity",
+           "CWE-384", "CWE-613", "CWE-352", "CWE-1004", "CWE-1275", "CWE-346"),
+        _c("SI-2", "Flaw Remediation", *_COMPONENTS),
+        _c("SI-10", "Information Input Validation",
+           *_INJECTION, *_DESERIALIZE, *_UPLOAD, "CWE-601",
+           requires=_ACT),
+        _c("SI-11", "Error Handling", "CWE-209", "CWE-388"),
+        _c("SI-15", "Information Output Filtering",
+           "CWE-200", "CWE-213", "CWE-598", "CWE-615", "CWE-525", "CWE-922"),
+    ),
+)
+
+# ----------------------------------------------- CWE Top 25 (2025) --------------
+# Ranked as MITRE published it (cwe.mitre.org/top25, 2025 list). A row lists the
+# entry's own CWE, plus a child CWE only where the scanner reports the narrower one
+# (SSTI CWE-1336 under code injection CWE-94; privilege management CWE-269 under
+# access control CWE-284). Entries a web scan cannot test, the memory-safety ones
+# (787, 416, 125, 120, 476, 121, 122), and ones no check reports under that CWE
+# (862, 863, 20, 77), have no row, so they read as not tested rather than clean.
+CWE_TOP25 = Standard(
+    key="cwe-top25",
+    name="CWE Top 25 (2025)",
+    note="MITRE's 2025 CWE Top 25 Most Dangerous Software Weaknesses, by rank. Entries "
+    "a dynamic web scan cannot test (memory safety) or does not report are left out.",
+    scope_note=(
+        "Scope: technical web-surface controls only: the Top 25 entries a dynamic web "
+        "scan can test. A clean table means no listed weakness was observed, not that "
+        "the application is free of them."
+    ),
+    controls=(
+        _c("#1 CWE-79", "Cross-site Scripting", "CWE-79", requires=_ACT),
+        _c("#2 CWE-89", "SQL Injection", "CWE-89", requires=_ACT),
+        _c("#3 CWE-352", "Cross-Site Request Forgery", "CWE-352", requires=_ACT),
+        _c("#6 CWE-22", "Path Traversal", "CWE-22", requires=_ACT),
+        _c("#9 CWE-78", "OS Command Injection", "CWE-78", requires=_ACT),
+        _c("#10 CWE-94", "Code Injection", "CWE-94", "CWE-1336", requires=_ACT),
+        _c("#12 CWE-434", "Unrestricted Upload of File with Dangerous Type", "CWE-434",
+           requires=_ACT),
+        _c("#15 CWE-502", "Deserialization of Untrusted Data", "CWE-502", requires=_ACT),
+        _c("#19 CWE-284", "Improper Access Control", "CWE-284", "CWE-269",
+           requires=_ACT_AUTH),
+        _c("#20 CWE-200", "Exposure of Sensitive Information to an Unauthorized Actor",
+           "CWE-200"),
+        _c("#21 CWE-306", "Missing Authentication for Critical Function", "CWE-306",
+           requires=_ACT),
+        _c("#22 CWE-918", "Server-Side Request Forgery", "CWE-918", requires=_ACT),
+        _c("#24 CWE-639", "Authorization Bypass Through User-Controlled Key", "CWE-639",
+           requires=_ACT_AUTH),
+        _c("#25 CWE-770", "Allocation of Resources Without Limits or Throttling", "CWE-770"),
+    ),
+)
+
+
 STANDARDS: dict[str, Standard] = {
     s.key: s
-    for s in (PCI_DSS, HIPAA, SOC2, GDPR, OWASP_TOP10, OWASP_API_TOP10)
+    for s in (PCI_DSS, HIPAA, SOC2, GDPR, ISO_27001, NIST_800_53, OWASP_TOP10, OWASP_API_TOP10,
+              OWASP_ASVS, CWE_TOP25)
 }
 
 

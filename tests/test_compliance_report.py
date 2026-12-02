@@ -445,3 +445,29 @@ def test_a_control_with_only_inferred_findings_is_to_confirm_not_a_gap() -> None
     # One settled finding on the same control makes it a gap again.
     both = build_compliance_report(_report([inferred, _finding()]), ["pci-dss"])
     assert both.get("pci-dss").gap_count == 1  # type: ignore[union-attr]
+
+
+def test_new_frameworks_file_findings_where_their_text_puts_them() -> None:
+    # ISO 27001, ASVS, NIST 800-53 and the CWE Top 25: a SQL injection and an SSTI
+    # land in the secure-coding / input-validation rows, and nothing else lights up.
+    findings = [_finding(cwe="CWE-89"),
+                _finding(check_id="ssti", title="Template injection", cwe="CWE-1336",
+                         target_url="https://app.example.com/render")]
+    keys = ["iso-27001", "owasp-asvs", "nist-800-53", "cwe-top25"]
+    compliance = build_compliance_report(_report(findings), keys)
+    expect = {"iso-27001": {"A.8.28"}, "owasp-asvs": {"V5"}, "nist-800-53": {"SI-10"},
+              "cwe-top25": {"#2 CWE-89", "#10 CWE-94"}}
+    for key in keys:
+        std = compliance.get(key)
+        gaps = {c.control.id for c in std.controls if c.status is ControlStatus.GAP}
+        assert gaps == expect[key], key
+
+
+def test_new_frameworks_hold_access_control_as_not_assessed_without_a_login() -> None:
+    stats = {"active": True, "authenticated": False, "coverage_warnings": [_NO_CREDS]}
+    compliance = build_compliance_report(
+        _report_with_stats([], stats), ["iso-27001", "owasp-asvs", "nist-800-53", "cwe-top25"])
+    for key, cid in (("iso-27001", "A.5.15"), ("owasp-asvs", "V4"), ("nist-800-53", "AC-3"),
+                     ("cwe-top25", "#24 CWE-639")):
+        ctl = next(c for c in compliance.get(key).controls if c.control.id == cid)
+        assert ctl.status is ControlStatus.NOT_ASSESSED, (key, cid)

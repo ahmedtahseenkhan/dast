@@ -1,7 +1,8 @@
 """Compliance report packaging.
 
 Folds a scan's findings into control-level results for common frameworks
-(PCI DSS, HIPAA, SOC 2, GDPR, OWASP Top 10, OWASP API Top 10). The join key is
+(PCI DSS, HIPAA, SOC 2, GDPR, ISO 27001, NIST SP 800-53, OWASP Top 10, OWASP API Top
+10, OWASP ASVS, CWE Top 25). The join key is
 the finding's **CWE**; each framework's controls declare the CWEs that would
 constitute a gap.
 

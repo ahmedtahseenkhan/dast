@@ -30,7 +30,7 @@ dispute a finding — is covered in the companion document
 | Benchmark result | 100% recall, 0% false-positive rate, **Youden 1.000** on the bundled labelled corpus (216 cases) |
 | Risk scoring | **CVSS v3.1** base metrics declared per vulnerability class and per severity branch; each finding's score sits in its own severity's band; score and vector are derived, never hand-assigned |
 | Classification | CWE + OWASP Top 10 + OWASP API Top 10 on every finding |
-| Compliance mapping | PCI DSS, HIPAA, SOC 2, GDPR, OWASP Top 10, OWASP API Top 10 |
+| Compliance mapping | PCI DSS 4.0, HIPAA, SOC 2, GDPR, ISO/IEC 27001:2022 Annex A, NIST SP 800-53 Rev. 5, OWASP Top 10, OWASP API Top 10, OWASP ASVS 4.0.3, CWE Top 25 (2025) |
 | Output formats | JSON, HTML, PDF, SARIF 2.1.0, JUnit XML, compliance JSON/HTML, scan-to-scan diff |
 | Safety model | Deny-by-default **scope gate** + explicit **authorization gate**, both enforced at a single chokepoint, every request audited |
 | Deployment | Self-contained Docker Compose stack, on-premise or customer cloud; no data leaves the customer environment |
