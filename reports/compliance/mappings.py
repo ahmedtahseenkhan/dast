@@ -312,7 +312,7 @@ OWASP_TOP10 = Standard(
     # Two choices go by the category's text rather than its list, and say so below.
     controls=(
         _c("A01", "Broken Access Control",
-           "CWE-639", "CWE-352", "CWE-22", "CWE-601", "CWE-538", "CWE-598",
+           "CWE-639", "CWE-352", "CWE-22", "CWE-601", "CWE-538", "CWE-540", "CWE-598",
            "CWE-942", "CWE-350", "CWE-284", "CWE-200", "CWE-548", "CWE-668", "CWE-922",
            # OWASP's list files CWE-269 under A04, but A01 names "elevation of
            # privilege", which is what vertical-privilege-escalation found. Without it
@@ -456,7 +456,8 @@ OWASP_ASVS = Standard(
         _c("V13", "API and Web Service", "CWE-650", "CWE-1059"),
         _c("V14", "Configuration",
            "CWE-16", "CWE-693", "CWE-942", "CWE-1021", "CWE-353", "CWE-350", "CWE-548",
-           "CWE-538", "CWE-615", "CWE-1035", "CWE-444", "CWE-668", "CWE-345", "CWE-346"),
+           "CWE-538", "CWE-540", "CWE-615", "CWE-1035", "CWE-444", "CWE-668", "CWE-345",
+           "CWE-346"),
     ),
 )
 
@@ -481,8 +482,8 @@ NIST_800_53 = Standard(
         _c("IA-5", "Authenticator Management", "CWE-521", "CWE-640", "CWE-1392",
            requires=_ACT),
         _c("CM-6", "Configuration Settings",
-           "CWE-16", "CWE-693", "CWE-1021", "CWE-353", "CWE-345", "CWE-538", "CWE-615",
-           "CWE-1004", "CWE-1275"),
+           "CWE-16", "CWE-693", "CWE-1021", "CWE-353", "CWE-345", "CWE-538", "CWE-540",
+           "CWE-615", "CWE-1004", "CWE-1275"),
         _c("CM-7", "Least Functionality", "CWE-548", "CWE-650", "CWE-1059", "CWE-668"),
         _c("SC-5", "Denial-of-Service Protection", "CWE-770"),
         _c("SC-7", "Boundary Protection", "CWE-918", "CWE-668", "CWE-942", "CWE-350", "CWE-444"),

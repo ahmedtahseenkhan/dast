@@ -92,6 +92,12 @@ scans during the day. Scale `worker` up if the queue backs up (scans sit in
   sprawling target can't monopolise a worker slot.
 - **Rate-limit against fragile targets** (`rate_limit_rps`) so a scan doesn't trip a
   WAF or exhaust a staging box — this trades wall-clock for politeness.
+- **The active pass tests several inputs at once** — `DAST_ACTIVE_CONCURRENCY`, 1-8,
+  default 5, the engine's own cap on requests in flight. The rate limit and that cap
+  still bound the traffic; this only fills the slots they allow, which one input at a
+  time never did (a target answering in ~1 s ran at two tests a minute). Set it to 1
+  for a target that must see one request at a time. A check that reads response times
+  always has the wire to itself, whatever the setting.
 - **Reserve dynamic (JS) rendering** for apps that actually need it. It is the biggest
   per-scan cost; most server-rendered apps and all API-definition scans don't use it.
 - **Raise the scan/job timeouts together** (`DAST_SCAN_TIMEOUT_SECONDS` /

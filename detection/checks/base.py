@@ -57,6 +57,12 @@ class ActiveCheck(ABC):
     #: rate limiting). It gets the raw prober: the shared one retries a 429/503 once,
     #: which would hide the very refusal this check is looking for.
     observes_throttling: bool = False
+    #: True for a check whose verdict reads response *times* (a payload that must
+    #: delay the answer by a set amount, judged against the input's baseline). Its
+    #: probes get the wire to themselves (detection/wire.py): the active pass runs
+    #: several checks side by side, and other probes in flight to the same host
+    #: would stretch the very timings it compares.
+    serial: bool = False
 
     @abstractmethod
     def applies_to(self, inp: InjectableInput) -> bool: ...

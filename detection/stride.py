@@ -138,6 +138,7 @@ _CWE_TO_STRIDE: dict[str, tuple[Stride, ...]] = {
     "1059": (Stride.INFORMATION_DISCLOSURE,),        # Old API version left reachable
     "1427": (Stride.TAMPERING, Stride.INFORMATION_DISCLOSURE),  # Prompt injection
     "615": (Stride.INFORMATION_DISCLOSURE,),         # Information in comments
+    "540": (Stride.INFORMATION_DISCLOSURE,),         # Source code exposed (a public source map)
     "922": (Stride.INFORMATION_DISCLOSURE,),         # Insecure storage of sensitive info
     "942": (Stride.INFORMATION_DISCLOSURE,),         # Permissive CORS
     # --- Availability -------------------------------------------------------------

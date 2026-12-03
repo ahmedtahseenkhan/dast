@@ -68,6 +68,10 @@ class SqlInjectionCheck(ActiveCheck):
     owasp = "A03:2021 Injection"
     severity = Severity.CRITICAL
     cvss = FULL_COMPROMISE
+    #: The time-based branch judges a payload's response time against the input's
+    #: baseline (``_time_based``); probes from other checks in flight would stretch
+    #: both, unevenly. Its probes go out with nothing else on the wire.
+    serial = True
 
     def applies_to(self, inp: InjectableInput) -> bool:
         """SQL injection reaches the widest set of inputs: query/body, path segments

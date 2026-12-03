@@ -11,6 +11,9 @@ facade. It owns the check registry and the pass structure, in the order they run
      into inputs, then sweep the crawled pages for the payload surfacing).
   4. **Active pass** — for each injectable input, run every applicable active check;
      each check does its own detection + verification via the scope-guarded Prober.
+     Several (input, check) units run side by side, within the HTTP engine's own
+     pacing and concurrency caps (``_turn_wide``, detection/wire.py); a check that
+     reads response times gets the wire to itself.
   5. **Account pass** — the site checks that send bursts of logins or create
      accounts, last, because they can lock the scan's account or trip a limiter.
 
@@ -145,6 +148,7 @@ from .passes import (
 )
 from .responder import is_application
 from .retry import RetryingProber, ThrottleStats
+from .wire import GatedProber, WireGate, active_concurrency
 
 _DEFAULT_MAX_HEADER_INPUT_ENDPOINTS = 10
 
@@ -547,7 +551,7 @@ class LocalDetectionEngine:
             if record is None:
                 continue
             if name == ACTIVE:
-                tested = sum(1 for last in self._input_last_unit if last < record.done)
+                tested = self._inputs_tested(record)
                 out.append(record.to_dict(done=tested, total=len(self._input_last_unit)))
             else:
                 out.append(record.to_dict())
@@ -577,13 +581,25 @@ class LocalDetectionEngine:
         from the start on the next turn; what it found is kept, and duplicates
         collapse in :meth:`_finalize`). A check that swallowed the stop still ends
         the turn, as does a governed prober that refused a send.
+
+        The active pass runs several units at once (:meth:`_turn_wide`); the other
+        passes take theirs one at a time.
         """
         record = self._records[name]
         clock.start(until)
         try:
+            width = active_concurrency() if name == ACTIVE else 1
+            if width > 1:
+                await self._turn_wide(record, units, clock, scan_prober, findings, tick,
+                                      width)
+                return
             while record.done < len(units):
                 if clock.expired():
                     return
+                if record.done in record.early:  # finished whole on an earlier turn
+                    record.early.discard(record.done)
+                    record.done += 1
+                    continue
                 record.started = True
                 findings.extend(await units[record.done]())
                 if clock.tripped:
@@ -597,6 +613,104 @@ class LocalDetectionEngine:
             return
         finally:
             clock.start(None)
+
+    async def _turn_wide(
+        self, record: PassRecord, units: list[Callable[[], Awaitable[list[Finding]]]],
+        clock: PassClock, scan_prober: Prober, findings: list[Finding], tick: _Progress,
+        width: int,
+    ) -> None:
+        """One turn of the active pass with up to ``width`` units in flight.
+
+        One unit at a time left the target's capacity unused: a check sends its
+        probes one after another, so at ~1 s a response a 3,091-unit pass ran at two
+        units a minute while the engine's cap of 5 requests in flight and its pacing
+        were never reached (2026-12-03). The units are the same, started in the same
+        order; only how many are in flight changes, and the HTTP engine still paces
+        and caps what they send (detection/wire.py has the one check that gets the
+        wire to itself).
+
+        * Findings join the result in unit order, whatever order the units finish,
+          so the report reads the same run to run.
+        * When the pass's share or the scan ends, nothing new starts and the units
+          in flight are waited for (their next send is refused, so they end at
+          once). A unit that finished whole before that is recorded in
+          ``record.early`` and never run again; one cut short runs again on the
+          catch-up turn, what it found kept, as before. Progress ticks once per unit
+          that finished whole.
+        * A stop (the scan's limit, a cancel) or a check's own error is raised after
+          the units in flight have ended, so none is left running. A cancel of the
+          scan cancels them.
+        """
+        pending: dict[int, asyncio.Task[list[Finding]]] = {}
+        held: dict[int, list[Finding]] = {}  # finished out of order; emitted in order
+        upcoming = record.done
+        stop: ScanStopped | None = None
+        failure: BaseException | None = None
+
+        def settle() -> None:
+            # The pass's front edge: every unit before ``done`` is complete.
+            while record.done < len(units) and record.done in record.early:
+                record.early.discard(record.done)
+                findings.extend(held.pop(record.done, []))
+                record.done += 1
+
+        try:
+            while True:
+                settle()
+                while (stop is None and failure is None and not clock.tripped
+                       and not clock.expired() and upcoming < len(units)
+                       and len(pending) < width):
+                    if upcoming not in record.early:
+                        record.started = True
+                        pending[upcoming] = asyncio.create_task(units[upcoming]())
+                    upcoming += 1
+                if not pending:
+                    break
+                finished, _ = await asyncio.wait(set(pending.values()),
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                for index in [i for i, t in pending.items() if t in finished]:
+                    task = pending.pop(index)
+                    exc = task.exception()
+                    if exc is None:
+                        held[index] = task.result()
+                        reason = getattr(scan_prober, "stopped_reason", None)
+                        if isinstance(reason, str) and reason and stop is None:
+                            stop = ScanStopped(reason)
+                        if stop is None and failure is None and not clock.tripped:
+                            record.early.add(index)
+                            tick.advance()
+                        # else: it ended under a stop, and runs again if there is a
+                        # next turn; what it found is kept either way.
+                    elif isinstance(exc, PassTimeUp):
+                        pass  # the share ended under it: it runs again next turn
+                    elif isinstance(exc, ScanStopped):
+                        stop = stop or exc
+                    elif failure is None:
+                        failure = exc
+        except BaseException:  # the scan itself was cancelled: take the units with it
+            for task in pending.values():
+                task.cancel()
+            raise
+        settle()
+        for index in sorted(held):
+            findings.extend(held.pop(index))
+        if failure is not None:
+            raise failure
+        if stop is not None:
+            raise stop
+
+    def _inputs_tested(self, record: PassRecord) -> int:
+        """Inputs on which every applicable check has finished: those before the
+        pass's front edge, plus those whose units all finished early while an
+        earlier unit was still running (``PassRecord.early``)."""
+        tested = 0
+        first = 0
+        for last in self._input_last_unit:
+            if last < record.done or all(
+                    i < record.done or i in record.early for i in range(first, last + 1)):
+                tested += 1
+            first = last + 1
+        return tested
 
     def _split_site(self) -> tuple[list[SiteCheck], list[SiteCheck]]:
         """Site checks that may run any time, and the account pass: checks that send
@@ -641,11 +755,15 @@ class LocalDetectionEngine:
                                        self._prober_for(check, retrying)))
         budgeted, self._inputs_capped, self._inputs_route_repeats = _budget(inputs)
         self._input_last_unit = []
+        # Active units run side by side; their probes share one gate, which a check
+        # that reads response times holds exclusively (detection/wire.py).
+        gate = WireGate()
         for inp in budgeted:
             applicable = [c for c in self._active if c.applies_to(inp)]
             for check in applicable:
-                units[ACTIVE].append(partial(self._active_unit, check, inp,
-                                             self._prober_for(check, retrying)))
+                prober = GatedProber(self._prober_for(check, retrying), gate,
+                                     exclusive=bool(getattr(check, "serial", False)))
+                units[ACTIVE].append(partial(self._active_unit, check, inp, prober))
             if applicable:
                 self._input_last_unit.append(len(units[ACTIVE]) - 1)
         return units

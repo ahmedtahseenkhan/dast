@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -157,6 +157,10 @@ class PassRecord:
     total: int
     done: int = 0
     started: bool = False
+    #: Units past ``done`` that finished whole while an earlier one was still
+    #: running (the active pass runs several at once). Complete and counted; not run
+    #: again. ``done`` moves over them once the gap before them has closed.
+    early: set[int] = field(default_factory=set)
 
     @property
     def finished(self) -> bool:

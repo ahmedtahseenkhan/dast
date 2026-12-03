@@ -184,21 +184,28 @@ async def test_the_scans_own_stop_still_ends_every_pass() -> None:
 
 
 async def test_a_check_that_swallows_the_stop_is_not_counted_done() -> None:
+    """A unit whose send was refused by the stop, and which caught that and returned
+    normally, is not counted done — nor is any unit still in flight when the stop
+    came (the active pass runs several at once)."""
     class _Swallows(_Active):
         async def run(self, inp, prober):  # type: ignore[no-untyped-def]
+            self.log.append("active")
             try:
                 await asyncio.sleep(self.delay)
                 await prober.send(ProbeRequest("GET", inp.url))
             except Exception:  # noqa: BLE001 — the behaviour under test
-                pass
+                self.log.append("swallowed")
             return []
 
-    engine = LocalDetectionEngine(active_checks=[_Swallows([], 0.05)], passive_checks=[])
+    log: list[str] = []
+    engine = LocalDetectionEngine(active_checks=[_Swallows(log, 0.05)], passive_checks=[])
     loop = asyncio.get_running_loop()
     governed = GovernedProber(_Prober(), deadline=loop.time() + 0.3)
     await engine.run(governed, _inputs(50), [], deadline=governed.deadline)
     active = _passes(engine)["active"]
-    assert active["state"] == "cut" and active["done"] < 10
+    runs, swallowed = log.count("active"), log.count("swallowed")
+    assert swallowed >= 1, "the stop should have been refused to a unit in flight"
+    assert active["state"] == "cut" and active["done"] <= runs - swallowed < 50
 
 
 # ------------------------------------------------------------- partial findings

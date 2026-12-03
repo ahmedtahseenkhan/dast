@@ -76,6 +76,8 @@ services:
       # very large targets.
       DAST_SCAN_TIMEOUT_SECONDS: "${DAST_SCAN_TIMEOUT_SECONDS:-}"
       DAST_SCAN_REQUEST_BUDGET: "${DAST_SCAN_REQUEST_BUDGET:-}"
+      DAST_ACTIVE_CONCURRENCY: "${DAST_ACTIVE_CONCURRENCY:-}"
+      DAST_BROWSER_CONCURRENCY: "${DAST_BROWSER_CONCURRENCY:-}"
       DAST_JOB_TIMEOUT_SECONDS: "${DAST_JOB_TIMEOUT_SECONDS:-}"
       # Dependency analysis asks OSV.dev about package names/versions; 0 = bundled feed only.
       DAST_ADVISORY_LOOKUP: "${DAST_ADVISORY_LOOKUP:-}"
@@ -129,6 +131,8 @@ services:
       # very large targets.
       DAST_SCAN_TIMEOUT_SECONDS: "${DAST_SCAN_TIMEOUT_SECONDS:-}"
       DAST_SCAN_REQUEST_BUDGET: "${DAST_SCAN_REQUEST_BUDGET:-}"
+      DAST_ACTIVE_CONCURRENCY: "${DAST_ACTIVE_CONCURRENCY:-}"
+      DAST_BROWSER_CONCURRENCY: "${DAST_BROWSER_CONCURRENCY:-}"
       DAST_JOB_TIMEOUT_SECONDS: "${DAST_JOB_TIMEOUT_SECONDS:-}"
       # Dependency analysis asks OSV.dev about package names/versions; 0 = bundled feed only.
       DAST_ADVISORY_LOOKUP: "${DAST_ADVISORY_LOOKUP:-}"

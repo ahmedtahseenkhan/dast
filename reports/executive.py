@@ -156,7 +156,11 @@ for _key, _checks in {
                  "server-version-disclosure", "sensitive-data-in-client-storage",
                  "excessive-data-exposure", "robots-disclosure", "directory-listing",
                  "api-server-error", "insecure-deserialization-exposure",
-                 "mobile-backend-endpoints", "sensitive-response-cacheable"),
+                 "mobile-backend-endpoints", "sensitive-response-cacheable",
+                 # The dependency check's own id. Its findings carry
+                 # sensitive-file-exposure and known-vulnerable-component; the id is
+                 # filed here so a finding that ever carried it would be an exposure.
+                 "dependency-analysis"),
     "availability": ("missing-rate-limiting", "unbounded-page-size", "malformed-input-handling",
                      "graphql-no-depth-limit", "graphql-batching"),
     "network": ("exposed-service",),

@@ -100,6 +100,9 @@ TECHNIQUES: dict[str, tuple[str, ...]] = {
     "sensitive-file-exposure": ("T1213", "T1552.001"), "secret-in-url": ("T1552",),
     "phpinfo-disclosure": ("T1592", "T1552"), "cloud-storage-exposure": ("T1530",),
     "sensitive-response-cacheable": ("T1213",),
+    # The dependency check's own id; its findings carry sensitive-file-exposure and
+    # known-vulnerable-component. What it reads is the app's source and packages.
+    "dependency-analysis": ("T1213",),
     "server-version-disclosure": _RECON, "html-comment-disclosure": _RECON,
     "error-message-disclosure": _RECON, "path-disclosure": _RECON,
     "internal-ip-disclosure": ("T1590",), "api-docs-exposure": _RECON,

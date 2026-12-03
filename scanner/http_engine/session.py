@@ -28,6 +28,7 @@ request, including any re-auth, still goes through the guarded engine.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from collections import deque
@@ -166,11 +167,19 @@ class SessionKeeper:
         self._previous = ""  # the probe sent before the current one
         self._sign_outs: list[dict[str, str]] = []
         self._refusing: dict[str, str] = {}
+        #: Several probes are in flight at once (the active pass runs checks side by
+        #: side). The first to see the session gone logs in under this lock; the
+        #: others, finding ``_generation`` moved on, retry on the new session instead
+        #: of each spending a login — which would have used up ``max_reauths`` and
+        #: declared a live session lost.
+        self._renewing = asyncio.Lock()
+        self._generation = 0  # logins that succeeded
 
     async def send(self, probe: ProbeRequest) -> ProbeResult:
         await self._refresh_if_due()
         self._probes += 1
         previous, self._previous = self._previous, _describe(probe)
+        generation = self._generation
         result = await self._inner.send(probe)
         if not self._looks_logged_out(probe, result):
             return result
@@ -190,34 +199,49 @@ class SessionKeeper:
         if self._session_lost:
             return result
 
-        while self._renewed_at and self._probes - self._renewed_at[0] >= self._reauth_window:
-            self._renewed_at.popleft()
-        if len(self._renewed_at) >= self._max_reauths:
-            self._note_sign_out(endpoint, result, previous)
-            self._lose("signed_out_repeatedly")
-            return result
-        if self._reauths >= self._max_total:
-            self._note_sign_out(endpoint, result, previous)
-            self._lose("login_limit")
-            return result
+        async with self._renewing:
+            if self._generation != generation:
+                # Another probe found the session gone and logged in again while this
+                # one was in flight, so the old session answered it. One retry on the
+                # new session; no second login.
+                return await self._retry(probe, endpoint)
+            if self._session_lost:
+                return result  # given up while this probe waited its turn
 
-        self._reauths += 1
-        if not await self._reauth.reauthenticate(self._engine):
-            # Re-auth failed outright — the credentials no longer work.
+            while self._renewed_at and self._probes - self._renewed_at[0] >= self._reauth_window:
+                self._renewed_at.popleft()
+            if len(self._renewed_at) >= self._max_reauths:
+                self._note_sign_out(endpoint, result, previous)
+                self._lose("signed_out_repeatedly")
+                return result
+            if self._reauths >= self._max_total:
+                self._note_sign_out(endpoint, result, previous)
+                self._lose("login_limit")
+                return result
+
+            self._reauths += 1
+            if not await self._reauth.reauthenticate(self._engine):
+                # Re-auth failed outright — the credentials no longer work.
+                self._note_sign_out(endpoint, result, previous)
+                self._lose("relogin_failed")
+                return result
+            self._generation += 1
+            retry = await self._retry(probe, endpoint)
+            if endpoint in self._refusing:
+                return retry
+            # The session had really ended, and logging in again brought it back.
+            self._renewed_at.append(self._probes)
             self._note_sign_out(endpoint, result, previous)
-            self._lose("relogin_failed")
-            return result
-        retry = await self._inner.send(probe)  # retry once with the fresh session
-        if self._looks_logged_out(probe, retry):
-            # Signed out again straight after a login the authenticator verified: the
-            # session is fine and this endpoint refuses it (an API route that wants a
-            # token, a page that sends everyone to the login). Not a sign-out, and no
-            # more logins are spent on it.
-            self._refusing[endpoint] = _answer(retry)
             return retry
-        # The session had really ended, and logging in again brought it back.
-        self._renewed_at.append(self._probes)
-        self._note_sign_out(endpoint, result, previous)
+
+    async def _retry(self, probe: ProbeRequest, endpoint: str) -> ProbeResult:
+        """``probe`` once more, on the renewed session. Signed out again straight
+        after a login the authenticator verified: the session is fine and this
+        endpoint refuses it (an API route that wants a token, a page that sends
+        everyone to the login). Not a sign-out, and no more logins are spent on it."""
+        retry = await self._inner.send(probe)
+        if self._looks_logged_out(probe, retry):
+            self._refusing[endpoint] = _answer(retry)
         return retry
 
     def _lose(self, reason: str) -> None:
@@ -227,8 +251,9 @@ class SessionKeeper:
 
     def _note_sign_out(self, endpoint: str, result: ProbeResult, previous: str) -> None:
         """Where a sign-out was noticed, what was answered, and the request sent just
-        before it — probes go one at a time, so that request is the first suspect for
-        what ended the session. The first few are kept for the report."""
+        before it — the first suspect for what ended the session (with several probes
+        in flight, the one sent most recently). The first few are kept for the
+        report."""
         if len(self._sign_outs) < _SIGN_OUTS_KEPT:
             self._sign_outs.append({"noticed_on": endpoint, "answer": _answer(result),
                                     "after": previous})
@@ -253,10 +278,15 @@ class SessionKeeper:
         due = getattr(self._reauth, "needs_refresh", None)
         if due is None or not due():
             return
-        self._scheduled += 1
-        if not await self._reauth.reauthenticate(self._engine):
-            self._scheduled_refresh_failed = True
-            self._lose("refresh_failed")
+        async with self._renewing:
+            if self._scheduled_refresh_failed or not due():
+                return  # another probe renewed it while this one waited
+            self._scheduled += 1
+            if not await self._reauth.reauthenticate(self._engine):
+                self._scheduled_refresh_failed = True
+                self._lose("refresh_failed")
+                return
+            self._generation += 1
 
     def _is_login_path(self, path_or_url: str) -> bool:
         """Whether a path (or a redirect target) is the login page itself.
