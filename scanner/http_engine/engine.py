@@ -192,6 +192,24 @@ def jar_domain(domain: str) -> str:
         return bare + ".local"
     return bare
 
+
+def host_domain(domain: str, host: str = "") -> str:
+    """The real host a jar cookie's domain stands for: :func:`jar_domain` undone.
+
+    A cookie the jar filed under ``localhost.local`` belongs to ``localhost``, and
+    nothing outside the jar knows the ``.local`` convention: handed to a browser as
+    ``localhost.local`` it was never sent to ``localhost``, so a scan signed in with
+    a cookie crawled a local app's admin panel as the login page (2026-12-03), and
+    matched against a request host it was left out of cookie-input probes. ``host``
+    is the host the cookie is for: when the domain *is* that host (an mDNS
+    ``printer.local``), it is kept as it is."""
+    bare = (domain or "").strip().lstrip(".").lower()
+    if host and bare == host.strip().lower():
+        return bare
+    if bare.endswith(".local") and bare[:-6] and "." not in bare[:-6]:
+        return bare[:-6]
+    return bare
+
 @dataclass
 class _SharedHost:
     """Pacing state for one host, shared by every engine on one event loop."""

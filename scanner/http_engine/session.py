@@ -108,6 +108,13 @@ _FORM_ACTION = re.compile(
     r"""<form\b(?:[^>]*?\baction\s*=\s*["']?([^"'\s>]*))?""", re.IGNORECASE)
 
 
+
+def _login_shaped(url: str) -> bool:
+    """Whether a URL names a login page (``/login``, ``/admin/login``, ``/signin``,
+    ``/auth/…``): the hint used when no login path is configured."""
+    path = urlsplit(url).path.lower()
+    return any(p in path for p in ("/login", "/signin", "/auth/"))
+
 class SessionKeeper:
     def __init__(
         self,
@@ -307,7 +314,12 @@ class SessionKeeper:
         # DVWA scan, 725 times over (proof run, 2026-11-16).
         if tx.status_code in (200, 403) and _LOGIN_FORM.search(tx.text):
             if not self._login_path:
-                return True
+                # With no login page configured (a token or cookie scan), a login
+                # form is a sign-out only where a signed-in page was asked for. The
+                # login page shows its form to everyone, signed in or not: a local
+                # app's /admin/login, requested by five checks, read as five
+                # sign-outs, and the scan reported its valid token lost (2026-12-03).
+                return not _login_shaped(probe.url)
             return any(self._is_login_path(urljoin(tx.url, action))
                        for action in _FORM_ACTION.findall(tx.text))
         return False

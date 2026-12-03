@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from urllib.parse import urldefrag, urljoin, urlsplit
 
 from scanner import formfill
+from scanner.http_engine.engine import host_domain
 from scanner.inputs import (
     InjectableInput,
     InputLocation,
@@ -276,7 +277,8 @@ def playwright_cookies(jar, url: str) -> list[dict[str, str]]:  # type: ignore[n
     for cookie in jar or []:
         entry = {"name": cookie.name, "value": cookie.value or ""}
         if cookie.domain:
-            entry["domain"] = cookie.domain
+            # ``localhost.local`` in the jar is ``localhost`` to a browser.
+            entry["domain"] = host_domain(cookie.domain, host)
             entry["path"] = cookie.path or "/"
         else:
             entry["domain"] = host

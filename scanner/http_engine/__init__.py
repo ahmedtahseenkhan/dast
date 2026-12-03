@@ -13,6 +13,7 @@ from .dynamic_token import DynamicTokenAuthenticator, DynamicTokenConfig
 from .engine import (
     GuardedHttpEngine,
     PinnedTransport,
+    host_domain,
     interval_for_rps,
     jar_domain,
     parse_retry_after,
@@ -36,6 +37,7 @@ __all__ = [
     "basic_auth_header",
     "bearer_auth_header",
     "interval_for_rps",
+    "host_domain",
     "jar_domain",
     "parse_retry_after",
 ]

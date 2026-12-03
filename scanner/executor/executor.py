@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from urllib.parse import urlsplit
 
-from scanner.http_engine import GuardedHttpEngine
+from scanner.http_engine import GuardedHttpEngine, host_domain
 from scanner.scope import ScopeError
 from scanner.transport import HttpTransaction, ProbeRequest, ProbeResult, merge_query
 
@@ -61,7 +61,7 @@ class Executor:
         for cookie in self._engine.cookies.jar:
             if cookie.name in merged:
                 continue
-            domain = (cookie.domain or "").lstrip(".").lower()
+            domain = host_domain(cookie.domain or "", host)
             if domain and not (host == domain or host.endswith("." + domain)):
                 continue
             if not path.startswith(cookie.path or "/"):

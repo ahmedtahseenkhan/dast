@@ -19,3 +19,4 @@ dist/
 vendor-license-key.pem
 *.license-key.pem
 license.key
+password.txt
