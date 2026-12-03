@@ -103,6 +103,9 @@ class DependencyCheck(SiteCheck):
 
     def __init__(self, lookup: AdvisoryLookup | None = None) -> None:
         self._lookup = lookup or bundled_lookup
+        #: Every package this check read, vulnerable or not, across the scan's hosts:
+        #: the inventory the SBOM export lists (reports/sbom.py).
+        self.observed: list[Dependency] = []
 
     async def scan(self, base_url: str, endpoints: list[str], prober: Prober) -> list[Finding]:
         parts = urlsplit(base_url)
@@ -129,6 +132,7 @@ class DependencyCheck(SiteCheck):
             for url, smap, _ in maps:
                 deps.extend(map_dependencies(smap, url))
 
+        self.observed.extend(deps)
         findings.extend(await self._vulnerable(deps, lockfile_findings))
         return findings
 
@@ -419,3 +423,28 @@ def _default_map_url(script_url: str) -> str | None:
     if not path.endswith((".js", ".mjs", ".cjs")):
         return None
     return script_url.split("?", 1)[0] + ".map"
+
+
+#: Components kept in a scan's result. A lockfile can list thousands; the SBOM says
+#: when the list was cut.
+MAX_OBSERVED = 5000
+
+
+def observed_components(engine: object) -> list[dict]:
+    """The packages the engine's dependency checks read, one row per ecosystem, name
+    and version, with every place each was read from. Empty for an engine without
+    one (a passive-only scan)."""
+    rows: dict[tuple[str, str, str], dict] = {}
+    for check in getattr(engine, "site_checks", []) or []:
+        for dep in getattr(check, "observed", None) or []:
+            row = rows.setdefault(dep.key, {
+                "ecosystem": dep.ecosystem, "name": dep.name, "version": dep.version,
+                "dev": dep.dev, "via": [], "found_in": []})
+            if dep.via not in row["via"]:
+                row["via"].append(dep.via)
+            if dep.origin not in row["found_in"] and len(row["found_in"]) < 10:
+                row["found_in"].append(dep.origin)
+            # Shipped anywhere beats development-only somewhere.
+            if dep.dev is False or (dep.dev is None and row["dev"] is True):
+                row["dev"] = dep.dev
+    return list(rows.values())[:MAX_OBSERVED]

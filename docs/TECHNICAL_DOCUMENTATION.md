@@ -31,7 +31,7 @@ dispute a finding — is covered in the companion document
 | Risk scoring | **CVSS v3.1** base metrics declared per vulnerability class and per severity branch; each finding's score sits in its own severity's band; score and vector are derived, never hand-assigned |
 | Classification | CWE + OWASP Top 10 + OWASP API Top 10 on every finding |
 | Compliance mapping | PCI DSS 4.0, HIPAA, SOC 2, GDPR, ISO/IEC 27001:2022 Annex A, NIST SP 800-53 Rev. 5, OWASP Top 10, OWASP API Top 10, OWASP ASVS 4.0.3, CWE Top 25 (2025) |
-| Output formats | JSON, HTML, PDF, SARIF 2.1.0, JUnit XML, compliance JSON/HTML, scan-to-scan diff |
+| Output formats | JSON, HTML, PDF, SARIF 2.1.0, JUnit XML, CycloneDX 1.5 SBOM, compliance JSON/HTML, scan-to-scan diff |
 | Safety model | Deny-by-default **scope gate** + explicit **authorization gate**, both enforced at a single chokepoint, every request audited |
 | Deployment | Self-contained Docker Compose stack, on-premise or customer cloud; no data leaves the customer environment |
 
@@ -364,6 +364,10 @@ and versions are sent, never the target's address; results are cached for 12 hou
 matched, and a failed lookup falls back the same way and says so on the lockfile
 finding.
 
+Every package read, vulnerable or not, is kept in the scan result (`components`) and
+listed in the CycloneDX SBOM export (`reports/sbom.py`); development-only packages are
+left out.
+
 ### 6.7 HTTP Digest authentication
 
 In addition to form login, session-cookie reuse, static auth headers and OAuth2, a scan
@@ -590,6 +594,7 @@ and `since` filters; the dashboard shows it under Administration.
 | HTML | `/scans/{id}/report.html` | Self-contained styled report for human review |
 | PDF | `/scans/{id}/report.pdf` | Formal deliverable / archival |
 | SARIF 2.1.0 | `/scans/{id}/report.sarif` | GitHub code scanning and other SARIF consumers. Carries `partialFingerprints` for cross-run alert tracking, rule help text, invocations with coverage notifications, and a curl reproduction per result |
+| CycloneDX 1.5 SBOM | `/scans/{id}/report/sbom.cdx.json` | The components the scan observed from outside (packages read by dependency analysis, versions from headers and findings, recognised stack; CDNs as services), with package URLs, where each was seen, and their advisories as `vulnerabilities` (triage verdicts as CycloneDX analysis states). Its metadata states it is not the full dependency tree. Validates against the official 1.5 schema |
 | JUnit XML | `/scans/{id}/report.junit` | Pipeline test-result reporting |
 | Compliance | `/scans/{id}/report/compliance.{json,html,csv,pdf}` | Control-by-control mapping; each control drills down to its findings |
 | Diff | `/scans/{id}/report/diff` and `diff.html` | New, regressed, severity-increased, fixed and unchanged **findings** versus a previous scan |

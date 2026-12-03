@@ -100,6 +100,9 @@ export function ExportMenu({ scanId, onError }: { scanId: string; onError: (msg:
           run: () => api.downloadReport(scanId, 'sarif') },
         { key: 'junit', label: 'Test results for CI', fmt: 'JUnit', hint: 'One failed test per finding',
           run: () => api.downloadScanFile(scanId, 'report.junit', `novascan-report-${scanId}.xml`) },
+        { key: 'sbom', label: 'Components seen (SBOM)', fmt: 'CycloneDX',
+          hint: 'What the site disclosed, with known vulnerabilities',
+          run: () => api.downloadScanFile(scanId, 'report/sbom.cdx.json', `novascan-sbom-${scanId}.cdx.json`) },
       ],
     },
   ]

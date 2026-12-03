@@ -28,6 +28,7 @@ from detection.aggregation import find_fingerprint, normalize
 from detection.api_coverage import API_COVERAGE_LABELS, ApiCoverage
 from detection.api_coverage import measure as measure_api_coverage
 from detection.attribution import attribute
+from detection.checks.dependencies import observed_components
 from detection.engine import Severity
 from detection.intel import load_feed_from_repository, set_feed_provider
 from detection.intel.advisories import default_lookup as default_advisory_lookup
@@ -4499,6 +4500,9 @@ class AppState(IdentityMixin):
                 "endpoints_tested": sorted({canonical_endpoint(u) for u in scan_endpoints}),
                 "rate_limited_hosts": sorted(governed.rate_limited_hosts),
                 "stack": record.stack,
+                # Every third-party package the scan read off the site, vulnerable or
+                # not: what the SBOM export lists (reports/sbom.py).
+                "components": observed_components(live.get("engine")),
                 "findings": len(findings),
                 "findings_by_severity": _severity_counts(findings),
             }

@@ -13,6 +13,7 @@ Endpoints:
   GET  /scans/{scan_id}/findings          verified findings (+ triage status)
   GET  /scans/{scan_id}/report.json|html|sarif   downloadable reports
   GET  /scans/{scan_id}/report/executive.html|pdf  one-page management summary
+  GET  /scans/{scan_id}/report/sbom.cdx.json  CycloneDX SBOM of observed components
   GET  /findings                issues (findings deduped across scans) + status
   POST /findings/{fp}/triage    set triage status (new|confirmed|false_positive|…)
   POST /findings/{fp}/retest    re-run the check; auto-sets fixed/confirmed
@@ -1840,6 +1841,18 @@ async def get_executive_json(scan_id: str, request: Request) -> JSONResponse:
 
     report = _build_report(_require_scan(scan_id, request))
     return JSONResponse(build_brief(report).to_dict())
+
+
+@app.get("/scans/{scan_id}/report/sbom.cdx.json")
+async def get_sbom(scan_id: str, request: Request) -> JSONResponse:
+    """A CycloneDX 1.5 SBOM of the components this scan observed from outside, with
+    their known vulnerabilities (reports/sbom.py). Its metadata says it is not the
+    application's full dependency tree."""
+    from reports.sbom import build_sbom
+
+    report = _build_report(_require_scan(scan_id, request))
+    return JSONResponse(build_sbom(report), media_type="application/vnd.cyclonedx+json",
+                        headers=_named(report, "sbom", "cdx.json"))
 
 
 @app.get("/scans/{scan_id}/report/executive.pdf")
