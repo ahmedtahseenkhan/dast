@@ -59,6 +59,7 @@ from .checks import (
     CsrfTokenStrengthCheck,
     CssInjectionCheck,
     DefaultCredentialsCheck,
+    DependencyCheck,
     DeserializationCheck,
     DomRenderer,
     DomXssCheck,
@@ -280,6 +281,7 @@ _LIGHT_CHECK_IDS: frozenset[str] = frozenset({
     "api-server-error",
     "secret-in-url", "session-hygiene", "missing-csrf-token", "jwt-weakness",
     "insecure-deserialization-exposure", "known-vulnerable-component",
+    "dependency-analysis",
     "flash-content-present",
     # recon / server-configuration site checks (read-only, non-intrusive)
     "sensitive-file-exposure", "cors-misconfiguration", "host-header-validation",
@@ -735,6 +737,7 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     graphql_schema: dict | None = None,
     resolve_cname=None,
     idor_anonymous: Prober | None = None,
+    advisory_lookup=None,
 ) -> LocalDetectionEngine:
     """The default check catalog.
 
@@ -764,7 +767,11 @@ def build_default_engine(  # type: ignore[no-untyped-def]
 
     ``resolve_cname`` — an async host -> CNAME-chain lookup — lets the subdomain
     takeover check confirm that a provider's "unclaimed" page belongs to a record that
-    points at that provider. Without it the page is reported only as unconfirmed."""
+    points at that provider. Without it the page is reported only as unconfirmed.
+
+    ``advisory_lookup`` — an async package-advisory source
+    (:mod:`detection.intel.advisories`) — lets the dependency check match every package
+    it reads off the site. Without it only packages in the bundled feed are matched."""
     active: list[ActiveCheck] = [
         SqlInjectionCheck(),
         NoSqlInjectionCheck(),
@@ -800,6 +807,7 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         active.append(BusinessLogicReuseCheck())
     site_checks: list[SiteCheck] = [
         SensitiveFilesCheck(),
+        DependencyCheck(lookup=advisory_lookup),
         CorsCheck(),
         HostHeaderCheck(),
         SubdomainTakeoverCheck(resolve_cname=resolve_cname),

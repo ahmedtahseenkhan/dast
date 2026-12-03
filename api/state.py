@@ -30,6 +30,7 @@ from detection.api_coverage import measure as measure_api_coverage
 from detection.attribution import attribute
 from detection.engine import Severity
 from detection.intel import load_feed_from_repository, set_feed_provider
+from detection.intel.advisories import default_lookup as default_advisory_lookup
 from detection.intel.feed import default_feed
 from detection.intel.update import _load_seed_records
 from detection.login_required import mark_login_required, needs_login
@@ -46,8 +47,7 @@ from recon.email_security import probe_email_security
 from reports import ScanDiff, compute_diff
 from reports.comparability import Retest, comparability
 from reports.completeness import scan_completeness
-from scanner.crawler import CrawlConfig, Crawler, DynamicCrawler
-from scanner.crawler import library_cdns
+from scanner.crawler import CrawlConfig, Crawler, DynamicCrawler, library_cdns
 from scanner.crawler.dom_probe import PlaywrightDomRenderer
 from scanner.crawler.dom_probe import available as dom_available
 from scanner.crawler.dynamic import (
@@ -97,9 +97,9 @@ from scanner.inputs import (
 from scanner.scope import (
     AuditLog,
     Authorization,
+    ScanScope,
     ScopeConfig,
     ScopeError,
-    ScanScope,
     ScopeManager,
     ScopeRule,
     host_of,
@@ -4303,6 +4303,7 @@ class AppState(IdentityMixin):
                             graphql_schema=record.graphql_schema,
                             resolve_cname=resolve_cname_chain,
                             idor_anonymous=idor_anonymous,
+                            advisory_lookup=default_advisory_lookup(),
                         )
                         if record.active
                         else LocalDetectionEngine(

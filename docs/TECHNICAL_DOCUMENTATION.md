@@ -218,7 +218,7 @@ attestation — the bridge can never scan a host the operator has not attested t
 | **Server-side request** | SSRF (out-of-band confirmed), open redirect, host header injection, HTTP request smuggling (CL.TE / TE.CL timing), web cache poisoning |
 | **Configuration & transport** | Security headers, CSP analysis, legacy headers, CORS misconfiguration, TLS configuration and certificate trust, insecure transport / mixed content, cross-domain policy files, `security.txt`, TRACE/TRACK, server config |
 | **Information disclosure** | Error messages, path disclosure, internal IP disclosure, `phpinfo`, HTML comments, secrets in URLs, sensitive data exposure (API keys, PEM blocks, JWTs, bulk email, Luhn-valid card numbers) |
-| **Components & client-side** | Known vulnerable components (NVD/OSV intelligence), Subresource Integrity, outdated JavaScript libraries, Flash content |
+| **Components & client-side** | Known vulnerable components (NVD/OSV intelligence), dependency analysis from outside (exposed lockfiles and manifests, library banners inside bundled JavaScript and webpack `*.LICENSE.txt` files, public source maps — see §6.7), Subresource Integrity, outdated JavaScript libraries, Flash content |
 | **API & modern** | GraphQL (introspection, suggestions, batching), rate limiting / throttling, WebSocket cleartext and origin validation |
 | **Business logic** | Numeric tampering (negative/zero price and quantity acceptance); single-use code reuse — a coupon, voucher or reward code from a recorded request redeemed a second time, one request after the other (destructive opt-in) |
 | **Deserialization** | Serialized-object exposure and active error-based sink confirmation |
@@ -336,6 +336,33 @@ recorded in `last_error` and its existing coverage is preserved, so a transient 
 never shrinks coverage. Set `DAST_INTEL_REFRESH_HOURS` (default off/`0`) to have the
 scheduler-lease holder refresh periodically; `NVD_API_KEY` raises NVD's rate limit. A
 one-off refresh is also available as `python -m detection.intel.update`.
+
+
+### 6.7 Dependency analysis (software composition, from outside)
+
+`detection/checks/dependencies.py` reads a site's third-party packages off what it
+serves, once per host, through the scope-guarded prober:
+
+| Source | What is read | Finding |
+|---|---|---|
+| Lockfiles and manifests in the web root: `package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `composer.json`, `composer.lock`, `vendor/composer/installed.json`, `requirements.txt`, `Pipfile.lock`, `poetry.lock`, `Gemfile.lock` | Every package at its exact version, and whether the file marks it development-only | `sensitive-file-exposure` (Low) per file |
+| The same-origin scripts of up to 6 pages (30 scripts) | Curated licence banners (`/*! jQuery v3.4.1`, `@license Angular v12.2.0`, lodash's `VERSION`, …) in the script and in the `*.LICENSE.txt` webpack extracts them to | — |
+| Source maps: the script's `sourceMappingURL` / `SourceMap` header, else `<script>.map` | `node_modules/<package>` paths; versions from banners or bundled `package.json` in the source text | `sensitive-file-exposure` (Low, CWE-540) per host |
+
+Each package at a known version is matched against advisories and reported as
+`known-vulnerable-component`, with the same product name the header and filename
+fingerprints use ("jQuery"), so one library is one finding per host. Packages a
+lockfile marks development-only are never reported; packages whose lockfile does not
+say (`yarn.lock`, `Gemfile.lock`) are rated Low, with the advisories' rating kept as
+`advisory_worst_severity`. Evidence carries `fixed_in`, the lowest release that fixes
+every advisory found.
+
+**Advisory source.** `detection/intel/advisories.py` queries OSV.dev (`/v1/querybatch`,
+then each advisory), which covers npm, Packagist, PyPI and RubyGems. Only package names
+and versions are sent, never the target's address; results are cached for 12 hours.
+`DAST_ADVISORY_LOOKUP=0` turns it off: only packages in the bundled feed are then
+matched, and a failed lookup falls back the same way and says so on the lockfile
+finding.
 
 ### 6.7 HTTP Digest authentication
 

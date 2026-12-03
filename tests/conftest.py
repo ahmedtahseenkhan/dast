@@ -22,6 +22,9 @@ os.environ.setdefault("DAST_BROWSER_CHECKS", "0")
 # (api/related_hosts.py); the fictional hosts must never reach crt.sh. The module's own
 # tests inject a fake discover().
 os.environ.setdefault("DAST_RELATED_HOST_LOOKUP", "0")
+# The dependency check sends package names to OSV.dev (detection/intel/advisories.py);
+# tests match against the bundled feed or inject a fake lookup.
+os.environ.setdefault("DAST_ADVISORY_LOOKUP", "0")
 
 import pytest  # noqa: E402
 

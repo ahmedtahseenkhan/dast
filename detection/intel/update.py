@@ -36,34 +36,15 @@ from typing import Any
 import httpx
 
 from .feed import ingest_osv
+from .packages import OSV_PRODUCTS
 
 _DATA_PATH = Path(__file__).parent / "data" / "components.json"
 _OSV_URL = "https://api.osv.dev/v1/query"
 _NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 
 # Product registry: the fingerprint name the checks emit → where to pull its CVEs.
-# 'osv' products use (ecosystem, package); 'nvd' products use a CPE product prefix.
-OSV_PRODUCTS: dict[str, tuple[str, str]] = {
-    "jQuery": ("npm", "jquery"),
-    "jQuery UI": ("npm", "jquery-ui"),
-    "Bootstrap": ("npm", "bootstrap"),
-    "AngularJS": ("npm", "angular"),
-    "Angular": ("npm", "@angular/core"),
-    "React": ("npm", "react"),
-    "React DOM": ("npm", "react-dom"),
-    "Vue": ("npm", "vue"),
-    "lodash": ("npm", "lodash"),
-    "Moment.js": ("npm", "moment"),
-    "Axios": ("npm", "axios"),
-    "Express": ("npm", "express"),
-    "Handlebars": ("npm", "handlebars"),
-    "Underscore": ("npm", "underscore"),
-    "DOMPurify": ("npm", "dompurify"),
-    "Next.js": ("npm", "next"),
-    "Django": ("PyPI", "django"),
-    "Flask": ("PyPI", "flask"),
-}
-
+# 'osv' products use (ecosystem, package) (detection/intel/packages.py); 'nvd'
+# products use a CPE product prefix.
 NVD_PRODUCTS: dict[str, str] = {
     "Apache httpd": "cpe:2.3:a:apache:http_server",
     "nginx": "cpe:2.3:a:f5:nginx",

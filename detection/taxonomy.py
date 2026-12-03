@@ -89,6 +89,9 @@ _VULNERABILITY_IDS = frozenset({
     "http-request-smuggling", "web-cache-poisoning", "subdomain-takeover",
     "dns-rebinding", "cors-misconfiguration", "known-vulnerable-component",
     "network-vulnerable-service", "exposed-service",
+    # The dependency check's own id; its findings carry known-vulnerable-component
+    # and sensitive-file-exposure.
+    "dependency-analysis",
     # Business logic and AI features
     "business-logic-numeric-tampering", "business-logic-single-use-reuse",
     "llm-prompt-injection", "llm-system-prompt-leak", "llm-output-handling",

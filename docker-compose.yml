@@ -77,6 +77,8 @@ services:
       DAST_SCAN_TIMEOUT_SECONDS: "${DAST_SCAN_TIMEOUT_SECONDS:-}"
       DAST_SCAN_REQUEST_BUDGET: "${DAST_SCAN_REQUEST_BUDGET:-}"
       DAST_JOB_TIMEOUT_SECONDS: "${DAST_JOB_TIMEOUT_SECONDS:-}"
+      # Dependency analysis asks OSV.dev about package names/versions; 0 = bundled feed only.
+      DAST_ADVISORY_LOOKUP: "${DAST_ADVISORY_LOOKUP:-}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -128,6 +130,8 @@ services:
       DAST_SCAN_TIMEOUT_SECONDS: "${DAST_SCAN_TIMEOUT_SECONDS:-}"
       DAST_SCAN_REQUEST_BUDGET: "${DAST_SCAN_REQUEST_BUDGET:-}"
       DAST_JOB_TIMEOUT_SECONDS: "${DAST_JOB_TIMEOUT_SECONDS:-}"
+      # Dependency analysis asks OSV.dev about package names/versions; 0 = bundled feed only.
+      DAST_ADVISORY_LOOKUP: "${DAST_ADVISORY_LOOKUP:-}"
       # How many scans this worker runs at once (default 4). Total concurrency is
       # this times the number of worker replicas (docker compose up --scale worker=N).
       # See docs/SIZING.md for sizing a fleet of apps + CI pipelines.

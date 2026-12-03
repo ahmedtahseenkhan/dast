@@ -30,6 +30,8 @@ Passive (inspect one crawled response; no verification pass):
 
 Active (site-level, once per host):
   * sensitive_files.SensitiveFilesCheck      — CWE-538 (well-known sensitive paths)
+  * dependencies.DependencyCheck             — CWE-1035/538/540 (lockfiles, bundled
+                                               libraries, source maps → advisories)
   * cors.CorsCheck                           — CWE-942 (reflected/null/wildcard CORS)
   * host_validation.HostHeaderCheck          — CWE-16/350 (DNS rebinding, access by IP)
   * subdomain_takeover.SubdomainTakeoverCheck — CWE-16 (dangling third-party service)
@@ -75,6 +77,7 @@ from .csp_analysis import CspAnalysisCheck
 from .csrf import CsrfCheck, CsrfTokenStrengthCheck
 from .css_injection import CssInjectionCheck
 from .default_credentials import DefaultCredentialsCheck
+from .dependencies import DependencyCheck
 from .deserialization import DeserializationCheck
 from .deserialization_active import ActiveDeserializationCheck
 from .dom_xss import DomRenderer, DomXssCheck
@@ -181,6 +184,7 @@ __all__ = [
     "JsCodeInjectionCheck",
     "JwtActiveVerificationCheck",
     "JwtFlawsCheck",
+    "DependencyCheck",
     "KnownComponentsCheck",
     "LdapInjectionCheck",
     "LlmAppCheck",

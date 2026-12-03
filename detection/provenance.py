@@ -102,6 +102,9 @@ _INFERRED_IDS = frozenset({
     "api-server-error",
     # A version matched to advisories.
     "known-vulnerable-component", "network-vulnerable-service",
+    # The dependency check's own id (its findings are known-vulnerable-component and
+    # sensitive-file-exposure); versions matched against advisories, like the above.
+    "dependency-analysis",
 })
 
 CLASSIFIED = _CONFIRMED_IDS | _OBSERVED_IDS | _INFERRED_IDS
