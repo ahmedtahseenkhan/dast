@@ -8,8 +8,11 @@ names with no address and no CNAME are not recorded.
 
 Sending the domain to the certificate logs is governed by the same switch as the
 report's related-hosts lookup (api/related_hosts.py): with it off, only DNS is used.
-Nothing is sent to a discovered host itself. The exposure score (reports/exposure.py)
-reads DNS and what earlier scans know, so a host nobody attested to is never touched.
+
+A discovered host someone has already authorized for scanning (and whose scope rules
+allow its home page) gets one GET of that page per run, when ``check_authorized`` is on
+(the default): what it shows feeds the exposure score (reports/exposure.py). Every
+other host is never sent anything; its score reads DNS and what earlier scans know.
 """
 
 from __future__ import annotations
@@ -29,6 +32,8 @@ RUN_KEY = "discovery_run"
 #: A root that takes longer than this is reported as failed, not waited on.
 ROOT_TIMEOUT_S = 90.0
 _CNAME_CONCURRENCY = 20
+#: Home pages of authorized hosts fetched at once during a run.
+_CHECK_CONCURRENCY = 5
 
 
 def settings(st: Any) -> dict[str, Any]:
@@ -38,19 +43,22 @@ def settings(st: Any) -> dict[str, Any]:
         "seeds": list(value.get("seeds") or []),
         "exclusions": list(value.get("exclusions") or []),
         "include_targets": bool(value.get("include_targets", True)),
+        "check_authorized": bool(value.get("check_authorized", True)),
         "updated_by": row.get("updated_by"), "updated_at": row.get("updated_at"),
     }
 
 
 def save_settings(st: Any, *, seeds: list[str], exclusions: list[str],
-                  include_targets: bool, actor: str) -> dict[str, Any]:
+                  include_targets: bool, actor: str,
+                  check_authorized: bool = True) -> dict[str, Any]:
     st.repo.set_setting(SETTING_KEY, {
         "seeds": sorted({s.strip().lower().strip(".") for s in seeds if s.strip()}),
         "exclusions": sorted({e.strip().lower() for e in exclusions if e.strip()}),
         "include_targets": include_targets,
+        "check_authorized": check_authorized,
     }, updated_by=actor)
     st.audit.record("discovery.settings_changed", actor=actor, seeds=len(seeds),
-                    exclusions=len(exclusions))
+                    exclusions=len(exclusions), check_authorized=check_authorized)
     return settings(st)
 
 
@@ -81,9 +89,12 @@ async def run(
     *,
     discover: Callable[..., Awaitable[Any]] | None = None,
     resolve_cname: Callable[[str], Awaitable[list[str] | None]] | None = None,
+    fetch_home: Callable[[str], Awaitable[dict | None]] | None = None,
     actor: str | None = None,
 ) -> dict[str, Any]:
-    """One discovery run over every root; records hosts and the run's outcome."""
+    """One discovery run over every root; records hosts and the run's outcome.
+    ``fetch_home`` (default ``st.fetch_discovered_home``) returns None, sending
+    nothing, for a host that is not authorized."""
     from datetime import UTC
     from datetime import datetime as _dt
 
@@ -94,11 +105,14 @@ async def run(
     cfg = settings(st)
     ct = bool(related_hosts.lookup_setting(st)["enabled"])
     started = _dt.now(UTC)
+    if fetch_home is None:
+        fetch_home = st.fetch_discovered_home
     status: dict[str, Any] = {"started_at": started.isoformat(), "state": "running",
                               "roots": roots(st), "certificate_logs": ct, "errors": [],
-                              "hosts": 0, "new_hosts": 0, "actor": actor}
+                              "hosts": 0, "new_hosts": 0, "checked": 0, "actor": actor}
     st.repo.set_setting(RUN_KEY, status, updated_by=actor)
     known = {h["host"] for h in st.repo.list_discovered()}
+    seen: list[str] = []
     gate = asyncio.Semaphore(_CNAME_CONCURRENCY)
 
     async def cname_of(host: str) -> list[str]:
@@ -130,11 +144,36 @@ async def run(
             status["hosts"] += 1
             status["new_hosts"] += found.host not in known
             known.add(found.host)
+            seen.append(found.host)
+    if cfg["check_authorized"]:
+        status["checked"] = await _check_homes(st, seen, fetch_home)
     status.update(state="done", finished_at=_dt.now(UTC).isoformat())
     st.repo.set_setting(RUN_KEY, status, updated_by=actor)
     st.audit.record("discovery.run", actor=actor, roots=len(status["roots"]),
-                    hosts=status["hosts"], new_hosts=status["new_hosts"])
+                    hosts=status["hosts"], new_hosts=status["new_hosts"],
+                    checked=status["checked"])
     return status
+
+
+async def _check_homes(st: Any, hosts: list[str],
+                       fetch_home: Callable[[str], Awaitable[dict | None]]) -> int:
+    """Fetch the home page of each authorized host among ``hosts`` and keep what it
+    showed; ``fetch_home`` sends nothing for any other. Returns how many were fetched."""
+    gate = asyncio.Semaphore(_CHECK_CONCURRENCY)
+
+    async def one(host: str) -> bool:
+        async with gate:
+            try:
+                answer = await fetch_home(host)
+            except Exception:  # noqa: BLE001 — one host must not stop the run
+                return False
+        if answer is None:
+            return False
+        st.repo.set_discovered_answer(host, answer)
+        return True
+
+    done = await asyncio.gather(*(one(h) for h in dict.fromkeys(hosts)))
+    return sum(done)
 
 
 def ranked(st: Any, scans: list[dict], *, now: datetime) -> list[dict[str, Any]]:
@@ -165,7 +204,8 @@ def ranked(st: Any, scans: list[dict], *, now: datetime) -> list[dict[str, Any]]
         host = row["host"]
         exposure = score_host(
             host, addresses=row["addresses"], cname_chain=row["cname"],
-            last_scanned=last_scan.get(host), open_issues=open_by_host.get(host), now=now)
+            last_scanned=last_scan.get(host), open_issues=open_by_host.get(host),
+            answer=row.get("answer"), now=now)
         out.append({**row, **exposure.to_dict(), "is_target": host in targets,
                     "last_scanned": last_scan.get(host)})
     out.sort(key=lambda r: (-r["score"], r["host"]))

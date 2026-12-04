@@ -339,9 +339,16 @@ is on) and DNS, resolves CNAMEs, skips exclusions (`*.dev.example.com`) and dead
 and records first and last seen. The score reads only the host's name (admin, ops tool,
 database, non-production, legacy, sign-in), its DNS (a CNAME to a takeover-prone service
 with no address, a public name on a private address), whether and when it was scanned,
-and its open issues from scans the caller can see. Nothing is sent to a discovered host.
-Hosts can be ignored and restored; `GET /discovery.csv` exports the list; scanning one
-goes through the usual target creation and attestation.
+and its open issues from scans the caller can see. A discovered host that is already
+authorized for scanning, on a scheme its scope rules allow, also gets one GET of its home
+page per run (`check_authorized` in `PUT /discovery/settings`, on by default;
+`AppState.fetch_discovered_home`): through the scan scope gate and egress policy, HTTPS
+first then plain HTTP, no redirects followed. What it showed (status, title, Server
+header, a sign-in form, a default server page, a directory listing, plain HTTP only) is
+kept on the host (`discovered_hosts.answer`) and adds reasons to the score. Every other
+host is never sent anything. Hosts can be ignored and restored; `GET /discovery.csv`
+exports the list with the answer; scanning one goes through the usual target creation
+and attestation.
 
 **Scan windows and continuations.** A scan, saved target, schedule or group scan may carry
 a `window` (`days` 0 = Monday, local `start`/`end` "HH:MM" with an end at or before the
@@ -382,6 +389,24 @@ rule as a login given directly, and its token endpoints are authorized under tha
 scan's attestation. A saved target stores only the profile's id
 (`scan_targets.sign_in_profile_id`), so a changed password reaches every target at its
 next scan; a profile in use is not deletable (409). Saving a profile authorizes nothing.
+
+**Personas.** `personas` on /scans, /quickscan and /targets (create and patch): up to five
+other accounts (`label`, unique; `level` `lower` or `peer`; exactly one of `login` (a
+form login or session cookie, not digest) or `auth_headers`), stored encrypted with the
+scan or target (scanner/personas.py) and never returned; a target's personas still apply
+when it signs in with a sign-in profile. The older `secondary_login` is the persona
+`second identity` at level `lower`, so its findings read as before. At scan time each
+persona signs in on its own engine (`AppState._identities`; login pages count toward the
+scan's origins and TLS-verified hosts); how each did is in `result.identities`, and one
+that could not sign in is named in the coverage warnings while the rest still run. The
+IDOR/BOLA check asks every signed-in persona for the main account's objects and reports
+one finding per input naming each that read it (`evidence.identities`); the vertical
+privilege-escalation check asks only `lower` personas, each for the pages the app links
+for the main account and not for it. The main account should be the most privileged.
+On the command line (local and `--server` scans): `--persona LABEL:LEVEL:USER:PASSWORD`
+signs in on the main `--login-url` page, `--persona-token LABEL:LEVEL:TOKEN` sends a
+bearer token; both repeatable. "Since last scan" counts an IDOR or privilege-escalation
+finding as re-tested only when the accounts that found it signed in again.
 
 **Speed and limits.** A scan, saved target, schedule or group scan may carry a
 `speed` object: `concurrency` (active-pass tests in flight, 1-8), `browser_concurrency`

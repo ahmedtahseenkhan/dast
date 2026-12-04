@@ -44,7 +44,7 @@ from .schemas import (
 router = APIRouter()
 
 _CREDENTIAL_FIELDS = (
-    "auth_headers", "login", "oauth", "dynamic_token", "secondary_login",
+    "auth_headers", "login", "oauth", "dynamic_token", "secondary_login", "personas",
 )
 
 
@@ -124,6 +124,7 @@ def _credentials_from(payload, *, authorized_by: str) -> dict:  # type: ignore[n
         oauth=m._oauth_from(payload.oauth),
         dynamic_token=m._dynamic_token_from(getattr(payload, "dynamic_token", None)),
         secondary_login=m._secondary_login_from(payload.secondary_login),
+        personas=m._personas_from(getattr(payload, "personas", None)),
     )
 
 

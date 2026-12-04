@@ -1,7 +1,8 @@
 """The discovery workspace (api/discovery.py).
 
   GET  /discovery                      settings, the last run, every host ranked
-  PUT  /discovery/settings             seeds, exclusions, include saved targets' domains
+  PUT  /discovery/settings             seeds, exclusions, saved targets' domains, and
+                                       whether authorized hosts' home pages are fetched
   POST /discovery/run                  start a run in the background
   POST /discovery/hosts/{host}/status  ignore a host, or bring it back
   GET  /discovery.csv                  the ranked list as CSV
@@ -40,6 +41,10 @@ class DiscoverySettingsIn(BaseModel):
                                   description="Hosts or patterns to skip, e.g. *.dev.example.com.")
     include_targets: bool = Field(
         default=True, description="Also look up the domains of saved targets and scanned hosts.")
+    check_authorized: bool = Field(
+        default=True, description="Fetch the home page of each discovered host already "
+                                  "authorized for scanning, once per run, to rank it. "
+                                  "Hosts nobody authorized are never sent anything.")
 
 
 class HostStatusIn(BaseModel):
@@ -75,6 +80,7 @@ async def put_discovery_settings(payload: DiscoverySettingsIn, request: Request)
     caller = m._caller(request)
     return discovery.save_settings(m.state, seeds=payload.seeds, exclusions=payload.exclusions,
                                    include_targets=payload.include_targets,
+                                   check_authorized=payload.check_authorized,
                                    actor=caller["id"])
 
 
@@ -111,14 +117,19 @@ async def discovery_csv(request: Request) -> Response:
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(["host", "score", "band", "status", "target", "addresses", "cname",
-                     "sources", "first_seen", "last_seen", "last_scanned", "reasons"])
+                     "sources", "first_seen", "last_seen", "last_scanned", "answer_status",
+                     "answer_title", "answer_server", "reasons"])
     for h in _hosts(request):
+        answer = h.get("answer") or {}
         writer.writerow([
             h["host"], h["score"], h["band"], h["status"], "yes" if h["is_target"] else "no",
             " ".join(h["addresses"]), " ".join(h["cname"]), " ".join(h["sources"]),
             h["first_seen"].isoformat() if h["first_seen"] else "",
             h["last_seen"].isoformat() if h["last_seen"] else "",
             h["last_scanned"].isoformat() if h["last_scanned"] else "",
+            answer.get("status", "") if answer.get("answered") else
+            ("no answer" if answer else ""),
+            answer.get("title", ""), answer.get("server", ""),
             " ".join(h["reasons"]),
         ])
     return Response(content=out.getvalue(), media_type="text/csv", headers={

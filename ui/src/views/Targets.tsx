@@ -11,6 +11,7 @@ const AUTH_LABEL: Record<string, string> = {
   auth_headers: 'token/header',
   oauth: 'OAuth2',
   secondary_login: '2nd identity',
+  personas: 'other accounts',
 }
 
 export function definitionLabel(d: ApiDefinitionSummary): string {

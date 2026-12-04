@@ -41,6 +41,7 @@ from detection.catalog import (
 from detection.checks._browser import SCAN_BROWSER_CONCURRENCY, browser_concurrency
 from detection.checks.dependencies import observed_components
 from detection.engine import Severity
+from detection.identities import SECOND_IDENTITY, Identity
 from detection.intel import load_feed_from_repository, set_feed_provider
 from detection.intel.advisories import default_lookup as default_advisory_lookup
 from detection.intel.feed import default_feed
@@ -107,6 +108,7 @@ from scanner.inputs import (
     framework_cache_buster,
     sets_password,
 )
+from scanner.personas import Persona, scan_personas
 from scanner.scope import (
     AuditLog,
     Authorization,
@@ -679,6 +681,10 @@ class ScanRecord:
     auth_cookies: dict[str, str] | None = None
     login: FormLoginConfig | None = None
     secondary_login: FormLoginConfig | None = None
+    # Other accounts the access-control checks compare with this one (scanner/personas.py).
+    personas: list[Persona] | None = None
+    # How each of them signed in: [{"label", "level", "signed_in", "detail"}].
+    identity_outcomes: list[dict] | None = None
     oauth: OAuth2Config | None = None  # OAuth2 machine-to-machine auth (fetched token)
     # A token minted from a bespoke endpoint and refreshed on an interval — the
     # non-OAuth case, which is most real APIs.
@@ -989,7 +995,8 @@ class AppState(IdentityMixin):
         """The origins ``record`` may reach: its seed and additional origins, the
         addresses its own authentication uses, and what the operator imported."""
         auth: list[str | None] = []
-        for login in (record.login, record.secondary_login):
+        persona_logins = [p.login for p in record.personas or []]
+        for login in (record.login, record.secondary_login, *persona_logins):
             if login is not None:
                 auth += [login.login_url, login.verify_url]
         if record.digest is not None:
@@ -1252,6 +1259,7 @@ class AppState(IdentityMixin):
         auth_cookies: dict[str, str] | None = None,
         login: FormLoginConfig | None = None,
         secondary_login: FormLoginConfig | None = None,
+        personas: list[Persona] | None = None,
         oauth: OAuth2Config | None = None,
         dynamic_token: DynamicTokenConfig | None = None,
         digest: DigestLoginConfig | None = None,
@@ -1329,6 +1337,7 @@ class AppState(IdentityMixin):
             auth_cookies=auth_cookies or None,
             login=login,
             secondary_login=secondary_login,
+            personas=list(personas) if personas else None,
             oauth=oauth,
             dynamic_token=dynamic_token,
             digest=digest,
@@ -1407,6 +1416,7 @@ class AppState(IdentityMixin):
             or oauth is not None
             or dynamic_token is not None
             or secondary_login is not None
+            or personas
         ):
             payload: dict[str, Any] = {}
             if record.auth_headers:
@@ -1425,6 +1435,8 @@ class AppState(IdentityMixin):
                 # The IDOR check's second identity; without it a worker-run scan
                 # silently skips the authorization-matrix checks.
                 payload["secondary_login"] = asdict(secondary_login)
+            if personas:
+                payload["personas"] = [p.to_dict() for p in personas]
             kind = (
                 "oauth" if oauth is not None
                 else "dynamic_token" if dynamic_token is not None
@@ -1533,6 +1545,8 @@ class AppState(IdentityMixin):
                 record.dynamic_token = DynamicTokenConfig(**payload["dynamic_token"])
             if payload.get("secondary_login"):
                 record.secondary_login = FormLoginConfig(**payload["secondary_login"])
+            if payload.get("personas"):
+                record.personas = [Persona.from_dict(p) for p in payload["personas"]]
         if record.api_summary:
             definition = self.repo.get_scan_api_definition(scan_id)
             if definition is None:
@@ -1568,6 +1582,7 @@ class AppState(IdentityMixin):
         oauth: OAuth2Config | None = None,
         dynamic_token: DynamicTokenConfig | None = None,
         secondary_login: FormLoginConfig | None = None,
+        personas: list[Persona] | None = None,
     ) -> dict:
         """The credential set a saved target stores (encrypted), from configs."""
         creds: dict[str, Any] = {}
@@ -1583,6 +1598,8 @@ class AppState(IdentityMixin):
             creds["dynamic_token"] = asdict(dynamic_token)
         if secondary_login is not None:
             creds["secondary_login"] = asdict(secondary_login)
+        if personas:
+            creds["personas"] = [p.to_dict() for p in personas]
         return creds
 
     @staticmethod
@@ -1606,6 +1623,7 @@ class AppState(IdentityMixin):
             "oauth": OAuth2Config(**oauth) if oauth else None,
             "dynamic_token": DynamicTokenConfig(**dynamic) if dynamic else None,
             "secondary_login": FormLoginConfig(**secondary) if secondary else None,
+            "personas": [Persona.from_dict(p) for p in creds.get("personas") or []] or None,
         }
 
     def profile_scan_kwargs(self, profile_id: str, seed_url: str) -> dict[str, Any]:
@@ -1629,10 +1647,10 @@ class AppState(IdentityMixin):
         if target.get("sign_in_profile_id"):
             creds_kwargs = self.profile_scan_kwargs(target["sign_in_profile_id"],
                                                     target["seed_url"])
-            # The target's own second account (authorization checks) still applies.
+            # The target's own other accounts (authorization checks) still apply.
             own = self.credentials_kwargs(self.repo.get_target_credentials(target["id"]))
-            if own["secondary_login"] is not None:
-                creds_kwargs["secondary_login"] = own["secondary_login"]
+            creds_kwargs["secondary_login"] = own["secondary_login"]
+            creds_kwargs["personas"] = own["personas"]
         else:
             creds_kwargs = self.credentials_kwargs(
                 self.repo.get_target_credentials(target["id"]))
@@ -2808,6 +2826,23 @@ class AppState(IdentityMixin):
                 "coverage comparison was skipped, and anything behind a login was not "
                 "reached. Provide a login or auth token to scan authenticated surface."
             )
+        access_checks = ("idor-bola", "vertical-privilege-escalation")
+        failed = [o for o in record.identity_outcomes or [] if not o.get("signed_in")]
+        if failed and self._policy_includes(record, ids=access_checks):
+            from detection.identities import joined
+
+            names = joined([o["label"] for o in failed])
+            reasons = (failed[0]["detail"] if len(failed) == 1 else
+                       "; ".join(f"{o['label']}: {o['detail']}" for o in failed if o["detail"]))
+            signed = [o for o in record.identity_outcomes or [] if o.get("signed_in")]
+            warnings.append(
+                f"The other account{'s' if len(failed) > 1 else ''} {names} could not sign in"
+                + (f" ({reasons})" if reasons else "") + ", so "
+                + ("the IDOR and privilege-escalation checks ran without "
+                   + ("them" if len(failed) > 1 else "it") + "."
+                   if signed else
+                   "the IDOR and privilege-escalation checks did not run at all.")
+            )
         # Categories no automated DAST can prove on its own — stated explicitly so a
         # clean report is not mistaken for full coverage of them. These require manual,
         # human-driven testing.
@@ -3094,7 +3129,8 @@ class AppState(IdentityMixin):
             "auth_headers": old.auth_headers, "auth_query": old.auth_query,
             "auth_cookies": old.auth_cookies, "login": old.login, "digest": old.digest,
             "oauth": old.oauth, "dynamic_token": old.dynamic_token,
-            "secondary_login": old.secondary_login, "api_definition": old.api_definition,
+            "secondary_login": old.secondary_login, "personas": old.personas,
+            "api_definition": old.api_definition,
             "saved_target_id": old.saved_target_id, "owner": owner,
             "workspace_id": old.workspace_id, "rate_limit_rps": old.rate_limit_rps,
             "speed": old.speed, "window": old.window, "exclude_paths": old.exclude_paths,
@@ -3512,23 +3548,50 @@ class AppState(IdentityMixin):
             return "cancelling"
         return rec.get("status")
 
-    async def _secondary_identity(
+    async def _identities(
         self, record: ScanRecord, stack: AsyncExitStack
-    ) -> Prober | None:
-        """A prober authenticated as a *second* identity, for the IDOR/BOLA check.
-        Its engine is scoped to the same authorization gate as everything else."""
-        if not record.active or record.secondary_login is None:
-            return None
-        engine = await stack.enter_async_context(self._engine_for(record))
-        auth = await FormLoginAuthenticator(record.secondary_login).authenticate(engine)
-        if not auth.success:
-            return None
-        # The keeper wants a reauthenticator, not the raw login config: handed the
-        # config, its first 401 called ``.reauthenticate`` on a dataclass and the
-        # BOLA/IDOR pass died with an AttributeError instead of logging back in.
-        return SessionKeeper(
-            Executor(engine), engine, FormLoginReauthenticator(record.secondary_login)
-        )
+    ) -> list[Identity]:
+        """The other signed-in identities for the access-control checks: the older
+        second account and the personas (scanner/personas.py), each with its own engine
+        scoped to the same authorization gate as everything else. How each signed in
+        is kept on ``record.identity_outcomes``; one that could not sign in is left out
+        and the coverage warnings say so."""
+        personas = scan_personas(record.secondary_login, record.personas)
+        if not record.active or not personas:
+            return []
+        out: list[Identity] = []
+        outcomes: list[dict] = []
+        for persona in personas:
+            outcome = {"label": persona.label, "level": persona.level,
+                       "signed_in": False, "detail": ""}
+            outcomes.append(outcome)
+            try:
+                if persona.login is not None:
+                    engine = await stack.enter_async_context(self._engine_for(record))
+                    auth = await FormLoginAuthenticator(persona.login).authenticate(engine)
+                    if not auth.success:
+                        outcome["detail"] = auth.detail or "the login was refused"
+                        continue
+                    # The keeper wants a reauthenticator, not the raw login config:
+                    # handed the config, its first 401 called ``.reauthenticate`` on a
+                    # dataclass and the BOLA/IDOR pass died with an AttributeError
+                    # instead of logging back in.
+                    prober: Prober = SessionKeeper(
+                        Executor(engine), engine, FormLoginReauthenticator(persona.login))
+                else:
+                    engine = await stack.enter_async_context(
+                        self._engine_for(record, headers=dict(persona.headers or {})))
+                    prober = Executor(engine)
+            except ScopeError as exc:
+                outcome["detail"] = f"refused by scope: {exc.reason}"
+                continue
+            except Exception as exc:  # noqa: BLE001 — one account must not stop the scan
+                outcome["detail"] = f"{type(exc).__name__}: {exc}"[:200]
+                continue
+            outcome["signed_in"] = True
+            out.append(Identity(persona.label, persona.level, prober))
+        record.identity_outcomes = outcomes
+        return out
 
     async def _fetch_definition_for(
         self, record: ScanRecord, engine: GuardedHttpEngine
@@ -4402,7 +4465,8 @@ class AppState(IdentityMixin):
         (staging targets routinely use self-signed certs, reported as a finding), so
         a login form on the target's own host does not make the target strict."""
         urls: list[str | None] = []
-        for login in (record.login, record.secondary_login):
+        persona_logins = [p.login for p in record.personas or []]
+        for login in (record.login, record.secondary_login, *persona_logins):
             if login is not None:
                 urls += [login.login_url, login.verify_url]
         if record.oauth is not None:
@@ -4565,6 +4629,44 @@ class AppState(IdentityMixin):
                                   error=f"{type(exc).__name__}: {exc}")
         return partial
 
+    async def fetch_discovered_home(self, host: str) -> dict[str, Any] | None:
+        """One GET of a discovered host's home page, for discovery's exposure score
+        (api/discovery.py, reports/exposure.py ``read_answer``).
+
+        Only for a host already authorized for scanning, and only on a scheme its scope
+        rules allow: None, with nothing sent, for any other. The request goes through
+        the scan scope gate and egress policy like a scan's, at the deployment's rate
+        limit. HTTPS is tried first, then plain HTTP. Redirects are not followed."""
+        from reports.exposure import read_answer
+
+        host = (host or "").strip().lower().rstrip(".")
+        scope = self._global_scope
+        if not host or not scope.is_authorized(host):
+            return None
+        urls = [u for u in (f"https://{host}/", f"http://{host}/")
+                if scope.evaluate(u).allowed]
+        if not urls:
+            return None
+        checked_at = datetime.now(UTC).isoformat()
+        https_failed, error = False, ""
+        for url in urls:
+            record = ScanRecord(id="discovery-check", seed_url=url, target=host)
+            token = _SCAN_SCOPE.set(ScanScope(scope, self.scan_origins(record)))
+            try:
+                async with self._engine_for(record) as engine:
+                    tx = _as_tx(await engine.get(url), url)
+            except Exception as exc:  # noqa: BLE001 — no answer is an answer here
+                https_failed = https_failed or url.startswith("https:")
+                error = type(exc).__name__
+                continue
+            finally:
+                _SCAN_SCOPE.reset(token)
+            return {**read_answer(url=url, status=tx.status_code,
+                                  headers=tx.response_headers or {}, body=tx.text or "",
+                                  https_failed=https_failed),
+                    "answered": True, "checked_at": checked_at}
+        return {"url": urls[-1], "answered": False, "error": error, "checked_at": checked_at}
+
     async def check_sign_in(self, record: ScanRecord) -> dict[str, Any]:
         """Before a scan: sign in exactly as ``record``'s scan would, then fetch its
         check page signed in and signed out and compare the two.
@@ -4593,6 +4695,10 @@ class AppState(IdentityMixin):
                     signed_tx = _as_tx(await engine.get(page), page)
             async with self._engine_for(record) as anonymous:
                 anon_tx = _as_tx(await anonymous.get(page), page)
+            # The other accounts sign in the way the scan would sign them in, so a bad
+            # password shows here rather than in the finished scan's coverage notes.
+            async with AsyncExitStack() as others:
+                await self._identities(record, others)
         finally:
             _SCAN_SCOPE.reset(token)
 
@@ -4649,6 +4755,7 @@ class AppState(IdentityMixin):
             "similarity": (round(similarity(signed_tx, anon_tx), 3)
                            if signed_tx is not None and anon_tx is not None else None),
             "sign_out_signals": signals, "verdict": verdict,
+            "identities": list(record.identity_outcomes or []),
         }
 
     async def _sign_in(
@@ -5044,16 +5151,19 @@ class AppState(IdentityMixin):
                         )
 
                 async with AsyncExitStack() as extra:
-                    idor_secondary = await self._secondary_identity(record, extra)
+                    identities = await self._identities(record, extra)
                     dom_renderer = await self._dom_renderer(record, extra, engine)
                     anonymous_prober = await self._anonymous_prober(record, extra)
-                    # The second identity and the credential-free caller send through
+                    # The other identities and the credential-free caller send through
                     # their own engines; a refusal there loses an IDOR or auth verdict
                     # just the same, so they get the same retry and the same count.
-                    if idor_secondary is not None:
-                        idor_secondary = RetryingProber(
-                            idor_secondary, throttle, "second-identity"
-                        )
+                    identities = [
+                        Identity(i.label, i.level, RetryingProber(
+                            i.prober, throttle,
+                            "second-identity" if i.label == SECOND_IDENTITY
+                            else f"identity:{i.label}"))
+                        for i in identities
+                    ]
                     if anonymous_prober is not None:
                         anonymous_prober = RetryingProber(
                             anonymous_prober, throttle, "anonymous-caller"
@@ -5062,7 +5172,7 @@ class AppState(IdentityMixin):
                     # same object is also asked for with no credentials at all. Its own
                     # engine (fresh jar, no token), as for the anonymous API caller.
                     idor_anonymous: Prober | None = None
-                    if idor_secondary is not None:
+                    if identities:
                         idor_anonymous = anonymous_prober or RetryingProber(
                             Executor(await extra.enter_async_context(
                                 self._engine_for(record))),
@@ -5089,7 +5199,7 @@ class AppState(IdentityMixin):
                     engine_det = (
                         build_default_engine(
                             oast=self.oast if oast_reachable else None,
-                            idor_secondary=idor_secondary,
+                            identities=identities,
                             dom_renderer=dom_renderer,
                             allow_destructive=record.allow_destructive,
                             profile=record.profile,
@@ -5270,6 +5380,8 @@ class AppState(IdentityMixin):
                 "session_lost": record.session_lost,
                 "session_renewals": dict(record.session_renewals),
                 "session_lost_reason": record.session_lost_reason,
+                # How each other account (personas) signed in, for the access checks.
+                "identities": list(record.identity_outcomes or []),
                 "session_sign_outs": list(record.session_sign_outs),
                 "session_refusing_endpoints": dict(record.session_refusing_endpoints),
                 "session_ending_skipped": list(record.session_ending_skipped),

@@ -42,6 +42,8 @@ from reports.compliance import (
     standard_keys as _compliance_keys,
 )
 from scanner.http_engine import FormLoginConfig, basic_auth_header, bearer_auth_header
+from scanner.personas import MAX_PERSONAS, Persona
+from scanner.personas import parse_option as parse_persona
 from scanner.scope import ScopeConfig, ScopeRule
 
 _SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -171,6 +173,17 @@ def build_parser() -> argparse.ArgumentParser:
     auth.add_argument("--idor-username",
                       help="Second identity's username — enables the IDOR/BOLA check.")
     auth.add_argument("--idor-password", help="Second identity's password.")
+    auth.add_argument("--persona", action="append", default=[],
+                      metavar="LABEL:LEVEL:USER:PASSWORD",
+                      help="Another account for the IDOR/BOLA and privilege-escalation "
+                           "checks, signing in on the main login page. LEVEL is lower "
+                           "(less privilege) or peer (another user at the same level). "
+                           "Repeatable, up to 5; sign the scan in as the most privileged "
+                           "account.")
+    auth.add_argument("--persona-token", action="append", default=[],
+                      metavar="LABEL:LEVEL:TOKEN",
+                      help="Another account that sends a bearer token instead of logging "
+                           "in. Repeatable.")
 
     oauth = p.add_argument_group("authenticated scanning (OAuth2)")
     oauth.add_argument("--oauth-token-url",
@@ -265,6 +278,29 @@ def _secondary_login_from_opts(
     if not opts.idor_password:
         raise ValueError("--idor-username requires --idor-password")
     return replace(primary, username=opts.idor_username, password=opts.idor_password)
+
+
+def _personas_from_opts(
+    opts: argparse.Namespace, primary: FormLoginConfig | None
+) -> list[Persona] | None:
+    """--persona / --persona-token as personas (scanner/personas.py)."""
+    out: list[Persona] = []
+    for raw in getattr(opts, "persona", None) or []:
+        if primary is None:
+            raise ValueError("--persona signs in on the main login page: it needs "
+                             "--login-url ... (or use --persona-token)")
+        label, level, user, password = parse_persona(raw, token=False)
+        out.append(Persona(label, level, login=replace(primary, username=user,
+                                                       password=password)))
+    for raw in getattr(opts, "persona_token", None) or []:
+        label, level, _, token = parse_persona(raw, token=True)
+        out.append(Persona(label, level, headers={"Authorization": bearer_auth_header(token)}))
+    labels = [p.label.lower() for p in out]
+    if len(set(labels)) != len(labels):
+        raise ValueError("each --persona needs its own label")
+    if len(out) > MAX_PERSONAS:
+        raise ValueError(f"at most {MAX_PERSONAS} personas")
+    return out or None
 
 
 def _auth_headers_from_opts(opts: argparse.Namespace) -> dict[str, str]:
@@ -525,6 +561,7 @@ async def _run(opts: argparse.Namespace) -> int:
         scope = _scope_from_target(opts.target, opts.exclude_path)
         login = _login_from_opts(opts)
         secondary_login = _secondary_login_from_opts(opts, login)
+        personas = _personas_from_opts(opts, login)
         auth_headers = _auth_headers_from_opts(opts)
         oauth = _oauth_from_opts(opts)
         dynamic_token = _dynamic_token_from_opts(opts)
@@ -599,6 +636,7 @@ async def _run(opts: argparse.Namespace) -> int:
         auth_headers=auth_headers,
         login=login,
         secondary_login=secondary_login,
+        personas=personas,
         oauth=oauth,
         dynamic_token=dynamic_token,
         imported_inputs=imported_inputs,

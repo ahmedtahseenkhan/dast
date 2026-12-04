@@ -26,7 +26,12 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from detection.catalog import NEEDS_DESTRUCTIVE, POST_SCAN_ENTRIES, entry_for_finding
+from detection.catalog import (
+    NEEDS_DESTRUCTIVE,
+    NEEDS_SECOND_IDENTITY,
+    POST_SCAN_ENTRIES,
+    entry_for_finding,
+)
 from detection.engine import Finding
 from scanner.inputs import InjectableInput, canonical_endpoint
 
@@ -142,6 +147,9 @@ class Retest:
     #: destructive opt-in) was there. False for a scan from before policies.
     per_finding: bool = False
     destructive: bool = False
+    #: The other accounts (personas) that signed in this time, as (label, level); None
+    #: for a scan from before they were recorded, which is judged as it always was.
+    identities: frozenset[tuple[str, str]] | None = None
 
     @classmethod
     def of(cls, current: Mapping, current_inputs: Iterable[InjectableInput],
@@ -166,9 +174,30 @@ class Retest:
         recorded = isinstance(policy, Mapping) and isinstance(policy.get("checks"), list)
         checks_run = (frozenset(policy["checks"])
                       if recorded and not policy.get("full") else None)
+        raw_identities = result.get("identities")
+        identities = (frozenset((str(i.get("label")), str(i.get("level")))
+                                for i in raw_identities
+                                if isinstance(i, Mapping) and i.get("signed_in"))
+                      if isinstance(raw_identities, list) else None)
         return cls(endpoints, inputs, _input_keys(baseline_inputs), frozenset(failed),
                    checks_run, per_finding=recorded,
-                   destructive=bool(current.get("allow_destructive")))
+                   destructive=bool(current.get("allow_destructive")),
+                   identities=identities)
+
+    def _accounts_back(self, f: Finding) -> bool:
+        """For an access-control finding: did the accounts that found it sign in this
+        time? With none of them signed in, the check had nothing to compare and its
+        silence says nothing about the finding."""
+        if self.identities is None:
+            return True
+        labels = {label for label, _ in self.identities}
+        named = [i.get("label") for i in (f.evidence or {}).get("identities") or []
+                 if isinstance(i, Mapping)]
+        if named:
+            return all(label in labels for label in named)
+        if f.check_id == "vertical-privilege-escalation":
+            return any(level == "lower" for _, level in self.identities)
+        return bool(labels)
 
     def reached(self, f: Finding) -> bool:
         """Did the current scan run the check that reports this (baseline) finding,
@@ -183,6 +212,10 @@ class Retest:
                 return False  # its policy left the check out: not re-tested
             if NEEDS_DESTRUCTIVE in entry.needs and not self.destructive:
                 return False  # the check needs the destructive opt-in this scan lacked
+        if not self._accounts_back(f):
+            entry = entry_for_finding(f.check_id)
+            if entry is not None and NEEDS_SECOND_IDENTITY in entry.needs:
+                return False  # the accounts that found it did not sign in this time
         if self.endpoints is None:
             return True
         parts = urlsplit(f.target_url or "")

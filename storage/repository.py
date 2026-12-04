@@ -2430,6 +2430,7 @@ class Repository:
             "addresses": list(r.addresses or []), "cname": list(r.cname or []),
             "first_seen": _aware(r.first_seen), "last_seen": _aware(r.last_seen),
             "status": r.status or "new", "note": r.note or "", "updated_by": r.updated_by,
+            "answer": dict(r.answer) if r.answer else None,
         }
 
     def upsert_discovered(self, host: str, *, root: str, source: str,
@@ -2458,6 +2459,13 @@ class Repository:
         with self._db.Session() as s:
             rows = s.scalars(select(DiscoveredHostRow).order_by(DiscoveredHostRow.host)).all()
             return [self._discovered_dict(r) for r in rows]
+
+    def set_discovered_answer(self, host: str, answer: dict | None) -> None:
+        """Keep what the host's home page showed when discovery fetched it."""
+        with self._db.Session() as s, s.begin():
+            row = s.get(DiscoveredHostRow, host)
+            if row is not None:
+                row.answer = dict(answer) if answer else None
 
     def set_discovered_status(self, host: str, status: str, note: str = "",
                               updated_by: str | None = None) -> dict | None:

@@ -1,17 +1,19 @@
 """Flow check: IDOR / Broken Object Level Authorization (CWE-639 / OWASP API1).
 
 Authorization bugs can't be judged from one identity — you need two. This check runs
-only when the scan is given a **second authenticated identity**. For each input that
-looks like an object reference, it asks:
+only when the scan is given **other authenticated identities** (personas, or the older
+single second identity; detection/identities.py). For each input that looks like an
+object reference, it asks:
 
   * **A** (primary session) requests the object with its own id → substantive 200.
-  * **B** (secondary session) requests the *same* id → if B gets the same object, B
+  * **B** (each other identity) requests the *same* id → if B gets the same object, B
     is reading A's data across the authorization boundary.
   * **control**: B requests an implausible id → must come back *different*. This
     rules out public/un-scoped endpoints (where everyone sees the same thing for any
     id) — those are not IDOR and are suppressed.
 
-Only when B sees A's specific object but *not* a random one do we report BOLA.
+Only when B sees A's specific object but *not* a random one do we report BOLA. One
+finding per input names every identity that could read the object.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from scanner.transport import Prober, mutate
 
 from ..cvss import BROKEN_ACCESS_CONTROL
 from ..engine import Finding, Severity
+from ..identities import LOWER, SECOND_IDENTITY, Identity, joined
 from ..responder import all_application
 from ..signed_in import refusal_in_page
 from .base import FlowCheck
@@ -135,9 +138,14 @@ class IdorCheck(FlowCheck):
     cvss = BROKEN_ACCESS_CONTROL
 
     def __init__(
-        self, secondary: Prober | None = None, anonymous: Prober | None = None
+        self, secondary: Prober | None = None, anonymous: Prober | None = None,
+        identities: list[Identity] | None = None,
     ) -> None:
-        self._secondary = secondary
+        # Every other identity, each asked for the primary's objects. ``secondary`` is
+        # the older single one, the "second identity".
+        self._others = list(identities or [])
+        if secondary is not None and not self._others:
+            self._others = [Identity(SECOND_IDENTITY, LOWER, secondary)]
         # A caller with no credentials at all. An object an anonymous visitor reads
         # just as the owner does is public — a catalogue entry, an article, a shared
         # document — and two identities reading it alike is the design, not a missing
@@ -147,7 +155,7 @@ class IdorCheck(FlowCheck):
     async def run(
         self, inputs: list[InjectableInput], endpoints: list[str], prober: Prober
     ) -> list[Finding]:
-        if self._secondary is None:
+        if not self._others:
             return []
         findings: list[Finding] = []
         seen: set[tuple[str, str, str, str]] = set()
@@ -168,38 +176,20 @@ class IdorCheck(FlowCheck):
         if not a.ok or a.transaction is None or a.transaction.status_code != 200:
             return None
         a_body = a.transaction.text
-        if len(a_body) < _MIN_BODY:
+        if len(a_body) < _MIN_BODY or refusal_in_page(a.transaction):
+            # A 200 that refuses in words ("You don't have permission …") holds no
+            # object for anyone else to read.
             return None
-
-        b = await self._secondary.send(mutate(inp, value))  # type: ignore[union-attr]
-        if not b.ok or b.transaction is None or b.transaction.status_code != 200:
-            return None
-        if refusal_in_page(a.transaction) or refusal_in_page(b.transaction):
-            # A 200 that refuses in words ("You don't have permission …"): two of them
-            # are alike because both identities were turned away, not because B got A's
-            # object.
-            return None
-
         a_norm = _norm(a_body, value)
-        b_norm = _norm(b.transaction.text, value)
-        if _ratio(a_norm, b_norm) < _SAME:
-            return None  # B did not get A's object → properly authorized
-
-        # Control: B on an implausible id must look different, else the endpoint is
-        # not object-scoped (public) and this isn't IDOR.
         alt = _alt_value(value)
-        ctrl = await self._secondary.send(mutate(inp, alt))  # type: ignore[union-attr]
-        if not ctrl.ok or ctrl.transaction is None:
+
+        readers: list[tuple[Identity, float, float]] = []
+        for other in self._others:
+            read = await self._reads(other.prober, inp, value, alt, a, a_norm)
+            if read is not None:
+                readers.append((other, *read))
+        if not readers:
             return None
-        # Three responses are compared; the application must have answered all three.
-        # A 429 on the control "differs" from B's page and read as "the id is
-        # object-scoped", and a challenge page served to both A and B read as "B got
-        # A's object".
-        if not all_application(a.transaction, b.transaction, ctrl.transaction):
-            return None
-        ctrl_norm = _norm(ctrl.transaction.text, alt)
-        if _ratio(b_norm, ctrl_norm) >= _DIFFERENT:
-            return None  # random id returns the same page → public, not IDOR
 
         anonymous_note = "not tested (no credential-free caller)"
         if self._anonymous is not None:
@@ -211,9 +201,11 @@ class IdorCheck(FlowCheck):
                     return None  # anyone may read this object: public, not IDOR
                 anonymous_note = f"refused or different (HTTP {tx.status_code})"
 
+        _, a_vs_b, b_vs_control = readers[0]
+        labels = [r[0].label for r in readers]
         return Finding(
             check_id=self.check_id,
-            title="IDOR / BOLA — second identity read another user's object",
+            title=f"IDOR / BOLA — {joined(labels)} read another user's object",
             severity=Severity.HIGH,
             confidence=0.75,
             cwe=self.cwe,
@@ -224,14 +216,46 @@ class IdorCheck(FlowCheck):
             owasp=self.owasp,
             evidence={
                 "object_id": value,
-                "similarity_A_vs_B": round(_ratio(a_norm, b_norm), 3),
-                "similarity_B_vs_control": round(_ratio(b_norm, ctrl_norm), 3),
+                "similarity_A_vs_B": a_vs_b,
+                "similarity_B_vs_control": b_vs_control,
                 "control_id": alt,
                 "anonymous_caller": anonymous_note,
-                "note": "A second, distinct identity retrieved the same object as the "
-                "first, but a random id returned a different page — object-level "
-                "authorization is missing.",
+                "identities": [{"label": r[0].label, "level": r[0].level} for r in readers],
+                "identities_tested": len(self._others),
+                "note": f"Another identity ({joined(labels)}) retrieved the same object as "
+                "the scan's own account, but a random id returned a different page — "
+                "object-level authorization is missing.",
             },
             remediation=_REMEDIATION,
             verified=True,
         )
+
+    @staticmethod
+    async def _reads(other: Prober, inp: InjectableInput, value: str, alt: str,
+                     a, a_norm: str) -> tuple[float, float] | None:  # type: ignore[no-untyped-def]
+        """(A-vs-B, B-vs-control similarity) when ``other`` reads A's object and not a
+        random one; None when it was refused or the endpoint is not object-scoped."""
+        b = await other.send(mutate(inp, value))
+        if not b.ok or b.transaction is None or b.transaction.status_code != 200:
+            return None
+        if refusal_in_page(b.transaction):
+            # Alike because both were turned away in words, not because B got A's object.
+            return None
+        b_norm = _norm(b.transaction.text, value)
+        if _ratio(a_norm, b_norm) < _SAME:
+            return None  # B did not get A's object → properly authorized
+        # Control: B on an implausible id must look different, else the endpoint is
+        # not object-scoped (public) and this isn't IDOR.
+        ctrl = await other.send(mutate(inp, alt))
+        if not ctrl.ok or ctrl.transaction is None:
+            return None
+        # Three responses are compared; the application must have answered all three.
+        # A 429 on the control "differs" from B's page and read as "the id is
+        # object-scoped", and a challenge page served to both A and B read as "B got
+        # A's object".
+        if not all_application(a.transaction, b.transaction, ctrl.transaction):
+            return None
+        ctrl_norm = _norm(ctrl.transaction.text, alt)
+        if _ratio(b_norm, ctrl_norm) >= _DIFFERENT:
+            return None  # random id returns the same page → public, not IDOR
+        return round(_ratio(a_norm, b_norm), 3), round(_ratio(b_norm, ctrl_norm), 3)

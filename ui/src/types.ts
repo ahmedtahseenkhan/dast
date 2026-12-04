@@ -45,6 +45,8 @@ export interface ScanResult {
     request_budget: number; rate_limit_rps: number | null; set: ScanSpeed
   }
   authenticated?: boolean | null
+  /** How each other account (personas) signed in for the access-control checks. */
+  identities?: IdentityOutcome[]
   pages_crawled?: number
   /** Inputs the crawl found. */
   injectable_inputs?: number
@@ -366,6 +368,8 @@ export interface TargetBody {
   /** A second, lower-privilege identity: enables the BOLA/IDOR and privilege
    *  escalation checks, which cannot be judged from one identity. */
   secondary_login?: LoginConfig | null
+  /** Other accounts for the access-control checks (never returned by the API). */
+  personas?: PersonaBody[] | null
   api_definition?: ApiDefinitionBody | null
   site_type?: SiteType
   endpoint_filter?: EndpointSelector[]
@@ -983,6 +987,23 @@ export type SchedulePatch = Partial<Pick<Schedule,
   profile?: string
 }
 
+/** Another account the IDOR and privilege-escalation checks compare with the main one. */
+export interface PersonaBody {
+  label: string
+  /** lower: less privilege than the main account; peer: another user at its level. */
+  level: 'lower' | 'peer'
+  login?: LoginConfig | null
+  auth_headers?: Record<string, string> | null
+}
+
+/** How each other account signed in during a scan (result.identities). */
+export interface IdentityOutcome {
+  label: string
+  level: 'lower' | 'peer'
+  signed_in: boolean
+  detail: string
+}
+
 export interface LoginConfig {
   /** Login mechanism. Omitted/'form' is a form POST (or 'cookie' when session_cookie
    *  is set); 'digest' does an HTTP Digest handshake against login_url; 'basic'
@@ -1090,6 +1111,8 @@ export interface QuickScanBody {
   oauth?: OAuthConfig | null
   dynamic_token?: DynamicTokenConfig | null
   secondary_login?: LoginConfig | null
+  /** Other accounts for the access-control checks (never returned by the API). */
+  personas?: PersonaBody[] | null
   api_definition?: ApiDefinitionBody | null
   site_type?: SiteType
   endpoint_filter?: EndpointSelector[]
@@ -1571,6 +1594,8 @@ export interface SignInCheck {
   similarity: number | null
   sign_out_signals: string[]
   verdict: string
+  /** How each other account signed in. */
+  identities?: IdentityOutcome[]
 }
 
 /** When a target may be scanned (days 0 = Monday; HH:MM local; end <= start = overnight). */
@@ -1598,12 +1623,30 @@ export interface DiscoveredHost {
   reasons: string[]
   is_target: boolean
   last_scanned: string | null
+  /** What its home page showed when discovery fetched it: only ever an authorized host. */
+  answer: DiscoveryAnswer | null
+}
+
+export interface DiscoveryAnswer {
+  answered: boolean
+  checked_at: string
+  url: string
+  status?: number
+  title?: string
+  server?: string
+  sign_in_form?: boolean
+  default_page?: boolean
+  listing?: boolean
+  plain_http_only?: boolean
+  error?: string
 }
 
 export interface DiscoverySettings {
   seeds: string[]
   exclusions: string[]
   include_targets: boolean
+  /** Fetch the home page of hosts already authorized for scanning, once per run. */
+  check_authorized: boolean
   updated_by?: string | null
   updated_at?: string | null
 }
@@ -1616,6 +1659,8 @@ export interface DiscoveryRun {
   certificate_logs: boolean
   hosts: number
   new_hosts: number
+  /** Authorized hosts whose home page was fetched. */
+  checked?: number
   errors: string[]
 }
 

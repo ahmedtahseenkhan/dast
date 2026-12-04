@@ -328,6 +328,20 @@
     that uses it. Saving a profile authorizes nothing: a scan that uses it still needs its
     login page in scope and authorized.</p>
 
+    <h3>Other accounts: testing who can reach what</h3>
+    <p>Whether one user can read another user’s data, or reach an admin page, cannot be
+    judged from one account. Turn on <b>Other accounts (authorization testing)</b> and add
+    up to five. Sign the scan in above as the <b>most privileged</b> account you have; for
+    each other account give a label (<code>member</code>, <code>guest</code>), its login or
+    token, and how it compares:</p>
+    <ul>
+      <li><b>Less privilege</b> — asked for the main account’s objects and for the pages the
+      app offers only the main account.</li>
+      <li><b>Same level, another user</b> — asked for the main account’s objects only.</li>
+    </ul>
+    <p>A finding names every account that got through. An account that cannot sign in is
+    named in the coverage notes with the reason, and the scan carries on with the others.</p>
+
     <hr>
 
     <h2>Start scan</h2>

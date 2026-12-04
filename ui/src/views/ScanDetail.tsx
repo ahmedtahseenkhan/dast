@@ -262,7 +262,20 @@ export function ScanDetail() {
           <Card pad={false}><div className="kpi"><div className="l">Inputs tested</div><div className="n">{inputsTested(r)}</div>
             <div className="hint">{r?.injectable_inputs != null ? `${r.injectable_inputs} found` : ''}</div></div></Card>
           <Card pad={false}><div className="kpi"><div className="l">Authenticated</div><div className="n">{r?.authenticated ? 'Yes' : 'No'}</div>
-            <div className="hint">{fmtDuration(scan.started_at, scan.finished_at)} · {scan.dynamic ? 'JS rendering on' : 'JS rendering off'}</div></div></Card>
+            <div className="hint">{fmtDuration(scan.started_at, scan.finished_at)} · {scan.dynamic ? 'JS rendering on' : 'JS rendering off'}</div>
+            {r?.identities && r.identities.length > 0 && (
+              <div className="hint" title="Other accounts the access-control checks compared with this one">
+                Other accounts: {r.identities.map((i, k) => (
+                  <Fragment key={i.label}>
+                    {k > 0 && ', '}
+                    <span style={i.signed_in ? undefined : { color: 'var(--high-ink)' }}
+                      title={i.signed_in ? `${i.level}: signed in` : i.detail || 'could not sign in'}>
+                      {i.label}{i.signed_in ? '' : ' (not signed in)'}
+                    </span>
+                  </Fragment>
+                ))}
+              </div>
+            )}</div></Card>
         </div>
       )}
 

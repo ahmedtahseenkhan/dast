@@ -18,9 +18,9 @@ Legend: ✅ done · 🔨 in progress · ⬜ not started · ⏸ needs a decision
 | 2 | Per-target speed and time settings | ✅ | Tests at once, browser pages, time limit, request budget, live estimate |
 | 3 | Retest-open-findings scan mode | ✅ | A real scan of only the open findings' checks, pages and inputs |
 | 4 | Attack settings inside a policy | ✅ | Locations, inputs per page, route samples, header endpoints; payload tiers not built |
-| 5 | Authentication: verify, TOTP, personas, shared profiles | ✅ (personas ⬜) | Check sign-in, TOTP, sign-out signals, shared sign-in profiles done; personas not built (a change to the IDOR and privilege checks) |
+| 5 | Authentication: verify, TOTP, personas, shared profiles | ✅ | Check sign-in, TOTP, sign-out signals, shared sign-in profiles, personas (up to five other accounts) |
 | 6 | Scan time window | ✅ | Waits for the window, stops at close, continues in the next |
-| 7 | Discovery workspace plus exposure score | ✅ ⏸ | Built passive-only; the light-request decision is still yours |
+| 7 | Discovery workspace plus exposure score | ✅ | Passive for every host; one home-page request for hosts already authorized (decided 2026-12-05) |
 | 8 | Changed-pages incremental scan | ⬜ | Later |
 
 ---
@@ -234,14 +234,42 @@ it, and an earlier finding there is not called fixed).
       for the target's host) and Group scans (names the addresses it does not fit),
       profile chip on Targets.
 - [x] Docs: how-to section and technical documentation.
-- [ ] **Personas** (more than two identities with role labels): not built yet. It turns
-      the IDOR and privilege-escalation checks into a role matrix (each pair of
-      identities), which is a change to those checks, not to sign-in.
+- [x] **Personas** (2026-12-05): up to five other accounts, each with a label, a level
+      (`lower` or `peer`) and a login or token (`scanner/personas.py`,
+      `detection/identities.py`). The main account crawls and should be the most
+      privileged; IDOR asks every persona for its objects (one finding per input naming
+      each that read it), privilege escalation asks only `lower` ones for the pages the
+      app links for the main account and not for them. Not a full pairwise matrix: that
+      would mean crawling as every persona, so each persona's own objects are not
+      tested against the others. The older second account is the persona "second
+      identity", titles unchanged. A persona that cannot sign in is reported (coverage
+      warning, `result.identities`, the scan page) instead of silently skipping the
+      checks, which the single second account used to do.
+- [x] UI: "Other accounts" card in New scan (label, level, login or token, add/remove),
+      the summary rail, each account's sign-in result on the scan page.
+- [x] Command line: `--persona LABEL:LEVEL:USER:PASSWORD` (on the main login page) and
+      `--persona-token LABEL:LEVEL:TOKEN`, repeatable, for local and `--server` scans.
+- [x] Check sign-in signs the other accounts in too and lists how each did, so a bad
+      password shows before the scan.
+- [x] Found while building it (older than personas): "since last scan" could call an
+      IDOR or privilege-escalation finding fixed when the later scan had no other
+      account signed in, since the check ran and found nothing to compare. It now counts
+      as re-tested only when the accounts that found it signed in again (any account
+      for a finding from before personas; a lower one for privilege escalation).
 
-Tests: `tests/test_sign_in.py` (14), `tests/test_sign_in_profiles.py` (8: secret never
+Tests: `tests/test_personas.py` (11), `tests/test_sign_in.py` (14),
+`tests/test_sign_in_profiles.py` (9: secret never
 returned, host rules, quick scan, group scan checked before anything is recorded, saved
 target follows a rotated password and blocks delete, login host authorized at use, sign-in
-check uses the profile, second account beside a profile). The runner refactor was checked against every
+check uses the profile, second account beside a profile, a token profile saved without
+authorizing and authorized at use).
+
+Real target, DVWA, 2026-12-05: a profile saved through the API (DVWA's login with its CSRF
+field, extra field and pre-login cookie), its sign-in check (signed in, signed-in and
+signed-out views distinguishable, three sign-out signals), then a quick scan picking it
+under the XSS policy, run the way the worker runs one (rehydrated by id). It signed in,
+stayed signed in, crawled 31 pages in 58 s and reported the same 7 findings as the CLI
+scan that typed the login directly (57 s): 5 high, 1 medium, 1 info. The runner refactor was checked against every
 authentication scan test file (digest, OAuth, dynamic token, form e2e, token session,
 static, cookie, header verification: all pass).
 
@@ -284,14 +312,37 @@ client's own timeout decides how long the job waits.
 - [ ] Certificate organisation-name and reverse-IP sources: not built. Both find hosts
       outside the seed domains, which raises the same question as below about whose
       hosts they are.
-- ⏸ **Decision still open:** the score sends nothing to a host. A "light request" signal
-      (status, server banner, login page) would rank better but touches hosts nobody
-      attested to. Options: keep it passive (current), score with a request only for
-      attested hosts, or add bulk attestation from the list.
+- [x] **Light request, authorized hosts only** (decided 2026-12-05: of keeping it
+      passive, requesting only attested hosts, or bulk attestation, the middle one).
+      A host already authorized for scanning, on a scheme its scope rules allow, gets one
+      GET of its home page per run (`check_authorized`, on by default, switch on the
+      page): through the scan scope gate and egress policy, HTTPS then HTTP, no redirects.
+      Sign-in form +10, default server page +10, directory listing +15, versioned Server
+      header +5, plain HTTP only +10; no answer is noted, not scored. Every other host is
+      still sent nothing. Stored on the host (migration `5d1e0c7f3a92`), shown in a "Home
+      page" column and the CSV.
+- [ ] Bulk attestation from the discovery list: not built (it would let the list grant
+      authorization, which today only target creation does).
 
-Tests: `tests/test_discovery_workspace.py` (6).
+Tests: `tests/test_discovery_workspace.py` (10: an authorized and an unauthorized host
+in one run, only the first is requested; the switch off sends nothing; HTTPS failing
+falls back to HTTP where scope allows; what a page showed scores with its reasons).
 
 ## 8. Changed-pages incremental scan
 
 - [ ] Fingerprint pages against the previous scan; test new or changed inputs only.
 - [ ] Inherited verdicts labelled as inherited.
+
+Personas on a real target, Juice Shop, 2026-12-05: an API scan (access-control policy) of
+`GET /rest/basket/{id}` signed in as admin, with Juice Shop's user jim as a peer persona and
+a deliberately broken lower persona. By hand jim's token reads admin's basket and an
+anonymous request gets 401. The scan reported one IDOR finding on that endpoint naming jim,
+and named the broken persona with its login's 401 in the coverage warnings.
+
+Full suite on the commit snapshot (items 1-7 passive, 2026-12-05): 3,438 passed, 2 failed,
+both a regression from the sign-in profile rework of /quickscan (token endpoints built
+before being authorized; the same class also blocked saving a profile whose identity
+provider was not yet authorized). Fixed, and the 18 files that touch those endpoints
+re-run on the snapshot: 294 passed. Committed as 8085515 on branch
+scan-policies-and-sign-in (not pushed).
+

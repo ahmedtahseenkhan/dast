@@ -268,6 +268,7 @@ _TARGET_OWNED = {
     "bearer": "--bearer", "basic": "--basic",
     "auth_header": "--auth-header", "login_url": "--login-url",
     "idor_username": "--idor-username", "oauth_token_url": "--oauth-token-url",
+    "persona": "--persona", "persona_token": "--persona-token",
     "workspace": "--workspace", "exclude_path": "--exclude-path",
     "allow_destructive": "--allow-destructive",
 }
@@ -419,10 +420,33 @@ def build_quickscan_payload(opts: argparse.Namespace) -> dict:
         payload["secondary_login"] = {
             **payload["login"], "username": opts.idor_username, "password": opts.idor_password,
         }
+    personas = _personas_payload(opts, payload.get("login"))
+    if personas:
+        payload["personas"] = personas
     definition = api_definition_from_opts(opts)
     if definition is not None:
         payload["api_definition"] = definition
     return payload
+
+
+def _personas_payload(opts: argparse.Namespace, login: dict | None) -> list[dict]:
+    """--persona / --persona-token as the API's ``personas`` (the server checks the
+    rest: unique labels, at most five)."""
+    from scanner.personas import parse_option
+
+    out: list[dict] = []
+    for raw in getattr(opts, "persona", None) or []:
+        if login is None:
+            raise ValueError("--persona signs in on the main login page: it needs "
+                             "--login-url ... (or use --persona-token)")
+        label, level, user, password = parse_option(raw, token=False)
+        out.append({"label": label, "level": level,
+                    "login": {**login, "username": user, "password": password}})
+    for raw in getattr(opts, "persona_token", None) or []:
+        label, level, _, token = parse_option(raw, token=True)
+        value = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+        out.append({"label": label, "level": level, "auth_headers": {"Authorization": value}})
+    return out
 
 
 def planned_downloads(opts: argparse.Namespace) -> list[tuple[str, str, dict | None]]:

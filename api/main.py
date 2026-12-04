@@ -940,6 +940,7 @@ async def start_scan(payload: ScanStartIn, request: Request) -> ScanOut:
         oauth=oauth,
         dynamic_token=_dynamic_token_from(payload.dynamic_token),
         secondary_login=_secondary_login_from(payload.secondary_login),
+        personas=_personas_from(payload.personas),
         api_definition=_definition_from(payload.api_definition),
         site_type=payload.site_type,
         endpoint_filter=_endpoint_filter(payload.endpoint_filter),
@@ -1165,6 +1166,20 @@ def _secondary_login_from(login_in):  # type: ignore[no-untyped-def]
             detail="secondary_login must be a form login or session cookie, not digest",
         )
     return _login_from(login_in)
+
+
+def _personas_from(personas_in):  # type: ignore[no-untyped-def]
+    """Other accounts for the access-control checks (scanner/personas.py). Each signs
+    in as the second account does (a form login or session cookie, not digest) or sends
+    fixed headers; a login page passes the same scope rule as the main login's."""
+    if not personas_in:
+        return None
+    from scanner.personas import Persona
+
+    return [Persona(label=p.label.strip(), level=p.level,
+                    login=_secondary_login_from(p.login) if p.login is not None else None,
+                    headers=dict(p.auth_headers) if p.auth_headers else None)
+            for p in personas_in]
 
 
 def _authorize_token_endpoint(token_url: str, authorized_by: str, method: str) -> None:
@@ -1645,6 +1660,7 @@ async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
         # the profile's: it may come with one.
         if payload.secondary_login is not None:
             creds["secondary_login"] = _secondary_login_from(payload.secondary_login)
+        creds["personas"] = _personas_from(payload.personas)
     else:
         creds = {
             "auth_headers": {**(payload.auth_headers or {}),
@@ -1652,6 +1668,7 @@ async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
             "login": login, "digest": digest, "oauth": _oauth_from(payload.oauth),
             "dynamic_token": _dynamic_token_from(payload.dynamic_token),
             "secondary_login": _secondary_login_from(payload.secondary_login),
+            "personas": _personas_from(payload.personas),
         }
     record = _create_scan_or_422(
         target_url,
@@ -1721,6 +1738,8 @@ async def sign_in_check(payload: QuickScanIn, request: Request) -> SignInCheckOu
         auth_query=payload.auth_query, auth_cookies=payload.auth_cookies,
         login=creds.get("login"), digest=creds.get("digest"),
         oauth=creds.get("oauth"), dynamic_token=creds.get("dynamic_token"),
+        secondary_login=_secondary_login_from(payload.secondary_login),
+        personas=_personas_from(payload.personas),
         rate_limit_rps=payload.rate_limit_rps, additional_origins=origins or None,
     )
     try:

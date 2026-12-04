@@ -11,6 +11,7 @@ import { Card, Icon, Notice } from '../ui'
 import { ApiDefinitionCard, endpointFilterFor, type PickedFile } from './ApiDefinitionCard'
 import { PolicyPicker, policyLabel, usePolicies } from './PolicyPicker'
 import { hostOf, profileFits } from './SignInProfiles'
+import { PersonaFields, type PersonaRow, newPersona, personaBodies, personaProblem } from './PersonaFields'
 import { SpeedFields, speedBody, speedProblem, speedSummary, useScanLimits } from './SpeedFields'
 import { WindowFields, windowSummary } from './WindowFields'
 import {
@@ -99,13 +100,10 @@ export function NewScan() {
     token_url: editTarget?.oauth_token_url ?? '', client_id: '', client_secret: '',
     grant: 'client_credentials', scope: '', use_basic_auth: false,
   })
-  // A second, lower-privilege identity. Without it the BOLA/IDOR and privilege
-  // escalation checks cannot run at all — they need two identities to compare.
+  // Other accounts (personas). Without one the BOLA/IDOR and privilege escalation
+  // checks cannot run at all — they need two identities to compare.
   const [useSecondary, setUseSecondary] = useState(false)
-  const [secondary, setSecondary] = useState<LoginConfig>({
-    login_url: '', username_field: 'username', password_field: 'password',
-    username: '', password: '',
-  })
+  const [others, setOthers] = useState<PersonaRow[]>([newPersona('member')])
   const [headerName, setHeaderName] = useState(editTarget?.auth_header_names[0] ?? 'Authorization')
   const [headerValue, setHeaderValue] = useState('')
   const [login, setLogin] = useState<LoginConfig>({
@@ -264,9 +262,8 @@ export function NewScan() {
     if (sendCreds && manual && authMode === 'oauth' && !(oauth.token_url.trim() && oauth.client_id.trim())) {
       setErr('Enter the OAuth token endpoint and client ID.'); return
     }
-    if (sendCreds && useSecondary && !(secondary.login_url.trim() && secondary.username.trim())) {
-      setErr('The second identity needs a login URL and a username — or turn it off.'); return
-    }
+    const badPersona = sendCreds && useSecondary ? personaProblem(others) : null
+    if (badPersona) { setErr(badPersona); return }
     // Pre-filled forms never carry the password; submitted blank, the app reports
     // "invalid credentials" a minute later and the real cause is invisible.
     if (sendCreds && manual && authMode === 'form' && login.username.trim() && !login.password) {
@@ -289,7 +286,7 @@ export function NewScan() {
       const creds: Pick<
         QuickScanBody,
         'auth_headers' | 'auth_query' | 'auth_cookies' | 'login' | 'oauth'
-        | 'dynamic_token' | 'secondary_login'
+        | 'dynamic_token' | 'secondary_login' | 'personas'
       > = {
         auth_headers: fixedToken && tokenWhere === 'header' ? authHeader() : null,
         auth_query: fixedToken && tokenWhere === 'query'
@@ -307,13 +304,10 @@ export function NewScan() {
               scope: oauth.scope?.trim() || null,
             }
           : null,
-        secondary_login: useSecondary
-          ? {
-            ...secondary, verify_url: secondary.verify_url || null,
-            // The same app, so the same way in — and the same "Organization" field.
-            browser: authMode === 'form' && browserLogin,
-            extra_fields: authMode === 'form' && browserLogin ? parseKv(extraStr) : undefined,
-          }
+        secondary_login: null,
+        // The same app, so the same way in — and the same "Organization" field.
+        personas: useSecondary
+          ? personaBodies(others, { browser: authMode === 'form' && browserLogin, extra: parseKv(extraStr) })
           : null,
         // Basic is a header computed server-side from these two fields; it has no
         // login step, but the credentials travel in the login block to get there.
@@ -354,7 +348,7 @@ export function NewScan() {
       }
       // With a profile only the second account (another identity) travels beside it.
       const signInBody = viaProfile
-        ? { sign_in_profile: signInProfileId, secondary_login: creds.secondary_login }
+        ? { sign_in_profile: signInProfileId, personas: creds.personas }
         : creds
       const endpointFilter = endpointFilterFor(preview, selected)
       const settings = {
@@ -941,36 +935,26 @@ export function NewScan() {
         <Card title={<label className="check" style={{ margin: 0, fontWeight: 600 }}>
           <input type="checkbox" checked={useSecondary}
             onChange={(e) => setUseSecondary(e.target.checked)} />
-          Second account (authorization testing)
-        </label>}>
+          Other accounts (authorization testing)
+        </label>} className="wide">
           {!useSecondary ? (
             <p className="muted" style={{ margin: 0 }}>
               Whether one user can reach another user&apos;s data cannot be judged from a
-              single identity. Give the scanner a second, lower-privilege account and it
-              additionally runs the BOLA/IDOR and privilege-escalation checks — the two
-              findings buyers ask about most. Without it they are skipped.
+              single identity. Give the scanner other accounts (a member, a guest, another
+              customer) and it additionally runs the BOLA/IDOR and privilege-escalation
+              checks, the two findings buyers ask about most. Without one they are skipped.
             </p>
           ) : (
             <>
               <p className="muted" style={{ marginTop: 0 }}>
-                Use a <strong>different</strong> account from the one above, with fewer
-                privileges. The scanner asks whether this account can reach the first
-                account&apos;s objects, and whether it can reach privileged endpoints.
+                Sign the scan in above as the <strong>most privileged</strong> account. Each
+                account here is asked for that account&apos;s objects; one with less privilege
+                is also asked for the pages only the main account is offered. Up to five.
               </p>
-              <label className="fld">Login URL</label>
-              <input type="text" value={secondary.login_url} placeholder="https://…/login"
-                onChange={(e) => setSecondary({ ...secondary, login_url: e.target.value })} />
-              <div className="row" style={{ marginTop: 12 }}>
-                <div><label className="fld">Username</label>
-                  <input type="text" value={secondary.username}
-                    onChange={(e) => setSecondary({ ...secondary, username: e.target.value })} /></div>
-                <div><label className="fld">Password</label>
-                  <input type="password" value={secondary.password}
-                    onChange={(e) => setSecondary({ ...secondary, password: e.target.value })} /></div>
-              </div>
+              <PersonaFields rows={others} onChange={setOthers} />
               <p className="hint">
-                Field names are detected from the login page, as above. This account is
-                stored encrypted and is never returned to the browser.
+                Login field names are detected from the login page, as above. These accounts
+                are stored encrypted and never returned to the browser.
               </p>
             </>
           )}
@@ -1088,9 +1072,9 @@ export function NewScan() {
             {signIn ?? 'None'}
             <small>{signInNote}</small>
           </dd>
-          <dt>2nd account</dt>
+          <dt>Other accounts</dt>
           <dd className={useSecondary ? undefined : 'unset'}>
-            {useSecondary ? (secondary.username.trim() || 'Added') : 'None'}
+            {useSecondary ? others.map((o) => o.label.trim() || 'unnamed').join(', ') : 'None'}
             {!useSecondary && <small>BOLA / IDOR checks are skipped</small>}
           </dd>
           {saveTarget && (
@@ -1163,6 +1147,7 @@ export function NewScan() {
  *  and what the scan will read as "signed out". */
 function SignInResult({ check }: { check: SignInCheck }) {
   const good = check.signed_in === true && check.distinguishable
+    && !(check.identities ?? []).some((i) => !i.signed_in)
   const view = (label: string, v: SignInCheck['signed_in_view']) => (
     <div>
       <div className="section-label" style={{ marginTop: 0 }}>{label}</div>
@@ -1183,6 +1168,15 @@ function SignInResult({ check }: { check: SignInCheck }) {
       </div>
       <p className="hint" style={{ margin: '8px 0 0' }}>Check page: <span className="mono">{check.page}</span>.
         The scan treats as signed out: {check.sign_out_signals.join('; ')}.</p>
+      {check.identities && check.identities.length > 0 && (
+        <ul className="hint" style={{ margin: '8px 0 0', paddingLeft: 18 }}>
+          {check.identities.map((i) => (
+            <li key={i.label}>
+              Other account <b>{i.label}</b>: {i.signed_in ? 'signed in' : <>could not sign in{i.detail ? ` (${i.detail})` : ''}</>}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   )
 }

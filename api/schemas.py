@@ -176,6 +176,39 @@ class LoginIn(BaseModel):
     failure_contains: str | None = None
 
 
+
+class PersonaIn(BaseModel):
+    """Another account for the access-control checks (scanner/personas.py). The scan's
+    own sign-in should be the most privileged account; each persona is compared with it."""
+
+    label: str = Field(min_length=1, max_length=40,
+                       description='What the account is, e.g. "member" or "guest".')
+    level: Literal["lower", "peer"] = Field(
+        default="lower",
+        description="lower: less privilege than the main account (IDOR and privilege "
+                    "escalation are tested); peer: another user at the same level "
+                    "(IDOR only).")
+    login: LoginIn | None = Field(default=None, description="A form login or session cookie.")
+    auth_headers: dict[str, str] | None = Field(
+        default=None, description='Fixed headers instead of a login, e.g. {"Authorization": '
+                                  '"Bearer …"}.')
+
+    @model_validator(mode="after")
+    def _one_way_in(self) -> PersonaIn:
+        if (self.login is None) == (not self.auth_headers):
+            raise ValueError("a persona needs exactly one of login or auth_headers")
+        return self
+
+
+def _unique_labels(personas: list[PersonaIn]) -> list[PersonaIn]:
+    labels = [p.label.strip().lower() for p in personas]
+    if len(set(labels)) != len(labels):
+        raise ValueError("persona labels must be unique")
+    return personas
+
+
+Personas = Annotated[list[PersonaIn], Field(max_length=5), AfterValidator(_unique_labels)]
+
 class OAuthIn(BaseModel):
     """OAuth2 machine-to-machine auth. The token endpoint's host must be in scope and
     authorized, like any request — it is usually a different host than the target."""
@@ -505,6 +538,9 @@ class QuickScanIn(BaseModel):
         description="A second, lower-privilege identity (form login) — enables the "
         "IDOR/BOLA and privilege-escalation checks.",
     )
+    personas: Personas | None = Field(
+        default=None, description="Other accounts (up to 5) the IDOR/BOLA and "
+        "privilege-escalation checks compare with the main sign-in.")
     api_definition: ApiDefinitionIn | None = None
     site_type: SiteType = Field(default="web", description=_SITE_TYPE_DESCRIPTION)
     endpoint_filter: list[EndpointSelector] = Field(
@@ -574,6 +610,7 @@ class ScanStartIn(BaseModel):
     oauth: OAuthIn | None = None
     dynamic_token: DynamicTokenIn | None = None
     secondary_login: LoginIn | None = None
+    personas: Personas | None = None
     api_definition: ApiDefinitionIn | None = None
     site_type: SiteType = Field(default="web", description=_SITE_TYPE_DESCRIPTION)
     endpoint_filter: list[EndpointSelector] = Field(
@@ -825,6 +862,7 @@ class TargetIn(BaseModel):
     oauth: OAuthIn | None = None
     dynamic_token: DynamicTokenIn | None = None
     secondary_login: LoginIn | None = None
+    personas: Personas | None = None
     api_definition: ApiDefinitionIn | None = None
     site_type: SiteType = Field(default="web", description=_SITE_TYPE_DESCRIPTION)
     endpoint_filter: list[EndpointSelector] = Field(
@@ -874,6 +912,7 @@ class TargetPatchIn(BaseModel):
     oauth: OAuthIn | None = None
     dynamic_token: DynamicTokenIn | None = None
     secondary_login: LoginIn | None = None
+    personas: Personas | None = None
     workspace_id: str | None = None
     additional_origins: list[InScopeOrigin] | None = Field(
         default=None, max_length=10,
@@ -1189,6 +1228,8 @@ class SignInCheckOut(BaseModel):
     similarity: float | None = None
     sign_out_signals: list[str] = Field(default_factory=list)
     verdict: str
+    #: How each other account (personas) signed in: label, level, signed_in, detail.
+    identities: list[dict] = Field(default_factory=list)
 
 
 class RetestScanIn(BaseModel):

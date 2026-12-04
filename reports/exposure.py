@@ -2,10 +2,12 @@
 
 Invicti's "predictive risk scoring" ranks discovered sites before any scan, with a
 model. This is the rules-based equivalent, and deliberately so: every point comes with
-the sentence that earned it, the same host always scores the same, and nothing here
-sends a request to the host. It reads what discovery and earlier scans already know —
-the host's name, its DNS (addresses, CNAME), whether and when it was scanned, and its
-open issues — so a host nobody has attested to is never touched to rank it.
+the sentence that earned it, and the same facts always score the same. It reads what
+discovery and earlier scans already know — the host's name, its DNS (addresses, CNAME),
+whether and when it was scanned, and its open issues. For a host someone has already
+authorized for scanning, discovery may also have fetched its home page once
+(``read_answer``; api/discovery.py): what that page showed adds its own reasons. A host
+nobody has attested to is never touched to rank it.
 
 The score is a priority for scanning, not a vulnerability rating: a high score says
 "look here first", never "this host is vulnerable".
@@ -54,6 +56,38 @@ _ISSUE_POINTS = {"critical": 30, "high": 20, "medium": 8}
 _BASE = 10
 HIGH, MEDIUM, LOW = "high", "medium", "low"
 
+#: Titles of the pages a web server shows before anyone has put a site on it.
+_DEFAULT_PAGE = re.compile(
+    r"welcome to nginx|apache2 (?:ubuntu|debian) default page|test page for the apache|"
+    r"iis windows server|^iis\d*$|^it works!?$|welcome to centos|default web site page|"
+    r"web server's default page|^default page$", re.I)
+_LISTING = re.compile(r"^(?:index of|directory listing for) /", re.I)
+_PASSWORD_INPUT = re.compile(r"<input\b[^>]*\btype\s*=\s*[\"']?password", re.I)
+_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+#: A product and its version in a Server header: "Apache/2.4.29", "nginx/1.18.0".
+_VERSIONED = re.compile(r"[A-Za-z][\w.-]*/\d+(?:\.\d+)+")
+
+
+def read_answer(*, url: str, status: int, headers: Mapping[str, str], body: str,
+                https_failed: bool) -> dict:
+    """What one GET of a host's home page showed, as the facts ``score_host`` reads.
+    ``https_failed``: an HTTPS request to the host was tried first and got no answer."""
+    lower = {k.lower(): v for k, v in headers.items()}
+    match = _TITLE.search(body or "")
+    title = " ".join(match.group(1).split())[:120] if match else ""
+    location = lower.get("location", "")
+    return {
+        "url": url, "status": status, "title": title,
+        "server": (lower.get("server") or "")[:120],
+        "sign_in_form": bool(_PASSWORD_INPUT.search(body or "")),
+        "default_page": bool(title and _DEFAULT_PAGE.search(title)),
+        "listing": bool(title and _LISTING.search(title)),
+        # Plain HTTP answered while HTTPS did not, and it does not send visitors on to
+        # HTTPS either.
+        "plain_http_only": bool(https_failed and url.startswith("http:")
+                                and not location.lower().startswith("https:")),
+    }
+
 
 @dataclass(frozen=True)
 class Exposure:
@@ -93,9 +127,12 @@ def score_host(
     cname_chain: Iterable[str] = (),
     last_scanned: datetime | None = None,
     open_issues: Mapping[str, int] | None = None,
+    answer: Mapping | None = None,
     now: datetime,
 ) -> Exposure:
-    """The host's exposure score (0-100), band and reasons, from what is known."""
+    """The host's exposure score (0-100), band and reasons, from what is known.
+    ``answer`` is what its home page showed when discovery checked it (an authorized
+    host only), or None."""
     points = _BASE
     reasons: list[str] = []
     addresses = list(addresses)
@@ -136,6 +173,9 @@ def score_host(
             points += _STALE
             reasons.append(f"It was last scanned {days} days ago: +{_STALE}.")
 
+    if answer:
+        points += _answer_points(answer, reasons)
+
     worst = next((sev for sev in ("critical", "high", "medium")
                   if (open_issues or {}).get(sev)), None)
     if worst is not None:
@@ -149,3 +189,30 @@ def score_host(
     if not reasons:
         reasons.append("Nothing about it stands out from what is known.")
     return Exposure(score, band, reasons)
+
+
+def _answer_points(answer: Mapping, reasons: list[str]) -> int:
+    """Points, with their reasons, for what the host's home page showed."""
+    if not answer.get("answered"):
+        reasons.append("It did not answer when discovery checked it.")
+        return 0
+    points = 0
+    title = answer.get("title") or ""
+    if answer.get("listing"):
+        points += 15
+        reasons.append("Its home page lists a directory's files: +15.")
+    if answer.get("default_page"):
+        points += 10
+        reasons.append(f"It serves a web server's default page (“{title}”), often a sign "
+                       "of a forgotten or unconfigured host: +10.")
+    if answer.get("sign_in_form"):
+        points += 10
+        reasons.append("Its home page asks for a password: +10.")
+    version = _VERSIONED.search(answer.get("server") or "")
+    if version:
+        points += 5
+        reasons.append(f"Its Server header names a version ({version.group(0)}): +5.")
+    if answer.get("plain_http_only"):
+        points += 10
+        reasons.append("It answers only over plain HTTP: +10.")
+    return points

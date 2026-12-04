@@ -947,6 +947,7 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     idor_anonymous: Prober | None = None,
     advisory_lookup=None,
     policy_checks: frozenset[str] | None = None,
+    identities: list | None = None,
 ) -> LocalDetectionEngine:
     """The default check catalog.
 
@@ -955,7 +956,9 @@ def build_default_engine(  # type: ignore[no-untyped-def]
 
     ``oast`` enables the out-of-band checks (SSRF, blind cmdi, blind SQLi, blind XXE).
     ``idor_secondary`` — a prober authenticated as a *second* identity — enables the
-    IDOR/BOLA differential; ``idor_anonymous`` — a prober with no credentials — lets it
+    IDOR/BOLA differential; ``identities`` (detection/identities.py) — the scan's
+    personas, each a labelled prober at level ``lower`` or ``peer`` — replaces it with
+    several; ``idor_anonymous`` — a prober with no credentials — lets it
     rule out objects anyone may read (a public catalogue is not BOLA). ``dom_renderer``
     — a browser renderer — enables DOM XSS.
     Each is omitted when its collaborator is absent.
@@ -1053,9 +1056,9 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     flow_checks: list[FlowCheck] = [
         StoredXssCheck(),
         XxeCheck(oast),
-        IdorCheck(idor_secondary, idor_anonymous),
+        IdorCheck(idor_secondary, idor_anonymous, identities=identities),
         AuthorizationBypassCheck(),
-        VerticalPrivEscCheck(idor_secondary, api_operations),
+        VerticalPrivEscCheck(idor_secondary, api_operations, identities=identities),
         DomXssCheck(dom_renderer),
         ClientStorageCheck(dom_renderer),
         PostMessageCheck(dom_renderer),

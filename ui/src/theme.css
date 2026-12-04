@@ -898,6 +898,21 @@ table.tbl th.num, table.tbl td.num { text-align: right; white-space: nowrap; fon
 
 /* ------------------------------------------------------------- group scans */
 .group-form { container-type: inline-size; margin-bottom: 16px; }
+/* Other accounts (personas) in New scan: one ruled block per account. */
+.persona-list { display: grid; gap: 10px; justify-items: start; }
+.persona { border: 1px solid var(--line); border-radius: var(--r); padding: 12px; margin: 0;
+  min-width: 0; width: 100%; container-type: inline-size; }
+.persona .fld { margin-top: 0; }
+.persona-head, .persona-body { display: grid; gap: 10px 12px; grid-template-columns: minmax(0, 1fr); align-items: end; }
+.persona-body { margin-top: 10px; }
+.persona-head > button, .persona-head > .seg { justify-self: start; }
+@container (min-width: 640px) {
+  .persona-head { grid-template-columns: minmax(120px, 1fr) minmax(220px, 2fr) auto auto; }
+  .persona-body { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .persona-body > .wide { grid-column: span 2; }
+  .persona-body > .rest { grid-column: span 3; }
+}
+
 /* Sign-in profile editor: the same responsive field grid as New scan. */
 .sip-form { container-type: inline-size; margin-bottom: 16px; }
 .sip-form .form-grid .fld { margin-top: 0; }

@@ -743,6 +743,10 @@ class DiscoveredHostRow(Base):
     status: Mapped[str] = mapped_column(String(16), default="new")
     note: Mapped[str] = mapped_column(Text, default="")
     updated_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: What its home page showed when discovery last fetched it (reports/exposure.py
+    #: ``read_answer`` plus ``answered``/``checked_at``). Only an authorized host is
+    #: ever fetched; None for every other.
+    answer: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 class SettingRow(Base):

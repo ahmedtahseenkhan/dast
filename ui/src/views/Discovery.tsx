@@ -7,9 +7,10 @@ import { Card, Empty, Notice, errText, relTime, usePolling } from '../ui'
 /* Hosts found under the organisation's domains, ranked by which to scan first.
  *
  * One row per host: the exposure score as a bar and a number (the reasons open on
- * click), what DNS says, when it was seen and scanned, and what to do with it. The
- * score never comes from touching the host: discovery reads certificate logs and DNS,
- * and earlier scans say the rest. */
+ * click), what DNS says, what its home page showed, when it was seen and scanned, and
+ * what to do with it. Discovery reads certificate logs and DNS; earlier scans say more.
+ * Only a host already authorized for scanning is ever sent a request (its home page,
+ * once per run, when the setting is on). */
 
 const BAND_INK: Record<string, string> = { high: 'var(--crit-ink)', medium: 'var(--med-ink)', low: 'var(--ink-3)' }
 const BAND_FILL: Record<string, string> = { high: 'var(--crit)', medium: 'var(--med)', low: 'var(--ink-3)' }
@@ -23,6 +24,7 @@ export function Discovery() {
   const [seeds, setSeeds] = useState('')
   const [exclusions, setExclusions] = useState('')
   const [includeTargets, setIncludeTargets] = useState(true)
+  const [checkAuthorized, setCheckAuthorized] = useState(true)
   const [q, setQ] = useState('')
   const [band, setBand] = useState('')
   const [showIgnored, setShowIgnored] = useState(false)
@@ -37,6 +39,7 @@ export function Discovery() {
         setSeeds(v.settings.seeds.join('\n'))
         setExclusions(v.settings.exclusions.join('\n'))
         setIncludeTargets(v.settings.include_targets)
+        setCheckAuthorized(v.settings.check_authorized)
       }
     } catch (e) { setErr(errText(e)) }
   }
@@ -58,7 +61,8 @@ export function Discovery() {
     setBusy(true); setErr(null); setOk(null)
     try {
       await api.saveDiscoverySettings({ seeds: seeds.split(/[\s,]+/).filter(Boolean),
-        exclusions: exclusions.split(/[\s,]+/).filter(Boolean), include_targets: includeTargets })
+        exclusions: exclusions.split(/[\s,]+/).filter(Boolean), include_targets: includeTargets,
+        check_authorized: checkAuthorized })
       await load(true)
       setOk('Saved.')
     } catch (e) { setErr(errText(e)) } finally { setBusy(false) }
@@ -78,8 +82,9 @@ export function Discovery() {
       <div className="page-head">
         <h2>Discovery</h2>
         <p>Hosts under your domains, found in public certificate logs and DNS, ranked by which to scan first. The
-          score comes from the host&apos;s name, its DNS and what earlier scans found; nothing is sent to a host to
-          rank it. Scanning one still needs its own authorization.</p>
+          score comes from the host&apos;s name, its DNS and what earlier scans found. A host you have already
+          authorized for scanning also gets its home page fetched once per run; no other host is sent anything.
+          Scanning one still needs its own authorization.</p>
       </div>
       <Notice error={err} ok={ok} />
       <div className="disc-wrap"><div className="disc-top">
@@ -100,6 +105,10 @@ export function Discovery() {
             <input type="checkbox" checked={includeTargets} disabled={!canEdit} onChange={(e) => setIncludeTargets(e.target.checked)} />
             Also look under the domains of saved targets and scanned hosts
           </label>
+          <label className="check" style={{ marginTop: 6 }}>
+            <input type="checkbox" checked={checkAuthorized} disabled={!canEdit} onChange={(e) => setCheckAuthorized(e.target.checked)} />
+            Fetch the home page of hosts already authorized for scanning (one request each per run)
+          </label>
           {canEdit && <div style={{ marginTop: 12 }}><button type="button" className="ghost sm" disabled={busy} onClick={save}>Save</button></div>}
         </Card>
         <Card title="Runs" right={canEdit && (
@@ -113,7 +122,7 @@ export function Discovery() {
             <dd>{view?.certificate_logs ? 'On: each domain is sent to public certificate logs' : 'Off (an admin setting): DNS only'}</dd>
             <dt>Last run</dt>
             <dd>{r ? <>{r.state === 'running' ? 'running since' : r.state === 'interrupted' ? 'interrupted, started' : 'finished'} {relTime(r.finished_at ?? r.started_at)}:
-              {' '}{r.hosts} hosts, {r.new_hosts} new</> : 'never'}</dd>
+              {' '}{r.hosts} hosts, {r.new_hosts} new{r.checked ? `, ${r.checked} checked` : ''}</> : 'never'}</dd>
           </dl>
           {r && r.errors.length > 0 && (
             <details><summary className="muted" style={{ fontSize: 12.5, cursor: 'pointer' }}>{r.errors.length} lookup problems</summary>
@@ -144,13 +153,13 @@ export function Discovery() {
           <div className="scroll-x">
             <table className="tbl disc-tbl">
               <thead><tr>
-                <th>Host</th><th>Exposure</th><th>DNS</th><th>Seen</th><th>Last scanned</th><th />
+                <th>Host</th><th>Exposure</th><th>DNS</th><th>Home page</th><th>Seen</th><th>Last scanned</th><th />
               </tr></thead>
               <tbody>
                 {shown.map((h) => (
                   <tr key={h.host} className={h.status === 'ignored' ? 'muted' : undefined}>
                     <td>
-                      <span className="mono">{h.host}</span>
+                      <span className="mono" style={{ whiteSpace: 'nowrap' }}>{h.host}</span>
                       {h.is_target && <span className="chip" style={{ marginLeft: 8 }}>target</span>}
                       {h.status === 'ignored' && <span className="chip" style={{ marginLeft: 8 }}>ignored</span>}
                     </td>
@@ -169,6 +178,7 @@ export function Discovery() {
                       {h.addresses.slice(0, 2).join(', ') || <span className="muted">no address</span>}
                       {h.cname.length > 0 && <div className="muted">→ {h.cname[h.cname.length - 1]}</div>}
                     </td>
+                    <td style={{ fontSize: 12.5, maxWidth: 260 }}><Answer a={h.answer} /></td>
                     <td className="muted" style={{ fontSize: 12.5, whiteSpace: 'nowrap' }}>{relTime(h.last_seen)}</td>
                     <td className="muted" style={{ fontSize: 12.5, whiteSpace: 'nowrap' }}>{h.last_scanned ? relTime(h.last_scanned) : 'never'}</td>
                     <td style={{ whiteSpace: 'nowrap', textAlign: 'right' }}>
@@ -189,6 +199,24 @@ export function Discovery() {
           </div>
         )}
       </Card>
+    </>
+  )
+}
+
+/** What a host's home page showed, or why there is nothing to show. */
+function Answer({ a }: { a: DiscoveredHost['answer'] }) {
+  if (!a) {
+    return <span className="muted" title="Only hosts already authorized for scanning are fetched">not fetched</span>
+  }
+  if (!a.answered) return <span className="muted" title={a.error || undefined}>no answer</span>
+  const marks = [a.listing && 'directory listing', a.default_page && 'default page',
+    a.sign_in_form && 'sign-in form', a.plain_http_only && 'HTTP only'].filter(Boolean) as string[]
+  return (
+    <>
+      <span className="mono">{a.status}</span>{a.title ? <> · <span title={a.title}>{a.title.length > 40 ? `${a.title.slice(0, 40)}…` : a.title}</span></> : null}
+      {(marks.length > 0 || a.server) && (
+        <div className="muted" style={{ fontSize: 11.5 }}>{[...marks, a.server].filter(Boolean).join(' · ')}</div>
+      )}
     </>
   )
 }

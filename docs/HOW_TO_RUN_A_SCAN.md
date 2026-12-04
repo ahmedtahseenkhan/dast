@@ -251,12 +251,12 @@ on an API scan, because each one needs the document to mean anything:
   between the two is there no ceiling. An endpoint that clamps the page, and one whose
   table is simply small, both stop growing and are not reported.
 - **Objects one user can read that belong to another** (BOLA). Path parameters —
-  `/orders/{id}` — are the main place this happens. This needs the **Second account**
+  `/orders/{id}` — are the main place this happens. This needs the **Other accounts**
   card filled in: whether one user can reach another's data cannot be judged from a
-  single identity, so without a second account the check is skipped entirely.
+  single identity, so without another account the check is skipped entirely.
 - **Administrative routes a lower-privilege account can reach.** Operations your
   document tags `admin`, `internal` or `back-office` are treated as privileged even
-  when their path looks ordinary. Also needs the second account.
+  when their path looks ordinary. Needs another account marked "less privilege".
 
 ### Check the coverage table before trusting a clean result
 
@@ -494,8 +494,30 @@ profile's password once and every target using it signs in with the new one. A
 profile still in use by a saved target cannot be deleted.
 
 Saving a profile authorizes nothing. When a scan uses it, its login page must be in
-scope and authorized, exactly as for a login typed into the form. A **Second account**
+scope and authorized, exactly as for a login typed into the form. **Other accounts**
 (for authorization testing) can still be added beside a profile.
+
+### Other accounts: testing who can reach what
+
+Whether one user can read another user's data, or reach an admin page, cannot be judged
+from one account. Turn on **Other accounts (authorization testing)** and add up to five:
+
+- Sign the scan in (above) as the **most privileged** account you have, usually an
+  admin. The scan crawls as that account and finds its objects and pages.
+- For each other account give a **label** (`member`, `guest`, `customer-b`), how it
+  compares with the main account, and its login or token:
+  - **Less privilege**: asked for the main account's objects (IDOR/BOLA) *and* for the
+    pages the app offers only the main account (privilege escalation).
+  - **Same level, another user**: asked for the main account's objects only. Two users
+    at one level share their menus, so admin-page testing would be noise.
+- A finding names every account that got through, e.g. "IDOR / BOLA — member and
+  guest read another user's object".
+- **Check sign-in** signs these accounts in too and lists how each did, so a wrong
+  password shows before the scan. During a scan, an account that cannot sign in is named
+  in the coverage notes with the reason, and the scan carries on with the others. The
+  scan page shows each account's sign-in result under **Authenticated**.
+
+These accounts are stored encrypted and never shown again. A saved target keeps them.
 
 ---
 
