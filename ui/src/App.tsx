@@ -17,6 +17,9 @@ import { ScanDetail } from './views/ScanDetail'
 import { Issues } from './views/Issues'
 import { Organization } from './views/Organization'
 import { Schedules } from './views/Schedules'
+import { Policies } from './views/Policies'
+import { Discovery } from './views/Discovery'
+import { SignInProfiles } from './views/SignInProfiles'
 import { Targets } from './views/Targets'
 import { Technologies } from './views/Technologies'
 import { GroupScans } from './views/GroupScans'
@@ -31,6 +34,9 @@ const TITLES: Record<string, string> = {
   '/groups': 'Group scans',
   '/issues': 'Issues',
   '/schedules': 'Schedules',
+  '/policies': 'Scan policies',
+  '/discovery': 'Discovery',
+  '/sign-in-profiles': 'Sign-in profiles',
   '/org': 'Organization',
   '/admin': 'Administration',
   '/account': 'Account',
@@ -191,7 +197,10 @@ export default function App() {
           <div className="nav-group" aria-hidden="true">Manage</div>
           <NavLink to="/targets"><Icon.target /> Targets</NavLink>
           <NavLink to="/technologies"><Icon.stack /> Technologies</NavLink>
+          <NavLink to="/discovery"><Icon.target /> Discovery</NavLink>
           <NavLink to="/schedules"><Icon.clock /> Schedules</NavLink>
+          <NavLink to="/policies"><Icon.sliders /> Scan policies</NavLink>
+          <NavLink to="/sign-in-profiles"><Icon.key /> Sign-in profiles</NavLink>
           {hasRole('operator') && <NavLink to="/org"><Icon.org /> Organization</NavLink>}
           {hasRole('admin') && <NavLink to="/admin"><Icon.sliders /> Administration</NavLink>}
         </nav>
@@ -221,6 +230,9 @@ export default function App() {
             <Route path="/scans/:id" element={<ScanDetail />} />
             <Route path="/issues" element={<Issues />} />
             <Route path="/schedules" element={<Schedules />} />
+            <Route path="/policies" element={<Policies />} />
+            <Route path="/discovery" element={<Discovery />} />
+            <Route path="/sign-in-profiles" element={<SignInProfiles />} />
             <Route path="/targets" element={<Targets />} />
             <Route path="/technologies" element={<Technologies />} />
             <Route path="/groups" element={<GroupScans />} />

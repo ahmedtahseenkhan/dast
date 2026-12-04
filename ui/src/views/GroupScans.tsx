@@ -1,18 +1,22 @@
-import { Fragment, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, hasRole } from '../api'
-import type { Campaign, Target } from '../types'
+import type { Campaign, ScanSpeed, SignInProfile, Target } from '../types'
 import {
   Card, Empty, Icon, Notice, SevChips, Site, StatusPill, errText, fmtDateTime, relTime, usePolling,
 } from '../ui'
+import { PolicyPicker } from './PolicyPicker'
+import { SpeedFields, speedBody, speedProblem, useScanLimits } from './SpeedFields'
+import { hostOf, profileFits } from './SignInProfiles'
 
 /* Group scans: one engagement over many targets, one scan each, one rolled-up
  * report. Every target is checked (URL, egress policy, ownership verification)
  * before any scan starts, so a refused address stops the whole group rather than
  * leaving half of it running.
  *
- * Logins differ per application, so a group scan runs without one. A target that
- * needs a login is scanned from Targets, where its credentials are kept. */
+ * Logins differ per application, so a group scan runs without one unless a sign-in
+ * profile covers every address (one SSO account across the estate). A target with
+ * its own login is scanned from Targets, where its credentials are kept. */
 
 const MAX_TARGETS = 200
 
@@ -141,18 +145,27 @@ function GroupForm({ targets, onCancel, onCreated }: {
   const [dynamic, setDynamic] = useState(true)
   const [depth, setDepth] = useState(3)
   const [pages, setPages] = useState(200)
+  const [policy, setPolicy] = useState('deep')
+  const [speed, setSpeed] = useState<ScanSpeed>({})
+  const limits = useScanLimits()
   const [authorizedBy, setAuthorizedBy] = useState('')
   const [confirmed, setConfirmed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
+  const [profiles, setProfiles] = useState<SignInProfile[]>([])
+  const [profileId, setProfileId] = useState('')
+  useEffect(() => { api.listSignInProfiles().then(setProfiles).catch(() => setProfiles([])) }, [])
+  const profile = profiles.find((p) => p.id === profileId)
 
-  // Saved targets that use a login or an API definition are not offered: a group
-  // scan runs without either, so it would scan a different surface than the
-  // target's own scans.
-  const plain = targets.filter((t) => !t.login && !t.api_definition)
+  // Saved targets that use their own login or an API definition are not offered: a
+  // group scan runs without either, so it would scan a different surface than the
+  // target's own scans. One on a sign-in profile is offered when the group uses it.
+  const plain = targets.filter((t) => !t.login && !t.api_definition
+    && (!t.sign_in_profile_id || t.sign_in_profile_id === profileId))
   const list = useMemo(() => [...new Set([
     ...targets.filter((t) => picked.has(t.id)).map((t) => t.seed_url), ...parseTargets(text),
   ])], [targets, picked, text])
+  const unfit = profile ? list.filter((u) => !profileFits(profile, u)) : []
 
   const submit = async () => {
     setErr(null)
@@ -160,11 +173,16 @@ function GroupForm({ targets, onCancel, onCreated }: {
     if (list.length === 0) { setErr('Add at least one target.'); return }
     if (list.length > MAX_TARGETS) { setErr(`A group scan takes at most ${MAX_TARGETS} targets.`); return }
     if (!authorizedBy.trim() || !confirmed) { setErr('Confirm you are authorized to test every target.'); return }
+    const badSpeed = speedProblem(speed, limits)
+    if (badSpeed) { setErr(badSpeed); return }
+    if (unfit.length) { setErr(`The sign-in profile is not for ${unfit.map(hostOf).join(', ')}.`); return }
     setBusy(true)
     try {
       onCreated(await api.createCampaign({
         name: name.trim(), client: client.trim(), targets: list, authorized_by: authorizedBy.trim(), confirm: true,
-        active, dynamic, max_depth: depth, max_pages: pages,
+        active, dynamic, max_depth: depth, max_pages: pages, profile: policy,
+        ...(speedBody(speed) ? { speed: speedBody(speed) } : {}),
+        ...(profileId ? { sign_in_profile: profileId } : {}),
       }))
     } catch (e) { setErr(errText(e)) } finally { setBusy(false) }
   }
@@ -194,6 +212,23 @@ function GroupForm({ targets, onCancel, onCreated }: {
             )}
           </fieldset>
         )}
+        <div className="full"><PolicyPicker id="group-policy" value={policy} onChange={setPolicy} /></div>
+        {profiles.length > 0 && (
+          <label className="field full">Sign in with
+            <select value={profileId} onChange={(e) => setProfileId(e.target.value)}>
+              <option value="">No sign-in</option>
+              {profiles.map((p) => <option key={p.id} value={p.id}>{p.name} ({p.hosts.join(', ')})</option>)}
+            </select>
+            {profile && (
+              <span className="hint" style={{ fontWeight: 400 }}>
+                {unfit.length
+                  ? <b>Not for {unfit.map(hostOf).join(', ')}: remove {unfit.length === 1 ? 'it' : 'them'} or pick another profile.</b>
+                  : `Every scan signs in${profile.summary.username ? ` as ${profile.summary.username}` : ''}. The login page's host must be authorized too.`}
+              </span>
+            )}
+          </label>
+        )}
+        <div className="full row row-wrap"><SpeedFields idPrefix="group-speed" value={speed} onChange={setSpeed} limits={limits} compact /></div>
         <div className="full group-opts">
           <label className="field">Crawl depth<input type="number" min={0} max={10} value={depth} onChange={(e) => setDepth(Number(e.target.value))} /></label>
           <label className="field">Pages per target<input type="number" min={1} max={2000} value={pages} onChange={(e) => setPages(Number(e.target.value))} /></label>

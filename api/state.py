@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -27,7 +28,17 @@ from detection import Finding, cvss, reverify
 from detection.aggregation import find_fingerprint, normalize
 from detection.api_coverage import API_COVERAGE_LABELS, ApiCoverage
 from detection.api_coverage import measure as measure_api_coverage
+from detection.attack import LOCATIONS as _LOCATIONS
+from detection.attack import SCAN_ATTACK
 from detection.attribution import attribute
+from detection.catalog import ACTIVE as ACTIVE_STAGE
+from detection.catalog import (
+    NEEDS_BROWSER,
+    NEEDS_DESTRUCTIVE,
+    NEEDS_OAST,
+    post_scan_step,
+)
+from detection.checks._browser import SCAN_BROWSER_CONCURRENCY, browser_concurrency
 from detection.checks.dependencies import observed_components
 from detection.engine import Severity
 from detection.intel import load_feed_from_repository, set_feed_provider
@@ -40,6 +51,7 @@ from detection.provenance import gate_by_evidence
 from detection.responder import CATCH_ALL_PROBE_PATH, is_application, same_page
 from detection.retry import RetryingProber, ThrottleStats
 from detection.signed_in import signed_in_view, views_differ
+from detection.wire import SCAN_ACTIVE_CONCURRENCY, active_concurrency
 from integrations import NotificationRule, Notifier, finding_to_dict
 from oast import DbCollaborator
 from recon.cloud_storage import probe_cloud_storage
@@ -123,9 +135,11 @@ from scanner.websocket import (
     ws_endpoint,
 )
 from scheduling import Schedule, ScheduleSpec
+from scheduling.window import ScanWindow
 from storage import Database, Repository
 
 from . import library_cdn_setting, related_hosts
+from . import policies as scan_policies
 from .auth_identity import IdentityMixin
 
 # Legacy home of dynamic / allow_destructive / profile: the scan's ``result`` JSON
@@ -202,6 +216,73 @@ def browser_checks_enabled() -> bool:
     storage, postMessage): when Playwright is installed, unless
     ``DAST_BROWSER_CHECKS=0``. They add about a second per page they render."""
     return os.environ.get("DAST_BROWSER_CHECKS", "1").strip() != "0" and dom_available()
+
+
+_REQUEST_BUDGET_DEFAULT = 25000
+#: Held back before a scan window closes, for re-verification and the result.
+_WINDOW_RESERVE_S = 120.0
+
+
+def scan_limits() -> dict[str, int]:
+    """This deployment's defaults and ceilings for a scan's speed settings
+    (api/schemas.py ScanSpeedIn). The time limit cannot exceed the deployment's: the
+    queue's job timeout is set once per worker from it (``job_timeout_seconds``), so
+    a longer scan would be killed mid-pass. The request budget may go up to
+    ``DAST_SCAN_REQUEST_BUDGET_MAX`` (default ten times the default budget)."""
+    from detection.wire import _MAX_ACTIVE_CONCURRENCY
+
+    budget = max(1, _env_int("DAST_SCAN_REQUEST_BUDGET", _REQUEST_BUDGET_DEFAULT))
+    minutes = max(5, scan_timeout_seconds() // 60)
+    return {
+        "concurrency_default": active_concurrency(),
+        "browser_concurrency_default": browser_concurrency(),
+        "concurrency_max": _MAX_ACTIVE_CONCURRENCY,
+        "time_limit_minutes_default": minutes,
+        "time_limit_minutes_max": minutes,
+        "request_budget_default": budget,
+        "request_budget_max": max(budget, _env_int("DAST_SCAN_REQUEST_BUDGET_MAX",
+                                                   budget * 10)),
+    }
+
+
+def speed_problems(speed: dict | None) -> list[str]:
+    """Why ``speed`` exceeds this deployment's ceilings, one sentence each."""
+    if not speed:
+        return []
+    limits = scan_limits()
+    out: list[str] = []
+    minutes = speed.get("time_limit_minutes")
+    if minutes is not None and minutes > limits["time_limit_minutes_max"]:
+        out.append(f"time_limit_minutes is at most {limits['time_limit_minutes_max']} on this "
+                   "deployment (DAST_SCAN_TIMEOUT_SECONDS sets it)")
+    budget = speed.get("request_budget")
+    if budget is not None and budget > limits["request_budget_max"]:
+        out.append(f"request_budget is at most {limits['request_budget_max']} on this "
+                   "deployment (DAST_SCAN_REQUEST_BUDGET_MAX sets it)")
+    return out
+
+
+def time_limit_seconds(speed: dict | None) -> int:
+    """A scan's probing time limit: its own, never above the deployment's."""
+    ceiling = scan_timeout_seconds()
+    minutes = (speed or {}).get("time_limit_minutes")
+    return min(ceiling, int(minutes) * 60) if minutes else ceiling
+
+
+def crawl_seconds(speed: dict | None) -> int:
+    """The crawl's share: a third of a scan's own time limit, when it has one."""
+    if (speed or {}).get("time_limit_minutes"):
+        return min(crawl_timeout_seconds(), max(60, time_limit_seconds(speed) // 3))
+    return crawl_timeout_seconds()
+
+
+def request_budget(speed: dict | None) -> int:
+    """A scan's request budget: its own (capped at today's maximum, which may have
+    been lowered since a schedule saved it), else the deployment's default."""
+    limits = scan_limits()
+    own = (speed or {}).get("request_budget")
+    return min(int(own), limits["request_budget_max"]) if own else limits[
+        "request_budget_default"]
 
 
 def post_pass_timeout_seconds() -> int:
@@ -454,6 +535,21 @@ _MANUAL_ONLY_COVERAGE = (
 )
 
 
+def _manual_only_scope() -> tuple[frozenset[str], ...]:
+    """The catalog checks each ``_MANUAL_ONLY_COVERAGE`` entry is the manual half of,
+    in the same order: a scan whose policy includes none of them was never meant to
+    test that category, so the reminder would only be noise."""
+    from detection.catalog import entries
+
+    every = entries()
+    return (
+        frozenset(e.id for e in every if e.owasp_category == "A07"),
+        frozenset(e.id for e in every if e.owasp_category == "A04"),
+        frozenset(e.id for e in every if {"CWE-502", "CWE-347"} & set(e.cwes)),
+        frozenset({"vertical-privilege-escalation"}),
+    )
+
+
 def _passive_only() -> list:
     from detection.checks import SecurityHeadersCheck
 
@@ -469,6 +565,31 @@ def _as_tx(resp: Any, url: str) -> HttpTransaction:
         elapsed_ms = 0.0
     return HttpTransaction("GET", url, resp.status_code, dict(resp.headers), resp.text,
                            elapsed_ms)
+
+
+#: The estimate waits for this share of the work and this much time: the first units
+#: (passive pages, cheap site checks) say little about how long the rest will take.
+_ESTIMATE_MIN_SHARE = 0.05
+_ESTIMATE_MIN_SECONDS = 30.0
+
+
+def _estimate(record: ScanRecord, done: int, total: int, elapsed: float) -> dict[str, Any]:
+    """Time left in a phase, for the progress display: extrapolated from the units
+    done so far, and never past the scan's own deadline, which is exact. Before
+    there is enough to extrapolate from, only the deadline is given."""
+    out: dict[str, Any] = {}
+    deadline = record.deadline_at
+    if deadline is not None:
+        out["deadline_at"] = deadline.isoformat()
+    if total <= 0 or done <= 0 or done >= total:
+        return out
+    if done / total < _ESTIMATE_MIN_SHARE or elapsed < _ESTIMATE_MIN_SECONDS:
+        return out
+    left = elapsed / done * (total - done)
+    if deadline is not None:
+        left = min(left, max(0.0, (deadline - _utcnow()).total_seconds()))
+    out["eta_seconds"] = round(left)
+    return out
 
 
 def _severity_counts(findings: list[Finding]) -> dict[str, int]:
@@ -499,6 +620,22 @@ def rule_from_dict(d: dict) -> ScopeRule:
 
 
 @dataclass
+class SignIn:
+    """How signing in went (``AppState._sign_in``). ``authenticated`` is None when the
+    scan carries no credentials at all."""
+
+    authenticated: bool | None
+    detail: str | None
+    oauth: Any = None
+    dynamic: Any = None
+    digest: Any = None
+
+    @property
+    def failed(self) -> bool:
+        return self.authenticated is False
+
+
+@dataclass
 class ScanRecord:
     id: str
     seed_url: str
@@ -508,10 +645,33 @@ class ScanRecord:
     active: bool = True
     dynamic: bool = False
     allow_destructive: bool = False
-    # Scan profile: "deep" (full catalog, default) or "light" (recon + config +
-    # passive disclosure only — fast, non-intrusive). Maps to the evaluation
-    # checklist's Light/Deep columns.
+    # The scan policy's id (api/policies.py): "deep" (full catalog, default),
+    # "light" (recon + config + passive disclosure only), another built-in, or a
+    # custom policy. The field keeps its old name so every stored scan stays valid.
     profile: str = "deep"
+    #: The policy ``profile`` named, resolved when the scan starts (runtime only).
+    policy: scan_policies.Policy | None = None
+    #: Speed and limit settings this scan was started with (ScanSpeedIn fields that
+    #: were set: concurrency, browser_concurrency, time_limit_minutes, request_budget).
+    speed: dict | None = None
+    #: When the probing deadline falls (runtime only): the progress estimate's bound.
+    deadline_at: datetime | None = None
+    #: A retest: the scan whose open findings this one re-runs (``_retest_plan``).
+    retest_of: str | None = None
+    #: What the retest set out to do, for its result (runtime only).
+    retest_summary: dict | None = None
+    #: Inputs the active pass left out, by reason (runtime only; the engine's counts).
+    inputs_left_out: dict[str, int] = field(default_factory=dict)
+    #: When the target may be scanned (scheduling/window.py ScanWindow fields + the
+    #: ``continue_next`` flag), or None for any time.
+    window: dict | None = None
+    #: A continuation: the stopped scan whose untested work this one carries on.
+    continues: str | None = None
+    #: Runtime only: when the window this run started in closes (it bounds the
+    #: deadline), whether the run was cut by it, and what a continuation set out to do.
+    window_closes_at: datetime | None = None
+    window_cut: bool = False
+    continue_summary: dict | None = None
     auth_headers: dict[str, str] | None = None  # static auth (bearer / API key / Basic)
     # The same fixed credential carried elsewhere: an API key in the URL
     # (``?api_key=…``) or in a cookie, which is how a fair number of APIs do it.
@@ -924,6 +1084,10 @@ class AppState(IdentityMixin):
             profile=str(pick("profile", "deep") or "deep"),
             exclude_paths=d.get("exclude_paths"),
             additional_origins=d.get("additional_origins") or None,
+            speed=d.get("speed") or None,
+            retest_of=d.get("retest_of"),
+            window=d.get("window") or None,
+            continues=d.get("continues"),
             owner=d.get("owner"),
             workspace_id=d.get("workspace_id"),
             asset_id=d.get("asset_id"),
@@ -1102,6 +1266,10 @@ class AppState(IdentityMixin):
         site_type: str = "web",
         endpoint_filter: list[dict] | None = None,
         additional_origins: list[str] | None = None,
+        speed: dict | None = None,
+        retest_of: str | None = None,
+        window: dict | None = None,
+        continues: str | None = None,
     ) -> ScanRecord:
         """Create (and persist) a queued scan.
 
@@ -1175,6 +1343,10 @@ class AppState(IdentityMixin):
             rate_limit_rps=rate_limit_rps,
             exclude_paths=exclude_paths,
             additional_origins=list(dict.fromkeys(additional_origins or [])) or None,
+            speed={k: v for k, v in (speed or {}).items() if v is not None} or None,
+            retest_of=retest_of,
+            window=dict(window) if window else None,
+            continues=continues,
             saved_target_id=saved_target_id,
             api_definition=api_definition,
             api_summary=api_summary,
@@ -1202,6 +1374,10 @@ class AppState(IdentityMixin):
                 "profile": record.profile,
                 "exclude_paths": exclude_paths,
                 "additional_origins": record.additional_origins,
+                "speed": record.speed,
+                "retest_of": record.retest_of,
+                "window": record.window,
+                "continues": record.continues,
                 "saved_target_id": saved_target_id,
                 "api_definition": api_summary,
                 "site_type": site_type,
@@ -1409,10 +1585,10 @@ class AppState(IdentityMixin):
             creds["secondary_login"] = asdict(secondary_login)
         return creds
 
-    def target_scan_kwargs(self, target: dict) -> dict[str, Any]:
-        """``create_scan`` keyword arguments that reproduce a saved target: its scan
-        settings, decrypted credentials and API definition."""
-        creds = self.repo.get_target_credentials(target["id"])
+    @staticmethod
+    def credentials_kwargs(creds: dict) -> dict[str, Any]:
+        """``create_scan`` credential arguments from a stored credential set (a saved
+        target's or a sign-in profile's, decrypted)."""
         login = digest = None
         login_dict = creds.get("login")
         if login_dict:
@@ -1424,6 +1600,43 @@ class AppState(IdentityMixin):
         oauth = creds.get("oauth")
         dynamic = creds.get("dynamic_token")
         return {
+            "auth_headers": dict(creds["auth_headers"]) if creds.get("auth_headers") else None,
+            "login": login,
+            "digest": digest,
+            "oauth": OAuth2Config(**oauth) if oauth else None,
+            "dynamic_token": DynamicTokenConfig(**dynamic) if dynamic else None,
+            "secondary_login": FormLoginConfig(**secondary) if secondary else None,
+        }
+
+    def profile_scan_kwargs(self, profile_id: str, seed_url: str) -> dict[str, Any]:
+        """The credentials of sign-in profile ``profile_id`` for a scan of ``seed_url``.
+        Raises KeyError for an unknown profile and ValueError when the target's host
+        is not one the profile may be used for."""
+        import fnmatch
+
+        profile = self.repo.get_sign_in_profile(profile_id)
+        if profile is None:
+            raise KeyError(profile_id)
+        host = (host_of(seed_url) or "").lower()
+        if not any(fnmatch.fnmatch(host, p.lower()) for p in profile["hosts"]):
+            raise ValueError(f"sign-in profile {profile['name']!r} may not be used for {host} "
+                             f"(it is for {', '.join(profile['hosts'])})")
+        return self.credentials_kwargs(self.repo.get_sign_in_profile_credentials(profile_id))
+
+    def target_scan_kwargs(self, target: dict) -> dict[str, Any]:
+        """``create_scan`` keyword arguments that reproduce a saved target: its scan
+        settings, decrypted credentials (or its sign-in profile's) and API definition."""
+        if target.get("sign_in_profile_id"):
+            creds_kwargs = self.profile_scan_kwargs(target["sign_in_profile_id"],
+                                                    target["seed_url"])
+            # The target's own second account (authorization checks) still applies.
+            own = self.credentials_kwargs(self.repo.get_target_credentials(target["id"]))
+            if own["secondary_login"] is not None:
+                creds_kwargs["secondary_login"] = own["secondary_login"]
+        else:
+            creds_kwargs = self.credentials_kwargs(
+                self.repo.get_target_credentials(target["id"]))
+        return {
             "max_depth": target["max_depth"],
             "max_pages": target["max_pages"],
             "active": target["active"],
@@ -1433,16 +1646,13 @@ class AppState(IdentityMixin):
             "rate_limit_rps": target["rate_limit_rps"],
             "exclude_paths": list(target.get("exclude_paths") or []) or None,
             "workspace_id": target.get("workspace_id"),
-            "auth_headers": dict(creds["auth_headers"]) if creds.get("auth_headers") else None,
-            "login": login,
-            "digest": digest,
-            "oauth": OAuth2Config(**oauth) if oauth else None,
-            "dynamic_token": DynamicTokenConfig(**dynamic) if dynamic else None,
-            "secondary_login": FormLoginConfig(**secondary) if secondary else None,
+            **creds_kwargs,
             "api_definition": self.repo.get_target_api_definition(target["id"]),
             "site_type": target.get("site_type") or "web",
             "endpoint_filter": list(target.get("endpoint_filter") or []) or None,
             "additional_origins": list(target.get("additional_origins") or []) or None,
+            "speed": dict(target.get("speed") or {}) or None,
+            "window": dict(target.get("window") or {}) or None,
             "saved_target_id": target["id"],
         }
 
@@ -1459,7 +1669,11 @@ class AppState(IdentityMixin):
         definition cannot be parsed."""
         kwargs = self.target_scan_kwargs(target)
         for key, value in (overrides or {}).items():
-            if value is not None:
+            if key == "speed" and value:
+                # This run's speed fields over the target's: overriding the time
+                # limit keeps the target's concurrency.
+                kwargs["speed"] = {**(kwargs.get("speed") or {}), **value}
+            elif value is not None:
                 kwargs[key] = value
         record = self.create_scan(target["seed_url"], owner=owner, **kwargs)
         self.audit.record(
@@ -1753,6 +1967,117 @@ class AppState(IdentityMixin):
         self.audit.record("suppression_rule.deleted", actor=actor, rule_id=rule_id)
         return True
 
+    # ------------------------------------------------------------ scan policies
+    def resolve_policy(self, policy_id: str | None) -> scan_policies.Policy | None:
+        """The built-in or custom policy with this id, or None. An empty id is the
+        default (full) policy, as an empty ``profile`` always was."""
+        policy_id = (policy_id or scan_policies.FULL).strip()
+        found = scan_policies.builtin(policy_id)
+        if found is not None or not scan_policies.is_custom_id(policy_id):
+            return found
+        row = self.repo.get_policy(policy_id)
+        return scan_policies.custom_from_row(row) if row is not None else None
+
+    def list_policies(self) -> list[scan_policies.Policy]:
+        """Built-in policies in their fixed order, then custom ones by name."""
+        return [*scan_policies.builtin_policies(),
+                *(scan_policies.custom_from_row(r) for r in self.repo.list_policies())]
+
+    def policy_name(self, policy_id: str | None) -> str:
+        policy = self.resolve_policy(policy_id)
+        return policy.name if policy is not None else str(policy_id or "")
+
+    @staticmethod
+    def _policy_runs(record: ScanRecord, check_id: str) -> bool:
+        """Whether the scan's policy lets ``check_id`` (a catalog id) run. A record
+        whose policy was never resolved (a test driving a step directly) runs it."""
+        policy = record.policy
+        return policy is None or check_id in policy.enabled()
+
+    @staticmethod
+    def _policy_includes(
+        record: ScanRecord, *, ids: tuple[str, ...] = (), needs: str | None = None,
+        stages: tuple[str, ...] = (),
+    ) -> bool:
+        """Whether the scan's policy includes any of ``ids``, any check that needs
+        ``needs``, or any check in ``stages``. A full or unresolved policy includes
+        everything, so a full scan words its warnings exactly as before."""
+        policy = record.policy
+        if policy is None or policy.is_full:
+            return True
+        from detection.catalog import catalog
+
+        cat = catalog()
+        for check_id in policy.enabled():
+            entry = cat.get(check_id)
+            if check_id in ids or (entry is not None and (
+                    (needs is not None and needs in entry.needs)
+                    or any(s in entry.stages for s in stages))):
+                return True
+        return False
+
+    @staticmethod
+    def _policy_checks(record: ScanRecord) -> frozenset[str] | None:
+        """The engine's check filter: None for a full policy, so a full scan builds
+        exactly the catalog it always did."""
+        policy = record.policy
+        if policy is None or policy.is_full:
+            return None
+        return policy.enabled()
+
+    def _policy_name_taken(self, name: str, except_id: str | None = None) -> bool:
+        wanted = name.strip().casefold()
+        return any(p.name.strip().casefold() == wanted and p.id != except_id
+                   for p in self.list_policies())
+
+    def create_policy(
+        self, *, name: str, description: str, checks: list[str], include_new: bool,
+        base: str | None, actor: str, attack: dict | None = None,
+    ) -> scan_policies.Policy:
+        """Save a custom policy. The caller has validated the check ids and name."""
+        row = self.repo.create_policy({
+            "id": scan_policies.new_custom_id(), "name": name.strip(),
+            "description": description.strip(), "base": base,
+            "checks": sorted(set(checks)), "known": sorted(scan_policies.catalog_ids()),
+            "include_new": include_new, "attack": attack or None, "created_by": actor,
+        })
+        self.audit.record("policy.created", actor=actor, policy_id=row["id"],
+                          name=row["name"], checks=len(row["checks"]))
+        return scan_policies.custom_from_row(row)
+
+    def update_policy(
+        self, policy_id: str, *, actor: str, name: str | None = None,
+        description: str | None = None, checks: list[str] | None = None,
+        include_new: bool | None = None, attack: dict | None = None,
+        set_attack: bool = False,
+    ) -> scan_policies.Policy | None:
+        changes: dict[str, Any] = {}
+        if set_attack:
+            changes["attack"] = attack or None
+        if name is not None:
+            changes["name"] = name.strip()
+        if description is not None:
+            changes["description"] = description.strip()
+        if checks is not None:
+            # Re-saving the ticks is a decision about today's catalog: a check that
+            # was new and unticked is now one the author turned off.
+            changes["checks"] = sorted(set(checks))
+            changes["known"] = sorted(scan_policies.catalog_ids())
+        if include_new is not None:
+            changes["include_new"] = include_new
+        row = self.repo.update_policy(policy_id, **changes)
+        if row is None:
+            return None
+        self.audit.record("policy.updated", actor=actor, policy_id=policy_id,
+                          fields=sorted(changes))
+        return scan_policies.custom_from_row(row)
+
+    def delete_policy(self, policy_id: str, actor: str) -> bool:
+        if not self.repo.delete_policy(policy_id):
+            return False
+        self.audit.record("policy.deleted", actor=actor, policy_id=policy_id)
+        return True
+
     def finding_history(self, fingerprint: str) -> list[dict]:
         """Triage verdicts and retest outcomes for one fingerprint, merged newest
         first. Each entry carries ``kind`` = "triage" | "retest"."""
@@ -1908,6 +2233,8 @@ class AppState(IdentityMixin):
                 "rate_limit_rps": d.get("rate_limit_rps"),
                 "exclude_paths": list(d.get("exclude_paths") or []),
                 "additional_origins": list(d.get("additional_origins") or []),
+                "speed": dict(d.get("speed") or {}) or None,
+                "window": dict(d.get("window") or {}) or None,
             },
             enabled=d["enabled"],
             next_run_at=d["next_run_at"],
@@ -1957,6 +2284,8 @@ class AppState(IdentityMixin):
             exclude_paths=list(cfg.get("exclude_paths") or []) or None,
             target_id=target_id,
             additional_origins=list(cfg.get("additional_origins") or []) or None,
+            speed=dict(cfg.get("speed") or {}) or None,
+            window=dict(cfg.get("window") or {}) or None,
         )
         sched = self._schedule_from_row(self.repo.get_schedule(row["id"]) or row)
         self.schedules[sched.id] = sched
@@ -2011,6 +2340,10 @@ class AppState(IdentityMixin):
             updates["rate_limit_rps"] = fields["rate_limit_rps"]
         if "exclude_paths" in fields:
             updates["exclude_paths"] = list(fields["exclude_paths"] or []) or None
+        if "speed" in fields:
+            updates["speed"] = dict(fields["speed"] or {}) or None
+        if "window" in fields:
+            updates["window"] = dict(fields["window"] or {}) or None
         if updates:
             self.repo.update_schedule(schedule_id, **updates)
             self.audit.record(
@@ -2071,9 +2404,14 @@ class AppState(IdentityMixin):
                     rate_limit_rps=d.get("rate_limit_rps"),
                     exclude_paths=d.get("exclude_paths") or None,
                     additional_origins=d.get("additional_origins") or None,
+                    speed=d.get("speed") or None,
+                    window=d.get("window") or None,
                     owner=d.get("owner"),
                     workspace_id=d.get("workspace_id"),
                 )
+            if self.hold_for_window(record):
+                fired.append(record.id)
+                continue  # the scheduler tick releases it when the window opens
             run(record)
             self.audit.record(
                 "schedule.fired", schedule_id=d["id"], scan_id=record.id,
@@ -2125,7 +2463,12 @@ class AppState(IdentityMixin):
         now = now or _utcnow()
         if not self.repo.acquire_lease("scheduler", holder, ttl_seconds, now):
             return None
-        return self.run_due_schedules(now=now, dispatch=dispatch)
+        fired = self.run_due_schedules(now=now, dispatch=dispatch)
+        run = dispatch or self.launch
+        for record in self.release_waiting_scans(now):
+            run(record)
+            fired.append(record.id)
+        return fired
 
     def stored_login(self, scan_id: str) -> dict | None:
         """The persisted (encrypted-at-rest) login config for a scan, as a dict.
@@ -2254,6 +2597,43 @@ class AppState(IdentityMixin):
                 "(e.g. Cloudflare 520: the origin dropped or refused the request) instead "
                 "of the application. Those probes tested the CDN, not the app."
             )
+        policy = record.policy
+        if policy is not None and not policy.is_full:
+            ran = len(policy.enabled())
+            total = len(scan_policies.catalog_ids())
+            warnings.append(
+                f"The scan policy “{policy.name}” includes {ran} of the {total} checks. "
+                f"The other {total - ran} were left out by the policy, so the issue types "
+                "they test were not looked for: a clean result covers only what the "
+                "policy includes."
+                if ran else
+                f"The scan policy “{policy.name}” runs no checks: the target was "
+                "crawled and mapped, and nothing was tested for vulnerabilities."
+            )
+        attack = policy.attack if policy is not None else None
+        if attack is not None and attack.narrows:
+            left = record.inputs_left_out or {}
+            parts = []
+            if left.get("inputs_location_skipped"):
+                parts.append(f"{left['inputs_location_skipped']} in locations it does not "
+                             "attack (" + ", ".join(sorted(
+                                 set(_LOCATIONS) - set(attack.locations or _LOCATIONS)))
+                             + ")")
+            if left.get("inputs_page_capped"):
+                parts.append(f"{left['inputs_page_capped']} over its limit of "
+                             f"{attack.max_inputs_per_page} inputs per page")
+            if attack.route_samples and left.get("inputs_route_repeats"):
+                parts.append(f"{left['inputs_route_repeats']} further instances of routes "
+                             f"it samples {attack.route_samples} of")
+            if attack.header_endpoints is not None and left.get("inputs_capped"):
+                parts.append(f"{left['inputs_capped']} header inputs past its "
+                             f"{attack.header_endpoints} endpoints")
+            if parts:
+                warnings.append(
+                    f"The scan policy “{policy.name}” attacks fewer inputs than were "
+                    "found: " + "; ".join(parts) + ". Those inputs were not tested, so a "
+                    "clean result says nothing about them."
+                )
         if not record.active:
             warnings.append(
                 "Passive scan only — no payloads were sent, so injection classes "
@@ -2360,7 +2740,10 @@ class AppState(IdentityMixin):
                 "supply a bypass cookie/header) and re-run."
             )
 
-        if not record.allow_destructive:
+        # A warning that names checks applies only when the scan's policy includes
+        # them: a focused policy that left them out was never going to run them.
+        if not record.allow_destructive and self._policy_includes(
+                record, needs=NEEDS_DESTRUCTIVE):
             warnings.append(
                 "Checks that send logins or change data were not run (destructive checks "
                 "off): default credentials, user enumeration, account lockout, OTP rate "
@@ -2369,8 +2752,16 @@ class AppState(IdentityMixin):
                 "(change-password, sign-up). Enable destructive checks against a test "
                 "account to cover them."
             )
+        elif not record.allow_destructive and self._policy_includes(
+                record, stages=(ACTIVE_STAGE,)):
+            warnings.append(
+                "The fields of forms that set a password (change-password, sign-up) were "
+                "not tested (destructive checks off): testing them changes the account. "
+                "Enable destructive checks against a test account to cover them."
+            )
 
-        if not self.oast_status(record)["reachable_by_target"]:
+        if not self.oast_status(record)["reachable_by_target"] and self._policy_includes(
+                record, needs=NEEDS_OAST, ids=("xxe",)):
             warnings.append(
                 "Out-of-band checks (blind SSRF, blind RCE, blind SQLi, remote file "
                 "inclusion, blind XXE) were not run: "
@@ -2395,7 +2786,8 @@ class AppState(IdentityMixin):
                 "rendering for single-page applications. WebSocket endpoints are only "
                 "observed in this mode, so WebSocket security was not tested."
             )
-        if record.active and not record.imported_inputs and not browser_checks_enabled():
+        if (record.active and not record.imported_inputs and not browser_checks_enabled()
+                and self._policy_includes(record, needs=NEEDS_BROWSER)):
             warnings.append(
                 "No browser was available to the scan (Playwright is not installed, or "
                 "DAST_BROWSER_CHECKS=0), so the checks that run the page's own script "
@@ -2419,7 +2811,10 @@ class AppState(IdentityMixin):
         # Categories no automated DAST can prove on its own — stated explicitly so a
         # clean report is not mistaken for full coverage of them. These require manual,
         # human-driven testing.
-        warnings.extend(_MANUAL_ONLY_COVERAGE)
+        warnings.extend(
+            text for text, scope in zip(_MANUAL_ONLY_COVERAGE, _manual_only_scope(), strict=True)
+            if self._policy_includes(record, ids=tuple(scope))
+        )
         return warnings
 
     def oast_status(self, record: ScanRecord) -> dict[str, Any]:
@@ -2513,6 +2908,9 @@ class AppState(IdentityMixin):
         if current is None:
             return None
         baseline_partial = False
+        if baseline_id is None and (current.get("retest_of") or current.get("continues")):
+            # A retest or a continuation is judged against the scan it carries on.
+            baseline_id = current.get("retest_of") or current["continues"]
         if baseline_id is None:
             baseline_id = self._auto_baseline(current)
             if baseline_id is None:
@@ -2627,12 +3025,274 @@ class AppState(IdentityMixin):
         for s in self.repo.list_scans():
             if s["id"] == cur_id or s.get("target") != target or s.get("status") not in statuses:
                 continue
+            if s.get("retest_of") or s.get("continues"):
+                continue  # it re-ran part of a scan: no baseline for a whole one
             t = s.get("finished_at") or s.get("created_at")
             if cur_time is not None and t is not None and t >= cur_time:
                 continue  # only strictly-earlier scans
             if best_id is None or (t is not None and (best_time is None or t > best_time)):
                 best_id, best_time = s["id"], t
         return best_id
+
+    # ------------------------------------------------------- scan windows
+    def hold_for_window(self, record: ScanRecord, now: datetime | None = None) -> bool:
+        """Park a scan whose window is closed: status "waiting" until it opens, when
+        the scheduler tick releases it (``release_waiting_scans``). False when it may
+        run now."""
+        window = ScanWindow.from_dict(record.window)
+        now = now or _utcnow()
+        if window is None or window.is_open(now):
+            return False
+        opens = window.next_open(now)
+        record.status = "waiting"
+        record.result = {"phase": "waiting", "not_before": opens.isoformat(),
+                         "window": window.describe()}
+        self.repo.update_scan(record.id, status="waiting", result=record.result)
+        self.audit.record("scan.waiting", scan_id=record.id, target=record.target,
+                          not_before=opens.isoformat())
+        return True
+
+    def release_waiting_scans(self, now: datetime | None = None) -> list[ScanRecord]:
+        """Waiting scans whose window has opened, marked queued, to be dispatched."""
+        now = now or _utcnow()
+        released: list[ScanRecord] = []
+        for d in self.repo.list_scans():
+            if d.get("status") != "waiting":
+                continue
+            raw = (d.get("result") or {}).get("not_before")
+            try:
+                due = raw is None or datetime.fromisoformat(str(raw)) <= now
+            except ValueError:
+                due = True
+            if not due:
+                continue
+            self.repo.update_scan(d["id"], status="queued")
+            record = self.load_scan_for_run(d["id"])
+            if record is not None:
+                record.status = "queued"
+                released.append(record)
+        return released
+
+    def _window_left(self, record: ScanRecord, reserve: float = _WINDOW_RESERVE_S) -> float:
+        """Seconds until the scan's window closes, less ``reserve`` for re-verification
+        and the result; infinity when it has no window. Records when it closes."""
+        window = ScanWindow.from_dict(record.window)
+        now = _utcnow()
+        closes = window.closes_at(now) if window is not None else None
+        if closes is None:
+            return float("inf")
+        record.window_closes_at = closes
+        return max(0.0, (closes - now).total_seconds() - reserve)
+
+    def same_scan_kwargs(self, old: ScanRecord, owner: str | None) -> dict[str, Any]:
+        """What a rerun, retest or continuation of ``old`` starts with: its target,
+        settings and credentials. Destructive checks are not carried over by a rerun
+        or retest (opted into again); a continuation keeps them (it is the same scan)."""
+        return {
+            "max_depth": old.max_depth, "max_pages": old.max_pages, "active": old.active,
+            "dynamic": old.dynamic, "profile": old.profile,
+            "auth_headers": old.auth_headers, "auth_query": old.auth_query,
+            "auth_cookies": old.auth_cookies, "login": old.login, "digest": old.digest,
+            "oauth": old.oauth, "dynamic_token": old.dynamic_token,
+            "secondary_login": old.secondary_login, "api_definition": old.api_definition,
+            "saved_target_id": old.saved_target_id, "owner": owner,
+            "workspace_id": old.workspace_id, "rate_limit_rps": old.rate_limit_rps,
+            "speed": old.speed, "window": old.window, "exclude_paths": old.exclude_paths,
+            "additional_origins": old.additional_origins,
+        }
+
+    def has_work_left(self, scan: dict) -> bool:
+        """Whether a stopped scan left inputs or passes unfinished."""
+        result = scan.get("result") or {}
+        if result.get("inputs_untested"):
+            return True
+        return any(p.get("state") != "done" for p in result.get("passes") or [])
+
+    def create_continuation(self, scan_id: str, owner: str | None) -> ScanRecord:
+        """A scan that carries on what ``scan_id`` did not finish (``_continue_plan``):
+        same target, settings, login and window. Waits for its window if closed."""
+        old = self.load_scan_for_run(scan_id)
+        if old is None:
+            raise KeyError(scan_id)
+        kwargs = self.same_scan_kwargs(old, owner)
+        record = self.create_scan(old.seed_url, **kwargs, continues=scan_id,
+                                  allow_destructive=old.allow_destructive)
+        self.audit.record("scan.continued", scan_id=record.id, continues=scan_id,
+                          target=record.target, actor=owner)
+        return record
+
+    def _continue_in_next_window(self, record: ScanRecord) -> None:
+        """A scan its window closed on, with ``continue_next``: queue a continuation
+        for the next opening. Never fails the scan."""
+        if not record.window_cut or record.status != "stopped":
+            return
+        if not (record.window or {}).get("continue_next", True):
+            return
+        try:
+            if not self.has_work_left(self.repo.get_scan(record.id) or {}):
+                return
+            follow = self.create_continuation(record.id, record.owner)
+            self.hold_for_window(follow)
+        except Exception as exc:  # noqa: BLE001 — the stopped scan is saved and done
+            self.audit.record("scan.continue_failed", scan_id=record.id,
+                              error=f"{type(exc).__name__}: {exc}")
+
+    def _continue_plan(self, record: ScanRecord) -> bool:
+        """Turn a continuation into a scan of what its source did not finish: the
+        inputs its active pass did not reach, on the pages it found, with no crawl.
+        A source stopped during the crawl (no pages recorded) is scanned in full
+        again. False when nothing is left."""
+        source_id = record.continues or ""
+        source = self.repo.get_scan(source_id) or {}
+        result = source.get("result") or {}
+        endpoints = [str(u) for u in result.get("endpoints_tested") or []]
+        unfinished = [str(p.get("pass")) for p in result.get("passes") or []
+                      if p.get("state") != "done"]
+        if not endpoints:
+            record.continue_summary = {"of": source_id, "mode": "full",
+                                       "reason": "it stopped before its crawl finished"}
+            return True
+        untested = {tuple(k) for k in result.get("inputs_untested") or []
+                    if isinstance(k, list | tuple) and len(k) == 3}
+        inputs = [i for i in self.repo.get_inputs(source_id)
+                  if (canonical_endpoint(i.url), str(i.location), i.name) in untested]
+        if not inputs and not (set(unfinished) - {"active"}):
+            return False
+        record.imported_inputs = inputs
+        record.imported_endpoints = endpoints
+        record.continue_summary = {"of": source_id, "mode": "rest", "inputs": len(inputs),
+                                   "pages": len(endpoints), "unfinished_passes": unfinished}
+        return True
+
+    # --------------------------------------------------------------- retests
+    def open_findings(self, scan_id: str) -> list[Finding]:
+        """The scan's findings that triage has not closed (new or confirmed), in the
+        current fingerprint shape."""
+        from reports.trends import OPEN_STATUSES
+
+        findings = normalize(self.repo.get_findings(scan_id))
+        triage = self.repo.get_triage_map([f.fingerprint for f in findings]) if findings else {}
+        return [f for f in findings
+                if str((triage.get(f.fingerprint) or {}).get("status", "new")) in OPEN_STATUSES]
+
+    def _retest_plan(self, record: ScanRecord) -> bool:
+        """Turn a retest record into a scan of only its open findings: their checks
+        (a policy of just those), their inputs and pages (no crawl). Returns False when
+        nothing is left to retest.
+
+        A retest is an ordinary scan in every other way: the same target, login and
+        session keeping, verification and evidence gate. Its diff against the scan it
+        retests then says which findings did not reproduce, and only where their check
+        ran and their page and input were tested (reports/comparability.py)."""
+        from detection.catalog import entry_for_finding
+        from scanner.inputs import InputLocation as _Loc
+
+        source = record.retest_of or ""
+        open_ = self.open_findings(source)
+        if not open_:
+            return False
+        checks: set[str] = set()
+        cannot: list[dict[str, str]] = []
+        saved = {(canonical_endpoint(i.url), str(i.location), i.name): i
+                 for i in self.repo.get_inputs(source)}
+        inputs: dict[tuple[str, str, str], InjectableInput] = {}
+        endpoints: list[str] = [record.seed_url]
+        for f in open_:
+            entry = entry_for_finding(f.check_id)
+            if entry is None:
+                cannot.append({"fingerprint": f.fingerprint, "check_id": f.check_id,
+                               "reason": "no scan check reports this kind of finding"})
+                continue
+            checks.add(entry.id)
+            pages = [f.target_url, *((f.evidence or {}).get("affected_urls") or [])]
+            if f.transaction is not None:
+                pages.append(f.transaction.url)
+            endpoints.extend(str(u) for u in pages if u)
+            if not (f.param and f.location):
+                continue
+            key = (canonical_endpoint(f.target_url), str(f.location), f.param)
+            if key in inputs:
+                continue
+            found = saved.get(key)
+            if found is None:
+                try:
+                    location = _Loc(str(f.location))
+                except ValueError:
+                    continue  # dns, tls, cloud: not an input
+                found = InjectableInput(url=f.target_url, method=f.method or "GET",
+                                        location=location, name=f.param, example_value="")
+            inputs[key] = found
+        record.policy = scan_policies.Policy(
+            id="retest", name="Retest of open findings",
+            description=f"The checks of scan {source}'s open findings, on their pages "
+            "and inputs only.",
+            group=scan_policies.GENERAL, checks=frozenset(checks),
+        )
+        record.imported_inputs = list(inputs.values())
+        record.imported_endpoints = list(dict.fromkeys(endpoints))
+        record.retest_summary = {
+            "of": source, "open_findings": len(open_), "checks": sorted(checks),
+            "inputs": len(inputs), "pages": len(record.imported_endpoints),
+            "cannot_retest": cannot,
+        }
+        return True
+
+    def _apply_retest_outcomes(self, record: ScanRecord) -> None:
+        """After a completed retest: a finding that did not reproduce, where the retest
+        really tested it, is fixed; one that did is confirmed. Anything the retest
+        could not reach keeps its verdict. Recorded in each finding's history as a
+        retest outcome. Never fails the scan."""
+        if not record.retest_of or record.status != "completed":
+            return
+        try:
+            diff = self.compute_scan_diff(record.id, baseline_id=record.retest_of)
+            if diff is None:
+                return
+            note = f"retest {record.id}"
+            for f in diff.fixed:
+                self.repo.append_retest_outcome(f.fingerprint, "absent")
+                self.set_triage(f.fingerprint, "fixed", note=f"{note}: did not reproduce",
+                                updated_by="retest")
+            for f in [*diff.unchanged, *diff.regressed]:
+                self.repo.append_retest_outcome(f.fingerprint, "still_present")
+                self.set_triage(f.fingerprint, "confirmed", note=f"{note}: reproduced",
+                                updated_by="retest")
+            if record.result is not None:
+                record.result["retest_outcome"] = {
+                    "fixed": len(diff.fixed),
+                    "still_present": len(diff.unchanged) + len(diff.regressed),
+                    "not_retested": len(diff.not_retested),
+                }
+                self.repo.update_scan(record.id, result=record.result)
+        except Exception as exc:  # noqa: BLE001 — the scan itself is saved and done
+            self.audit.record("scan.retest_outcome_failed", scan_id=record.id,
+                              error=f"{type(exc).__name__}: {exc}")
+
+    def _single_retest_refusal(self, finding: Finding, host: str,
+                               active_ids: set[str]) -> str | None:
+        """Why this one-finding retest cannot reproduce the conditions the finding was
+        found in, or None. It sends one check's probes with no credentials, so a
+        finding behind a login, or one a site-wide, multi-page or post-scan check
+        reports, would come back absent and be closed as fixed while still there."""
+        from detection.catalog import PASSIVE, entry_for_finding
+
+        entry = entry_for_finding(finding.check_id)
+        if entry is None or not (finding.check_id in active_ids or PASSIVE in entry.stages):
+            stage = "/".join(entry.stages) if entry is not None else "non-check"
+            return (f"a {stage} finding is retested by re-running its check across the "
+                    "site with the scan's login: use Retest open findings on the scan "
+                    "that found it")
+        holders = [
+            s for s in self.repo.list_scans()
+            if (s.get("target") or host_of(s.get("seed_url") or "")) == host
+            and finding.fingerprint in {f.fingerprint for f in normalize(
+                self.repo.get_findings(s["id"]))}
+        ]
+        if holders and all((s.get("result") or {}).get("authenticated") for s in holders):
+            return ("found while signed in, and this retest sends no credentials, so its "
+                    "absence would mean nothing: use Retest open findings on the scan "
+                    "that found it")
+        return None
 
     async def retest_finding(self, fingerprint: str, actor: str = "") -> dict | None:
         """Re-run the exact check for a finding and update its status: 'fixed' if it
@@ -2654,6 +3314,9 @@ class AppState(IdentityMixin):
 
         engine = build_default_engine(oast=self.oast)
         active_by_id = {c.check_id: c for c in engine.active_checks}
+        refusal = self._single_retest_refusal(target, host or "", set(active_by_id))
+        if refusal:
+            return {"fingerprint": fingerprint, "retested": False, "reason": refusal}
         results: list[Finding] = []
         try:
             async with GuardedHttpEngine(self.scope) as http:
@@ -2733,13 +3396,15 @@ class AppState(IdentityMixin):
         become thousands of DB writes. The final tick always lands.
         """
         last = {"t": 0.0}
+        started = time.monotonic()
 
         def report(done: int, total: int) -> None:
             now = time.monotonic()
             if done < total and now - last["t"] < _PROGRESS_INTERVAL_S:
                 return
             last["t"] = now
-            self._set_phase(record, phase, phase_done=done, phase_total=total, **extra)
+            self._set_phase(record, phase, phase_done=done, phase_total=total,
+                            **_estimate(record, done, total, now - started), **extra)
 
         return report
 
@@ -2832,6 +3497,13 @@ class AppState(IdentityMixin):
         rec = self.repo.get_scan(scan_id)
         if rec is None:
             return None
+        if rec.get("status") == "waiting":
+            # Nothing is running it: cancelled at once.
+            self.repo.update_scan(scan_id, status="cancelled", finished_at=_utcnow())
+            self.audit.record(
+                "scan.cancel_requested", target=rec.get("target"), scan_id=scan_id, actor=actor
+            )
+            return "cancelled"
         if rec.get("status") in {"queued", "running"}:
             self.repo.update_scan(scan_id, status="cancelling")
             self.audit.record(
@@ -3849,6 +4521,9 @@ class AppState(IdentityMixin):
         then read as if they had been checked (scan-reproducibility V17). Now an
         error, or running out of time, is recorded in ``record.post_pass_errors`` and
         becomes a coverage warning. A scope violation is never swallowed."""
+        entry = post_scan_step(name)
+        if entry is not None and not self._policy_runs(record, entry.id):
+            return default  # left out by the scan's policy, and reported as such
         remaining = budget.remaining()
         if remaining <= 0:
             record.post_pass_errors.append(f"{name}: not run, the post-scan time ran out")
@@ -3890,6 +4565,157 @@ class AppState(IdentityMixin):
                                   error=f"{type(exc).__name__}: {exc}")
         return partial
 
+    async def check_sign_in(self, record: ScanRecord) -> dict[str, Any]:
+        """Before a scan: sign in exactly as ``record``'s scan would, then fetch its
+        check page signed in and signed out and compare the two.
+
+        Answers the questions a scan otherwise answers an hour in: does the login
+        work, and can the scan tell a signed-in page from a signed-out one? If it
+        cannot, it will not notice when the session ends, and tests the rest of the
+        app signed out while reporting itself authenticated. Nothing is stored; the
+        login and the two fetches are all that is sent, through the same scope gate."""
+        from detection.signed_in import shows_login_form, similarity, views_differ
+
+        login = record.login
+        page = (login.verify_url if login is not None and login.verify_url else None) \
+            or record.seed_url
+        marker = (login.success_contains or "") if login is not None else ""
+        token = _SCAN_SCOPE.set(ScanScope(self._global_scope, self.scan_origins(record)))
+        signed_tx = anon_tx = None
+        try:
+            async with self._engine_for(record, headers=record.auth_headers or None) as engine:
+                for name, value in (record.auth_query or {}).items():
+                    engine.set_default_query_param(name, value)
+                for name, value in (record.auth_cookies or {}).items():
+                    engine.set_default_cookie(name, value, domain=record.target or "")
+                signed = await self._sign_in(record, engine, report_phase=False)
+                if signed.authenticated:
+                    signed_tx = _as_tx(await engine.get(page), page)
+            async with self._engine_for(record) as anonymous:
+                anon_tx = _as_tx(await anonymous.get(page), page)
+        finally:
+            _SCAN_SCOPE.reset(token)
+
+        def view(tx: HttpTransaction | None) -> dict[str, Any] | None:
+            if tx is None:
+                return None
+            title = re.search(r"<title[^>]*>(.*?)</title>", tx.text or "", re.I | re.S)
+            return {"status": tx.status_code,
+                    "title": " ".join(title.group(1).split())[:120] if title else "",
+                    "bytes": len(tx.text or ""), "login_form": shows_login_form(tx)}
+
+        differ = bool(signed_tx is not None and views_differ(signed_tx, anon_tx, marker))
+        signals = []
+        if login is not None and (login.login_url or "").strip():
+            login_path = urlsplit(login.login_url).path or "/"
+            signals.append(f"a redirect to the login page ({login_path})")
+            signals.append("the login form appearing on a page that did not show it")
+        signals.append("a 401 answer or a WWW-Authenticate challenge")
+        own = (login.signed_out_contains or login.signed_out_redirect) if login else None
+        if own:
+            from scanner.http_engine.session import signed_out_by_pattern
+
+            said = " or ".join(
+                f"“{v}”" for v in (login.signed_out_contains, login.signed_out_redirect) if v)
+            on_signed = (signed_tx is not None and signed_out_by_pattern(
+                signed_tx, login.signed_out_contains, login.signed_out_redirect))
+            on_anon = (anon_tx is not None and signed_out_by_pattern(
+                anon_tx, login.signed_out_contains, login.signed_out_redirect))
+            if on_signed:
+                signals.append(f"your sign-out signal {said} — but the signed-in page "
+                               "matches it too, so the scan would keep signing in again: "
+                               "make it more specific")
+            else:
+                signals.append(f"your sign-out signal {said}"
+                               + (" (the signed-out page matches it)" if on_anon else
+                                  " (the signed-out check page does not show it; it may "
+                                  "still appear on other pages)"))
+        if signed.authenticated is None:
+            verdict = ("This scan carries no credentials, so there is nothing to sign in "
+                       "with: it will test only what anyone can reach.")
+        elif not signed.authenticated:
+            verdict = f"Sign-in failed: {signed.detail}"
+        elif differ:
+            verdict = ("Signed in. The check page looks different signed in and signed "
+                       "out, so the scan will notice if the session ends and sign in again.")
+        else:
+            verdict = ("Signed in, but the check page looks the same signed out. Set a check "
+                       "page only signed-in users see, or text only it shows, or the scan "
+                       "cannot tell when it has been signed out.")
+        return {
+            "signed_in": signed.authenticated, "detail": signed.detail, "page": page,
+            "signed_in_view": view(signed_tx), "anonymous_view": view(anon_tx),
+            "distinguishable": differ,
+            "similarity": (round(similarity(signed_tx, anon_tx), 3)
+                           if signed_tx is not None and anon_tx is not None else None),
+            "sign_out_signals": signals, "verdict": verdict,
+        }
+
+    async def _sign_in(
+        self, record: ScanRecord, engine: Any, *, report_phase: bool = True
+    ) -> SignIn:
+        """Sign ``engine`` in the way ``record`` says, exactly as its scan does: the
+        scan runner calls this, and so does the pre-scan check (``check_sign_in``), so
+        what the check reports is what the scan will get. The credential is left
+        installed on ``engine``; the authenticators that can renew it are returned for
+        the session keeper."""
+        def phase() -> None:
+            if report_phase:
+                self._set_phase(record, "authenticating")
+
+        if record.oauth is not None:
+            # OAuth2 machine-to-machine: exchange credentials for a bearer token at the
+            # identity provider (scope-gated like every request) and install it on the
+            # engine. Kept to refresh the token when it expires mid-scan.
+            phase()
+            oauth_auth = OAuth2Authenticator(record.oauth)
+            auth = await oauth_auth.authenticate(engine)
+            return SignIn(auth.success, auth.detail, oauth=oauth_auth)
+        if record.dynamic_token is not None:
+            # A token minted from the API's own auth endpoint. Kept so the session
+            # keeper can re-mint it on the configured interval — which is the whole
+            # point: a static paste of the same token expires mid-scan and the rest of
+            # the run tests a logged-out API.
+            phase()
+            dynamic_auth = DynamicTokenAuthenticator(
+                replace(
+                    record.dynamic_token,
+                    cookie_domain=record.dynamic_token.cookie_domain or (record.target or ""),
+                )
+            )
+            auth = await dynamic_auth.authenticate(engine)
+            return SignIn(auth.success, auth.detail, dynamic=dynamic_auth)
+        if record.login is not None:
+            phase()
+            auth = await FormLoginAuthenticator(record.login).authenticate(engine)
+            return SignIn(auth.success, auth.detail)
+        if record.auth_headers or record.auth_query or record.auth_cookies:
+            # Static-token auth has no login step to fail, so without this a junk or
+            # expired token scans happily, gets 401/403 everywhere and still reports
+            # COMPLETED — a clean-looking result that only means "we were turned away
+            # at the door". Fail loudly instead. The credential is already installed on
+            # the engine, wherever it rides, so this one probe verifies all three
+            # carriers.
+            phase()
+            detail = await self._verify_auth_headers(engine, record.seed_url)
+            return SignIn(detail is None, detail or "the token was accepted")
+        if record.digest is not None:
+            # HTTP Digest: run the challenge-response handshake, then install the
+            # credentialed Authorization header. Digest binds the response to the
+            # nonce/method/URI and the engine has no per-request header hook, so the
+            # installed header is computed for a GET of the seed URL — valid where the
+            # server accepts nonce reuse (qop=auth); the SessionKeeper re-runs the
+            # handshake on a logged-out signal.
+            phase()
+            digest_auth = DigestAuthenticator(record.digest)
+            auth = await digest_auth.authenticate(engine)
+            if auth.success:
+                header = digest_auth.authorization_for("GET", record.seed_url)
+                if header:
+                    engine.set_default_header("Authorization", header)
+            return SignIn(auth.success, auth.detail, digest=digest_auth)
+        return SignIn(None, None)
+
     async def run_scan(self, record: ScanRecord) -> None:
         """Run ``record`` held to its own origins (:class:`ScanScope`).
 
@@ -3900,12 +4726,22 @@ class AppState(IdentityMixin):
         origin the operator can add."""
         await self._follow_own_redirect(record)
         token = _SCAN_SCOPE.set(ScanScope(self._global_scope, self.scan_origins(record)))
+        # This scan's own concurrency, for every task the run starts (detection/wire.py).
+        speed = record.speed or {}
+        active_token = SCAN_ACTIVE_CONCURRENCY.set(speed.get("concurrency"))
+        browser_token = SCAN_BROWSER_CONCURRENCY.set(speed.get("browser_concurrency"))
+        attack_token = SCAN_ATTACK.set(None)  # _run_scan sets it once the policy is known
         try:
             await self._run_scan(record)
         finally:
+            SCAN_ATTACK.reset(attack_token)
+            SCAN_BROWSER_CONCURRENCY.reset(browser_token)
+            SCAN_ACTIVE_CONCURRENCY.reset(active_token)
             _SCAN_SCOPE.reset(token)
 
     async def _run_scan(self, record: ScanRecord) -> None:
+        if self.hold_for_window(record):
+            return  # it reached the worker after its window closed: wait for the next
         pre_triage: dict[str, dict] | None = None
         record.status = "running"
         record.started_at = _utcnow()
@@ -3938,9 +4774,30 @@ class AppState(IdentityMixin):
                 record.status = "failed"
                 record.error = f"api_definition: {record.definition_error}"
                 return
+            # The checks this scan may run. A schedule or saved target can outlive a
+            # custom policy only if it was deleted around the refusal in the API.
+            record.policy = self.resolve_policy(record.profile)
+            if record.policy is None:
+                record.status = "failed"
+                record.error = (f"scan policy {record.profile!r} does not exist; choose "
+                                "another policy for this scan")
+                return
+            # The policy's attack settings, for every task this run starts (reset in
+            # run_scan's finally).
+            SCAN_ATTACK.set(record.policy.attack)
+            if record.continues and not self._continue_plan(record):
+                record.status = "failed"
+                record.error = (f"scan {record.continues} has nothing left to continue")
+                return
+            if record.retest_of and not self._retest_plan(record):
+                record.status = "failed"
+                record.error = (f"scan {record.retest_of} has no open findings left to "
+                                "retest")
+                return
             # Classify the target's TLS cert up front (reported as a finding, never
             # fatal — the scan proceeds even against a self-signed/expired cert).
-            tls_finding = await self._tls_finding(record.seed_url)
+            tls_finding = (await self._tls_finding(record.seed_url)
+                           if self._policy_runs(record, "tls-configuration") else None)
             # Why the crawl ended early, if it did — folded into the scan's stop
             # reason below so a truncated crawl reports as partial, not clean.
             crawl_stop: dict[str, str | None] = {"reason": None}
@@ -3953,82 +4810,15 @@ class AppState(IdentityMixin):
                     engine.set_default_query_param(name, value)
                 for name, value in (record.auth_cookies or {}).items():
                     engine.set_default_cookie(name, value, domain=record.target or "")
-                authenticated = None
-                oauth_auth: OAuth2Authenticator | None = None
-                dynamic_auth: DynamicTokenAuthenticator | None = None
-                digest_auth: DigestAuthenticator | None = None
-                if record.oauth is not None:
-                    # OAuth2 machine-to-machine: exchange credentials for a bearer
-                    # token at the identity provider (scope-gated like every request)
-                    # and install it on the engine. Keep the authenticator to refresh
-                    # the token when it expires mid-scan.
-                    self._set_phase(record, "authenticating")
-                    oauth_auth = OAuth2Authenticator(record.oauth)
-                    auth = await oauth_auth.authenticate(engine)
-                    authenticated = auth.success
-                    if not auth.success:
-                        record.status = "failed"
-                        record.error = f"authentication_failed: {auth.detail}"
-                        return
-                elif record.dynamic_token is not None:
-                    # A token minted from the API's own auth endpoint. Kept so the
-                    # session keeper can re-mint it on the configured interval —
-                    # which is the whole point: a static paste of the same token
-                    # expires mid-scan and the rest of the run tests a logged-out API.
-                    self._set_phase(record, "authenticating")
-                    dynamic_auth = DynamicTokenAuthenticator(
-                        replace(
-                            record.dynamic_token,
-                            cookie_domain=record.dynamic_token.cookie_domain
-                            or (record.target or ""),
-                        )
-                    )
-                    auth = await dynamic_auth.authenticate(engine)
-                    authenticated = auth.success
-                    if not auth.success:
-                        record.status = "failed"
-                        record.error = f"authentication_failed: {auth.detail}"
-                        return
-                elif record.login is not None:
-                    self._set_phase(record, "authenticating")
-                    auth = await FormLoginAuthenticator(record.login).authenticate(engine)
-                    authenticated = auth.success
-                    if not auth.success:
-                        record.status = "failed"
-                        record.error = f"authentication_failed: {auth.detail}"
-                        return
-                elif record.auth_headers or record.auth_query or record.auth_cookies:
-                    # Static-token auth has no login step to fail, so without this a
-                    # junk or expired token scans happily, gets 401/403 everywhere and
-                    # still reports COMPLETED — a clean-looking result that only means
-                    # "we were turned away at the door". Fail loudly instead. The
-                    # credential is already installed on the engine above, wherever it
-                    # rides, so this one probe verifies all three carriers.
-                    self._set_phase(record, "authenticating")
-                    detail = await self._verify_auth_headers(engine, record.seed_url)
-                    authenticated = detail is None
-                    if detail is not None:
-                        record.status = "failed"
-                        record.error = f"authentication_failed: {detail}"
-                        return
-                elif record.digest is not None:
-                    # HTTP Digest: run the challenge-response handshake, then install
-                    # the credentialed Authorization header. Digest binds the response
-                    # to the nonce/method/URI and the engine has no per-request header
-                    # hook, so the installed header is computed for a GET of the seed
-                    # URL — valid where the server accepts nonce reuse (qop=auth); the
-                    # SessionKeeper below re-runs the handshake on a logged-out signal.
-                    self._set_phase(record, "authenticating")
-                    digest_auth = DigestAuthenticator(record.digest)
-                    auth = await digest_auth.authenticate(engine)
-                    authenticated = auth.success
-                    if not auth.success:
-                        record.status = "failed"
-                        record.error = f"authentication_failed: {auth.detail}"
-                        return
-                    header = digest_auth.authorization_for("GET", record.seed_url)
-                    if header:
-                        engine.set_default_header("Authorization", header)
+                signed = await self._sign_in(record, engine)
+                authenticated = signed.authenticated
+                oauth_auth = signed.oauth
+                dynamic_auth = signed.dynamic
+                digest_auth = signed.digest
+                if signed.failed:
+                    record.status = "failed"
+                    record.error = f"authentication_failed: {signed.detail}"
+                    return
 
                 # A definition given as a URL is fetched now, not when the scan was
                 # created: a scheduled or CI run must test the API as it is described
@@ -4062,7 +4852,8 @@ class AppState(IdentityMixin):
                     # button does nothing until the crawl happens to finish.
                     crawl_cancelled = self._make_cancel_check(record.id)
                     crawl_deadline = (
-                        asyncio.get_event_loop().time() + crawl_timeout_seconds()
+                        asyncio.get_event_loop().time()
+                        + min(crawl_seconds(record.speed), self._window_left(record))
                     )
 
                     def crawl_should_stop() -> bool:
@@ -4213,8 +5004,13 @@ class AppState(IdentityMixin):
                 # Governance: a scan can't run forever. Wrap the prober so a time
                 # limit, request budget, or a user cancel stops it cleanly (partial
                 # findings preserved).
-                timeout_s = scan_timeout_seconds()
-                budget = max(1, _env_int("DAST_SCAN_REQUEST_BUDGET", 25000))
+                timeout_s = time_limit_seconds(record.speed)
+                window_left = self._window_left(record)
+                if window_left < timeout_s:
+                    # The window closes before the time limit would: stop then.
+                    timeout_s = max(1, int(window_left))
+                budget = request_budget(record.speed)
+                record.deadline_at = _utcnow() + timedelta(seconds=timeout_s)
                 governed = GovernedProber(
                     prober,
                     deadline=asyncio.get_event_loop().time() + timeout_s,
@@ -4297,6 +5093,7 @@ class AppState(IdentityMixin):
                             dom_renderer=dom_renderer,
                             allow_destructive=record.allow_destructive,
                             profile=record.profile,
+                            policy_checks=self._policy_checks(record),
                             site_type=record.site_type,
                             api_operations=record.imported_operations,
                             anonymous_prober=anonymous_prober,
@@ -4308,7 +5105,9 @@ class AppState(IdentityMixin):
                         )
                         if record.active
                         else LocalDetectionEngine(
-                            active_checks=[], passive_checks=_passive_only()
+                            active_checks=[], passive_checks=[
+                                c for c in _passive_only()
+                                if self._policy_runs(record, c.check_id)]
                         )
                     )
                     live["engine"] = engine_det
@@ -4333,6 +5132,10 @@ class AppState(IdentityMixin):
                         governed.stopped_reason = "time limit reached (hard stop)"
                     engine_stop = engine_det.stopped_reason
                     coverage = engine_det.coverage_report()
+                    record.inputs_left_out = {
+                        key: int(coverage.get(key) or 0) for key in (
+                            "inputs_location_skipped", "inputs_page_capped",
+                            "inputs_route_repeats", "inputs_capped")}
                     run_stats = getattr(engine_det, "throttle_stats", None)
                     if isinstance(run_stats, ThrottleStats):
                         throttle.merge(run_stats)
@@ -4364,7 +5167,8 @@ class AppState(IdentityMixin):
                     findings = [tls_finding, *findings]
                 # The post-scan steps share one time budget, and an error in one is
                 # reported as "not assessed" rather than as nothing found (V17).
-                post = _PostPassBudget(post_pass_timeout_seconds())
+                post = _PostPassBudget(min(post_pass_timeout_seconds(),
+                                           max(30.0, self._window_left(record, reserve=0))))
                 if not record.waf_challenge:
                     fixation_finding = await self._post_pass(
                         record, post, "session fixation",
@@ -4400,7 +5204,9 @@ class AppState(IdentityMixin):
                 # A session id the target re-issued counting up while the scan used
                 # the app: read off every response the engine received, which the
                 # site check (one GET of the root) never sees.
-                findings = [*findings, *self._counting_session_ids(record, engine, findings)]
+                if self._policy_runs(record, "session-token-quality"):
+                    findings = [*findings,
+                                *self._counting_session_ids(record, engine, findings)]
                 record.findings = findings
                 # What the target runs on, for fixes written in its own syntax: the
                 # crawl's signals, the session's cookie names, and the proving
@@ -4430,6 +5236,14 @@ class AppState(IdentityMixin):
             # as a probing limit does, so it must surface the same way — otherwise a
             # half-crawled target reports as a clean, complete scan.
             stop_reason = governed.stopped_reason or engine_stop or crawl_stop["reason"]
+            if (stop_reason and record.window_closes_at is not None
+                    and "time" in stop_reason.lower()
+                    and _utcnow() >= record.window_closes_at - timedelta(
+                        seconds=_WINDOW_RESERVE_S + 60)):
+                window = ScanWindow.from_dict(record.window)
+                stop_reason = ("the scan window closed"
+                               + (f" ({window.describe()})" if window else ""))
+                record.window_cut = True
             record.backoff_events = governed.backoff_events
             record.edge_error_events = getattr(governed, "edge_error_events", {}) or {}
             unreachable = (
@@ -4464,6 +5278,21 @@ class AppState(IdentityMixin):
                 # The scan profile and seed-page signals travel with the result so a
                 # report can say what kind of scan this was and why a crawl was short.
                 "profile": record.profile,
+                # Which checks the policy let run, recorded by id and name: the policy
+                # can be edited or deleted later, the scan's record cannot.
+                "policy": (scan_policies.scan_summary(record.policy)
+                           if record.policy is not None else None),
+                "retest": record.retest_summary,
+                "continuation": record.continue_summary,
+                # The speed and limits it ran with, and which were its own settings.
+                "speed": {
+                    "concurrency": active_concurrency(),
+                    "browser_concurrency": browser_concurrency(),
+                    "time_limit_seconds": timeout_s,
+                    "request_budget": budget,
+                    "rate_limit_rps": record.rate_limit_rps,
+                    "set": dict(record.speed or {}),
+                },
                 "api_definition": record.api_summary,
                 "api_coverage": (
                     record.api_coverage.to_dict() if record.api_coverage else None
@@ -4584,6 +5413,8 @@ class AppState(IdentityMixin):
                 status=record.status,
                 error=record.error,
             )
+            self._apply_retest_outcomes(record)
+            self._continue_in_next_window(record)
             await self._notify_lifecycle(record, pre_triage)
             self._schedule_siem(record, pre_triage)
 

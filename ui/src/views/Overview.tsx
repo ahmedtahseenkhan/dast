@@ -20,7 +20,7 @@ import {
 const SEV_LABEL: Record<Severity, string> = { critical: 'Critical', high: 'High', medium: 'Medium', low: 'Low', info: 'Info' }
 const SEV_LETTER: Record<Severity, string> = { critical: 'C', high: 'H', medium: 'M', low: 'L', info: 'I' }
 const CLOSED = new Set(['false_positive', 'fixed', 'accepted_risk'])
-const RUNNING = new Set(['queued', 'running', 'cancelling'])
+const RUNNING = new Set(['queued', 'running', 'cancelling', 'waiting'])
 const FAILED = new Set(['failed', 'refused', 'stopped', 'cancelled'])
 const DAY_MS = 86_400_000
 /** Squares drawn in the fleet map before it says "+N more". */

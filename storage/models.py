@@ -93,6 +93,18 @@ class ScanRow(Base):
     # port or subdomain), as "scheme://host[:port]". The scan is held to these, its
     # seed and its own auth endpoints (api/state.py ScanScope), not the global scope.
     additional_origins: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    #: Speed and limit settings that were set (api/schemas.py ScanSpeedIn: concurrency,
+    #: browser_concurrency, time_limit_minutes, request_budget); null = defaults.
+    speed: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: When the target may be scanned (scheduling/window.py); null = any time.
+    window: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: For a retest: the scan whose open findings this one re-ran (api/state.py
+    #: ``_retest_plan``). Its diff compares with that scan, and views that read a host's
+    #: newest scan skip it, since it tested only those findings.
+    retest_of: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    #: For a continuation: the stopped scan whose untested work this one carries on
+    #: (``AppState._continue_plan``). Like a retest, never a later scan's baseline.
+    continues: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     # The scope rules and authorizations in force when the scan started:
     # {"recorded_at", "scope_rules", "authorizations"}. Written once, at the start, so
     # a report's audit attestation shows what authorized the test, not a later grant.
@@ -150,6 +162,14 @@ class ScanTargetRow(Base):
     # port or subdomain), as "scheme://host[:port]". The scan is held to these, its
     # seed and its own auth endpoints (api/state.py ScanScope), not the global scope.
     additional_origins: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    #: Speed and limit settings that were set (api/schemas.py ScanSpeedIn: concurrency,
+    #: browser_concurrency, time_limit_minutes, request_budget); null = defaults.
+    speed: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: When the target may be scanned (scheduling/window.py); null = any time.
+    window: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: A sign-in profile this target signs in with instead of its own credentials,
+    #: resolved at each scan so rotating the profile's password reaches every target.
+    sign_in_profile_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
@@ -543,6 +563,11 @@ class ScheduleRow(Base):
     # port or subdomain), as "scheme://host[:port]". The scan is held to these, its
     # seed and its own auth endpoints (api/state.py ScanScope), not the global scope.
     additional_origins: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    #: Speed and limit settings that were set (api/schemas.py ScanSpeedIn: concurrency,
+    #: browser_concurrency, time_limit_minutes, request_budget); null = defaults.
+    speed: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: When the target may be scanned (scheduling/window.py); null = any time.
+    window: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # When set, each fired scan is built from this saved target — its credentials and
     # API definition included — rather than from the columns above.
     target_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
@@ -653,6 +678,71 @@ class ReportScheduleRow(Base):
     # The scan the last successful email reported on ("only if changed" diffs against it).
     last_scan_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ScanPolicyRow(Base):
+    """A custom scan policy: the catalog checks it enables (api/policies.py).
+
+    ``known`` is the catalog it was saved against, so a check added in a later
+    release can be told apart from one the author turned off: with ``include_new``
+    the new one is enabled, as built-in policies do. Organisation-wide, like the
+    built-in policies it sits beside; scans, saved targets and schedules refer to it
+    by ``id`` in their ``profile`` column."""
+
+    __tablename__ = "scan_policies"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    description: Mapped[str] = mapped_column(Text, default="")
+    base: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    checks: Mapped[list] = mapped_column(JSON, default=list)
+    known: Mapped[list] = mapped_column(JSON, default=list)
+    include_new: Mapped[bool] = mapped_column(Boolean, default=True)
+    #: Which inputs the active pass attacks (detection/attack.py); null = every one.
+    attack: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class SignInProfileRow(Base):
+    """A login shared by several targets — one SSO account for many apps, or the
+    test account a group scan signs in with (api/state.py ``profile_scan_kwargs``).
+    The credentials are encrypted at rest like a saved target's; ``hosts`` are the
+    host patterns it may be used for, so a credential never reaches an unrelated host.
+    Applied only where someone chose it, never by matching a URL on its own."""
+
+    __tablename__ = "sign_in_profiles"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    description: Mapped[str] = mapped_column(Text, default="")
+    hosts: Mapped[list] = mapped_column(JSON, default=list)
+    credentials_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
+    auth_kinds: Mapped[list] = mapped_column(JSON, default=list)
+    #: The login's non-secret parts (URL, username, browser), for the list and editor.
+    summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class DiscoveredHostRow(Base):
+    """A host discovery found under a seed domain (certificate logs, DNS), kept between
+    runs so an estate's list grows, records when each host was first and last seen, and
+    remembers what the operator decided (``ignored``). Organisation-wide, like the
+    settings that seed it (api/discovery.py)."""
+
+    __tablename__ = "discovered_hosts"
+    host: Mapped[str] = mapped_column(String(255), primary_key=True)
+    root: Mapped[str] = mapped_column(String(255), index=True)
+    sources: Mapped[list] = mapped_column(JSON, default=list)
+    addresses: Mapped[list] = mapped_column(JSON, default=list)
+    cname: Mapped[list] = mapped_column(JSON, default=list)
+    first_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    #: "new" or "ignored" (whether a target exists is read live, not stored).
+    status: Mapped[str] = mapped_column(String(16), default="new")
+    note: Mapped[str] = mapped_column(Text, default="")
+    updated_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class SettingRow(Base):

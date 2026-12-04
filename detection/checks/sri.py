@@ -68,6 +68,7 @@ class SriCheck(PassiveCheck):
     check_id = "missing-sri"
     name = "Unverifiable subresource integrity"
     cwe = "CWE-353"
+    also_emits = ("missing-sri-script", "missing-sri-stylesheet")
     owasp = "A08:2021 Software and Data Integrity Failures"
     severity = Severity.LOW
     cvss = WEAK_HARDENING

@@ -23,6 +23,7 @@ from enum import StrEnum
 from typing import Any
 
 from detection import Finding, Severity
+from detection.catalog import catalog_ids, cwes_for
 from detection.provenance import needs_manual_check
 
 from ..model import ScanReport
@@ -103,6 +104,11 @@ class ScanCoverage:
     authenticated: bool | None = None
     dynamic: bool | None = None
     profile: str = ""
+    #: The checks the scan's policy ran (catalog ids) and its name, when the scan
+    #: recorded a policy narrower than the full catalog; None otherwise. A control
+    #: none of whose checks ran was not assessed, whatever else the scan covered.
+    policy_name: str = ""
+    policy_checks: frozenset[str] | None = None
     warnings: tuple[str, ...] = ()
     #: Why the scan did not finish (failed, stopped, lost its session, never reached
     #: the target), or "" when it did. A control with no findings in such a scan was
@@ -122,11 +128,15 @@ class ScanCoverage:
             value = stats.get(key)
             return None if value is None else bool(value)
 
+        policy = stats.get("policy") if isinstance(stats.get("policy"), dict) else {}
+        narrowed = isinstance(policy.get("checks"), list) and not policy.get("full")
         return cls(
             active=flag("active"),
             authenticated=flag("authenticated"),
             dynamic=flag("dynamic"),
             profile=str(stats.get("profile") or ""),
+            policy_name=str(policy.get("name") or "") if narrowed else "",
+            policy_checks=frozenset(policy["checks"]) if narrowed else None,
             warnings=tuple(str(w) for w in (stats.get("coverage_warnings") or [])),
             incomplete=scan_completeness(status, stats).reason,
         )
@@ -157,6 +167,27 @@ class ScanCoverage:
         if requirement is Requirement.ACTIVE and self.profile == "light":
             return _LIGHT_REASON
         return None
+
+    def policy_unmet(self, cwes: frozenset[str]) -> tuple[list[str], list[str]]:
+        """What the scan's policy did to a control mapping ``cwes``: reasons it was
+        not assessed (no check for any of its CWEs ran) and caveats (checks for some
+        of them did not). Only CWEs some check can report count; the rest no scan
+        tests, policy or not."""
+        if self.policy_checks is None:
+            return [], []
+        testable = cwes & cwes_for(catalog_ids())
+        if not testable:
+            return [], []
+        ran = testable & cwes_for(self.policy_checks)
+        name = self.policy_name or "this scan's policy"
+        if not ran:
+            return [f"The scan policy “{name}” left out every check that tests this "
+                    "control, so it was not tested."], []
+        left_out = sorted(testable - ran)
+        if left_out:
+            return [], [f"The scan policy “{name}” left out the checks for "
+                        f"{', '.join(left_out)}."]
+        return [], []
 
     def unmet(self, requirements: frozenset[Requirement]) -> list[str]:
         """Reasons for every unmet requirement, in a stable order, de-duplicated
@@ -280,15 +311,15 @@ def _build_standard(
             by_control[c.id].append(f)
 
     stopped = [coverage.incomplete] if coverage.incomplete else []
-    results = [
-        ControlResult(
+    results = []
+    for c in standard.controls:
+        policy_reasons, policy_caveats = coverage.policy_unmet(c.cwes)
+        results.append(ControlResult(
             control=c,
             findings=list(by_control[c.id]),
-            not_assessed_reasons=stopped + coverage.unmet(c.requires),
-            coverage_caveats=coverage.unmet(c.partial),
-        )
-        for c in standard.controls
-    ]
+            not_assessed_reasons=stopped + coverage.unmet(c.requires) + policy_reasons,
+            coverage_caveats=coverage.unmet(c.partial) + policy_caveats,
+        ))
     return StandardResult(standard=standard, controls=results, unmapped=unmapped)
 
 

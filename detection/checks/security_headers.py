@@ -33,6 +33,8 @@ class SecurityHeadersCheck(PassiveCheck):
     check_id = "security-headers"
     name = "Missing or weak security headers"
     cwe = "CWE-693"
+    also_cwes = ("CWE-1004", "CWE-1275", "CWE-614")
+    also_emits = ("insecure-cookie",)
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.LOW
     cvss = WEAK_HARDENING

@@ -148,6 +148,8 @@ class LlmAppCheck(ActiveCheck):
     check_id = "llm-prompt-injection"
     name = "AI feature security (prompt injection, output handling, prompt disclosure)"
     cwe = "CWE-1427"
+    also_cwes = ("CWE-200", "CWE-79")
+    also_emits = ("llm-output-handling", "llm-system-prompt-leak")
     owasp = "LLM01:2025 Prompt Injection"
     severity = Severity.MEDIUM
     cvss = PROMPT_INJECTION

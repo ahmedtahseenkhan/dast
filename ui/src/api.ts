@@ -8,7 +8,10 @@ import type {
   Verification, VerificationCheck, VerificationMethod, Workspace, WorkspaceMember,
   IntelStatus, IntelRefreshResult, MobileScanResult, MobileScanOptions, SurfaceDiff,
   ApiDefinitionBody, ApiDefinitionPreview, ApiInferResult, Target, TargetBody, TargetPatch, TargetScanBody,
-  SuppressionRule, SuppressionRuleBody, SuppressionRuleCreated, Forecast, RelatedHostsSetting, LibraryCdnSetting, Technology, Campaign, CampaignBody } from './types'
+  SuppressionRule, SuppressionRuleBody, SuppressionRuleCreated, Forecast, RelatedHostsSetting, LibraryCdnSetting, Technology, Campaign, CampaignBody,
+  CheckEntry, PolicyBody, PolicyPatch, ScanLimits, ScanPolicy, ScanSpeed, SignInCheck,
+  DiscoveredHost, DiscoverySettings, DiscoveryView, SignInProfile, SignInProfileBody,
+} from './types'
 
 export type LicenseStatus = {
   ok: boolean
@@ -304,6 +307,11 @@ export const api = {
   getScan: (id: string) => req<Scan>(`/scans/${id}`),
   cancelScan: (id: string) => req<Scan>(`/scans/${id}/cancel`, { method: 'POST' }),
   rerunScan: (id: string) => req<Scan>(`/scans/${id}/rerun`, { method: 'POST' }),
+  /** Carry on a stopped scan: the inputs it did not reach, on the pages it found. */
+  continueScan: (id: string) => req<Scan>(`/scans/${id}/continue`, { method: 'POST' }),
+  /** Re-run only the checks of this scan's open findings, on their pages and inputs. */
+  retestScan: (id: string, body: { allow_destructive?: boolean; speed?: ScanSpeed | null } = {}) =>
+    req<Scan>(`/scans/${id}/retest`, json('POST', body)),
   deleteScan: (id: string) => req<null>(`/scans/${id}`, { method: 'DELETE' }),
   clearFailedScans: () => req<{ deleted: number }>('/scans/clear-failed', { method: 'POST' }),
   getFindings: (id: string) => req<Finding[]>(`/scans/${id}/findings`),
@@ -562,6 +570,34 @@ export const api = {
   scanTarget: (ref: string, body: TargetScanBody = {}) =>
     req<Scan>(`/targets/${encodeURIComponent(ref)}/scan`, json('POST', body)),
   targetScans: (ref: string) => req<Scan[]>(`/targets/${encodeURIComponent(ref)}/scans`),
+
+  // ---- sign-in profiles
+  listSignInProfiles: () => req<SignInProfile[]>('/sign-in-profiles'),
+  createSignInProfile: (body: SignInProfileBody) => req<SignInProfile>('/sign-in-profiles', json('POST', body)),
+  updateSignInProfile: (id: string, body: Partial<SignInProfileBody>) =>
+    req<SignInProfile>(`/sign-in-profiles/${encodeURIComponent(id)}`, json('PATCH', body)),
+  deleteSignInProfile: (id: string) => req<null>(`/sign-in-profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  // ---- discovery workspace
+  getDiscovery: () => req<DiscoveryView>('/discovery'),
+  saveDiscoverySettings: (body: Omit<DiscoverySettings, 'updated_by' | 'updated_at'>) =>
+    req<DiscoverySettings>('/discovery/settings', json('PUT', body)),
+  runDiscovery: () => req<{ started: boolean; roots: string[] }>('/discovery/run', { method: 'POST' }),
+  setDiscoveredStatus: (host: string, status: 'new' | 'ignored', note = '') =>
+    req<DiscoveredHost>(`/discovery/hosts/${encodeURIComponent(host)}/status`, json('POST', { status, note })),
+  downloadDiscoveryCsv: (): Promise<void> => saveDownload('/discovery.csv', 'novascan-discovery.csv'),
+  /** Sign in as a scan with these settings would, without starting one. */
+  signInCheck: (body: QuickScanBody) => req<SignInCheck>('/sign-in-check', json('POST', body)),
+  /** This deployment's defaults and ceilings for a scan's speed settings. */
+  scanLimits: () => req<ScanLimits>('/scan-limits'),
+
+  // ---- scan policies: the check catalog and the policies that select from it
+  listChecks: () => req<CheckEntry[]>('/checks'),
+  listPolicies: () => req<ScanPolicy[]>('/policies'),
+  getPolicy: (id: string) => req<ScanPolicy>(`/policies/${encodeURIComponent(id)}`),
+  createPolicy: (body: PolicyBody) => req<ScanPolicy>('/policies', json('POST', body)),
+  updatePolicy: (id: string, patch: PolicyPatch) =>
+    req<ScanPolicy>(`/policies/${encodeURIComponent(id)}`, json('PATCH', patch)),
+  deletePolicy: (id: string) => req<null>(`/policies/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   // ---- schedules (writes: operator)
   listSchedules: () => req<Schedule[]>('/schedules'),

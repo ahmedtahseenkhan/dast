@@ -117,7 +117,7 @@ export function Targets() {
                       <div style={{ fontWeight: 600 }}>{t.name}</div>
                       <div className="muted mono" style={{ fontSize: 12 }}>{t.seed_url}</div>
                       <div className="hint" style={{ marginTop: 2 }}>
-                        {t.profile} · {t.kind === 'api' ? 'definition-driven' : `depth ${t.max_depth} · ${t.max_pages} pages`}
+                        {t.policy_name ?? t.profile} · {t.kind === 'api' ? 'definition-driven' : `depth ${t.max_depth} · ${t.max_pages} pages`}
                         {t.active ? '' : ' · passive'}{t.dynamic ? ' · JS' : ''}
                       </div>
                     </td>
@@ -130,10 +130,12 @@ export function Targets() {
                       )}
                     </td>
                     <td>
-                      {t.auth_kinds.length === 0
-                        ? <span className="muted">none</span>
-                        : t.auth_kinds.map((k) => <span key={k} className="chip" style={{ marginRight: 4 }}>{AUTH_LABEL[k] ?? k}</span>)}
-                      {t.login?.username && <div className="hint" style={{ marginTop: 4 }}>as {t.login.username}</div>}
+                      {t.sign_in_profile_name
+                        ? <span className="chip" title="Signs in with a shared sign-in profile">profile: {t.sign_in_profile_name}</span>
+                        : t.auth_kinds.length === 0
+                          ? <span className="muted">none</span>
+                          : t.auth_kinds.map((k) => <span key={k} className="chip" style={{ marginRight: 4 }}>{AUTH_LABEL[k] ?? k}</span>)}
+                      {!t.sign_in_profile_name && t.login?.username && <div className="hint" style={{ marginTop: 4 }}>as {t.login.username}</div>}
                     </td>
                     <td>
                       {t.last_scan ? (

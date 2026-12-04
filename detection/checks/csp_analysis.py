@@ -91,6 +91,14 @@ class CspAnalysisCheck(PassiveCheck):
     check_id = "csp-weak-directive"
     name = "Weak Content Security Policy directive"
     cwe = "CWE-693"
+    also_cwes = ("CWE-1021",)
+    also_emits = (
+        "csp-arbitrary-source",
+        "csp-base-uri",
+        "csp-frame-ancestors",
+        "csp-unsafe-eval",
+        "csp-unsafe-inline",
+    )
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.LOW
     cvss = WEAK_HARDENING

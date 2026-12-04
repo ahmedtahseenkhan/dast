@@ -116,6 +116,8 @@ class GraphqlIntrospectionCheck(SiteCheck):
     check_id = "graphql-introspection"
     name = "GraphQL endpoint misconfiguration"
     cwe = "CWE-200"
+    also_cwes = ("CWE-770",)
+    also_emits = ("graphql-batching", "graphql-field-suggestion")
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.MEDIUM
     cvss = INFO_DISCLOSURE

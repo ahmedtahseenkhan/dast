@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
+from detection.catalog import NEEDS_DESTRUCTIVE, POST_SCAN_ENTRIES, entry_for_finding
 from detection.engine import Finding
 from scanner.inputs import InjectableInput, canonical_endpoint
 
@@ -34,19 +35,11 @@ COLLAPSE_RATIO = 0.5
 #: Below this many baseline pages or inputs, "half" is noise.
 _MIN_BASELINE = 4
 
-_PROFILE_RANK = {"light": 0, "deep": 1}
-
 #: The post-scan steps (api/state.py ``_post_pass``) and the ids each one reports. A
 #: step that failed tested none of them, so none of them can be fixed by that scan.
+#: Read from the check catalog, plus the coverage comparison, which is no check.
 POST_PASS_CHECKS: dict[str, tuple[str, ...]] = {
-    "session fixation": ("session-fixation",),
-    "logout invalidation": ("logout-not-invalidated",),
-    "TLS configuration": ("tls-configuration",),
-    "HTTP request smuggling": ("http-request-smuggling",),
-    "email SPF/DMARC": ("email-spf-missing", "email-spf-weak", "email-dmarc-missing",
-                        "email-dmarc-weak"),
-    "cloud storage": ("cloud-storage-exposure",),
-    "WebSocket security": ("websocket-no-origin-validation", "websocket-cleartext"),
+    **{e.step: e.emits for e in POST_SCAN_ENTRIES},
     "authenticated-coverage comparison": ("auth-coverage-differential",),
 }
 
@@ -64,11 +57,10 @@ def narrower(current: Mapping, baseline: Mapping) -> list[str]:
     out: list[str] = []
     if baseline.get("active", True) and not current.get("active", True):
         out.append("it was passive only, the baseline scan was active")
-    cur_p = _PROFILE_RANK.get(str(current.get("profile") or "deep"), 1)
-    base_p = _PROFILE_RANK.get(str(baseline.get("profile") or "deep"), 1)
-    if cur_p < base_p:
-        out.append("it used the light profile, the baseline scan the deep one")
-    if baseline.get("allow_destructive") and not current.get("allow_destructive"):
+    out.extend(_narrower_policy(current, baseline))
+    if (baseline.get("allow_destructive") and not current.get("allow_destructive")
+            and not isinstance(_recorded_policy(current).get("checks"), list)):
+        # A scan that recorded its checks is judged per finding instead (Retest).
         out.append("it ran without the destructive checks the baseline scan ran")
     if _result(baseline).get("authenticated") and not _result(current).get("authenticated"):
         out.append("it was not signed in, the baseline scan was")
@@ -78,6 +70,40 @@ def narrower(current: Mapping, baseline: Mapping) -> list[str]:
         out.append(f"it scanned the target as {_a(cur_t)} target, the baseline scan as "
                    f"{_a(base_t)} one")
     return out
+
+
+def _recorded_policy(scan: Mapping) -> Mapping:
+    policy = _result(scan).get("policy")
+    return policy if isinstance(policy, Mapping) else {}
+
+
+def _narrower_policy(current: Mapping, baseline: Mapping) -> list[str]:
+    """Checks the baseline's policy ran and the current one's left out. Compared by
+    the check ids each scan recorded, so editing or deleting a policy later changes
+    nothing; a scan from before policies were recorded is ranked by its profile."""
+    cur, base = _recorded_policy(current), _recorded_policy(baseline)
+    if isinstance(cur.get("checks"), list):
+        # The current scan recorded which checks it ran, so each baseline finding is
+        # judged on its own: one whose check ran can be fixed, the rest are "not
+        # re-tested" (Retest.reached). Nothing makes the whole scan incomparable.
+        return []
+    cur_id = str(current.get("profile") or "deep")
+    base_id = str(baseline.get("profile") or "deep")
+    cur_full = bool(cur.get("full")) if cur else cur_id == "deep"
+    base_full = bool(base.get("full")) if base else base_id == "deep"
+    if cur_full:
+        return []  # the whole catalog is never narrower than anything
+    if cur_id == "light" and base_id == "deep" and not cur and not base:
+        return ["it used the light profile, the baseline scan the deep one"]
+    if base_full:
+        return [f"it used the {cur.get('name') or cur_id} policy, the baseline scan "
+                "the full one"]
+    if cur_id != base_id:
+        # Two narrower policies with no record of their checks: their coverage
+        # cannot be compared, so neither can call the other's findings fixed.
+        return [f"it used the {cur.get('name') or cur_id} policy, the baseline scan "
+                f"the {base.get('name') or base_id} policy"]
+    return []
 
 
 def _a(site_type: str) -> str:
@@ -108,6 +134,14 @@ class Retest:
     inputs: frozenset[InputKey]
     baseline_inputs: frozenset[InputKey]
     failed_ids: frozenset[str] = frozenset()
+    #: The catalog checks the current scan's policy ran, when it was narrower than
+    #: the whole catalog; None for a full or unrecorded policy.
+    checks_run: frozenset[str] | None = None
+    #: The current scan recorded its policy, so each baseline finding is judged by
+    #: its own check: whether the policy ran it and whether its prerequisite (the
+    #: destructive opt-in) was there. False for a scan from before policies.
+    per_finding: bool = False
+    destructive: bool = False
 
     @classmethod
     def of(cls, current: Mapping, current_inputs: Iterable[InjectableInput],
@@ -117,18 +151,38 @@ class Retest:
         endpoints = (frozenset(canonical_endpoint(u) for u in raw)
                      if isinstance(raw, list) else None)
         inputs = _input_keys(current_inputs)
+        # Inputs found but left out of the attack (the policy's attack settings, the
+        # header budget, route sampling): found is not tested.
+        left_out = {tuple(k) for k in result.get("inputs_left_out") or []
+                    if isinstance(k, list | tuple) and len(k) == 3}
+        inputs = frozenset(k for k in inputs if k not in left_out)
         if endpoints is not None:
             endpoints = endpoints | {k[0] for k in inputs}
         failed: set[str] = set()
         for entry in result.get("post_pass_errors") or []:
             step = str(entry).split(":", 1)[0]
             failed.update(POST_PASS_CHECKS.get(step, ()))
-        return cls(endpoints, inputs, _input_keys(baseline_inputs), frozenset(failed))
+        policy = result.get("policy")
+        recorded = isinstance(policy, Mapping) and isinstance(policy.get("checks"), list)
+        checks_run = (frozenset(policy["checks"])
+                      if recorded and not policy.get("full") else None)
+        return cls(endpoints, inputs, _input_keys(baseline_inputs), frozenset(failed),
+                   checks_run, per_finding=recorded,
+                   destructive=bool(current.get("allow_destructive")))
 
     def reached(self, f: Finding) -> bool:
-        """Did the current scan test the place this (baseline) finding was at?"""
+        """Did the current scan run the check that reports this (baseline) finding,
+        and test the place it was at?"""
         if f.check_id in self.failed_ids:
             return False
+        if self.per_finding:
+            entry = entry_for_finding(f.check_id)
+            if entry is None:
+                return False  # no scan check reports it: nothing re-tested it
+            if self.checks_run is not None and entry.id not in self.checks_run:
+                return False  # its policy left the check out: not re-tested
+            if NEEDS_DESTRUCTIVE in entry.needs and not self.destructive:
+                return False  # the check needs the destructive opt-in this scan lacked
         if self.endpoints is None:
             return True
         parts = urlsplit(f.target_url or "")

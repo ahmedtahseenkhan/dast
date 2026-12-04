@@ -27,7 +27,7 @@ FAILED = "failed"
 #: Has not finished yet (queued or running when the report was generated).
 UNFINISHED = "unfinished"
 
-_UNFINISHED_STATUSES = frozenset({"queued", "running", "cancelling", "pending"})
+_UNFINISHED_STATUSES = frozenset({"queued", "running", "cancelling", "pending", "waiting"})
 
 # The scanner's own coverage warning for a lost session (api/state.py
 # coverage_warnings). Read for scans recorded before ``session_lost`` was kept.

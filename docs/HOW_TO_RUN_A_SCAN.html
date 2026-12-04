@@ -90,15 +90,33 @@
     </div>
 
     <div class="field">
-      <h3><span class="pill">2</span> Profile — Deep or Light</h3>
-      <p>How much the scan tests.</p>
+      <h3><span class="pill">2</span> Scan policy — which checks run</h3>
+      <p>The <b>Scan policy</b> list chooses what the scan tests. Under it you see what the
+      policy covers and how many of the checks it runs.</p>
       <ul>
-        <li><b>Deep</b> (the default) = the full set of checks: it explores the site,
-        finds every input, and sends attack probes. Use it for a real assessment.</li>
+        <li><b>Full scan</b> (the default) = every check: it explores the site, finds every
+        input, and sends attack probes. Use it for a real assessment.</li>
         <li><b>Light</b> = a quick, gentle pass: configuration, headers, exposed files
         and other things it can see without attacking. Good for production sites and
         frequent checks.</li>
+        <li><b>Focused</b> policies test one kind of weakness, so they finish sooner:
+        <b>Injection</b>, <b>Cross-site scripting</b>, <b>SQL injection</b>,
+        <b>Access control</b>, and <b>Authentication and session</b>.</li>
+        <li><b>Compliance</b> policies run exactly the checks that a framework's report asks
+        about, for example <b>PCI DSS 4.0</b>, <b>OWASP Top 10</b>, <b>ISO/IEC 27001</b> or
+        <b>CWE Top 25</b>.</li>
+        <li><b>Crawl only</b> maps the pages and inputs and tests nothing. Use it to confirm
+        the scope and the login before a long scan.</li>
+        <li><b>Your own policies</b> appear under <i>Custom</i>. Make one on the
+        <b>Scan policies</b> page: pick a policy, choose <b>Clone to edit</b>, tick the
+        checks you want, and save. Under <b>Inputs to attack</b> you can also leave out
+        kinds of input (cookies, headers, file uploads) or test fewer inputs per page.
+        Leave them as they are to test everything.</li>
       </ul>
+      <p>A policy only narrows a scan. A check still needs its own prerequisite, such as the
+      destructive opt-in or a second account. The report names the policy and lists every
+      check it left out as not tested, so a clean result from a focused scan is never read
+      as a clean full scan.</p>
     </div>
 
     <div class="field">
@@ -158,16 +176,38 @@
     </div>
 
     <div class="field">
-      <h3><span class="pill">7</span> Advanced (optional)</h3>
+      <h3><span class="pill">7</span> Speed and limits (optional)</h3>
+      <p>How hard and how long the scan works. Leave a box blank to use the server's
+      default, which the box shows.</p>
+      <ul>
+        <li><b>Tests at once</b> = how many tests run side by side. More is faster; it
+        never changes what is tested. Choose <b>1</b> for a fragile production system.</li>
+        <li><b>Time limit</b> = the most minutes the testing may take. A scan that
+        reaches it stops and its report lists what it did not get to.</li>
+        <li><b>Browser pages at once</b> and <b>Request budget</b> = the same idea for
+        the browser checks and for the total number of requests.</li>
+        <li><b>Rate limit</b> = the most requests per second the scanner may send. Leave
+        blank for the normal pace (10 per second). Lower it for fragile or production
+        systems. The scanner also slows down on its own if the site starts refusing
+        requests.</li>
+      </ul>
+      <p>While a scan runs, its page shows about how long is left and the latest time it
+      can finish.</p>
+      <p><b>Only scan within a time window</b> limits a scan to set days and hours, for
+      example weeknights 22:00 to 06:00 in your time zone. A scan started outside the
+      window waits for it to open. One still running when the window closes stops, and
+      its report says the window closed. With <b>Carry on in the next window</b> ticked, a
+      follow-up scan tests what it did not reach when the window next opens. You can also
+      press <b>Continue</b> on any stopped scan to test what it left.</p>
+    </div>
+
+    <div class="field">
+      <h3><span class="pill">8</span> Advanced (optional)</h3>
       <p>Open <b>Advanced</b> only when you need it:</p>
       <ul>
         <li><b>Workspace</b> — which team the scan belongs to. Only people in that
         workspace (and admins) can see it. Hidden if your organization has no
         workspaces.</li>
-        <li><b>Rate limit</b> — the most requests per second the scanner may send.
-        Leave blank for the normal pace (10 per second). Lower it for fragile or
-        production systems. The scanner also slows down on its own if the site starts
-        refusing requests.</li>
         <li><b>Exclude paths</b> — parts of the site never to touch, one per line, for
         example <code>/logout</code> or <code>/admin/delete</code>. These are
         remembered for that website, so later scans of it skip them too.</li>
@@ -175,13 +215,13 @@
     </div>
 
     <div class="field">
-      <h3><span class="pill">8</span> Authorized by</h3>
+      <h3><span class="pill">9</span> Authorized by</h3>
       <p>Your name or email — who is taking responsibility for this scan. It is
       recorded in the report as a record of authorization.</p>
     </div>
 
     <div class="field">
-      <h3><span class="pill">9</span> “I confirm I am authorized to security-test this target”</h3>
+      <h3><span class="pill">10</span> “I confirm I am authorized to security-test this target”</h3>
       <p>You must tick this to start. See <b>the one rule</b> at the top.</p>
       <div class="callout warn"><b>“This host has not been verified”?</b> Your
       organization requires proof that you own a website before it can be scanned. Go
@@ -255,8 +295,38 @@
       The scanner opens it to <i>confirm</i> the login actually worked.</li>
       <li><b>Success text</b> — a word that appears on that page only when logged in
       (e.g. <code>Logout</code> or your name). Helps confirm the session is valid.</li>
+      <li><b>One-time code secret</b> — for a login that asks for a code from an
+      authenticator app after the password. Paste the test account’s secret (the base32
+      text, or the <code>otpauth://</code> link behind its QR code) and the scanner types
+      the current code at every sign-in.</li>
+      <li><b>Signed out when a page says</b> / <b>Signed out when sent to</b> — only for an
+      app that answers a signed-out request with a normal page (“Your session has
+      expired”) or sends it to an SSO address. The scan then notices and signs in again.</li>
     </ul>
     <p>Most demos don’t need these.</p>
+
+    <p><b>Check sign-in</b> (top of the login box) signs in once, as the scan would, without
+    starting a scan. It shows whether the login worked and whether a signed-in page looks
+    different from a signed-out one. If they look the same, the scan cannot tell when its
+    session ends: set a Verify URL that only signed-in users can open, or Success text.</p>
+
+    <h3>Sign-in profiles: one login for several targets</h3>
+    <p>When many apps share one login (a company SSO account, or one test account across
+    several apps), save it once under <b>Manage → Sign-in profiles</b>:</p>
+    <ol>
+      <li>Click <b>New profile</b>, name it, and list the <b>hosts it is for</b>, one per
+      line. <code>*.example.com</code> covers every subdomain of example.com (add
+      <code>example.com</code> too if you need it).</li>
+      <li>Enter the login (username and password, with a one-time code secret if needed) or
+      a token header, and save. The password or token is stored encrypted and never shown
+      again.</li>
+      <li>In <b>New scan</b>, turn on <b>Authenticated scan</b> and choose the profile under
+      <b>Sign in with</b>. A profile that is not for the target’s host is greyed out.</li>
+    </ol>
+    <p>Group scans can use a profile too, if it is for every address in the group. A saved
+    target keeps its profile, so changing the profile’s password once updates every target
+    that uses it. Saving a profile authorizes nothing: a scan that uses it still needs its
+    login page in scope and authorized.</p>
 
     <hr>
 
@@ -316,7 +386,9 @@
       back. <b>Copy as cURL</b> gives you a command that reproduces it.</li>
       <li><b>Status</b> records your decision. Marking something <b>false positive</b>
       or <b>accepted risk</b> asks for a short reason, which is kept for auditors.</li>
-      <li><b>Retest</b> checks just that one finding again.</li>
+      <li><b>Retest</b> checks just that one finding again. It sends no login, so a
+      finding found while signed in, or one about the whole site, is retested from its
+      scan instead (below).</li>
       <li><b>Create ticket</b> sends it to Jira, GitHub, GitLab or Linear, if an admin
       has set one up.</li>
     </ul>
@@ -342,6 +414,12 @@
       <tr><td><b>Medium</b></td><td>90 days</td></tr>
       <tr><td><b>Low</b></td><td>180 days</td></tr>
     </table>
+    <p><b>Retest open findings</b>, on a finished scan's page, checks whether the fixes
+    held. It runs only the checks of that scan's open findings, only on their pages and
+    inputs, with the same settings and login, so it takes minutes rather than a full
+    scan's time. When it finishes, each finding is marked <b>fixed</b> if it did not come
+    back where the retest really tested it, or <b>confirmed</b> if it did. A finding the
+    retest could not test keeps its status and is listed as <b>not re-tested</b>.</p>
     <p><b>Schedules</b> runs a scan automatically, for example every night.</p>
 
     <hr>
@@ -352,7 +430,7 @@
       <h3>A · Quick look at a public website (safe, no login)</h3>
       <ul>
         <li>Target URL: your site</li>
-        <li>Profile: <b>Light</b> for a gentle first pass, or <b>Deep</b> for a real test</li>
+        <li>Scan policy: <b>Light</b> for a gentle first pass, or <b>Full scan</b> for a real test</li>
         <li>JS / SPA: leave it as it is (ticked)</li>
         <li>Authorized by + confirm: fill in</li>
         <li><b>Start scan</b></li>

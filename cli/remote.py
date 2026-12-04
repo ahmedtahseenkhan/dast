@@ -43,6 +43,7 @@ from cli.main import (
     _print_findings,
     _scope_from_target,
     add_connection_args,
+    speed_from_opts,
 )
 
 TERMINAL_STATUSES = frozenset({"completed", "failed", "refused", "stopped", "cancelled"})
@@ -344,6 +345,9 @@ def build_target_scan_payload(opts: argparse.Namespace) -> dict:
         payload["dynamic"] = True
     if opts.rate_limit is not None:
         payload["rate_limit_rps"] = opts.rate_limit
+    speed = speed_from_opts(opts)
+    if speed:
+        payload["speed"] = speed
     if opts.override_verification:
         payload["override_verification"] = True
     definition = api_definition_from_opts(opts)
@@ -397,6 +401,9 @@ def build_quickscan_payload(opts: argparse.Namespace) -> dict:
         payload["workspace_id"] = opts.workspace
     if opts.rate_limit is not None:
         payload["rate_limit_rps"] = opts.rate_limit
+    speed = speed_from_opts(opts)
+    if speed:
+        payload["speed"] = speed
     if opts.exclude_path:
         payload["exclude_paths"] = list(opts.exclude_path)
     if opts.override_verification:

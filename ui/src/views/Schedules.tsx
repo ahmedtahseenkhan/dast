@@ -1,8 +1,11 @@
 import { type FormEvent, useCallback, useEffect, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import { api, hasRole } from '../api'
-import type { Schedule, ScheduleBody, Target, Workspace } from '../types'
+import type { ScanSpeed, ScanWindow, Schedule, ScheduleBody, Target, Workspace } from '../types'
 import { Card, Empty, Icon, Notice, Site, errText, fmtDateTime, relTime, relWhen } from '../ui'
+import { PolicyPicker } from './PolicyPicker'
+import { SpeedFields, speedBody, speedProblem, useScanLimits } from './SpeedFields'
+import { WindowFields, windowSummary } from './WindowFields'
 import { ReportSchedules } from './ReportSchedules'
 
 function cadence(s: Schedule): string {
@@ -98,10 +101,13 @@ function ScanSchedules() {
                     <td className="muted" title={fmtDateTime(s.last_run_at)}>{s.last_run_at ? relTime(s.last_run_at) : 'never'}</td>
                     <td>
                       {s.target_id ? <span className="muted">from target</span> : <>
-                      <span className="chip">{s.profile}</span>
+                      <span className="chip">{s.policy_name ?? s.profile}</span>
                       <div className="hint" style={{ marginTop: 2 }}>
                         depth {s.max_depth} · {s.max_pages} pages{s.active ? '' : ' · passive'}{s.dynamic ? ' · JS' : ''}
                         {s.rate_limit_rps != null ? ` · ${s.rate_limit_rps} req/s` : ''}
+                        {s.speed?.concurrency != null ? ` · ${s.speed.concurrency} at once` : ''}
+                        {s.speed?.time_limit_minutes != null ? ` · ${s.speed.time_limit_minutes} min limit` : ''}
+                        {s.window ? ` · ${windowSummary(s.window)}` : ''}
                       </div>
                       {s.allow_destructive && <span className="pill overdue" style={{ display: 'inline-block', marginTop: 4 }} title="Runs destructive checks on every fired scan">destructive</span>}
                       {(s.exclude_paths?.length ?? 0) > 0 && (
@@ -151,12 +157,15 @@ function ScheduleForm({ workspaces, targets, onCreated }: {
   const [minutes, setMinutes] = useState('1440')
   const [depth, setDepth] = useState(2)
   const [pages, setPages] = useState(80)
-  const [profile, setProfile] = useState<'light' | 'deep'>('deep')
+  const [profile, setProfile] = useState('deep')
   const [dynamic, setDynamic] = useState(false)
   const [active, setActive] = useState(true)
   const [destructive, setDestructive] = useState(false)
   const [workspaceId, setWorkspaceId] = useState('')
   const [rateLimit, setRateLimit] = useState('')
+  const [speed, setSpeed] = useState<ScanSpeed>({})
+  const [scanWindow, setScanWindow] = useState<ScanWindow | null>(null)
+  const limits = useScanLimits()
   const [excludeText, setExcludeText] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
@@ -186,6 +195,8 @@ function ScheduleForm({ workspaces, targets, onCreated }: {
       rps = Number(rateLimit)
       if (!Number.isFinite(rps) || rps <= 0 || rps > 100) { setErr('Rate limit must be above 0 and at most 100 requests/second.'); return }
     }
+    const badSpeed = speedProblem(speed, limits)
+    if (badSpeed) { setErr(badSpeed); return }
     const exclude = excludeText.split('\n').map((l) => l.trim()).filter(Boolean)
     const body: ScheduleBody = byTarget ? {
       target_id: targetId, ...cadenceFields, ...(workspaceId ? { workspace_id: workspaceId } : {}),
@@ -196,6 +207,8 @@ function ScheduleForm({ workspaces, targets, onCreated }: {
       ...(destructive ? { allow_destructive: true } : {}),
       ...(workspaceId ? { workspace_id: workspaceId } : {}),
       ...(rps !== undefined ? { rate_limit_rps: rps } : {}),
+      ...(speedBody(speed) ? { speed: speedBody(speed) } : {}),
+      ...(scanWindow ? { window: scanWindow } : {}),
       ...(exclude.length ? { exclude_paths: exclude } : {}),
     }
     setBusy(true)
@@ -280,12 +293,10 @@ function ScheduleForm({ workspaces, targets, onCreated }: {
             <label className="fld" htmlFor="sch-pages">Max pages</label>
             <input id="sch-pages" type="number" min={1} max={2000} value={pages} onChange={(e) => setPages(Number(e.target.value))} />
           </div>
-          <div>
-            <label className="fld" htmlFor="sch-profile">Profile</label>
-            <select id="sch-profile" value={profile} onChange={(e) => setProfile(e.target.value === 'light' ? 'light' : 'deep')}>
-              <option value="deep">Deep</option>
-              <option value="light">Light</option>
-            </select>
+          <PolicyPicker id="sch-profile" value={profile} onChange={setProfile} compact />
+          <SpeedFields idPrefix="sch-speed" value={speed} onChange={setSpeed} limits={limits} compact />
+          <div className="full" style={{ gridColumn: '1 / -1' }}>
+            <WindowFields idPrefix="sch-window" value={scanWindow} onChange={setScanWindow} />
           </div>
           {workspaces.length > 0 && (
             <div>

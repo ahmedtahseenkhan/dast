@@ -90,6 +90,14 @@ class ServerConfigCheck(SiteCheck):
     check_id = "server-config"
     name = "Server configuration recon"
     cwe = "CWE-16"
+    also_cwes = ("CWE-200", "CWE-548", "CWE-942")
+    also_emits = (
+        "directory-listing",
+        "http-trace-enabled",
+        "permissive-cross-domain-policy",
+        "robots-disclosure",
+        "security-txt-missing",
+    )
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.LOW
     cvss = MINOR_EXPOSURE

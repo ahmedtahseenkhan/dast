@@ -80,6 +80,8 @@ class SessionTokenQualityCheck(SiteCheck):
     check_id = "session-token-quality"
     name = "Session identifier predictability and lifetime"
     cwe = "CWE-330"
+    also_cwes = ("CWE-613",)
+    also_emits = ("session-token-entropy", "session-token-expiry")
     owasp = "A07:2021 Identification and Authentication Failures"
     severity = Severity.MEDIUM
     cvss = CREDENTIAL_ATTACK_ENABLER

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from contextvars import ContextVar
 
 from scanner.transport import Prober, ProbeRequest, ProbeResult
 
@@ -34,9 +35,19 @@ _DEFAULT_ACTIVE_CONCURRENCY = 5
 _MAX_ACTIVE_CONCURRENCY = 8
 
 
+#: This scan's own setting (a saved target's or a scan's speed), set by the scan
+#: runner for the run. A context variable, so concurrent scans in one worker each
+#: see their own and every task the engine starts inherits it.
+SCAN_ACTIVE_CONCURRENCY: ContextVar[int | None] = ContextVar(
+    "scan_active_concurrency", default=None)
+
+
 def active_concurrency() -> int:
-    """``DAST_ACTIVE_CONCURRENCY`` (1-8), else the default. 1 is the old pass: one
-    unit at a time."""
+    """This scan's setting, else ``DAST_ACTIVE_CONCURRENCY`` (1-8), else the default.
+    1 is the old pass: one unit at a time."""
+    own = SCAN_ACTIVE_CONCURRENCY.get()
+    if own is not None:
+        return min(max(int(own), 1), _MAX_ACTIVE_CONCURRENCY)
     raw = os.environ.get("DAST_ACTIVE_CONCURRENCY", "").strip()
     try:
         value = int(raw) if raw else _DEFAULT_ACTIVE_CONCURRENCY

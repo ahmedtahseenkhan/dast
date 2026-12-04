@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -206,6 +207,45 @@ _OUTCOME_JS = r"""
 }
 """
 
+# Tags the one-time-code field the page asks for after the password, and the button
+# that sends it. ``hint`` is the operator's field name; otherwise the same wording the
+# outcome check reads (and autocomplete="one-time-code").
+_TAG_OTP_JS = r"""
+(hint) => {
+  const shown = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const s = getComputedStyle(el);
+    return s.visibility !== 'hidden' && s.display !== 'none';
+  };
+  const text = (n) => ((n && n.textContent) || '').replace(/\s+/g, ' ').trim();
+  const OTP = new RegExp('otp|one.?time|verification code|authentication code|security code'
+    + '|passcode|mfa|2fa|totp|authenticator|two.?factor|\\bcode\\b', 'i');
+  const fields = Array.from(document.querySelectorAll('input')).filter(shown)
+    .filter((f) => !['hidden', 'submit', 'button', 'checkbox', 'radio', 'password']
+      .includes((f.type || '').toLowerCase()));
+  const field = fields.find((f) => hint && (f.name === hint || f.id === hint))
+    || fields.find((f) => (f.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code')
+    || fields.find((f) => {
+      const prev = f.previousElementSibling;
+      const said = [f.name, f.id, f.placeholder, f.getAttribute('aria-label'),
+                    prev ? text(prev) : '',
+                    f.closest('label') ? text(f.closest('label')) : ''].join(' ');
+      return OTP.test(said);
+    });
+  if (!field) return { field: false, submit: false };
+  field.setAttribute('data-novascan', 'otp');
+  const scope = field.form || document;
+  const buttons = Array.from(scope.querySelectorAll(
+    'button, input[type=submit], [role=button]')).filter(shown);
+  const said = (b) => (b.value || text(b) || b.getAttribute('aria-label') || '').toLowerCase();
+  const submit = buttons.find((b) => (b.type || '').toLowerCase() === 'submit')
+    || buttons.find((b) => /verify|continue|submit|confirm|sign|log|next/.test(said(b)));
+  if (submit) submit.setAttribute('data-novascan', 'otp-submit');
+  return { field: true, submit: Boolean(submit) };
+}
+"""
+
 _PASSWORD_GONE_JS = r"""
 () => !Array.from(document.querySelectorAll('input[type=password]')).some((el) => {
   const r = el.getBoundingClientRect();
@@ -366,11 +406,14 @@ async def browser_login(
     cookies: dict[str, str] | None = None,
     success_contains: str | None = None,
     failure_contains: str | None = None,
+    otp_code: Callable[[], str] | None = None,
+    otp_field: str | None = None,
 ) -> tuple[bool, str, BrowserSession | None]:
     """Log in by driving the login page in headless Chromium.
 
     Returns ``(success, detail, session)``; ``detail`` says what happened in words an
-    operator can act on, and ``session`` is set only on success.
+    operator can act on, and ``session`` is set only on success. With ``otp_code``,
+    a page that asks for a one-time code after the password gets the current one.
     """
     try:
         from playwright.async_api import TimeoutError as PlaywrightTimeout
@@ -506,6 +549,16 @@ async def browser_login(
             except PlaywrightTimeout:
                 pass  # judged below: still on the login page
             await _settle(page)
+            if otp_code is not None and (await page.evaluate(_OUTCOME_JS))["otp"]:
+                tagged = await page.evaluate(_TAG_OTP_JS, otp_field or None)
+                if tagged["field"]:
+                    code = page.locator('[data-novascan="otp"]').first
+                    await _fill(code, otp_code())
+                    if tagged["submit"]:
+                        await page.locator('[data-novascan="otp-submit"]').first.click()
+                    else:
+                        await code.press("Enter")
+                    await _settle(page)
 
             if browser_may_fetch(scope, page.url):
                 ok, detail = await _judge(page, success_contains, failure_contains)

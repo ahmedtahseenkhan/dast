@@ -27,6 +27,7 @@ from .models import (
     AssetRow,
     AuthorizationRow,
     CampaignRow,
+    DiscoveredHostRow,
     FindingRow,
     FindingTriageHistoryRow,
     FindingTriageRow,
@@ -43,12 +44,14 @@ from .models import (
     ScanApiDefinitionRow,
     ScanCredentialsRow,
     ScanLoginRow,
+    ScanPolicyRow,
     ScanRow,
     ScanTargetRow,
     SchedulerLeaseRow,
     ScheduleRow,
     ScopeConfigRow,
     SettingRow,
+    SignInProfileRow,
     SsoConfigRow,
     SsoExchangeCodeRow,
     SsoRequestRow,
@@ -1147,6 +1150,73 @@ class Repository:
             "last_matched_at": _aware(r.last_matched_at),
         }
 
+    # ------------------------------------------------------------ scan policies
+    @staticmethod
+    def _policy_dict(r: ScanPolicyRow) -> dict:
+        return {
+            "id": r.id, "name": r.name, "description": r.description or "",
+            "base": r.base, "checks": list(r.checks or []), "known": list(r.known or []),
+            "include_new": bool(r.include_new),
+            "attack": dict(r.attack) if r.attack else None, "created_by": r.created_by,
+            "created_at": _aware(r.created_at), "updated_at": _aware(r.updated_at),
+        }
+
+    def create_policy(self, policy: dict) -> dict:
+        """Store a custom policy. ``policy`` carries every column but the timestamps."""
+        now = _utcnow()
+        with self._db.Session() as s, s.begin():
+            row = ScanPolicyRow(**policy, created_at=now, updated_at=now)
+            s.add(row)
+            s.flush()
+            return self._policy_dict(row)
+
+    def list_policies(self) -> list[dict]:
+        """Every custom policy, by name."""
+        with self._db.Session() as s:
+            rows = s.scalars(select(ScanPolicyRow).order_by(ScanPolicyRow.name)).all()
+            return [self._policy_dict(r) for r in rows]
+
+    def get_policy(self, policy_id: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.get(ScanPolicyRow, policy_id)
+            return self._policy_dict(row) if row is not None else None
+
+    def update_policy(self, policy_id: str, **changes: Any) -> dict | None:
+        """Set the given columns (name, description, checks, known, include_new,
+        attack)."""
+        with self._db.Session() as s, s.begin():
+            row = s.get(ScanPolicyRow, policy_id)
+            if row is None:
+                return None
+            for key, value in changes.items():
+                setattr(row, key, value)
+            row.updated_at = _utcnow()
+            s.flush()
+            return self._policy_dict(row)
+
+    def delete_policy(self, policy_id: str) -> bool:
+        with self._db.Session() as s, s.begin():
+            row = s.get(ScanPolicyRow, policy_id)
+            if row is None:
+                return False
+            s.delete(row)
+            return True
+
+    def policy_usage(self, policy_id: str) -> dict[str, list[dict]]:
+        """Saved targets and schedules whose scans would run this policy, so deleting
+        it can be refused while something still depends on it."""
+        with self._db.Session() as s:
+            targets = s.scalars(
+                select(ScanTargetRow).where(ScanTargetRow.profile == policy_id)
+            ).all()
+            schedules = s.scalars(
+                select(ScheduleRow).where(ScheduleRow.profile == policy_id)
+            ).all()
+            return {
+                "targets": [{"id": t.id, "name": t.name} for t in targets],
+                "schedules": [{"id": r.id, "seed_url": r.seed_url} for r in schedules],
+            }
+
     def create_suppression_rule(self, rule: dict) -> dict:
         """Store a rule. ``rule`` carries every column but ``hits``/``last_matched_at``."""
         with self._db.Session() as s, s.begin():
@@ -1310,6 +1380,10 @@ class Repository:
             "endpoint_filter": list(r.endpoint_filter) if r.endpoint_filter else None,
             "attestation": dict(r.attestation) if r.attestation else None,
             "additional_origins": list(r.additional_origins or []) or None,
+            "speed": dict(r.speed) if r.speed else None,
+            "retest_of": r.retest_of,
+            "window": dict(r.window) if r.window else None,
+            "continues": r.continues,
         }
 
     # ---------------------------------------------------------- workspaces
@@ -1532,6 +1606,8 @@ class Repository:
         exclude_paths: list[str] | None = None,
         target_id: str | None = None,
         additional_origins: list[str] | None = None,
+        speed: dict | None = None,
+        window: dict | None = None,
     ) -> dict:
         with self._db.Session() as s, s.begin():
             row = ScheduleRow(
@@ -1556,6 +1632,8 @@ class Repository:
                 exclude_paths=list(exclude_paths) if exclude_paths else None,
                 target_id=target_id,
                 additional_origins=list(additional_origins or []) or None,
+                speed=dict(speed) if speed else None,
+                window=dict(window) if window else None,
             )
             s.add(row)
             return self._schedule_dict(row)
@@ -1584,6 +1662,8 @@ class Repository:
             "exclude_paths": list(r.exclude_paths or []),
             "target_id": r.target_id,
             "additional_origins": list(r.additional_origins or []),
+            "speed": dict(r.speed) if r.speed else None,
+            "window": dict(r.window) if r.window else None,
         }
 
     def get_schedule(self, schedule_id: str) -> dict | None:
@@ -1652,7 +1732,7 @@ class Repository:
         "name", "seed_url", "workspace_id", "authorized_by", "notes", "max_depth",
         "max_pages", "active", "dynamic", "profile", "allow_destructive",
         "rate_limit_rps", "exclude_paths", "site_type", "endpoint_filter",
-        "additional_origins",
+        "additional_origins", "speed", "window", "sign_in_profile_id",
     )
 
     def create_target(
@@ -1697,6 +1777,9 @@ class Repository:
                 site_type=str(settings.get("site_type") or "web"),
                 endpoint_filter=list(settings.get("endpoint_filter") or []) or None,
                 additional_origins=list(settings.get("additional_origins") or []) or None,
+                speed=dict(settings["speed"]) if settings.get("speed") else None,
+                window=dict(settings["window"]) if settings.get("window") else None,
+                sign_in_profile_id=settings.get("sign_in_profile_id"),
                 created_at=now,
                 updated_at=now,
             )
@@ -1759,6 +1842,9 @@ class Repository:
             "site_type": r.site_type or "web",
             "endpoint_filter": list(r.endpoint_filter or []),
             "additional_origins": list(r.additional_origins or []),
+            "speed": dict(r.speed) if r.speed else None,
+            "window": dict(r.window) if r.window else None,
+            "sign_in_profile_id": r.sign_in_profile_id,
             "created_at": _aware(r.created_at),
             "updated_at": _aware(r.updated_at),
         }
@@ -1802,6 +1888,8 @@ class Repository:
             for key, value in settings.items():
                 if key in ("exclude_paths", "additional_origins"):
                     value = list(value or []) or None
+                if key in ("speed", "window"):
+                    value = dict(value) if value else None
                 setattr(row, key, value)
             self._apply_target_secrets(row, credentials, api_definition, api_summary)
             row.updated_at = now or _utcnow()
@@ -2271,6 +2359,116 @@ class Repository:
             return [self._report_schedule_dict(r) for r in s.scalars(stmt).all()]
 
     # ---------------------------------------------------------------- settings
+    # ------------------------------------------------------- sign-in profiles
+    @staticmethod
+    def _profile_dict(r: SignInProfileRow) -> dict:
+        return {
+            "id": r.id, "name": r.name, "description": r.description or "",
+            "hosts": list(r.hosts or []), "auth_kinds": list(r.auth_kinds or []),
+            "summary": dict(r.summary or {}), "created_by": r.created_by,
+            "created_at": _aware(r.created_at), "updated_at": _aware(r.updated_at),
+        }
+
+    def save_sign_in_profile(self, profile_id: str, *, name: str, description: str,
+                             hosts: list[str], credentials: dict | None, summary: dict | None,
+                             actor: str | None) -> dict:
+        """Create or update a profile. ``credentials`` None keeps the stored ones."""
+        now = _utcnow()
+        with self._db.Session() as s, s.begin():
+            row = s.get(SignInProfileRow, profile_id)
+            if row is None:
+                row = SignInProfileRow(id=profile_id, created_by=actor, created_at=now,
+                                       name=name, description=description, hosts=[],
+                                       auth_kinds=[], summary={})
+                s.add(row)
+            row.name, row.description, row.hosts = name, description, list(hosts)
+            if credentials is not None:
+                kept = {k: v for k, v in credentials.items() if v}
+                row.credentials_ciphertext = encrypt_json(kept) if kept else None
+                row.auth_kinds = sorted(kept)
+                row.summary = dict(summary or {})
+            row.updated_at = now
+            s.flush()
+            return self._profile_dict(row)
+
+    def list_sign_in_profiles(self) -> list[dict]:
+        with self._db.Session() as s:
+            rows = s.scalars(select(SignInProfileRow).order_by(SignInProfileRow.name)).all()
+            return [self._profile_dict(r) for r in rows]
+
+    def get_sign_in_profile(self, profile_id: str) -> dict | None:
+        with self._db.Session() as s:
+            row = s.get(SignInProfileRow, profile_id)
+            return self._profile_dict(row) if row is not None else None
+
+    def get_sign_in_profile_credentials(self, profile_id: str) -> dict:
+        with self._db.Session() as s:
+            row = s.get(SignInProfileRow, profile_id)
+            if row is None or not row.credentials_ciphertext:
+                return {}
+            return decrypt_json(row.credentials_ciphertext) or {}
+
+    def delete_sign_in_profile(self, profile_id: str) -> bool:
+        with self._db.Session() as s, s.begin():
+            row = s.get(SignInProfileRow, profile_id)
+            if row is None:
+                return False
+            s.delete(row)
+            return True
+
+    def targets_using_profile(self, profile_id: str) -> list[dict]:
+        with self._db.Session() as s:
+            rows = s.scalars(select(ScanTargetRow).where(
+                ScanTargetRow.sign_in_profile_id == profile_id)).all()
+            return [{"id": r.id, "name": r.name} for r in rows]
+
+    # ------------------------------------------------------- discovered hosts
+    @staticmethod
+    def _discovered_dict(r: DiscoveredHostRow) -> dict:
+        return {
+            "host": r.host, "root": r.root, "sources": list(r.sources or []),
+            "addresses": list(r.addresses or []), "cname": list(r.cname or []),
+            "first_seen": _aware(r.first_seen), "last_seen": _aware(r.last_seen),
+            "status": r.status or "new", "note": r.note or "", "updated_by": r.updated_by,
+        }
+
+    def upsert_discovered(self, host: str, *, root: str, source: str,
+                          addresses: list[str], cname: list[str],
+                          at: datetime | None = None) -> dict:
+        """Record a sighting: new hosts are added, known ones get their DNS and
+        last-seen time refreshed and the source added. A verdict is never touched."""
+        at = at or _utcnow()
+        with self._db.Session() as s, s.begin():
+            row = s.get(DiscoveredHostRow, host)
+            if row is None:
+                row = DiscoveredHostRow(host=host, root=root, sources=[source],
+                                        addresses=list(addresses), cname=list(cname),
+                                        first_seen=at, last_seen=at, status="new", note="")
+                s.add(row)
+            else:
+                row.root = root
+                row.sources = sorted({*(row.sources or []), source})
+                row.addresses = list(addresses)
+                row.cname = list(cname)
+                row.last_seen = at
+            s.flush()
+            return self._discovered_dict(row)
+
+    def list_discovered(self) -> list[dict]:
+        with self._db.Session() as s:
+            rows = s.scalars(select(DiscoveredHostRow).order_by(DiscoveredHostRow.host)).all()
+            return [self._discovered_dict(r) for r in rows]
+
+    def set_discovered_status(self, host: str, status: str, note: str = "",
+                              updated_by: str | None = None) -> dict | None:
+        with self._db.Session() as s, s.begin():
+            row = s.get(DiscoveredHostRow, host)
+            if row is None:
+                return None
+            row.status, row.note, row.updated_by = status, note, updated_by
+            s.flush()
+            return self._discovered_dict(row)
+
     def get_setting(self, key: str) -> dict | None:
         """``{"key", "value", "updated_by", "updated_at"}`` or None when unset."""
         with self._db.Session() as s:

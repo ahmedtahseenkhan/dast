@@ -12,6 +12,7 @@ import { PosturePanel } from './PosturePanel'
 import {
   Card, ConfirmDialog, CopyButton, Empty, Icon, Notice, SEV_RANK, SeverityBadge, Site, StatusPill, fmtDuration, friendlyError,
 } from '../ui'
+import { etaText } from './SpeedFields'
 import { SharePanel } from './SharePanel'
 import { definitionLabel } from './Targets'
 import { TicketControl, useTrackers } from './Tickets'
@@ -125,6 +126,18 @@ export function ScanDetail() {
         <div style={{ flex: 1 }}>
           <h2 style={{ marginBottom: 6 }}><Site url={scan.seed_url} name={scan.target} /></h2>
           <p className="mono" style={{ fontSize: 13 }}>{scan.seed_url}</p>
+          {scan.continues && (
+            <p className="hint" style={{ marginTop: 2 }}>
+              Continues <Link to={`/scans/${scan.continues}`}>a stopped scan</Link>: the inputs it did not reach, on
+              the pages it found, with the same settings and login.
+            </p>
+          )}
+          {scan.retest_of && (
+            <p className="hint" style={{ marginTop: 2 }}>
+              Retest of the open findings of <Link to={`/scans/${scan.retest_of}`}>an earlier scan</Link>:
+              only their checks, pages and inputs, with that scan's settings and login.
+            </p>
+          )}
           {(scan.api_definition || scan.saved_target_id) && (
             <p className="hint" style={{ marginTop: 2 }}>
               {scan.api_definition && <>API definition: {definitionLabel(scan.api_definition)}
@@ -164,6 +177,20 @@ export function ScanDetail() {
                 onClick={() => api.rerunScan(id).then((n) => nav(`/scans/${n.id}`)).catch(fail)}>
                 <Icon.rerun /> Re-run
               </button>
+              {scan.status === 'stopped' && ((r?.inputs_untested?.length ?? 0) > 0
+                || (r?.passes ?? []).some((p) => p.state !== 'done')) && (
+                <button className="ghost sm" title="Test what this scan did not reach, with the same settings and login"
+                  onClick={() => api.continueScan(id).then((n) => nav(`/scans/${n.id}`)).catch(fail)}>
+                  <Icon.rerun /> Continue
+                </button>
+              )}
+              {!scan.retest_of && (
+                <button className="ghost sm"
+                  title="Re-run only the checks of this scan's open findings, on their pages and inputs, to see which fixes held"
+                  onClick={() => api.retestScan(id).then((n) => nav(`/scans/${n.id}`)).catch(fail)}>
+                  <Icon.rerun /> Retest open findings
+                </button>
+              )}
               <button className="ghost sm" title="Delete this scan"
                 onClick={() => { if (confirm('Delete this scan and its findings?')) api.deleteScan(id).then(() => nav('/scans')).catch(fail) }}>
                 <Icon.trash /> Delete
@@ -222,6 +249,8 @@ export function ScanDetail() {
             {r?.phase === 'authenticating' && 'Logging in…'}
             {r?.phase === 'crawling' && `Crawling the target for links, forms and inputs… ${r?.phase_done ?? 0} page${(r?.phase_done ?? 0) === 1 ? '' : 's'} so far`}
             {r?.phase === 'testing' && `Testing ${r?.injectable_inputs ?? ''} inputs across ${r?.pages_crawled ?? ''} pages… ${r?.phase_done ?? 0}/${r?.phase_total ?? '?'} checks done`}
+            {r?.phase === 'testing' && etaText(r) && <><br />{etaText(r)}</>}
+            {r?.phase === 'waiting' && `Waiting for its scan window (${r?.window ?? ''}): starts ${r?.not_before ? new Date(r.not_before).toLocaleString() : 'when it opens'}.`}
             {!r?.phase && 'Queued…'}
           </p>
         </Card>
@@ -245,7 +274,7 @@ export function ScanDetail() {
           <PosturePanel scanId={scan.id} counts={sev} />
 
           <div style={{ height: 16 }} />
-          <DiffPanel scanId={scan.id} />
+          <DiffPanel scanId={scan.id} retest={Boolean(scan.retest_of)} />
           <SurfaceDiffPanel scanId={scan.id} />
 
           <FindingsPanel findings={findings} onChange={loadFindings} canTriage={canOperate} />
@@ -292,7 +321,7 @@ function RelatedHostsPanel({ scan }: { scan: Scan }) {
           target_url: `${proto}//${h.host}/`, authorized_by: authBy.trim(), confirm: true,
           max_depth: scan.max_depth ?? 2, max_pages: scan.max_pages ?? 50,
           active: scan.active ?? true, dynamic: scan.dynamic ?? false,
-          profile: scan.profile === 'light' ? 'light' : 'deep',
+          profile: scan.profile || 'deep',
           ...(scan.workspace_id ? { workspace_id: scan.workspace_id } : {}),
           ...(scan.rate_limit_rps ? { rate_limit_rps: scan.rate_limit_rps } : {}),
         })
@@ -365,7 +394,7 @@ function RelatedHostsPanel({ scan }: { scan: Scan }) {
           else { setFormErr(null); void scanAll() }
         }}>
         <p style={{ marginTop: 0 }}>
-          Each host gets its own scan with this scan's settings ({scan.active ? 'active' : 'passive'}, {scan.profile ?? 'deep'} profile).
+          Each host gets its own scan with this scan's settings ({scan.active ? 'active' : 'passive'}, {scan.policy_name ?? scan.profile ?? 'Full scan'} policy).
           Logins are not carried over: each host is a different application.
         </p>
         <p className="mono" style={{ fontSize: 12.5, overflowWrap: 'anywhere' }}>{rel.hosts.map((h) => h.host).join(', ')}</p>
@@ -415,13 +444,16 @@ function CoveragePanel({ scan }: { scan: Scan }) {
   }
   const automated = warnings.filter((w) => !/manual/i.test(w))
   const manual = warnings.filter((w) => /manual/i.test(w))
+  const policy = r?.policy
   const profileLine = [
-    `${r?.profile ?? scan.profile ?? 'deep'} profile`,
+    `${policy?.name ?? scan.policy_name ?? r?.profile ?? scan.profile ?? 'Full scan'} policy`
+      + (policy && !policy.full ? ` (${policy.checks.length} of ${policy.catalog_size} checks)` : ''),
     `depth ${scan.max_depth ?? '—'}`,
     `up to ${scan.max_pages ?? '—'} pages`,
     scan.active ? 'active checks' : 'passive only',
     scan.dynamic ? 'JS rendering on' : 'JS rendering off',
-  ].join(' · ')
+    r?.speed ? `${r.speed.concurrency} at once, ${Math.round(r.speed.time_limit_seconds / 60)} min limit` : null,
+  ].filter(Boolean).join(' · ')
 
   return (
     <>
@@ -441,6 +473,16 @@ function CoveragePanel({ scan }: { scan: Scan }) {
               </li>
             ))}
           </ul>
+        )}
+        {policy && !policy.full && policy.excluded.length > 0 && (
+          <details style={{ marginTop: 12 }}>
+            <summary className="muted" style={{ cursor: 'pointer', fontSize: 13 }}>
+              {policy.excluded.length} checks left out by the {policy.name} policy
+            </summary>
+            <p className="mono" style={{ fontSize: 12, lineHeight: 1.7, margin: '8px 0 0' }}>
+              {policy.excluded.join(' · ')}
+            </p>
+          </details>
         )}
         <ApiDriftNote drift={r?.api_drift} />
         <ApiCoverageTable coverage={r?.api_coverage} />
@@ -689,7 +731,7 @@ const DIFF_GROUPS: { key: 'regressed' | 'new' | 'severity_increased' | 'fixed' |
 
 /** This scan against the previous scan of the same target: what changed. Hidden
  *  entirely for a first scan, where there is nothing to compare against. */
-function DiffPanel({ scanId }: { scanId: string }) {
+function DiffPanel({ scanId, retest = false }: { scanId: string; retest?: boolean }) {
   const [diff, setDiff] = useState<ScanDiff | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const [open, setOpen] = useState<string | null>(null)
@@ -711,11 +753,11 @@ function DiffPanel({ scanId }: { scanId: string }) {
   const coverage = [...new Set([...(diff.not_comparable ?? []), ...(diff.coverage_collapsed ?? [])])]
   return (
     <>
-      <Card title="Since last scan" right={
+      <Card title={retest ? 'Retest results' : 'Since last scan'} right={
         <span style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
           {diff.baseline_scan_id && (
             <Link to={`/scans/${diff.baseline_scan_id}`} className="muted" style={{ fontSize: 12 }}>
-              Compared with previous scan →
+              {retest ? 'Compared with the scan it retested →' : 'Compared with previous scan →'}
             </Link>
           )}
           <button className="ghost sm" title="Open the scan-to-scan comparison as a report"

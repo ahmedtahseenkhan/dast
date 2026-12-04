@@ -76,9 +76,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-pages", type=int, default=None, help="Page budget (default 50).")
     p.add_argument("--passive", action="store_true", help="Passive checks only (no payloads).")
     p.add_argument("--dynamic", action="store_true", help="Use the JS-rendering crawler.")
-    p.add_argument("--profile", choices=["light", "deep"], default=None,
-                   help="Scan profile: 'light' (recon + config + passive disclosure, "
-                        "fast/non-intrusive) or 'deep' (full catalog, default).")
+    p.add_argument("--scan-policy", "--profile", dest="profile", default=None, metavar="ID",
+                   help="Scan policy: 'deep' runs every check (default), 'light' recon, "
+                        "configuration and passive checks; others focus on one class "
+                        "('xss', 'sqli', 'injection', 'access-control', 'auth-session') "
+                        "or a compliance framework ('pci-dss', 'owasp-top10', …). "
+                        "With --server, custom policies ('custom-…') too.")
+    p.add_argument("--concurrency", type=int, default=None, metavar="N",
+                   help="Active-pass tests run at once, 1-8 (default: the server's, "
+                        "usually 5). Changes speed, not what is tested.")
+    p.add_argument("--browser-concurrency", type=int, default=None, metavar="N",
+                   help="Pages the browser checks load at once, 1-8.")
+    p.add_argument("--time-limit", type=int, default=None, metavar="MINUTES",
+                   help="Probing time limit, at least 5 and at most the server's. A scan "
+                        "that reaches it stops and reports what it did not test.")
+    p.add_argument("--request-budget", type=int, default=None, metavar="N",
+                   help="Requests the scan may send (at least 100).")
     p.add_argument("--allow-destructive", action="store_true",
                    help="Enable DESTRUCTIVE checks (default-credential login attempts, "
                         "login-lockout bursting). Off by default; these send real logins "
@@ -480,6 +493,30 @@ def _gate_tripped(findings, fail_on: str | None) -> bool:  # type: ignore[no-unt
     return any(_SEV_RANK.get(str(f.severity), 9) <= threshold for f in findings)
 
 
+#: ``--flag`` -> (speed field, lowest, highest); the server applies its own ceilings.
+_SPEED_FLAGS = {
+    "concurrency": ("concurrency", 1, 8),
+    "browser_concurrency": ("browser_concurrency", 1, 8),
+    "time_limit": ("time_limit_minutes", 5, 10080),
+    "request_budget": ("request_budget", 100, 2_000_000),
+}
+
+
+def speed_from_opts(opts: argparse.Namespace) -> dict | None:
+    """The speed settings the flags set (api/schemas.py ScanSpeedIn), or None.
+    Raises ValueError for a value out of range."""
+    out: dict[str, int] = {}
+    for dest, (field, low, high) in _SPEED_FLAGS.items():
+        value = getattr(opts, dest, None)
+        if value is None:
+            continue
+        if not low <= value <= high:
+            flag = "--" + dest.replace("_", "-")
+            raise ValueError(f"{flag} must be between {low} and {high}")
+        out[field] = value
+    return out or None
+
+
 async def _run(opts: argparse.Namespace) -> int:
     if not opts.target:
         print("error: a target URL is required", file=sys.stderr)
@@ -496,6 +533,24 @@ async def _run(opts: argparse.Namespace) -> int:
         return 2
     if not (opts.authorized_by or "").strip():
         print("error: --authorized-by is required (authorization attestation)", file=sys.stderr)
+        return 2
+    from api.policies import builtin, builtin_policies
+    from api.state import speed_problems
+
+    try:
+        speed = speed_from_opts(opts)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    problems = speed_problems(speed)
+    if problems:
+        print("error: " + "; ".join(problems), file=sys.stderr)
+        return 2
+    if builtin(opts.profile) is None:
+        names = ", ".join(p.id for p in builtin_policies())
+        print(f"error: unknown scan policy {opts.profile!r}. A local scan can use the "
+              f"built-in policies ({names}); custom policies need --server.",
+              file=sys.stderr)
         return 2
 
     imported_inputs = imported_endpoints = None
@@ -540,6 +595,7 @@ async def _run(opts: argparse.Namespace) -> int:
         dynamic=opts.dynamic,
         allow_destructive=opts.allow_destructive,
         profile=opts.profile,
+        speed=speed,
         auth_headers=auth_headers,
         login=login,
         secondary_login=secondary_login,

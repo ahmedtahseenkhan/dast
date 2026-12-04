@@ -35,6 +35,8 @@ class HostHeaderCheck(SiteCheck):
     check_id = "host-header-validation"
     name = "Host header validation"
     cwe = "CWE-16"
+    also_cwes = ("CWE-350",)
+    also_emits = ("dns-rebinding",)
     owasp = "A05:2021 Security Misconfiguration"
     severity = Severity.LOW
     cvss = WEAK_HARDENING
