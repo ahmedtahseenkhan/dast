@@ -584,6 +584,9 @@ export const api = {
   runDiscovery: () => req<{ started: boolean; roots: string[] }>('/discovery/run', { method: 'POST' }),
   setDiscoveredStatus: (host: string, status: 'new' | 'ignored', note = '') =>
     req<DiscoveredHost>(`/discovery/hosts/${encodeURIComponent(host)}/status`, json('POST', { status, note })),
+  authorizeDiscovered: (body: { hosts: string[]; scheme: 'https' | 'http'; authorized_by: string; confirm: boolean }) =>
+    req<{ results: { host: string; authorized: boolean; reason?: string }[]; authorized: number; checked: number }>(
+      '/discovery/authorize', json('POST', body)),
   downloadDiscoveryCsv: (): Promise<void> => saveDownload('/discovery.csv', 'novascan-discovery.csv'),
   /** Sign in as a scan with these settings would, without starting one. */
   signInCheck: (body: QuickScanBody) => req<SignInCheck>('/sign-in-check', json('POST', body)),

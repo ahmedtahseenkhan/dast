@@ -146,7 +146,7 @@ async def run(
             known.add(found.host)
             seen.append(found.host)
     if cfg["check_authorized"]:
-        status["checked"] = await _check_homes(st, seen, fetch_home)
+        status["checked"] = await check_homes(st, seen, fetch_home)
     status.update(state="done", finished_at=_dt.now(UTC).isoformat())
     st.repo.set_setting(RUN_KEY, status, updated_by=actor)
     st.audit.record("discovery.run", actor=actor, roots=len(status["roots"]),
@@ -155,7 +155,7 @@ async def run(
     return status
 
 
-async def _check_homes(st: Any, hosts: list[str],
+async def check_homes(st: Any, hosts: list[str],
                        fetch_home: Callable[[str], Awaitable[dict | None]]) -> int:
     """Fetch the home page of each authorized host among ``hosts`` and keep what it
     showed; ``fetch_home`` sends nothing for any other. Returns how many were fetched."""
@@ -207,6 +207,7 @@ def ranked(st: Any, scans: list[dict], *, now: datetime) -> list[dict[str, Any]]
             last_scanned=last_scan.get(host), open_issues=open_by_host.get(host),
             answer=row.get("answer"), now=now)
         out.append({**row, **exposure.to_dict(), "is_target": host in targets,
+                    "authorized": st.scope.is_authorized(host),
                     "last_scanned": last_scan.get(host)})
     out.sort(key=lambda r: (-r["score"], r["host"]))
     return out

@@ -228,3 +228,46 @@ async def test_no_https_answer_falls_back_to_plain_http_when_scope_allows(respx_
     assert answer is not None and answer["answered"] and answer["listing"]
     assert answer["plain_http_only"] and answer["url"] == "http://old.example.com/"
     assert await state.fetch_discovered_home("unknown.example.com") is None
+
+
+# --------------------------------------------- authorizing hosts from the list
+def _listed(st, *hosts: str) -> None:  # type: ignore[no-untyped-def]
+    for host in hosts:
+        st.repo.upsert_discovered(host, root="example.com", source="dns-wordlist",
+                                  addresses=["93.184.216.34"], cname=[])
+    # Keep the tests offline: no home-page fetch after authorizing.
+    discovery.save_settings(st, seeds=["example.com"], exclusions=[], include_targets=False,
+                            check_authorized=False, actor="t")
+
+
+def test_hosts_on_the_list_are_authorized_with_an_attestation(client: TestClient) -> None:
+    st = apimain.state
+    _listed(st, "app.example.com", "old.example.com")
+    unattested = client.post("/discovery/authorize", json={"hosts": ["app.example.com"]})
+    assert unattested.status_code == 400 and not st.scope.is_authorized("app.example.com")
+    resp = client.post("/discovery/authorize", json={
+        "hosts": ["app.example.com", "OLD.example.com", "elsewhere.test"],
+        "authorized_by": "t", "confirm": True})
+    assert resp.status_code == 200, resp.text
+    outcome = {r["host"]: r for r in resp.json()["results"]}
+    assert outcome["app.example.com"]["authorized"] and outcome["old.example.com"]["authorized"]
+    assert not outcome["elsewhere.test"]["authorized"]  # only hosts on the list
+    assert "discovery list" in outcome["elsewhere.test"]["reason"]
+    assert st.scope.is_authorized("app.example.com")
+    assert not st.scope.is_authorized("elsewhere.test")
+    assert st.scope.evaluate("https://app.example.com/a").allowed
+    assert not st.scope.evaluate("http://app.example.com/a").allowed  # the scheme chosen
+    listed = {h["host"]: h for h in client.get("/discovery").json()["hosts"]}
+    assert listed["app.example.com"]["authorized"]
+
+
+def test_ownership_verification_still_applies_host_by_host(client: TestClient,
+                                                            monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    monkeypatch.setenv("DAST_REQUIRE_TARGET_VERIFICATION", "1")
+    st = apimain.state
+    _listed(st, "app.example.com")
+    resp = client.post("/discovery/authorize", json={
+        "hosts": ["app.example.com"], "authorized_by": "t", "confirm": True})
+    result = resp.json()["results"][0]
+    assert result["authorized"] is False and "verif" in result["reason"]
+    assert not st.scope.is_authorized("app.example.com")

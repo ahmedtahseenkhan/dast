@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import { api, hasRole } from '../api'
 import type { Campaign, ScanSpeed, SignInProfile, Target } from '../types'
 import {
@@ -31,7 +31,9 @@ export function GroupScans() {
   const [targets, setTargets] = useState<Target[]>([])
   const [err, setErr] = useState<string | null>(null)
   const [open, setOpen] = useState<string | null>(null)
-  const [creating, setCreating] = useState(false)
+  // Addresses handed over from another page (Discovery's "Group scan selected").
+  const handed = (useLocation().state as { addresses?: string[] } | null)?.addresses
+  const [creating, setCreating] = useState(Boolean(handed?.length))
 
   usePolling(async () => {
     try { setCampaigns(await api.listCampaigns()); setErr(null) } catch (e) { setErr(errText(e)) }
@@ -57,7 +59,7 @@ export function GroupScans() {
       <Notice error={err} />
 
       {creating && (
-        <GroupForm targets={targets} onCancel={() => setCreating(false)}
+        <GroupForm targets={targets} initial={handed} onCancel={() => setCreating(false)}
           onCreated={(c) => { setCreating(false); setCampaigns((cur) => [c, ...(cur ?? [])]); setOpen(c.id) }} />
       )}
 
@@ -134,12 +136,12 @@ export function GroupScans() {
   )
 }
 
-function GroupForm({ targets, onCancel, onCreated }: {
-  targets: Target[]; onCancel: () => void; onCreated: (c: Campaign) => void
+function GroupForm({ targets, initial, onCancel, onCreated }: {
+  targets: Target[]; initial?: string[]; onCancel: () => void; onCreated: (c: Campaign) => void
 }) {
   const [name, setName] = useState('')
   const [client, setClient] = useState('')
-  const [text, setText] = useState('')
+  const [text, setText] = useState((initial ?? []).join('\n'))
   const [picked, setPicked] = useState<Set<string>>(new Set())
   const [active, setActive] = useState(true)
   const [dynamic, setDynamic] = useState(true)

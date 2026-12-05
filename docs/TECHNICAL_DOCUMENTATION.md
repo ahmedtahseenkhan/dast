@@ -346,7 +346,11 @@ page per run (`check_authorized` in `PUT /discovery/settings`, on by default;
 first then plain HTTP, no redirects followed. What it showed (status, title, Server
 header, a sign-in form, a default server page, a directory listing, plain HTTP only) is
 kept on the host (`discovered_hosts.answer`) and adds reasons to the score. Every other
-host is never sent anything. Hosts can be ignored and restored; `GET /discovery.csv`
+host is never sent anything. `POST /discovery/authorize` (hosts, scheme, `authorized_by`,
+`confirm`) authorizes hosts on the list for scanning, each through the same function as
+creating a target (scope rule, attestation, egress policy, ownership verification) and
+each with its own outcome; newly authorized hosts get their home page fetched at once.
+Hosts can be ignored and restored; `GET /discovery.csv`
 exports the list with the answer; scanning one goes through the usual target creation
 and attestation.
 

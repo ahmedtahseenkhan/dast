@@ -331,8 +331,14 @@ client's own timeout decides how long the job waits.
       header +5, plain HTTP only +10; no answer is noted, not scored. Every other host is
       still sent nothing. Stored on the host (migration `5d1e0c7f3a92`), shown in a "Home
       page" column and the CSV.
-- [ ] Bulk attestation from the discovery list: not built (it would let the list grant
-      authorization, which today only target creation does).
+- [x] Bulk authorization from the discovery list (2026-12-05): pick hosts, "Authorize
+      for scanning" with who authorized it, the scheme and the confirmation. Each host goes
+      through the same function as creating a target (`_scope_and_authorize`: scope rule,
+      attestation, egress policy, ownership verification), reports its own outcome, and one
+      refusal does not stop the rest. Only hosts on the discovery list are accepted.
+      Newly authorized hosts get their home page fetched at once (setting permitting).
+      "Group scan" hands the picked hosts to a new group scan. `POST /discovery/authorize`;
+      tests in `tests/test_discovery_workspace.py` (12).
 
 Tests: `tests/test_discovery_workspace.py` (10: an authorized and an unauthorized host
 in one run, only the first is requested; the switch off sends nothing; HTTPS failing

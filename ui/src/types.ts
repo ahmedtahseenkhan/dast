@@ -1628,6 +1628,8 @@ export interface DiscoveredHost {
   band: 'high' | 'medium' | 'low'
   reasons: string[]
   is_target: boolean
+  /** Already authorized for scanning (its home page may be fetched once per run). */
+  authorized: boolean
   last_scanned: string | null
   /** What its home page showed when discovery fetched it: only ever an authorized host. */
   answer: DiscoveryAnswer | null
