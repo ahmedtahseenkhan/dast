@@ -11,6 +11,7 @@ from __future__ import annotations
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..attack import limited
 from ..cvss import REMOTE_FILE_READ
 from ..engine import Severity
 from ..payloads.traversal import PASSWD_SIG, TRAVERSALS
@@ -50,7 +51,7 @@ class PathTraversalCheck(ActiveCheck):
             return []  # already leaking → can't attribute to our payload
 
         hits: list[str] = []
-        for payload in TRAVERSALS:
+        for payload in limited(TRAVERSALS):
             r = await prober.send(mutate(inp, payload))
             if r.ok and r.transaction and PASSWD_SIG.search(r.transaction.text):
                 hits.append(payload)

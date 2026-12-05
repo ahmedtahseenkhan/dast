@@ -1384,6 +1384,7 @@ class Repository:
             "retest_of": r.retest_of,
             "window": dict(r.window) if r.window else None,
             "continues": r.continues,
+            "incremental_of": r.incremental_of,
         }
 
     # ---------------------------------------------------------- workspaces

@@ -241,11 +241,12 @@ def scan_summary(policy: Policy) -> dict[str, Any]:
 
 
 def full_catalog_scan(row: Mapping[str, Any]) -> bool:
-    """Whether a stored scan ran the whole catalog: not a retest, and its policy (or,
-    before policies were recorded, its profile) was the full one. Views that read
-    "the newest scan of a host" prefer such a scan, so a focused scan or a retest
-    does not stand in for everything that is known about the host."""
-    if row.get("retest_of"):
+    """Whether a stored scan ran the whole catalog over the whole site: not a retest,
+    a continuation or a changed-pages-only scan (each tests part of it), and its policy
+    (or, before policies were recorded, its profile) was the full one. Views that read
+    "the newest scan of a host" prefer such a scan, so a focused or partial scan does
+    not stand in for everything that is known about the host."""
+    if row.get("retest_of") or row.get("continues") or row.get("incremental_of"):
         return False
     policy = (row.get("result") or {}).get("policy")
     if isinstance(policy, Mapping):

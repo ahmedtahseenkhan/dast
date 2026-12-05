@@ -105,6 +105,10 @@ class ScanRow(Base):
     #: For a continuation: the stopped scan whose untested work this one carries on
     #: (``AppState._continue_plan``). Like a retest, never a later scan's baseline.
     continues: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    #: For a changed-pages-only scan: the scan it compares pages with (``AppState.
+    #: _incremental_plan``). It attacks only new or changed pages, so like a retest it is
+    #: never a later scan's baseline nor a host's "newest full scan".
+    incremental_of: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     # The scope rules and authorizations in force when the scan started:
     # {"recorded_at", "scope_rules", "authorizations"}. Written once, at the start, so
     # a report's audit attestation shows what authorized the test, not a later grant.

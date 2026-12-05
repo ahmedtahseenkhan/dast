@@ -19,8 +19,9 @@ from __future__ import annotations
 
 from oast import Oast
 from scanner.inputs import InjectableInput, InputLocation
-from scanner.transport import Prober, mutate
+from scanner.transport import Prober, expecting_delay, mutate
 
+from ..attack import limited
 from ..cvss import FULL_COMPROMISE
 from ..engine import Severity
 from ._oob import (
@@ -86,8 +87,8 @@ class OobCommandInjectionCheck(ActiveCheck):
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         token, url = self._oast.new_probe()
         nonce = probe_nonce()
-        for payload in _payloads(url, nonce):
-            await prober.send(mutate(inp, payload))
+        for payload in limited(_payloads(url, nonce)):
+            await prober.send(expecting_delay(mutate(inp, payload)))
 
         interactions = await await_callback(
             self._oast, token, attempts=self._attempts, delay=self._delay

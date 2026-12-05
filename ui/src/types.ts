@@ -47,6 +47,15 @@ export interface ScanResult {
   authenticated?: boolean | null
   /** How each other account (personas) signed in for the access-control checks. */
   identities?: IdentityOutcome[]
+  /** A changed-pages-only scan: what changed since the scan it compares with. */
+  incremental?: {
+    of: string; pages: number; unchanged_pages: number
+    counts: { changed: number; new: number; gone: number }
+    changed_pages: string[]; new_pages: string[]; gone_pages: string[]
+    carried_findings: { fingerprint: string; check_id: string; title: string; severity: string; url: string; param: string }[]
+  } | null
+  /** Inputs on unchanged pages a changed-pages-only scan left out. */
+  inputs_unchanged?: number
   pages_crawled?: number
   /** Inputs the crawl found. */
   injectable_inputs?: number
@@ -125,6 +134,8 @@ export interface Scan {
   retest_of?: string | null
   /** For a continuation: the stopped scan whose untested work it carries on. */
   continues?: string | null
+  /** For a changed-pages-only scan: the scan whose pages it compares with. */
+  incremental_of?: string | null
   exclude_paths?: string[]
   /** The saved target this scan was started from, if any. */
   saved_target_id?: string | null
@@ -1527,6 +1538,8 @@ export interface AttackSettings {
   max_inputs_per_page?: number | null
   route_samples?: number | null
   header_endpoints?: number | null
+  /** Each injection check tries at most this many payloads of each technique. */
+  payload_limit?: number | null
 }
 
 export interface PolicyUsage {
@@ -1628,6 +1641,8 @@ export interface DiscoveredHost {
   band: 'high' | 'medium' | 'low'
   reasons: string[]
   is_target: boolean
+  /** Already authorized for scanning (its home page may be fetched once per run). */
+  authorized: boolean
   last_scanned: string | null
   /** What its home page showed when discovery fetched it: only ever an authorized host. */
   answer: DiscoveryAnswer | null
@@ -1653,6 +1668,8 @@ export interface DiscoverySettings {
   include_targets: boolean
   /** Fetch the home page of hosts already authorized for scanning, once per run. */
   check_authorized: boolean
+  /** Organisation names as certificates state them, searched for in certificate logs. */
+  organisations: string[]
   updated_by?: string | null
   updated_at?: string | null
 }

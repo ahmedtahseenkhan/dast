@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
@@ -214,6 +214,14 @@ def _unescape(segment: str) -> str:
     return segment.replace("~1", "/").replace("~0", "~")
 
 
+def expecting_delay(probe: ProbeRequest) -> ProbeRequest:
+    """``probe``, marked as one meant to be slow or to go unanswered: a time-based
+    payload that makes the server sleep, or an out-of-band one that makes it reach out.
+    No answer is what such a probe often gets, so it is not sent again or counted as
+    lost (detection/retry.py)."""
+    return replace(probe, meta={**probe.meta, "expects_delay": True})
+
+
 def mutate(inp: InjectableInput, value: str, marker: str = "") -> ProbeRequest:
     """Build a probe that sets one injectable input to ``value``, leaving the rest.
 
@@ -266,5 +274,9 @@ def mutate(inp: InjectableInput, value: str, marker: str = "") -> ProbeRequest:
         return ProbeRequest(method=method, url=inp.url, cookies={inp.name: value}, marker=marker)
     # HEADER (User-Agent, Referer, X-Forwarded-For, X-Forwarded-Host, …): set the one
     # named request header to the injected value. Any location not handled above also
-    # lands here as a bare single-header probe.
-    return ProbeRequest(method=method, url=inp.url, headers={inp.name: value}, marker=marker)
+    # lands here as a bare single-header probe. Leading and trailing whitespace is not
+    # part of a header's value (RFC 9110), and the HTTP client refuses to send a value
+    # that has it: " UNION SELECT …" into an empty Referer was never sent at all, sixty
+    # SQL-injection probes per page of one scan. Trimmed, it is what a server receives.
+    return ProbeRequest(method=method, url=inp.url, headers={inp.name: value.strip(" \t")},
+                        marker=marker)

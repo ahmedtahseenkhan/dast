@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from scanner.inputs import InjectableInput
 from scanner.transport import HttpTransaction, Prober, mutate
 
+from ..attack import limited
 from ..responder import is_application
 
 #: What a locale-formatting engine puts between digit groups: Freemarker prints
@@ -95,7 +96,7 @@ async def find_evaluation(
     """Try each template with a random multiplication. The first that comes back
     computed is tried again with a second, different multiplication, through the same
     template, so the finding names the syntax that reached the evaluator."""
-    for template in templates:
+    for template in limited(templates):
         detect = random_arithmetic()
         first = await _evaluates(inp, prober, template, detect)
         if first is None:

@@ -807,6 +807,8 @@ class ScanOut(BaseModel):
     retest_of: str | None = None
     #: For a continuation: the stopped scan whose untested work it carries on.
     continues: str | None = None
+    #: For a changed-pages-only scan: the scan whose pages it compares with.
+    incremental_of: str | None = None
     exclude_paths: list[str] = Field(default_factory=list)
     saved_target_id: str | None = None
     # Summary of the imported API definition: format, filename, endpoints, inputs.
@@ -2048,6 +2050,10 @@ class AttackSettingsIn(BaseModel):
     header_endpoints: int | None = Field(
         default=None, ge=0, le=1000,
         description="Endpoints whose header inputs are tested (0 = none).")
+    payload_limit: int | None = Field(
+        default=None, ge=1, le=50,
+        description="Each injection check tries at most this many payloads of each "
+                    "technique on an input; left out, every payload.")
 
     def stored(self) -> dict | None:
         out = {k: v for k, v in self.model_dump().items() if v is not None}

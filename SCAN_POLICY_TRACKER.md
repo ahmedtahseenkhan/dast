@@ -21,7 +21,7 @@ Legend: ✅ done · 🔨 in progress · ⬜ not started · ⏸ needs a decision
 | 5 | Authentication: verify, TOTP, personas, shared profiles | ✅ | Check sign-in, TOTP, sign-out signals, shared sign-in profiles, personas (up to five other accounts) |
 | 6 | Scan time window | ✅ | Waits for the window, stops at close, continues in the next |
 | 7 | Discovery workspace plus exposure score | ✅ | Passive for every host; one home-page request for hosts already authorized (decided 2026-12-05) |
-| 8 | Changed-pages incremental scan | ⬜ | Later |
+| 8 | Changed-pages incremental scan | ✅ | Opt-in "Scan changed pages": full crawl and passive checks, active pass on new or changed pages only; carried findings never called fixed |
 
 ---
 
@@ -199,9 +199,43 @@ destructive finding without the opt-in is left alone). Docs: how-to and technica
       and a coverage warning that names them. The diff treats a left-out input as not
       tested, so a finding on it is never called fixed.
 - [x] UI: "Inputs to attack" in the policy editor; the summary line on every policy.
-- [ ] Payload scale: not built. No check splits its payloads by cost, so a "fast
-      payloads" setting would be a new cut per check, each needing recall proof first
-      (the coverage-over-speed rule). Revisit check by check if asked.
+- [x] Payloads per technique (2026-12-05): an opt-in attack setting; each injection
+      check (SQLi UNION/boolean/time, command separators, path traversal, open redirect,
+      CRLF, RFI, template injection, the two out-of-band checks) tries only its first N
+      payloads of each technique. Reported in the coverage notes; a scan that used it
+      calls no injection finding fixed (`Retest.payload_limited`). Default: every
+      payload. Measured on DVWA against the recall suite (14 hand-verified issues), each
+      run from a freshly reset database:
+
+      | Payloads per technique | Found | Requests | Time |
+      |---|---|---|---|
+      | all | 13 of 14 * | 4,858 | 15 min |
+      | 3 | 12 of 14 (file inclusion and *) | 2,557 | 8 min |
+      | 1 | 13 of 14 (file inclusion missed) | 1,614 | 6 min |
+
+      The real cost of the limit is the file inclusion, whose working traversal is not
+      among the first three. * The command injection those runs missed had nothing to do
+      with the limit (one payload is enough, and the limit-1 run found it): see the next
+      item.
+- [x] Found while measuring: a probe that got **no answer** (time-out, dropped
+      connection) was neither retried nor counted, so a check read it as "no proof". The
+      full DVWA scan missed its OS command injection in 2 of 4 runs, both while the
+      machine was under load (a test suite running alongside, scans 50% slower), and
+      found it in 3 of 3 runs of the check alone and 4 of 4 full scans unloaded. The
+      retry layer now sends an unanswered probe once more (never a scope refusal) and
+      counts one still unanswered against its check; the coverage notes name them
+      (`detection/retry.py`, `tests/test_throttle_retry.py`). The first version also
+      re-sent probes that are slow by design: the time-based SQL injection probes that
+      make DVWA's database sleep past the time-out, plus the out-of-band ones. Those are
+      now marked `expecting_delay` and left alone. And only real network failures count
+      as "no answer" (time-outs, refused or dropped connections): logging the rest showed
+      600 per scan were the HTTP client refusing to *send* a header value, which led to
+      the next item.
+- [x] Found the same way, older than this branch: SQL-injection UNION payloads start with
+      a space, and written into an empty header input (`Referer: " UNION SELECT …"`) the
+      HTTP client refused to send them, 60 probes per DVWA page, silently. Header values
+      are now trimmed of surrounding whitespace, which is all a server ever receives
+      (RFC 9110), so those probes are sent.
 
 Tests: `tests/test_attack_settings.py` (6, one a whole scan: XSS on a query input is not
 attacked under a body-only policy, the input is recorded as left out, the warning names
@@ -319,9 +353,14 @@ client's own timeout decides how long the job waits.
       scanned, open issues from scans the caller can see. Deterministic and passive.
 - [x] Discovery page: settings, runs, ranked table with the reasons on click, Scan (opens
       New scan pre-filled, with its own attestation), Ignore and Restore, CSV.
-- [ ] Certificate organisation-name and reverse-IP sources: not built. Both find hosts
-      outside the seed domains, which raises the same question as below about whose
-      hosts they are.
+- [x] Certificate organisation names (2026-12-05): with certificate logs on, the
+      organisation names in the settings are searched for in crt.sh (certificates whose
+      subject names the organisation), finding hosts under its other domains. Off with the
+      switch: the name never leaves.
+- [x] Reverse DNS (2026-12-05): the PTR names of every address found, DNS only, kept only
+      under domains discovery already knows. No third-party reverse-IP service: it would
+      be sent the organisation's addresses and mostly answers with strangers on shared
+      hosting. Tests stub reverse DNS like the other lookups (no live DNS in the suite).
 - [x] **Light request, authorized hosts only** (decided 2026-12-05: of keeping it
       passive, requesting only attested hosts, or bulk attestation, the middle one).
       A host already authorized for scanning, on a scheme its scope rules allow, gets one
@@ -331,8 +370,14 @@ client's own timeout decides how long the job waits.
       header +5, plain HTTP only +10; no answer is noted, not scored. Every other host is
       still sent nothing. Stored on the host (migration `5d1e0c7f3a92`), shown in a "Home
       page" column and the CSV.
-- [ ] Bulk attestation from the discovery list: not built (it would let the list grant
-      authorization, which today only target creation does).
+- [x] Bulk authorization from the discovery list (2026-12-05): pick hosts, "Authorize
+      for scanning" with who authorized it, the scheme and the confirmation. Each host goes
+      through the same function as creating a target (`_scope_and_authorize`: scope rule,
+      attestation, egress policy, ownership verification), reports its own outcome, and one
+      refusal does not stop the rest. Only hosts on the discovery list are accepted.
+      Newly authorized hosts get their home page fetched at once (setting permitting).
+      "Group scan" hands the picked hosts to a new group scan. `POST /discovery/authorize`;
+      tests in `tests/test_discovery_workspace.py` (12).
 
 Tests: `tests/test_discovery_workspace.py` (10: an authorized and an unauthorized host
 in one run, only the first is requested; the switch off sends nothing; HTTPS failing
@@ -340,8 +385,26 @@ falls back to HTTP where scope allows; what a page showed scores with its reason
 
 ## 8. Changed-pages incremental scan
 
-- [ ] Fingerprint pages against the previous scan; test new or changed inputs only.
-- [ ] Inherited verdicts labelled as inherited.
+- [x] (2026-12-05) "Scan changed pages" on a finished whole scan (`POST /scans/{id}/incremental`,
+      `scans.incremental_of`, migration `7c4f2a9e1b38`). The whole site is crawled and
+      passively and site-checked as usual; the active pass leaves out the inputs of pages
+      whose input signature (the method, location and name of each input on the page) is
+      the same as in the scan compared with. Left-out inputs are counted
+      (`inputs_unchanged`) and recorded, so the diff never calls a finding there fixed.
+- [x] Carried findings: the compared scan's open findings on unchanged pages are listed as
+      carried, not re-tested, on the scan page and in the coverage notes.
+- [x] Like a retest: compared with the scan it carries on, never a later scan's baseline,
+      never a host's "newest full scan" (continuations were also missing from that rule;
+      fixed in the same change).
+- [x] Stated limit, in every such scan's coverage notes: code that changed behind the same
+      inputs is not re-tested, so full scans still need to run.
+- [x] Proof on a local app that changes between scans (v1: two reflected inputs; v2: a new
+      page and a changed one): v1 full found 2; v2 changed-pages found the new page's and
+      the changed page's, carried the third, called nothing fixed, 7 inputs attacked and
+      17 requests; v2 full found the same 3 with 14 inputs and 26 requests.
+
+Tests: `tests/test_incremental_scan.py` (3, one a whole baseline, changed-pages and later
+scan sequence).
 
 Personas on a real target, Juice Shop, 2026-12-05: an API scan (access-control policy) of
 `GET /rest/basket/{id}` signed in as admin, with Juice Shop's user jim as a peer persona and

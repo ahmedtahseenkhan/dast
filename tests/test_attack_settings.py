@@ -82,7 +82,8 @@ def test_a_custom_policy_keeps_its_attack_settings(client: TestClient) -> None:
         "attack": {"locations": ["query"], "max_inputs_per_page": 10}})
     assert made.status_code == 201, made.text
     assert made.json()["attack"] == {"locations": ["query"], "max_inputs_per_page": 10,
-                                     "route_samples": None, "header_endpoints": None}
+                                     "route_samples": None, "header_endpoints": None,
+                                     "payload_limit": None}
     pid = made.json()["id"]
     # Cloning carries them; an explicit null clears them.
     clone = client.post("/policies", json={"name": "Copy", "base": pid}).json()
@@ -151,3 +152,57 @@ def test_the_stored_scan_row_carries_the_left_out_inputs() -> None:
     row = state.repo.get_scan("s1")
     retest = Retest.of(row, [_inp("/a", "q")], [_inp("/a", "q")])
     assert retest.inputs == frozenset()
+
+
+# ------------------------------------------------------------ payload limit
+def test_the_payload_limit_cuts_each_technique_to_its_first_payloads() -> None:
+    from detection.attack import limited
+
+    assert limited(("a", "b", "c")) == ("a", "b", "c")  # no policy: every payload
+    token = SCAN_ATTACK.set(AttackSettings(payload_limit=2))
+    try:
+        assert limited(("a", "b", "c")) == ("a", "b")
+        assert limited(x for x in "xyz") == ("x", "y")
+    finally:
+        SCAN_ATTACK.reset(token)
+    stored = AttackSettings(payload_limit=3)
+    assert AttackSettings.from_dict(stored.to_dict()) == stored and stored.narrows
+
+
+async def test_a_check_sends_fewer_payloads_under_the_limit() -> None:
+    from detection.checks.path_traversal import PathTraversalCheck
+    from detection.payloads.traversal import TRAVERSALS
+    from scanner.transport import HttpTransaction, ProbeResult
+
+    class Counting:
+        def __init__(self) -> None:
+            self.sent = 0
+
+        async def send(self, probe):  # type: ignore[no-untyped-def]
+            self.sent += 1
+            return ProbeResult(probe, HttpTransaction("GET", f"{HOST}/f", 200, {},
+                                                      "nothing here", 1.0))
+
+    inp = _inp("/file", "path")
+    every, few = Counting(), Counting()
+    await PathTraversalCheck().run(inp, every)
+    token = SCAN_ATTACK.set(AttackSettings(payload_limit=2))
+    try:
+        await PathTraversalCheck().run(inp, few)
+    finally:
+        SCAN_ATTACK.reset(token)
+    assert every.sent >= len(TRAVERSALS) and few.sent < every.sent
+    assert every.sent - few.sent == len(TRAVERSALS) - 2
+
+
+def test_under_a_payload_limit_no_injection_finding_is_called_fixed() -> None:
+    current = {"result": {"policy": {"checks": ["reflected-xss", "security-headers"],
+                                     "full": False, "attack": {"payload_limit": 2}}}}
+    retest = Retest.of(current, [], [])
+    xss = Finding(check_id="reflected-xss", title="x", severity=Severity.HIGH,
+                  confidence=0.9, cwe="CWE-79", target_url=f"{HOST}/s", param="q",
+                  location="query")
+    headers = Finding(check_id="security-headers", title="h", severity=Severity.LOW,
+                      confidence=0.9, cwe="CWE-693", target_url=f"{HOST}/")
+    assert not retest.reached(xss)  # fewer payloads tried: not a fix
+    assert retest.reached(headers)  # a passive check is unaffected

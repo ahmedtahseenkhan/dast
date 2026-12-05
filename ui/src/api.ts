@@ -309,6 +309,8 @@ export const api = {
   rerunScan: (id: string) => req<Scan>(`/scans/${id}/rerun`, { method: 'POST' }),
   /** Carry on a stopped scan: the inputs it did not reach, on the pages it found. */
   continueScan: (id: string) => req<Scan>(`/scans/${id}/continue`, { method: 'POST' }),
+  /** Crawl everything again, attack only pages new or changed since this scan. */
+  incrementalScan: (id: string) => req<Scan>(`/scans/${id}/incremental`, { method: 'POST' }),
   /** Re-run only the checks of this scan's open findings, on their pages and inputs. */
   retestScan: (id: string, body: { allow_destructive?: boolean; speed?: ScanSpeed | null } = {}) =>
     req<Scan>(`/scans/${id}/retest`, json('POST', body)),
@@ -584,6 +586,9 @@ export const api = {
   runDiscovery: () => req<{ started: boolean; roots: string[] }>('/discovery/run', { method: 'POST' }),
   setDiscoveredStatus: (host: string, status: 'new' | 'ignored', note = '') =>
     req<DiscoveredHost>(`/discovery/hosts/${encodeURIComponent(host)}/status`, json('POST', { status, note })),
+  authorizeDiscovered: (body: { hosts: string[]; scheme: 'https' | 'http'; authorized_by: string; confirm: boolean }) =>
+    req<{ results: { host: string; authorized: boolean; reason?: string }[]; authorized: number; checked: number }>(
+      '/discovery/authorize', json('POST', body)),
   downloadDiscoveryCsv: (): Promise<void> => saveDownload('/discovery.csv', 'novascan-discovery.csv'),
   /** Sign in as a scan with these settings would, without starting one. */
   signInCheck: (body: QuickScanBody) => req<SignInCheck>('/sign-in-check', json('POST', body)),
