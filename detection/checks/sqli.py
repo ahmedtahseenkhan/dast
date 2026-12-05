@@ -20,7 +20,7 @@ import uuid
 from difflib import SequenceMatcher
 
 from scanner.inputs import InjectableInput, InputLocation
-from scanner.transport import Prober, mutate
+from scanner.transport import Prober, expecting_delay, mutate
 
 from ..attack import limited
 from ..cvss import FULL_COMPROMISE
@@ -234,13 +234,13 @@ class SqlInjectionCheck(ActiveCheck):
         threshold = base_ms + delay * 1000 * 0.7
         fast_ceiling = base_ms + delay * 1000 * 0.5
         for index, payload in enumerate(limited(time_payloads(delay))):
-            r = await prober.send(mutate(inp, payload))
+            r = await prober.send(expecting_delay(mutate(inp, payload)))
             if not r.ok or r.transaction is None or r.transaction.elapsed_ms < threshold:
                 continue
             if not is_application(r.transaction):
                 continue  # a tarpitting limiter is slow too
             control = await prober.send(mutate(inp, zero_delay(payload, delay)))
-            reinject = await prober.send(mutate(inp, payload))
+            reinject = await prober.send(expecting_delay(mutate(inp, payload)))
             if not control.ok or not reinject.ok:
                 continue
             # A limiter's fast 429 is not "the zero-delay control stayed fast".

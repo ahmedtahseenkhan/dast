@@ -22,6 +22,17 @@ prober; every other check gets this one.
 A circuit breaker stops retrying once :data:`GIVE_UP_AFTER` retries in a row were
 refused again, since against a hard block every retry is a wasted request and
 a doubled wait. The next probe that goes through first time re-arms it.
+
+**A probe that got no answer at all** (a time-out, a dropped or refused connection)
+was the same silent gap one step earlier: the check saw "no proof" and moved on. A
+full scan of a deliberately vulnerable app missed its OS command injection in two of
+four runs, both while the machine was under load, and found it every time alone. Such
+a probe is sent once more, and one still unanswered is counted against its check, so
+the report can say which tests ended without a verdict. A probe the scope gate refused
+never left the process and is not retried: that is a safety decision, not a failure.
+Nor is a probe marked ``expecting_delay`` (scanner/transport.py): a time-based payload
+that makes the server sleep, or an out-of-band one, often gets no answer by design, and
+resending it only doubles the wait (680 such re-sends in one scan of that app).
 """
 
 from __future__ import annotations
@@ -44,6 +55,12 @@ class ThrottleStats:
     recovered: int = 0
     lost: int = 0
     lost_by_check: dict[str, int] = field(default_factory=dict)
+    #: Probes that got no answer (time-out, connection failure): sent again, answered
+    #: then, and still unanswered (by check).
+    unanswered_retried: int = 0
+    unanswered_recovered: int = 0
+    unanswered_lost: int = 0
+    unanswered_by_check: dict[str, int] = field(default_factory=dict)
     _consecutive_lost: int = 0
 
     def merge(self, other: ThrottleStats) -> None:
@@ -55,6 +72,11 @@ class ThrottleStats:
         self.lost += other.lost
         for name, n in other.lost_by_check.items():
             self.lost_by_check[name] = self.lost_by_check.get(name, 0) + n
+        self.unanswered_retried += other.unanswered_retried
+        self.unanswered_recovered += other.unanswered_recovered
+        self.unanswered_lost += other.unanswered_lost
+        for name, n in other.unanswered_by_check.items():
+            self.unanswered_by_check[name] = self.unanswered_by_check.get(name, 0) + n
 
     def to_dict(self) -> dict:
         return {
@@ -62,12 +84,34 @@ class ThrottleStats:
             "recovered": self.recovered,
             "lost": self.lost,
             "lost_by_check": dict(sorted(self.lost_by_check.items())),
+            "unanswered_retried": self.unanswered_retried,
+            "unanswered_recovered": self.unanswered_recovered,
+            "unanswered_lost": self.unanswered_lost,
+            "unanswered_by_check": dict(sorted(self.unanswered_by_check.items())),
         }
 
 
 def is_rate_limited(result: ProbeResult) -> bool:
     tx = result.transaction
     return tx is not None and tx.status_code in RETRY_STATUSES
+
+
+#: The transport failures that mean the target did not answer: a time-out, a refused or
+#: dropped connection, a server that closed without a reply. Not an error raised before
+#: sending (an illegal header value, a bad URL), and not a scope refusal: neither ever
+#: reached the target, and sending again changes nothing.
+_NO_ANSWER = frozenset({
+    "TimeoutException", "ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout",
+    "ConnectError", "ReadError", "WriteError", "NetworkError", "RemoteProtocolError",
+})
+
+
+def is_unanswered(result: ProbeResult) -> bool:
+    """No response came back because the target did not answer (see ``_NO_ANSWER``)."""
+    if getattr(result, "transaction", None) is not None:
+        return False
+    kind = (getattr(result, "error", None) or "").split(":", 1)[0].strip()
+    return kind in _NO_ANSWER
 
 
 class RetryingProber:
@@ -93,6 +137,8 @@ class RetryingProber:
 
     async def send(self, probe: ProbeRequest) -> ProbeResult:
         result = await self._inner.send(probe)
+        if is_unanswered(result) and not probe.meta.get("expects_delay"):
+            return await self._resend_unanswered(probe, result)
         if not is_rate_limited(result):
             self.stats._consecutive_lost = 0
             return result
@@ -110,6 +156,18 @@ class RetryingProber:
             return again
         self.stats._consecutive_lost = 0
         self.stats.recovered += 1
+        return again
+
+    async def _resend_unanswered(self, probe: ProbeRequest, first: ProbeResult) -> ProbeResult:
+        """Send a probe that got no answer once more; count it if it still gets none."""
+        self.stats.unanswered_retried += 1
+        again = await self._inner.send(probe)
+        if is_unanswered(again):
+            self.stats.unanswered_lost += 1
+            key = self.label or "other"
+            self.stats.unanswered_by_check[key] = self.stats.unanswered_by_check.get(key, 0) + 1
+            return again
+        self.stats.unanswered_recovered += 1
         return again
 
     def _lose(self) -> None:

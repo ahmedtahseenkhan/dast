@@ -199,9 +199,43 @@ destructive finding without the opt-in is left alone). Docs: how-to and technica
       and a coverage warning that names them. The diff treats a left-out input as not
       tested, so a finding on it is never called fixed.
 - [x] UI: "Inputs to attack" in the policy editor; the summary line on every policy.
-- [ ] Payload scale: not built. No check splits its payloads by cost, so a "fast
-      payloads" setting would be a new cut per check, each needing recall proof first
-      (the coverage-over-speed rule). Revisit check by check if asked.
+- [x] Payloads per technique (2026-12-05): an opt-in attack setting; each injection
+      check (SQLi UNION/boolean/time, command separators, path traversal, open redirect,
+      CRLF, RFI, template injection, the two out-of-band checks) tries only its first N
+      payloads of each technique. Reported in the coverage notes; a scan that used it
+      calls no injection finding fixed (`Retest.payload_limited`). Default: every
+      payload. Measured on DVWA against the recall suite (14 hand-verified issues), each
+      run from a freshly reset database:
+
+      | Payloads per technique | Found | Requests | Time |
+      |---|---|---|---|
+      | all | 13 of 14 * | 4,858 | 15 min |
+      | 3 | 12 of 14 (file inclusion and *) | 2,557 | 8 min |
+      | 1 | 13 of 14 (file inclusion missed) | 1,614 | 6 min |
+
+      The real cost of the limit is the file inclusion, whose working traversal is not
+      among the first three. * The command injection those runs missed had nothing to do
+      with the limit (one payload is enough, and the limit-1 run found it): see the next
+      item.
+- [x] Found while measuring: a probe that got **no answer** (time-out, dropped
+      connection) was neither retried nor counted, so a check read it as "no proof". The
+      full DVWA scan missed its OS command injection in 2 of 4 runs, both while the
+      machine was under load (a test suite running alongside, scans 50% slower), and
+      found it in 3 of 3 runs of the check alone and 4 of 4 full scans unloaded. The
+      retry layer now sends an unanswered probe once more (never a scope refusal) and
+      counts one still unanswered against its check; the coverage notes name them
+      (`detection/retry.py`, `tests/test_throttle_retry.py`). The first version also
+      re-sent probes that are slow by design: the time-based SQL injection probes that
+      make DVWA's database sleep past the time-out, plus the out-of-band ones. Those are
+      now marked `expecting_delay` and left alone. And only real network failures count
+      as "no answer" (time-outs, refused or dropped connections): logging the rest showed
+      600 per scan were the HTTP client refusing to *send* a header value, which led to
+      the next item.
+- [x] Found the same way, older than this branch: SQL-injection UNION payloads start with
+      a space, and written into an empty header input (`Referer: " UNION SELECT …"`) the
+      HTTP client refused to send them, 60 probes per DVWA page, silently. Header values
+      are now trimmed of surrounding whitespace, which is all a server ever receives
+      (RFC 9110), so those probes are sent.
 
 Tests: `tests/test_attack_settings.py` (6, one a whole scan: XSS on a query input is not
 attacked under a body-only policy, the input is recorded as left out, the warning names

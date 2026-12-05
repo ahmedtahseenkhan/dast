@@ -435,6 +435,15 @@ on. A one-time-code field is recognised by whole words (`otp`, `mfa`, `2fa`, `to
 tokens after camelCase is split, `scanner/http_engine/otp.py`), never by letters inside a
 word, and a neighbouring form control is never read as a field's label.
 
+**Probes with no answer.** A probe that gets no response at all (a time-out, a dropped or
+refused connection) is sent once more, as a rate-limited one is (`detection/retry.py`); one
+still unanswered is counted against its check (`throttled_probes.unanswered_by_check`) and
+the coverage notes name those checks. A probe the scope gate refused is never re-sent, nor
+is one marked `expecting_delay` (time-based and out-of-band payloads, which often get no
+answer by design). A
+policy's `payload_limit` (attack settings) caps each injection technique at its first N
+payloads; a scan that used it calls no injection finding fixed.
+
 **Changed pages only.** `POST /scans/{id}/incremental` starts a scan with the same target,
 settings, login and window (`scans.incremental_of`). Its crawl and its passive, site and
 flow checks run as usual; after the crawl, each page's input signature (a hash of the

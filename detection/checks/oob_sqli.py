@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 from oast import Oast
 from scanner.inputs import InjectableInput, InputLocation
-from scanner.transport import Prober, mutate
+from scanner.transport import Prober, expecting_delay, mutate
 
 from ..attack import limited
 from ..cvss import FULL_COMPROMISE
@@ -72,7 +72,7 @@ class OobSqlInjectionCheck(ActiveCheck):
         base = url.rsplit("/", 1)[0]
         host = urlsplit(url).netloc
         for payload in limited(oob_payloads(base, token, host)):
-            await prober.send(mutate(inp, payload))
+            await prober.send(expecting_delay(mutate(inp, payload)))
 
         interactions = await await_callback(
             self._oast, token, attempts=self._attempts, delay=self._delay

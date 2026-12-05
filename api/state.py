@@ -2634,6 +2634,18 @@ class AppState(IdentityMixin):
                     "look for them."
                 )
             )
+        unanswered = int(throttle.get("unanswered_lost") or 0)
+        if unanswered:
+            by_check = throttle.get("unanswered_by_check") or {}
+            worst = sorted(by_check.items(), key=lambda kv: (-int(kv[1]), kv[0]))
+            named = ", ".join(f"{name} ({n})" for name, n in worst[:6])
+            more = f" and {len(worst) - 6} more" if len(worst) > 6 else ""
+            warnings.append(
+                f"{unanswered} probe(s) got no answer even when sent again (time-outs, "
+                f"dropped or refused connections), so the tests they belonged to ended "
+                f"without a verdict. Lost by: {named}{more}. The target may be slow or "
+                "overloaded: lower the scan's tests at once or rate limit and re-run; until "
+                "then, no finding from these checks means 'not tested', not 'secure'.")
         edge_errors = sum(int(n) for n in (record.edge_error_events or {}).values())
         if edge_errors:
             warnings.append(
