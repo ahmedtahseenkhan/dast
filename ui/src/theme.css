@@ -261,7 +261,7 @@ button.icon:hover:not(:disabled) { background: var(--line-2); color: var(--ink);
 .pill.running { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--high-ink); }
 .pill.completed { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok-ink); }
 .pill.failed, .pill.refused { background: color-mix(in srgb, var(--crit) 16%, transparent); color: var(--crit-ink); }
-.pill.queued { background: var(--line-2); color: var(--ink-2); }
+.pill.queued, .pill.waiting { background: var(--line-2); color: var(--ink-2); }
 .pill.stopped, .pill.cancelled { background: color-mix(in srgb, var(--med) 18%, transparent); color: var(--med-ink); }
 .pill.cancelling { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--high-ink); }
 
@@ -898,8 +898,26 @@ table.tbl th.num, table.tbl td.num { text-align: right; white-space: nowrap; fon
 
 /* ------------------------------------------------------------- group scans */
 .group-form { container-type: inline-size; margin-bottom: 16px; }
+/* Other accounts (personas) in New scan: one ruled block per account. */
+.persona-list { display: grid; gap: 10px; justify-items: start; }
+.persona { border: 1px solid var(--line); border-radius: var(--r); padding: 12px; margin: 0;
+  min-width: 0; width: 100%; container-type: inline-size; }
+.persona .fld { margin-top: 0; }
+.persona-head, .persona-body { display: grid; gap: 10px 12px; grid-template-columns: minmax(0, 1fr); align-items: end; }
+.persona-body { margin-top: 10px; }
+.persona-head > button, .persona-head > .seg { justify-self: start; }
+@container (min-width: 640px) {
+  .persona-head { grid-template-columns: minmax(120px, 1fr) minmax(220px, 2fr) auto auto; }
+  .persona-body { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .persona-body > .wide { grid-column: span 2; }
+  .persona-body > .rest { grid-column: span 3; }
+}
+
+/* Sign-in profile editor: the same responsive field grid as New scan. */
+.sip-form { container-type: inline-size; margin-bottom: 16px; }
+.sip-form .form-grid .fld { margin-top: 0; }
 .group-form .field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; font-weight: 500; color: var(--ink-2); }
-.group-form .field input, .group-form .field textarea { font-weight: 400; }
+.group-form .field input, .group-form .field textarea, .group-form .field select { font-weight: 400; }
 .group-form textarea { font-family: var(--font-mono); font-size: 13px; }
 .group-pick { border: 1px solid var(--line-2); border-radius: var(--r); padding: 8px 12px 10px; display: flex; flex-direction: column; gap: 6px;
   max-height: 220px; overflow-y: auto; }
@@ -971,3 +989,68 @@ a.bl-row:focus-visible { outline: none; box-shadow: inset 0 0 0 2px color-mix(in
 .fixtbl td.bar .bl-track { height: 8px; }
 .fixtbl td .key { margin-right: 4px; }
 .foot-note { font-size: 11.5px; color: var(--ink-3); margin: 0; padding: 8px 14px 12px; }
+
+/* ---------------------------------------------------------------- scan policies
+   The policy list beside the chosen policy's check tree (views/Policies.tsx). Each
+   list row carries a bar for the share of the catalog the policy runs, the BarList
+   idea; the tree spends the width on each check's tags, never on longer lines. */
+.pol-wrap { container-type: inline-size; }
+.pol { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); align-items: start; }
+@container (min-width: 980px) {
+  .pol { grid-template-columns: minmax(260px, 340px) minmax(0, 1fr); }
+  .pol-list { position: sticky; top: 12px; max-height: calc(100vh - 110px); overflow-y: auto; }
+}
+.pol-group { padding: 12px 16px 4px; margin: 0; }
+.pol-rows { list-style: none; margin: 0; padding: 0 0 6px; }
+.pol-row { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) 64px 30px; gap: 10px;
+  align-items: center; padding: 7px 16px 7px 14px; background: transparent; border: 0;
+  border-left: 2px solid transparent; border-radius: 0; color: var(--ink); text-align: left;
+  font: 400 13.5px/1.3 var(--font-sans); cursor: pointer; box-shadow: none; }
+.pol-row:hover:not(:disabled) { background: var(--line-2); color: var(--ink); }
+.pol-row.on, .pol-row.on:hover:not(:disabled) { background: var(--line-2); border-left-color: var(--ink); }
+.pol-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pol-bar { display: block; height: 4px; background: var(--line); }
+.pol-bar i { display: block; height: 100%; background: var(--ink-3); }
+.pol-n { font: 500 11px/1 var(--font-mono); color: var(--ink-3); text-align: right; letter-spacing: 0.02em; }
+.pol-detail .card-b { container-type: inline-size; }
+.pol-form { margin-bottom: 4px; }
+.pol-cat { border: 0; border-top: 1px solid var(--line-2); margin: 0; padding: 12px 0 4px; min-width: 0; }
+.pol-cat legend { display: flex; align-items: center; gap: 10px; width: 100%; padding: 0;
+  font: 600 12.5px/1.3 var(--font-display); letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-2); }
+.pol-cat legend .check { font: inherit; letter-spacing: inherit; text-transform: inherit; color: inherit; }
+.pol-cat legend .pol-n { margin-left: auto; }
+.pol-checks { list-style: none; margin: 4px 0 0; padding: 0; }
+.pol-check { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 6px 10px; padding: 8px 0;
+  align-items: start; cursor: pointer; }
+.pol-check input { width: 15px; height: 15px; margin: 2px 0 0; accent-color: var(--accent); }
+.pol-check input:disabled { cursor: default; }
+.pol-check-main { display: grid; gap: 3px; min-width: 0; }
+.pol-check-name { font-size: 13.5px; color: var(--ink); }
+.pol-checks li.off .pol-check-name { color: var(--ink-3); }
+.pol-check-meta { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11.5px; color: var(--ink-3); }
+.pol-tags { grid-column: 2; display: flex; gap: 5px; flex-wrap: wrap; }
+@container (min-width: 860px) {
+  .pol-check { grid-template-columns: 16px minmax(0, 1fr) minmax(0, 44%); }
+  .pol-tags { grid-column: auto; justify-content: flex-end; }
+}
+.pol-actions { display: flex; gap: 8px; align-items: center; margin-top: 16px; padding-top: 14px;
+  border-top: 1px solid var(--line-2); }
+.pol-actions .grow { flex: 1; }
+.pol-attack { border: 1px solid var(--line-2); border-radius: var(--r-sm); padding: 10px 14px 12px; margin: 0; min-width: 0; }
+.pol-attack legend { padding: 0 6px; font: 600 12px/1.3 var(--font-display); letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-2); }
+.pol-locs { display: flex; flex-wrap: wrap; gap: 8px 18px; }
+
+/* ---------------------------------------------------------------- discovery
+   Settings and runs side by side over the ranked host table (views/Discovery.tsx).
+   The exposure cell is the BarList bar: share of 100, the number, the band. */
+.disc-wrap { container-type: inline-size; }
+.disc-top { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); margin-bottom: 16px; align-items: start; }
+@container (min-width: 900px) { .disc-top { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); } }
+.disc-score { display: grid; grid-template-columns: minmax(80px, 1fr) 28px 52px; gap: 10px; align-items: center;
+  width: 100%; background: transparent; border: 0; padding: 0; color: inherit; cursor: pointer; box-shadow: none; text-align: left; }
+.disc-score:hover:not(:disabled) { background: transparent; }
+.disc-score .bl-track { display: block; height: 6px; background: var(--line); }
+.disc-score .bl-track i { display: block; height: 100%; }
+.disc-reasons { margin: 8px 0 0; padding-left: 16px; font-size: 12.5px; color: var(--ink-2); max-width: 60ch; }
+.disc-reasons li + li { margin-top: 3px; }
+.disc-tbl tr.muted td { color: var(--ink-3); }

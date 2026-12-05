@@ -42,6 +42,8 @@ class SessionHygieneCheck(PassiveCheck):
     check_id = "session-hygiene"
     name = "Session cookie lifetime and caching"
     cwe = "CWE-613"
+    also_cwes = ("CWE-525",)
+    also_emits = ("persistent-session-cookie", "sensitive-response-cacheable")
     owasp = "A07:2021 Identification and Authentication Failures"
     severity = Severity.LOW
     cvss = WEAK_HARDENING

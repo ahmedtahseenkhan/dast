@@ -8,7 +8,7 @@ import {
   relTime, siteOf, usePolling,
 } from '../ui'
 
-const RUNNING = new Set(['queued', 'running', 'cancelling'])
+const RUNNING = new Set(['queued', 'running', 'cancelling', 'waiting'])
 const FAILED = new Set(['failed', 'refused', 'stopped', 'cancelled'])
 
 type StatusFilter = 'all' | 'running' | 'completed' | 'failed'
@@ -21,7 +21,7 @@ const matchesStatus = (s: Scan, f: StatusFilter) =>
 
 /** What the scan was set to do, in a few words. */
 function profileText(s: Scan): string {
-  const parts = [s.profile === 'light' ? 'Light' : 'Deep']
+  const parts = [s.policy_name ?? (s.profile === 'light' ? 'Light' : 'Full scan')]
   if (s.active === false) parts.push('passive')
   if (s.api_definition) parts.push('API')
   return parts.join(' · ')

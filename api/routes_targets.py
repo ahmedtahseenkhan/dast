@@ -44,7 +44,7 @@ from .schemas import (
 router = APIRouter()
 
 _CREDENTIAL_FIELDS = (
-    "auth_headers", "login", "oauth", "dynamic_token", "secondary_login",
+    "auth_headers", "login", "oauth", "dynamic_token", "secondary_login", "personas",
 )
 
 
@@ -124,7 +124,24 @@ def _credentials_from(payload, *, authorized_by: str) -> dict:  # type: ignore[n
         oauth=m._oauth_from(payload.oauth),
         dynamic_token=m._dynamic_token_from(getattr(payload, "dynamic_token", None)),
         secondary_login=m._secondary_login_from(payload.secondary_login),
+        personas=m._personas_from(getattr(payload, "personas", None)),
     )
+
+
+def _checked_profile(m, profile_id: str | None, seed_url: str, authorized_by: str) -> str | None:  # type: ignore[no-untyped-def]
+    """A sign-in profile id this target may use (it exists, and is for this host), or
+    None. Its token endpoint is authorized under the target's attestation."""
+    if not profile_id:
+        return None
+    m._profile_credentials(profile_id, seed_url, authorized_by, "target")
+    return profile_id
+
+
+def _profile_name(m, profile_id: str | None) -> str | None:  # type: ignore[no-untyped-def]
+    if not profile_id:
+        return None
+    row = m.state.repo.get_sign_in_profile(profile_id)
+    return row["name"] if row else None
 
 
 def _origin_key(url: str | None) -> str:
@@ -202,8 +219,13 @@ def _target_out(
         active=target["active"],
         dynamic=target["dynamic"],
         profile=target["profile"],
+        policy_name=m.state.policy_name(target["profile"]),
         allow_destructive=target["allow_destructive"],
         rate_limit_rps=target["rate_limit_rps"],
+        speed=target.get("speed") or None,
+        window=target.get("window") or None,
+        sign_in_profile_id=target.get("sign_in_profile_id"),
+        sign_in_profile_name=_profile_name(m, target.get("sign_in_profile_id")),
         exclude_paths=list(target.get("exclude_paths") or []),
         auth_kinds=list(target.get("auth_kinds") or []),
         login=m._login_summary_from(creds.get("login")),
@@ -232,6 +254,11 @@ async def create_target(payload: TargetIn, request: Request) -> TargetOut:
     m = _m()
     caller = m._caller(request)
     workspace_id = m._resolve_workspace(caller, payload.workspace_id)
+    m._require_policy(payload.profile)
+    speed = m._speed(payload.speed)
+    if payload.sign_in_profile:
+        m._no_credentials_beside(payload)
+        m._profile_precheck(payload.sign_in_profile, payload.seed_url)
     seed_url, origins = m._scope_authorize_origins(
         payload.seed_url, payload.authorized_by, payload.confirm, "target",
         caller, payload.override_verification, payload.exclude_paths,
@@ -264,6 +291,10 @@ async def create_target(payload: TargetIn, request: Request) -> TargetOut:
             profile=payload.profile,
             allow_destructive=payload.allow_destructive,
             rate_limit_rps=payload.rate_limit_rps,
+            speed=speed,
+            window=m._window(payload.window),
+            sign_in_profile_id=_checked_profile(m, payload.sign_in_profile, seed_url,
+                                                payload.authorized_by),
             exclude_paths=list(payload.exclude_paths),
             site_type=payload.site_type,
             endpoint_filter=m._endpoint_filter(payload.endpoint_filter) or [],
@@ -302,7 +333,18 @@ async def update_target(ref: str, payload: TargetPatchIn, request: Request) -> T
     m = _m()
     caller = m._caller(request)
     target = require_target(request, ref)
+    if payload.profile is not None:
+        m._require_policy(payload.profile)
     fields = payload.model_dump(exclude_unset=True)
+    if "speed" in fields:
+        fields["speed"] = m._speed(payload.speed)
+    if "window" in fields:
+        fields["window"] = m._window(payload.window)
+    if "sign_in_profile" in fields:
+        # An empty value goes back to the target's own credentials.
+        fields["sign_in_profile_id"] = _checked_profile(
+            m, fields.pop("sign_in_profile"), fields.get("seed_url") or target["seed_url"],
+            payload.authorized_by or target.get("authorized_by") or "")
     for transient in ("confirm", "override_verification", "additional_origins"):
         fields.pop(transient, None)
     authorized_by = (payload.authorized_by or "").strip()
@@ -364,8 +406,10 @@ async def update_target(ref: str, payload: TargetPatchIn, request: Request) -> T
             else:
                 stored.pop(key, None)
         credentials = stored
-    for key in [k for k, v in fields.items() if v is None and k not in {"rate_limit_rps"}]:
-        fields.pop(key)  # a null setting means "leave it" (only the rate limit clears)
+    for key in [k for k, v in fields.items()
+                if v is None and k not in {"rate_limit_rps", "speed", "window",
+                                           "sign_in_profile_id"}]:
+        fields.pop(key)  # a null setting means "leave it" (the rate limit and speed clear)
     if "name" in fields:
         fields["name"] = fields["name"].strip()
     try:
@@ -436,6 +480,8 @@ async def scan_target(ref: str, request: Request, payload: TargetScanIn | None =
     caller = m._caller(request)
     target = require_target(request, ref)
     payload = payload or TargetScanIn()
+    m._require_policy(payload.profile or target.get("profile"))
+    m._speed(payload.speed)
     host = host_of(target["seed_url"]) or ""
     if not m.state.scope.evaluate(target["seed_url"]).allowed or not m.state.scope.is_authorized(
         host

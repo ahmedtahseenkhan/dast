@@ -97,6 +97,7 @@ class DependencyCheck(SiteCheck):
     check_id = "dependency-analysis"
     name = "Third-party dependencies (exposed lockfiles, bundled libraries, source maps)"
     cwe = "CWE-1035"
+    also_cwes = ("CWE-538", "CWE-540")
     owasp = _COMPONENT_OWASP
     severity = Severity.LOW
     cvss = MINOR_EXPOSURE

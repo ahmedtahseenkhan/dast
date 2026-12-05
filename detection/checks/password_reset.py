@@ -224,6 +224,13 @@ class PasswordResetAbuseCheck(SiteCheck):
     check_id = "password-reset-abuse"
     name = "Password-reset (forgot-password) flow abuse"
     cwe = "CWE-640"
+    also_emits = (
+        "password-reset-enumeration",
+        "password-reset-host-header",
+        "password-reset-rate-limit",
+        "password-reset-timing",
+        "password-reset-token-quality",
+    )
     owasp = "A07:2021 Identification and Authentication Failures"
     severity = Severity.MEDIUM
     cvss = CREDENTIAL_ATTACK_ENABLER  # class-level default; per-finding cvss below

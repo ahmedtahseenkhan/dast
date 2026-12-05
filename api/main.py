@@ -122,6 +122,8 @@ from .schemas import (
     PortScanOut,
     QuickScanIn,
     RetestOut,
+    RetestScanIn,
+    ScanLimitsOut,
     ScanOut,
     ScanStartIn,
     ScheduleIn,
@@ -130,6 +132,7 @@ from .schemas import (
     ScopeConfigIn,
     ScopeConfigOut,
     ScopeRuleOut,
+    SignInCheckOut,
     SuppressionRuleCreatedOut,
     SuppressionRuleIn,
     SuppressionRuleOut,
@@ -729,6 +732,10 @@ def _login_summary_from(login) -> LoginSummaryOut | None:  # type: ignore[no-unt
         username=get("username", "") or "",
         browser=bool(get("browser", False)),
         has_browser_state=bool(get("browser_state")),
+        has_totp=bool(get("totp_secret")),
+        totp_field=get("totp_field"),
+        signed_out_contains=get("signed_out_contains"),
+        signed_out_redirect=get("signed_out_redirect"),
         username_field=get("username_field", "username") or "username",
         password_field=get("password_field", "password") or "password",
         csrf_field=get("csrf_field"),
@@ -737,6 +744,21 @@ def _login_summary_from(login) -> LoginSummaryOut | None:  # type: ignore[no-unt
         extra_fields=dict(get("extra_fields", {}) or {}),
         cookies=dict(get("cookies", {}) or {}),
     )
+
+
+@app.get("/scan-limits", response_model=ScanLimitsOut)
+async def get_scan_limits() -> ScanLimitsOut:
+    """This deployment's defaults and ceilings for a scan's speed settings."""
+    from .state import scan_limits
+
+    return ScanLimitsOut(**scan_limits())
+
+
+def _policy_label(policy_id: str | None, result: dict | None = None) -> str:
+    """A scan's policy name: the one its result recorded when it ran (a custom policy
+    may be renamed or deleted since), else the policy's current name."""
+    recorded = ((result or {}).get("policy") or {}).get("name")
+    return str(recorded) if recorded else state.policy_name(policy_id)
 
 
 def _scan_out(record: ScanRecord) -> ScanOut:
@@ -756,6 +778,7 @@ def _scan_out(record: ScanRecord) -> ScanOut:
         dynamic=record.dynamic,
         allow_destructive=record.allow_destructive,
         profile=record.profile,
+        policy_name=_policy_label(record.profile, record.result),
         started_at=record.started_at,
         finished_at=record.finished_at,
         result=record.result,
@@ -766,6 +789,10 @@ def _scan_out(record: ScanRecord) -> ScanOut:
         workspace_id=record.workspace_id,
         asset_id=record.asset_id,
         rate_limit_rps=record.rate_limit_rps,
+        speed=record.speed,
+        retest_of=record.retest_of,
+        window=record.window,
+        continues=record.continues,
         exclude_paths=list(record.exclude_paths or []),
         saved_target_id=record.saved_target_id,
         api_definition=record.api_summary,
@@ -864,6 +891,8 @@ async def list_authorizations() -> list[AuthorizationOut]:
 async def start_scan(payload: ScanStartIn, request: Request) -> ScanOut:
     caller = _caller(request)
     workspace_id = _resolve_workspace(caller, payload.workspace_id)
+    _require_policy(payload.profile)
+    _speed(payload.speed)
     # Reach the operator's localhost from inside the container (no-op on host).
     payload.seed_url = _apply_gateway(payload.seed_url) or payload.seed_url
     # Gate 1: URL must be in scope.
@@ -911,12 +940,15 @@ async def start_scan(payload: ScanStartIn, request: Request) -> ScanOut:
         oauth=oauth,
         dynamic_token=_dynamic_token_from(payload.dynamic_token),
         secondary_login=_secondary_login_from(payload.secondary_login),
+        personas=_personas_from(payload.personas),
         api_definition=_definition_from(payload.api_definition),
         site_type=payload.site_type,
         endpoint_filter=_endpoint_filter(payload.endpoint_filter),
         owner=caller["id"],
         workspace_id=workspace_id,
         rate_limit_rps=payload.rate_limit_rps,
+        speed=_speed(payload.speed),
+        window=_window(payload.window),
         exclude_paths=payload.exclude_paths,
         additional_origins=_scoped_origins(
             payload.additional_origins, payload.seed_url, caller,
@@ -1016,8 +1048,75 @@ def _endpoint_filter(selectors) -> list[dict] | None:  # type: ignore[no-untyped
     return [{"method": s.method.upper(), "path": s.path} for s in selectors]
 
 
+def _require_policy(policy_id: str | None):  # type: ignore[no-untyped-def]
+    """The named scan policy, or a 422 (api/routes_policies.py)."""
+    from .routes_policies import require_policy
+
+    return require_policy(policy_id)
+
+
+def _profile_credentials(profile_id: str, target_url: str, authorized_by: str,
+                         method: str) -> dict:
+    """The ``create_scan`` credentials of a sign-in profile for ``target_url``, or a
+    422 (unknown profile, or not one for this host). A profile's token endpoint is a
+    real outbound request, so it is authorized here, under this scan's attestation."""
+    try:
+        creds = state.profile_scan_kwargs(profile_id, target_url)
+    except KeyError as exc:
+        raise HTTPException(status_code=422, detail=f"unknown sign-in profile {profile_id!r}") \
+            from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    for config, what in ((creds.get("oauth"), "oauth token endpoint"),
+                         (creds.get("dynamic_token"), "token service")):
+        if config is not None:
+            _authorize_token_endpoint(config.token_url, authorized_by, f"{method} ({what})")
+    if creds.get("login") is not None:
+        _login_in_scope(creds["login"])  # the same rule as a login given directly
+    return creds
+
+
+def _profile_precheck(profile_id: str, target_url: str) -> None:
+    """A 422 unless the profile exists and is for this host. Run before anything is
+    recorded, so a wrong pick authorizes nothing."""
+    try:
+        state.profile_scan_kwargs(profile_id, _apply_gateway(target_url) or target_url)
+    except KeyError as exc:
+        raise HTTPException(status_code=422, detail=f"unknown sign-in profile {profile_id!r}") \
+            from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _no_credentials_beside(payload) -> None:  # type: ignore[no-untyped-def]
+    """A sign-in profile replaces the credentials: refuse both at once."""
+    given = [k for k in ("login", "auth_headers", "auth_query", "auth_cookies", "oauth",
+                         "dynamic_token") if getattr(payload, k, None)]
+    if given:
+        raise HTTPException(status_code=422, detail="use a sign-in profile or credentials, "
+                            "not both (" + ", ".join(given) + " given)")
+
+
+def _window(window_in) -> dict | None:  # type: ignore[no-untyped-def]
+    """The scan window as stored (scheduling/window.py), or None for any time."""
+    return window_in.stored() if window_in is not None else None
+
+
+def _speed(speed_in) -> dict | None:  # type: ignore[no-untyped-def]
+    """The speed settings that were set, or a 422 naming the ceiling one exceeds."""
+    from .state import speed_problems
+
+    speed = speed_in.stored() if speed_in is not None else None
+    problems = speed_problems(speed)
+    if problems:
+        raise HTTPException(status_code=422, detail="speed: " + "; ".join(problems))
+    return speed
+
+
 def _create_scan_or_422(seed_url: str, **kwargs) -> ScanRecord:  # type: ignore[no-untyped-def]
-    """``state.create_scan``, with an unusable API definition reported as a 422."""
+    """``state.create_scan``, with an unusable API definition or an unknown scan
+    policy reported as a 422."""
+    _require_policy(kwargs.get("profile"))
     try:
         return state.create_scan(seed_url, **kwargs)
     except DefinitionError as exc:
@@ -1067,6 +1166,21 @@ def _secondary_login_from(login_in):  # type: ignore[no-untyped-def]
             detail="secondary_login must be a form login or session cookie, not digest",
         )
     return _login_from(login_in)
+
+
+def _personas_from(personas_in):  # type: ignore[no-untyped-def]
+    """Other accounts for the access-control checks (scanner/personas.py). Each signs
+    in as the second account does (a form login or session cookie, not digest) or sends
+    fixed headers; a login page passes the same scope rule as the main login's."""
+    if not personas_in:
+        return None
+    from scanner.personas import Persona
+
+    return [Persona(label=p.label.strip(), level=p.level,
+                    login=_secondary_login_from(p.login) if p.login is not None else None,
+                    headers=dict(p.auth_headers) if p.auth_headers else None,
+                    shares_data=p.shares_data)
+            for p in personas_in]
 
 
 def _authorize_token_endpoint(token_url: str, authorized_by: str, method: str) -> None:
@@ -1179,7 +1293,19 @@ def _basic_auth_headers(login_in) -> dict[str, str] | None:  # type: ignore[no-u
     return {"Authorization": basic_auth_header(login_in.username, login_in.password)}
 
 
-def _login_from(login_in):  # type: ignore[no-untyped-def]
+def _totp_secret(raw: str | None) -> str | None:
+    """The base32 secret, from the secret or an otpauth:// link, or a 422."""
+    from scanner.http_engine.otp import normalize_secret, valid_secret
+
+    if not (raw or "").strip():
+        return None
+    if not valid_secret(raw or ""):
+        raise HTTPException(status_code=422, detail="login.totp_secret: not a base32 "
+                            "authenticator secret or an otpauth:// link")
+    return normalize_secret(raw or "")
+
+
+def _login_from(login_in, *, check_scope: bool = True):  # type: ignore[no-untyped-def]
     # Digest does a handshake; basic is a static header — neither is a form login.
     if login_in is None or getattr(login_in, "mode", None) in {"digest", "basic"}:
         return None
@@ -1199,6 +1325,15 @@ def _login_from(login_in):  # type: ignore[no-untyped-def]
         session_cookie=login_in.session_cookie,
         browser=bool(getattr(login_in, "browser", False)),
         browser_state=(getattr(login_in, "browser_state", None) or "").strip() or None,
+        totp_secret=_totp_secret(getattr(login_in, "totp_secret", None)),
+        totp_field=(getattr(login_in, "totp_field", None) or "").strip() or None,
+        totp_digits=int(getattr(login_in, "totp_digits", 6) or 6),
+        totp_period=int(getattr(login_in, "totp_period", 30) or 30),
+        totp_algorithm=str(getattr(login_in, "totp_algorithm", "SHA1") or "SHA1"),
+        signed_out_contains=(getattr(login_in, "signed_out_contains", None) or "").strip()
+        or None,
+        signed_out_redirect=(getattr(login_in, "signed_out_redirect", None) or "").strip()
+        or None,
     )
     if login.browser_state:
         # Read it now, so a file that will not load is a clear 422 on submit rather
@@ -1212,7 +1347,15 @@ def _login_from(login_in):  # type: ignore[no-untyped-def]
     if login.browser and not login.login_url:
         raise HTTPException(status_code=422, detail="browser login needs the login page URL")
     # Whatever URL the authenticator will actually fetch (login form, or the verify
-    # page in cookie mode) must be in scope + authorized.
+    # page in cookie mode) must be in scope + authorized. A sign-in profile is checked
+    # where a scan uses it instead (``_profile_credentials``).
+    if check_scope:
+        _login_in_scope(login)
+    return login
+
+
+def _login_in_scope(login) -> None:  # type: ignore[no-untyped-def]
+    """A 403 unless the URL a login will fetch is in scope and authorized."""
     check_url = login.login_url or login.verify_url or ""
     if check_url and (
         not state.scope.evaluate(check_url).allowed
@@ -1225,24 +1368,24 @@ def _login_from(login_in):  # type: ignore[no-untyped-def]
                 f"origin of this app, add {origin_of(check_url)} to '{ORIGINS_FIELD}'"
             ),
         )
-    return login
 
 
-def _dynamic_token_from(token_in):  # type: ignore[no-untyped-def]
+def _dynamic_token_from(token_in, *, check_scope: bool = True):  # type: ignore[no-untyped-def]
     """Validated request model → engine config, with the same scope rule as OAuth.
 
     The auth service is a real outbound request and usually a different host from the
     target, so it must be in scope and authorized. Catching that here gives a clear
-    403 up front rather than a scan that fails at its first request.
+    403 up front rather than a scan that fails at its first request. ``check_scope``
+    is off only where a config is stored for later and authorized when used (a
+    sign-in profile).
     """
     if token_in is None:
         return None
     from scanner.http_engine import DynamicTokenConfig
 
     token_url = _apply_gateway(token_in.token_url) or token_in.token_url
-    if not state.scope.evaluate(token_url).allowed or not state.scope.is_authorized(
-        host_of(token_url) or ""
-    ):
+    if check_scope and (not state.scope.evaluate(token_url).allowed
+                        or not state.scope.is_authorized(host_of(token_url) or "")):
         raise HTTPException(
             status_code=403,
             detail=(
@@ -1267,7 +1410,7 @@ def _dynamic_token_from(token_in):  # type: ignore[no-untyped-def]
         raise HTTPException(status_code=422, detail=f"dynamic_token: {exc}") from exc
 
 
-def _oauth_from(oauth_in):  # type: ignore[no-untyped-def]
+def _oauth_from(oauth_in, *, check_scope: bool = True):  # type: ignore[no-untyped-def]
     if oauth_in is None:
         return None
     from scanner.http_engine import OAuth2Config
@@ -1276,10 +1419,10 @@ def _oauth_from(oauth_in):  # type: ignore[no-untyped-def]
     # The token endpoint is a real outbound request; it must be in scope and
     # authorized like the target. The IdP is usually a separate host, so this catches
     # the common "forgot to authorize the identity provider" misconfiguration up
-    # front with a clear 403 rather than failing the scan later.
-    if not state.scope.evaluate(token_url).allowed or not state.scope.is_authorized(
-        host_of(token_url) or ""
-    ):
+    # front with a clear 403 rather than failing the scan later. ``check_scope`` is
+    # off only for a sign-in profile, whose endpoint is authorized when a scan uses it.
+    if check_scope and (not state.scope.evaluate(token_url).allowed
+                        or not state.scope.is_authorized(host_of(token_url) or "")):
         raise HTTPException(
             status_code=403,
             detail=(
@@ -1312,6 +1455,8 @@ async def _dispatch(record: ScanRecord, login=None) -> None:  # type: ignore[no-
     # AppState.create_scan / load_scan_for_run). The worker image carries the
     # browser, so dynamic scans are queued too. ``login`` is kept for callers only.
     del login
+    if state.hold_for_window(record):
+        return  # waiting: the scheduler tick dispatches it when its window opens
     if state.queue_pool is not None:
         await state.queue_pool.enqueue_job("run_scan_job", record.id)
     else:
@@ -1486,6 +1631,11 @@ async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
     """Scope + authorize + scan in one call, deriving scope from the target URL."""
     caller = _caller(request)
     workspace_id = _resolve_workspace(caller, payload.workspace_id)
+    _require_policy(payload.profile)
+    _speed(payload.speed)
+    if payload.sign_in_profile:
+        _no_credentials_beside(payload)
+        _profile_precheck(payload.sign_in_profile, payload.target_url)
     target_url, origins = _scope_authorize_origins(
         payload.target_url, payload.authorized_by, payload.confirm, "quickscan",
         caller, payload.override_verification, payload.exclude_paths,
@@ -1493,6 +1643,8 @@ async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
     )
     login = _login_from(payload.login)
     digest = _digest_from(payload.login)
+    # Token endpoints are authorized before their configs are built: building one
+    # checks its endpoint is in scope.
     if payload.oauth is not None:
         _authorize_token_endpoint(
             payload.oauth.token_url, payload.authorized_by, "quickscan (oauth token endpoint)"
@@ -1502,6 +1654,23 @@ async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
             payload.dynamic_token.token_url, payload.authorized_by,
             "quickscan (token service)",
         )
+    if payload.sign_in_profile:
+        creds = _profile_credentials(payload.sign_in_profile, target_url,
+                                     payload.authorized_by, "quickscan")
+        # A second account for the authorization checks is another identity, not
+        # the profile's: it may come with one.
+        if payload.secondary_login is not None:
+            creds["secondary_login"] = _secondary_login_from(payload.secondary_login)
+        creds["personas"] = _personas_from(payload.personas)
+    else:
+        creds = {
+            "auth_headers": {**(payload.auth_headers or {}),
+                             **(_basic_auth_headers(payload.login) or {})} or None,
+            "login": login, "digest": digest, "oauth": _oauth_from(payload.oauth),
+            "dynamic_token": _dynamic_token_from(payload.dynamic_token),
+            "secondary_login": _secondary_login_from(payload.secondary_login),
+            "personas": _personas_from(payload.personas),
+        }
     record = _create_scan_or_422(
         target_url,
         max_depth=payload.max_depth,
@@ -1510,28 +1679,77 @@ async def quickscan(payload: QuickScanIn, request: Request) -> ScanOut:
         dynamic=payload.dynamic,
         allow_destructive=payload.allow_destructive,
         profile=payload.profile,
-        auth_headers={
-            **(payload.auth_headers or {}),
-            **(_basic_auth_headers(payload.login) or {}),
-        } or None,
+        **creds,
         auth_query=payload.auth_query,
         auth_cookies=payload.auth_cookies,
-        login=login,
-        digest=digest,
-        oauth=_oauth_from(payload.oauth),
-        dynamic_token=_dynamic_token_from(payload.dynamic_token),
-        secondary_login=_secondary_login_from(payload.secondary_login),
         api_definition=_definition_from(payload.api_definition),
         site_type=payload.site_type,
         endpoint_filter=_endpoint_filter(payload.endpoint_filter),
         owner=caller["id"],
         workspace_id=workspace_id,
         rate_limit_rps=payload.rate_limit_rps,
+        speed=_speed(payload.speed),
+        window=_window(payload.window),
         exclude_paths=payload.exclude_paths,
         additional_origins=origins,
     )
     await _dispatch(record, login)
     return _scan_out(record)
+
+
+@app.post("/sign-in-check", response_model=SignInCheckOut)
+async def sign_in_check(payload: QuickScanIn, request: Request) -> SignInCheckOut:
+    """Sign in as a scan with these settings would, and compare the check page signed
+    in and signed out — before spending a scan on it. Takes the same body as
+    /quickscan (and the same attestation, since it sends a login to the target); no
+    scan is created."""
+    caller = _caller(request)
+    if payload.sign_in_profile:
+        _no_credentials_beside(payload)
+        _profile_precheck(payload.sign_in_profile, payload.target_url)
+    target_url, origins = _scope_authorize_origins(
+        payload.target_url, payload.authorized_by, payload.confirm, "sign-in-check",
+        caller, payload.override_verification, payload.exclude_paths,
+        payload.additional_origins,
+    )
+    if payload.oauth is not None:
+        _authorize_token_endpoint(
+            payload.oauth.token_url, payload.authorized_by, "sign-in-check (oauth token endpoint)"
+        )
+    if payload.dynamic_token is not None:
+        _authorize_token_endpoint(
+            payload.dynamic_token.token_url, payload.authorized_by,
+            "sign-in-check (token service)",
+        )
+    if payload.sign_in_profile:
+        # The profile's credentials, checked the way a scan with it would sign in.
+        creds = _profile_credentials(payload.sign_in_profile, target_url,
+                                     payload.authorized_by, "sign-in-check")
+    else:
+        creds = {
+            "auth_headers": {**(payload.auth_headers or {}),
+                             **(_basic_auth_headers(payload.login) or {})} or None,
+            "login": _login_from(payload.login), "digest": _digest_from(payload.login),
+            "oauth": _oauth_from(payload.oauth),
+            "dynamic_token": _dynamic_token_from(payload.dynamic_token),
+        }
+    record = ScanRecord(
+        id="sign-in-check", seed_url=target_url, target=host_of(target_url),
+        auth_headers=creds.get("auth_headers"),
+        auth_query=payload.auth_query, auth_cookies=payload.auth_cookies,
+        login=creds.get("login"), digest=creds.get("digest"),
+        oauth=creds.get("oauth"), dynamic_token=creds.get("dynamic_token"),
+        secondary_login=_secondary_login_from(payload.secondary_login),
+        personas=_personas_from(payload.personas),
+        rate_limit_rps=payload.rate_limit_rps, additional_origins=origins or None,
+    )
+    try:
+        result = await state.check_sign_in(record)
+    except ScopeError as exc:
+        raise HTTPException(status_code=403, detail=f"refused by scope: {exc.reason}") from exc
+    state.audit.record("sign_in.checked", target=record.target, actor=caller["id"],
+                       signed_in=result["signed_in"], distinguishable=result["distinguishable"])
+    return SignInCheckOut(**result)
 
 
 @app.post("/scans/{scan_id}/cancel", response_model=ScanOut)
@@ -1578,8 +1796,11 @@ def _schedule_out(sched) -> ScheduleOut:  # type: ignore[no-untyped-def]
         active=cfg.get("active", True),
         dynamic=cfg.get("dynamic", False),
         profile=cfg.get("profile") or "deep",
+        policy_name=state.policy_name(cfg.get("profile") or "deep"),
         allow_destructive=bool(cfg.get("allow_destructive", False)),
         rate_limit_rps=cfg.get("rate_limit_rps"),
+        speed=cfg.get("speed") or None,
+        window=cfg.get("window") or None,
         exclude_paths=list(cfg.get("exclude_paths") or []),
         authorized_by=getattr(sched, "authorized_by", ""),
         owner=getattr(sched, "owner", None),
@@ -1607,6 +1828,8 @@ async def create_schedule(payload: ScheduleIn, request: Request) -> ScheduleOut:
 
     caller = _caller(request)
     workspace_id = _resolve_workspace(caller, payload.workspace_id)
+    _require_policy(payload.profile)
+    speed = _speed(payload.speed)
     try:
         spec = ScheduleSpec(cron=payload.cron, interval_seconds=payload.interval_seconds)
     except ValueError as exc:
@@ -1649,6 +1872,8 @@ async def create_schedule(payload: ScheduleIn, request: Request) -> ScheduleOut:
             "rate_limit_rps": payload.rate_limit_rps,
             "exclude_paths": list(payload.exclude_paths),
             "additional_origins": origins,
+            "speed": speed,
+            "window": _window(payload.window),
         },
         owner=caller["id"],
         workspace_id=workspace_id,
@@ -1680,7 +1905,14 @@ async def update_schedule(
 
     caller = _caller(request)
     _require_schedule(request, schedule_id)
+    if payload.profile is not None:
+        _require_policy(payload.profile)
     fields = payload.model_dump(exclude_unset=True)
+    if "speed" in fields:
+        # An explicit null (or every field blank) returns to the defaults.
+        fields["speed"] = _speed(payload.speed)
+    if "window" in fields:
+        fields["window"] = _window(payload.window)  # null: any time
     spec = None
     if "cron" in fields or "interval_seconds" in fields:
         try:
@@ -1715,11 +1947,7 @@ async def run_due_schedules() -> dict:
     return {"fired": fired}
 
 
-@app.post("/scans/{scan_id}/rerun", response_model=ScanOut, status_code=201)
-async def rerun_scan(scan_id: str, request: Request) -> ScanOut:
-    """Start a fresh scan with the same target, config, and credentials as an
-    existing one — so re-running an authenticated scan reproduces its results.
-    Destructive checks are deliberately not carried over; opt in again explicitly."""
+def _load_for_rerun(scan_id: str, request: Request, why: str) -> tuple[dict, ScanRecord]:
     caller = _caller(request)
     _require_scan(scan_id, request)
     old = state.load_scan_for_run(scan_id)
@@ -1727,34 +1955,65 @@ async def rerun_scan(scan_id: str, request: Request) -> ScanOut:
     host = old.target or host_of(old.seed_url) or ""
     if not state.scope.is_authorized(host):
         raise HTTPException(status_code=403, detail="target no longer authorized — re-authorize it")
-    _enforce_verification(host, caller, False, "rerun")
+    _enforce_verification(host, caller, False, why)
     if old.definition_error:
         raise HTTPException(status_code=422, detail=f"api_definition: {old.definition_error}")
-    login = old.login
-    record = _create_scan_or_422(
-        old.seed_url,
-        max_depth=old.max_depth,
-        max_pages=old.max_pages,
-        active=old.active,
-        dynamic=old.dynamic,
-        profile=old.profile,
-        auth_headers=old.auth_headers,
-        auth_query=old.auth_query,
-        auth_cookies=old.auth_cookies,
-        login=login,
-        digest=old.digest,
-        oauth=old.oauth,
-        dynamic_token=old.dynamic_token,
-        secondary_login=old.secondary_login,
-        api_definition=old.api_definition,
-        saved_target_id=old.saved_target_id,
-        owner=caller["id"],
-        workspace_id=old.workspace_id,
-        rate_limit_rps=old.rate_limit_rps,
-        exclude_paths=old.exclude_paths,
-        additional_origins=old.additional_origins,
-    )
-    await _dispatch(record, login)
+    return caller, old
+
+
+@app.post("/scans/{scan_id}/rerun", response_model=ScanOut, status_code=201)
+async def rerun_scan(scan_id: str, request: Request) -> ScanOut:
+    """Start a fresh scan with the same target, config, and credentials as an
+    existing one — so re-running an authenticated scan reproduces its results.
+    Destructive checks are deliberately not carried over; opt in again explicitly."""
+    caller, old = _load_for_rerun(scan_id, request, "rerun")
+    record = _create_scan_or_422(old.seed_url, **state.same_scan_kwargs(old, caller["id"]))
+    await _dispatch(record, old.login)
+    return _scan_out(record)
+
+
+@app.post("/scans/{scan_id}/retest", response_model=ScanOut, status_code=201)
+async def retest_scan(
+    scan_id: str, request: Request, payload: RetestScanIn | None = None
+) -> ScanOut:
+    """Re-run the checks of this scan's open findings, on their pages and inputs only,
+    with this scan's target, settings and login. When it completes, a finding that did
+    not reproduce where the retest really tested it is marked fixed, one that did is
+    confirmed, and the rest keep their verdict; the retest's diff against this scan
+    lists all three. Destructive checks run only if ``allow_destructive`` is set."""
+    payload = payload or RetestScanIn()
+    caller, old = _load_for_rerun(scan_id, request, "retest")
+    if old.retest_of:
+        raise HTTPException(status_code=409, detail="retest the original scan, "
+                                                    f"{old.retest_of}, not a retest of it")
+    open_findings = state.open_findings(scan_id)
+    if not open_findings:
+        raise HTTPException(status_code=409, detail="this scan has no open findings to retest")
+    kwargs = state.same_scan_kwargs(old, caller["id"])
+    if payload.speed is not None:
+        kwargs["speed"] = {**(old.speed or {}), **(_speed(payload.speed) or {})}
+    if payload.window is not None:
+        kwargs["window"] = _window(payload.window)
+    record = _create_scan_or_422(old.seed_url, **kwargs, retest_of=scan_id,
+                                 allow_destructive=payload.allow_destructive)
+    await _dispatch(record, old.login)
+    return _scan_out(record)
+
+
+@app.post("/scans/{scan_id}/continue", response_model=ScanOut, status_code=201)
+async def continue_scan(scan_id: str, request: Request) -> ScanOut:
+    """Carry on a stopped scan: test the inputs its active pass did not reach, on the
+    pages it found, with its settings, login and window (a scan stopped by its time
+    limit, its request budget or its window). A scan stopped during its crawl is
+    scanned again in full."""
+    caller, old = _load_for_rerun(scan_id, request, "continue")
+    row = state.repo.get_scan(scan_id) or {}
+    if row.get("status") != "stopped":
+        raise HTTPException(status_code=409, detail="only a stopped scan can be continued")
+    if not state.has_work_left(row):
+        raise HTTPException(status_code=409, detail="this scan finished all of its work")
+    record = state.create_continuation(scan_id, caller["id"])
+    await _dispatch(record, old.login)
     return _scan_out(record)
 
 
@@ -2508,9 +2767,16 @@ async def create_campaign(payload: CampaignIn, request: Request) -> CampaignOut:
     scanned; then each is put in scope, authorized and dispatched."""
     caller = _caller(request)
     workspace_id = _resolve_workspace(caller, payload.workspace_id)
+    _require_policy(payload.profile)
+    speed = _speed(payload.speed)
+    if payload.sign_in_profile:
+        _no_credentials_beside(payload)
     for target in payload.targets:
         _precheck_target(target, payload.authorized_by, payload.confirm, caller,
                          payload.override_verification)
+        if payload.sign_in_profile:
+            # Every address must be one the profile is for, before anything starts.
+            _profile_precheck(payload.sign_in_profile, target)
     login = None
     scan_ids: list[str] = []
     for target in payload.targets:
@@ -2521,6 +2787,9 @@ async def create_campaign(payload: CampaignIn, request: Request) -> CampaignOut:
         # Resolved once the first target has put its host in scope.
         if login is None and payload.login is not None:
             login = _login_from(payload.login)
+        creds = (_profile_credentials(payload.sign_in_profile, target_url,
+                                      payload.authorized_by, "campaign")
+                 if payload.sign_in_profile else {"login": login})
         record = state.create_scan(
             target_url,
             max_depth=payload.max_depth,
@@ -2528,10 +2797,13 @@ async def create_campaign(payload: CampaignIn, request: Request) -> CampaignOut:
             active=payload.active,
             dynamic=payload.dynamic,
             allow_destructive=payload.allow_destructive,
-            login=login,
+            profile=payload.profile,
+            **creds,
             owner=caller["id"],
             workspace_id=workspace_id,
             rate_limit_rps=payload.rate_limit_rps,
+            speed=speed,
+            window=_window(payload.window),
         )
         await _dispatch(record, login)
         scan_ids.append(record.id)
@@ -2594,7 +2866,7 @@ def _build_campaign_report(campaign_id: str) -> ScanReport:
     # A member scan that failed, stopped or lost its session makes the engagement
     # partial: carried as a stop reason so the report's completeness reads it.
     short = [r.target or host_of(r.seed_url) or r.id for r in scans
-             if r.status not in {"queued", "running", "cancelling"}
+             if r.status not in {"queued", "running", "cancelling", "waiting"}
              and not scan_completeness(r.status, r.result).complete]
     return ScanReport(
         scan_id=campaign["id"],
@@ -2728,13 +3000,16 @@ async def get_audit(
 # module (state, _caller, visibility helpers) at request time.
 from . import (  # noqa: E402
     routes_auth,
+    routes_discovery,
     routes_integrations,
     routes_intel,
     routes_mobile,
+    routes_policies,
     routes_reporting,
     routes_scim,
     routes_settings,
     routes_sharing,
+    routes_sign_in_profiles,
     routes_targets,
     routes_tenancy,
     routes_verification,
@@ -2752,3 +3027,6 @@ app.include_router(routes_settings.router)
 app.include_router(routes_intel.router)
 app.include_router(routes_mobile.router)
 app.include_router(routes_targets.router)
+app.include_router(routes_policies.router)
+app.include_router(routes_discovery.router)
+app.include_router(routes_sign_in_profiles.router)

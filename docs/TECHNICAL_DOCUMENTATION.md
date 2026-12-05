@@ -157,7 +157,16 @@ severity.
 
 **8–9. Triage and retest.** Findings carry a stable cross-scan fingerprint and a
 persistent status. A retest re-runs that finding's exact check through the same gates
-and automatically sets *fixed* or *confirmed*.
+and automatically sets *fixed* or *confirmed*. `POST /scans/{id}/retest` retests a
+whole scan's open findings as one scan: the policy is just their checks (each finding
+id maps to the check that reports it, `also_emits`), the surface is just their pages and
+inputs (no crawl), and the target, settings, login and session keeping are the scan's.
+On completion its diff against that scan closes a finding as *fixed* only where its
+check ran, its page and input were tested and the scan finished; reproduced findings
+are *confirmed*; the rest are *not re-tested* and keep their verdict. Destructive
+checks need `allow_destructive` again. A retest is never the diff baseline of a later
+scan, and views that read a host's newest scan (technologies, scheduled reports)
+prefer its newest full-catalog scan.
 
 ---
 
@@ -282,12 +291,157 @@ restricted, a version-derived CVE, a rate limit that was not observed) are repor
 After the scan, **HIGH and CRITICAL findings are replayed once** (up to 50 per scan)
 and marked `evidence.reverified`. `DAST_REVERIFY=0` turns this off.
 
-### 6.3 Scan profiles
+### 6.3 Scan policies
 
-| Profile | Contents | Typical use |
+A scan policy selects entries from the check catalog (`GET /checks`: every engine check
+plus the post-scan TLS, smuggling, mail DNS, cloud storage, WebSocket, session fixation
+and logout steps). Built-in policies are computed from each check's declared OWASP
+category, CWEs and kind, and the compliance policies from the framework mappings, so a
+new check joins every policy whose rule it meets. The `profile` field on scans, saved
+targets, schedules and group scans carries the policy id (`policy` and `scan_policy`
+are accepted as aliases); the CLI flag is `--scan-policy` (`--profile` still works).
+
+| Policy | Contents | Typical use |
 |---|---|---|
-| **Light** | Recon, server configuration, passive disclosure, and a small set of cheap active checks (~35 check IDs). No injection sweeps, no browser tier, no out-of-band, nothing destructive | Frequent/continuous scanning, production, first-pass triage |
-| **Deep** | The full 91-check catalogue subject to per-scan flags | Scheduled assessments, pre-release gates, staging |
+| **Full scan** (`deep`) | The whole catalog, subject to per-scan flags | Scheduled assessments, pre-release gates, staging |
+| **Light** (`light`) | Recon, server configuration, passive disclosure, a small set of cheap active checks, and the post-scan steps. No injection sweeps, no browser tier, no out-of-band, nothing destructive | Frequent scanning, production, first-pass triage |
+| **Vulnerabilities only** | Every check whose findings are vulnerabilities; no hardening checks or notes | Lower-noise assessments |
+| **Crawl only** | No checks; crawl and input discovery only | Confirming scope and sign-in |
+| **Injection**, **Cross-site scripting**, **SQL injection**, **Access control**, **Authentication and session** | One class each, by OWASP category or CWE | Targeted re-tests, faster CI gates |
+| **PCI DSS 4.0**, **OWASP Top 10**, **ISO/IEC 27001**, **CWE Top 25** and the other frameworks | Every check that can report a CWE the framework's controls map | Scans whose compliance report is the deliverable |
+| **Custom** (`custom-…`) | Checks an operator ticked; optionally every check added later | Organisation-specific policies |
+
+A policy only narrows: destructive checks still need `allow_destructive`, out-of-band
+checks a reachable collaborator, browser checks rendering, IDOR a second identity. The
+scan result records the policy (`result.policy`: id, name, the checks it ran and the
+ones it left out); a narrower policy adds a coverage warning; compliance marks a
+control *not assessed* when the policy ran none of its checks and caveats one it
+partly tested; a diff never calls a finding fixed when the current policy left out a
+check the baseline ran. A custom policy a saved target or schedule uses cannot be
+deleted.
+
+**Attack settings.** A custom policy may also say which discovered inputs the active
+pass attacks (`attack`: `locations`, `max_inputs_per_page`, `route_samples`,
+`header_endpoints`); every field left out keeps full coverage (header and route limits
+then follow `DAST_MAX_HEADER_INPUT_ENDPOINTS` and `DAST_ROUTE_INPUT_SAMPLES`). The engine
+records each input it left out and why (`inputs_location_skipped`, `inputs_page_capped`,
+`inputs_route_repeats`, `inputs_capped`, and the keys in `inputs_left_out`); the coverage
+warnings name the counts, and a diff never calls a finding on a left-out input fixed.
+Payload tiers (fewer payloads per check) are deliberately not offered: no check splits
+its payloads by cost, and a cut there would need recall proof per check.
+
+**Discovery workspace.** `GET /discovery` lists the hosts found under the organisation's
+domains, each with an exposure score (0-100, band, and the reasons that earned it;
+reports/exposure.py). A run (`POST /discovery/run`, in the background) looks up each
+root — the seed domains, plus the registrable domains of saved targets and scanned hosts
+unless turned off — in the certificate logs (only when the related-hosts lookup switch
+is on) and DNS, resolves CNAMEs, skips exclusions (`*.dev.example.com`) and dead names,
+and records first and last seen. The score reads only the host's name (admin, ops tool,
+database, non-production, legacy, sign-in), its DNS (a CNAME to a takeover-prone service
+with no address, a public name on a private address), whether and when it was scanned,
+and its open issues from scans the caller can see. A discovered host that is already
+authorized for scanning, on a scheme its scope rules allow, also gets one GET of its home
+page per run (`check_authorized` in `PUT /discovery/settings`, on by default;
+`AppState.fetch_discovered_home`): through the scan scope gate and egress policy, HTTPS
+first then plain HTTP, no redirects followed. What it showed (status, title, Server
+header, a sign-in form, a default server page, a directory listing, plain HTTP only) is
+kept on the host (`discovered_hosts.answer`) and adds reasons to the score. Every other
+host is never sent anything. Hosts can be ignored and restored; `GET /discovery.csv`
+exports the list with the answer; scanning one goes through the usual target creation
+and attestation.
+
+**Scan windows and continuations.** A scan, saved target, schedule or group scan may carry
+a `window` (`days` 0 = Monday, local `start`/`end` "HH:MM" with an end at or before the
+start running past midnight, IANA `timezone`, `continue_next`; scheduling/window.py).
+A scan created or fired outside it gets status `waiting` with `result.not_before`; the
+scheduler tick (lease holder) releases due scans to the queue, and the runner re-checks
+at start in case the queue held it past the window. While running, the probing deadline,
+crawl budget and post-scan budget are bounded by the window's close (less 120 s for
+re-verification and the result); a scan cut by it stops with "the scan window closed".
+The engine records the active pass's unfinished inputs (`inputs_untested`). With
+`continue_next`, a continuation scan (`continues`) is created waiting for the next
+opening; `POST /scans/{id}/continue` does the same for any stopped scan with work left.
+A continuation tests the untested inputs on the pages already found (no crawl), or
+scans in full if the source stopped during its crawl. Like a retest, it is never a later
+scan's diff baseline. A waiting scan is cancelled at once.
+
+**Signing in.** `POST /sign-in-check` takes a /quickscan body (and its attestation),
+signs in through the same code path the scan runner uses (`AppState._sign_in`), then
+fetches the check page (the login's verify URL, else the target) signed in and signed
+out and reports both views, whether they can be told apart, and the sign-out signals
+the session keeper will watch; no scan is created. A form or browser login can carry a
+TOTP secret (`login.totp_secret`, base32 or an `otpauth://` link; RFC 6238, SHA1/256/512,
+6-8 digits) and submits the current code after the password, at every sign-in including
+the keeper's re-logins. `login.signed_out_contains` (text or `/regex/`) and
+`login.signed_out_redirect` add the operator's own sign-out signals to the keeper's.
+
+**Sign-in profiles.** `GET/POST /sign-in-profiles`, `PATCH/DELETE /sign-in-profiles/{id}`
+(api/routes_sign_in_profiles.py) store one credential set (`login`, `auth_headers`,
+`oauth` or `dynamic_token`) under a name and a list of host patterns (fnmatch, lower-case;
+`*` alone is refused). Credentials are Fernet-encrypted like a saved target's and never
+returned; the list shows a non-secret summary and the saved targets using each profile.
+`sign_in_profile` on /quickscan, /sign-in-check, /campaigns and /targets (create and
+patch) replaces the credentials in that body (both at once is a 422); a
+`secondary_login` may still ride beside it. The profile is resolved per scan
+(`AppState.profile_scan_kwargs`): an unknown profile or a host it is not for is a 422
+raised before scope is touched or a host authorized; its login must pass the same scope
+rule as a login given directly, and its token endpoints are authorized under that
+scan's attestation. A saved target stores only the profile's id
+(`scan_targets.sign_in_profile_id`), so a changed password reaches every target at its
+next scan; a profile in use is not deletable (409). Saving a profile authorizes nothing.
+
+**Personas.** `personas` on /scans, /quickscan and /targets (create and patch): up to five
+other accounts (`label`, unique; `level` `lower` or `peer`; exactly one of `login` (a
+form login or session cookie, not digest) or `auth_headers`), stored encrypted with the
+scan or target (scanner/personas.py) and never returned; a target's personas still apply
+when it signs in with a sign-in profile. The older `secondary_login` is the persona
+`second identity` at level `lower`, so its findings read as before. At scan time each
+persona signs in on its own engine (`AppState._identities`; login pages count toward the
+scan's origins and TLS-verified hosts); how each did is in `result.identities`, and one
+that could not sign in is named in the coverage warnings while the rest still run. The
+IDOR/BOLA check asks every signed-in persona for the main account's objects and reports
+one finding per input naming each that read it (`evidence.identities`); the vertical
+privilege-escalation check asks only `lower` personas, each for the pages the app links
+for the main account and not for it. The main account should be the most privileged.
+On the command line (local and `--server` scans): `--persona LABEL:LEVEL:USER:PASSWORD`
+signs in on the main `--login-url` page, `--persona-token LABEL:LEVEL:TOKEN` sends a
+bearer token; both repeatable. "Since last scan" counts an IDOR or privilege-escalation
+finding as re-tested only when the accounts that found it signed in again.
+The two checks count what they had to test (`result.access_tested`: `objects`,
+`privileged_pages`, and the id-bearing page paths seen); when other accounts signed in and
+a check had nothing to ask them about, the coverage notes say so. Ids inside crawled page
+paths are tested too: a crawled page whose path holds exactly one identifier (number,
+UUID, cuid, ObjectId, ULID) is an object page, up to three per template and twenty per
+scan. Its object text is the visible text the main account's page shows that neither the
+page of an absent id of the same shape nor a sibling page in the same layout (another
+object of the template, else the crawled page above it) shows; with no sibling, nothing is
+concluded. Another identity reads the object when its page shows at least 80% of that
+text; an anonymous visitor who sees it makes the page public. A persona marked
+`shares_data` (a teammate; only with level `lower`; CLI level `team`) is never asked for
+objects.
+
+**Signed in or out.** Signed-in and signed-out views are compared by body, by a success
+marker, or, when the check page redirects a signed-in visitor (a dashboard to its default
+view), by where each is sent (`detection/signed_in.py`). The sign-in check names a check
+page that answers 4xx/5xx to a signed-in visitor and suggests the page the login landed
+on. A one-time-code field is recognised by whole words (`otp`, `mfa`, `2fa`, `totp` as
+tokens after camelCase is split, `scanner/http_engine/otp.py`), never by letters inside a
+word, and a neighbouring form control is never read as a field's label.
+
+**Speed and limits.** A scan, saved target, schedule or group scan may carry a
+`speed` object: `concurrency` (active-pass tests in flight, 1-8), `browser_concurrency`
+(pages the browser checks load at once, 1-8), `time_limit_minutes` (at least 5) and
+`request_budget` (at least 100). Unset fields take the deployment's values
+(`DAST_ACTIVE_CONCURRENCY`, `DAST_BROWSER_CONCURRENCY`, `DAST_SCAN_TIMEOUT_SECONDS`,
+`DAST_SCAN_REQUEST_BUDGET`). The time limit cannot exceed the deployment's, because the
+queue's job timeout is derived from it; the request budget may go up to
+`DAST_SCAN_REQUEST_BUDGET_MAX`. `GET /scan-limits` returns the defaults and ceilings, and
+a value past a ceiling is refused with 422 before anything is authorized. The crawl
+gets a third of a scan's own time limit, as it does of the deployment's. Concurrency
+only changes how many tests run together, never which; timing checks keep the wire to
+themselves. The result records what the scan ran with (`result.speed`), and while the
+active pass runs the progress carries `eta_seconds` (extrapolated from the units done,
+never past the deadline) and `deadline_at`.
 
 ### 6.4 Risk classes — what a check is permitted to do
 
@@ -710,7 +864,8 @@ rather than silently dropped.
 | `POST /findings/{fingerprint}/triage` | Sets status, note, assignee and due date. **A note is required** for `false_positive` and `accepted_risk`; an accepted risk can carry an expiry |
 | `POST /findings/triage/bulk` | The same, for many issues at once, all or nothing |
 | `GET /findings/{fingerprint}/history` | Every status change (who, when, why) and every retest outcome |
-| `POST /findings/{fingerprint}/retest` | Re-runs the finding's exact check through all gates, records the outcome, sets *fixed* when absent, and flags a **regression** when a fixed finding is back |
+| `POST /findings/{fingerprint}/retest` | Re-runs the finding's exact check through all gates, records the outcome, sets *fixed* when absent, and flags a **regression** when a fixed finding is back. It sends no credentials, so it refuses (with the reason) a finding only ever seen while signed in, and one a site-wide, multi-page or post-scan check reports; those are retested with `POST /scans/{id}/retest` |
+| `POST /scans/{id}/retest` | Starts a scan of only that scan's open findings (their checks, pages and inputs) with its settings and login; when it completes, sets *fixed* / *confirmed* per finding where it really tested them |
 | `POST /findings/{fingerprint}/ticket` | Opens a tracker ticket for the finding |
 
 SLA defaults from first seen: critical 7 days, high 30, medium 90, low 180. A breach

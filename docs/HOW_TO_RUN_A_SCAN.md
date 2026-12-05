@@ -28,13 +28,30 @@ The web address you want to scan.
 - To scan a specific area, point at it directly: `https://app.mycompany.com/admin`
 - Include `https://` (or `http://`) at the front.
 
-### 2. Profile — Deep or Light
-How much the scan tests.
+### 2. Scan policy — which checks run
+The **Scan policy** list chooses what the scan tests. Under it you see what the policy
+covers and how many of the checks it runs.
 
-- **Deep** (the default) = the full set of checks: it explores the site, finds every
-  input, and sends attack probes. Use it for a real assessment.
+- **Full scan** (the default) = every check: it explores the site, finds every input,
+  and sends attack probes. Use it for a real assessment.
 - **Light** = a quick, gentle pass: configuration, headers, exposed files and other
   things it can see without attacking. Good for production sites and frequent checks.
+- **Focused** policies test one kind of weakness, so they finish sooner: **Injection**,
+  **Cross-site scripting**, **SQL injection**, **Access control**, and
+  **Authentication and session**.
+- **Compliance** policies run exactly the checks that a framework's report asks about,
+  for example **PCI DSS 4.0**, **OWASP Top 10**, **ISO/IEC 27001** or **CWE Top 25**.
+- **Crawl only** maps the pages and inputs and tests nothing. Use it to confirm the
+  scope and the login before a long scan.
+- **Your own policies** appear under *Custom*. Make one on the **Scan policies** page:
+  pick a policy, choose **Clone to edit**, tick the checks you want, and save. Under
+  **Inputs to attack** you can also leave out kinds of input (cookies, headers, file
+  uploads) or test fewer inputs per page. Leave them as they are to test everything.
+
+A policy only narrows a scan. A check still needs its own prerequisite, such as the
+destructive opt-in or a second account. The report names the policy and lists every
+check it left out as not tested, so a clean result from a focused scan is never read
+as a clean full scan.
 
 ### 3. Crawl depth
 How many "clicks deep" the scanner follows links from the starting page.
@@ -78,23 +95,44 @@ Whether the scanner opens a real browser to view the site.
 - If you see a note under the box saying there is no browser on the server, modern
   apps will only scan one page until someone installs it.
 
-### 7. Advanced (optional)
+### 7. Speed and limits (optional)
+How hard and how long the scan works. Leave a box blank to use the server's default,
+which the box shows.
+
+- **Tests at once** = how many tests run side by side. More is faster; it never changes
+  what is tested. Choose **1** for a fragile production system.
+- **Time limit** = the most minutes the testing may take. A scan that reaches it stops
+  and its report lists what it did not get to.
+- **Browser pages at once** and **Request budget** = the same idea for the browser
+  checks and for the total number of requests.
+- **Rate limit** = the most requests per second the scanner may send. Leave blank for
+  the normal pace (10 per second). Lower it for fragile or production systems. The
+  scanner also slows down on its own if the site starts refusing requests.
+
+While a scan runs, its page shows about how long is left and the latest time it can
+finish.
+
+**Only scan within a time window** limits a scan to set days and hours, for example
+weeknights 22:00 to 06:00 in your time zone. A scan started outside the window waits
+for it to open. One still running when the window closes stops, and its report says
+the window closed. With **Carry on in the next window** ticked, a follow-up scan tests
+what it did not reach when the window next opens. You can also press **Continue** on
+any stopped scan to test what it left.
+
+### 8. Advanced (optional)
 Open **Advanced** only when you need it:
 
 - **Workspace** — which team the scan belongs to. Only people in that workspace (and
   admins) can see it. Hidden if your organization has no workspaces.
-- **Rate limit** — the most requests per second the scanner may send. Leave blank for
-  the normal pace (10 per second). Lower it for fragile or production systems. The
-  scanner also slows down on its own if the site starts refusing requests.
 - **Exclude paths** — parts of the site never to touch, one per line, for example
   `/logout` or `/admin/delete`. These are remembered for that website, so later scans
   of it skip them too.
 
-### 8. Authorized by
+### 9. Authorized by
 Your name or email — who is taking responsibility for this scan. It is recorded in
 the report as a record of authorization.
 
-### 9. "I confirm I am authorized to security-test this target"
+### 10. "I confirm I am authorized to security-test this target"
 You must tick this to start. See **the one rule** above.
 
 > **"This host has not been verified"?** Your organization requires proof that you
@@ -213,12 +251,12 @@ on an API scan, because each one needs the document to mean anything:
   between the two is there no ceiling. An endpoint that clamps the page, and one whose
   table is simply small, both stop growing and are not reported.
 - **Objects one user can read that belong to another** (BOLA). Path parameters —
-  `/orders/{id}` — are the main place this happens. This needs the **Second account**
+  `/orders/{id}` — are the main place this happens. This needs the **Other accounts**
   card filled in: whether one user can reach another's data cannot be judged from a
-  single identity, so without a second account the check is skipped entirely.
+  single identity, so without another account the check is skipped entirely.
 - **Administrative routes a lower-privilege account can reach.** Operations your
   document tags `admin`, `internal` or `back-office` are treated as privileged even
-  when their path looks ordinary. Also needs the second account.
+  when their path looks ordinary. Needs another account marked "less privilege".
 
 ### Check the coverage table before trusting a clean result
 
@@ -416,8 +454,77 @@ Optional extras, only needed for stubborn logins:
   scanner opens it to *confirm* the login actually worked.
 - **Success text** — a word that appears on that page only when logged in (e.g.
   `Logout` or your name). Helps confirm the session is valid.
+- **One-time code secret** — for a test account with MFA: the secret its authenticator
+  app was set up with (the text shown under "can't scan the QR code", or the whole
+  `otpauth://` link). The scanner types the current code each time it signs in,
+  including when it signs in again during the scan. Stored encrypted, never shown again.
+- **Signed out when a page says** / **Signed out when sent to** — only for an app the
+  scanner cannot read on its own: one that answers a signed-out request with an
+  ordinary page ("Your session has expired"), or sends it to an SSO address. The scan
+  then notices it was signed out, and signs in again.
 
 Most demos don't need these.
+
+**Check sign-in** (top of the login box) signs in once, as the scan would, without
+starting a scan. It shows whether the login worked and whether a signed-in page looks
+different from a signed-out one. If they look the same, the scan cannot tell when its
+session ends: set a Verify URL that only signed-in users can open, or Success text.
+
+### Sign-in profiles: one login for several targets
+
+When many apps share one login (a company SSO account, or one test account across an
+estate), save it once under **Manage → Sign-in profiles** instead of typing it into
+every scan:
+
+1. Click **New profile**, give it a name, and list the **hosts it is for**, one per line.
+   `*.example.com` covers every subdomain of example.com (not example.com itself; add
+   that line too if you need it). A profile for every host (`*`) is refused.
+2. Enter the login (username and password, with a one-time code secret if the login
+   asks for one) or a token header, and save. The password or token is stored encrypted
+   and never shown again; to change it, edit the profile and tick **Replace the stored
+   sign-in**.
+3. In **New scan**, turn on **Authenticated scan** and choose the profile under
+   **Sign in with**. The credential tabs disappear: the profile replaces them. A
+   profile that is not for the target's host is greyed out, and the server refuses it
+   anyway. **Check sign-in** works with a profile too.
+
+A group scan can use a profile as well (**Sign in with** on the group form), provided
+it is for every address in the group. A saved target can keep a profile: change the
+profile's password once and every target using it signs in with the new one. A
+profile still in use by a saved target cannot be deleted.
+
+Saving a profile authorizes nothing. When a scan uses it, its login page must be in
+scope and authorized, exactly as for a login typed into the form. **Other accounts**
+(for authorization testing) can still be added beside a profile.
+
+### Other accounts: testing who can reach what
+
+Whether one user can read another user's data, or reach an admin page, cannot be judged
+from one account. Turn on **Other accounts (authorization testing)** and add up to five:
+
+- Sign the scan in (above) as the **most privileged** account you have, usually an
+  admin. The scan crawls as that account and finds its objects and pages.
+- For each other account give a **label** (`member`, `guest`, `customer-b`), how it
+  compares with the main account, and its login or token:
+  - **Less privilege, must not see its data**: asked for the main account's objects
+    (IDOR/BOLA) *and* for the pages the app offers only the main account (privilege
+    escalation).
+  - **Less privilege, same team**: a teammate who may see the main account's data, so it
+    is asked only for the admin pages. Without this choice, every teammate reading the
+    team's posts would be reported.
+  - **Another customer or tenant**: asked for the main account's objects only.
+- Objects are looked for in query strings, form and JSON fields, API definitions, and
+  pages the crawl found with an id in the path (`/posts/<id>`). For those pages the scan
+  compares only the object's own text (what that page shows and a page in the same layout
+  does not), so menus, banners and the signed-in name never count as the object.
+- A finding names every account that got through, e.g. "IDOR / BOLA — member and
+  guest read another user's object".
+- **Check sign-in** signs these accounts in too and lists how each did, so a wrong
+  password shows before the scan. During a scan, an account that cannot sign in is named
+  in the coverage notes with the reason, and the scan carries on with the others. The
+  scan page shows each account's sign-in result under **Authenticated**.
+
+These accounts are stored encrypted and never shown again. A saved target keeps them.
 
 ---
 
@@ -474,7 +581,9 @@ to open it:
   **Copy as cURL** gives you a command that reproduces it.
 - **Status** records your decision. Marking something **false positive** or
   **accepted risk** asks for a short reason, which is kept for auditors.
-- **Retest** checks just that one finding again.
+- **Retest** checks just that one finding again. It sends no login, so a finding
+  found while signed in, or one about the whole site, is retested from its scan
+  instead (below).
 - **Create ticket** sends it to Jira, GitHub, GitLab or Linear, if an admin has set
   one up.
 
@@ -496,6 +605,13 @@ assign them to someone, and see how long each has been open. An **overdue** labe
 means an issue has passed its fix-by date: 7 days for critical, 30 for high, 90 for
 medium, 180 for low.
 
+**Retest open findings**, on a finished scan's page, checks whether the fixes held. It
+runs only the checks of that scan's open findings, only on their pages and inputs, with
+the same settings and login, so it takes minutes rather than a full scan's time. When it
+finishes, each finding is marked **fixed** if it did not come back where the retest
+really tested it, or **confirmed** if it did. A finding the retest could not test keeps
+its status and is listed as **not re-tested**.
+
 **Schedules** runs a scan automatically, for example every night.
 
 ---
@@ -504,7 +620,7 @@ medium, 180 for low.
 
 ### A. Quick look at a public website (safe, no login)
 - Target URL: your site
-- Profile: **Light** for a gentle first pass, or **Deep** for a real test
+- Scan policy: **Light** for a gentle first pass, or **Full scan** for a real test
 - JS / SPA: leave it as it is (ticked)
 - Authorized by + confirm: fill in
 - **Start scan**

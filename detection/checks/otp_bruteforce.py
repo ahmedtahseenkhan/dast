@@ -18,6 +18,7 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
+from scanner.http_engine.otp import OTP_TOKEN, words
 from scanner.inputs import canonical_endpoint
 from scanner.transport import HttpTransaction, Prober, ProbeRequest
 
@@ -30,9 +31,12 @@ from .base import SiteCheck
 #: "token": that matched ``csrf_token``, the hidden anti-forgery field in nearly every
 #: login form, and the check then reported a High "brute-forceable OTP" after posting
 #: ten wrong "codes" into the CSRF token. Nor bare "pin", which is in "shipping".
+#: Nor "otp" or "mfa" inside a word ("footprint", "hotpink"): those match as whole tokens
+#: only, after camelCase is split (scanner/http_engine/otp.py).
 _OTP_FIELD = re.compile(
-    r"otp|2fa|mfa|totp|one[_-]?time|auth(?:entication)?[_-]?code|verif(?:y|ication)[_-]?code"
-    r"|security[_-]?code|^code$|(?:^|[_-])pin(?:$|[_-])|^token$|(?:otp|mfa|2fa|totp)[_-]?token",
+    OTP_TOKEN + r"|one[_\s-]?time|auth(?:entication)?[_\s-]?code|verif(?:y|ication)[_\s-]?code"
+    r"|security[_\s-]?code|^code$|(?:^|[_\s-])pin(?:$|[_\s-])|^token$"
+    r"|(?:otp|mfa|2fa|totp)[_\s-]?token",
     re.IGNORECASE,
 )
 #: Fields that carry a code but are not one a person enters: anti-forgery tokens,
@@ -168,4 +172,4 @@ def _is_otp_input(el, name: str) -> bool:  # type: ignore[no-untyped-def]
         return False
     if _NOT_OTP_FIELD.search(name):
         return False
-    return bool(_OTP_FIELD.search(name))
+    return bool(_OTP_FIELD.search(words(name)))

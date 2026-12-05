@@ -1,14 +1,19 @@
 import { type ChangeEvent, useEffect, useState } from 'react'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { api, hasRole } from '../api'
 import type {
   ApiDefinitionBody, ApiDefinitionFormat, ApiDefinitionPreview, DynamicTokenConfig,
   LoginConfig, OAuthConfig, QuickScanBody,
-  ScanPrefill, SiteType, Target, TargetBody, TargetPatch,
-  Workspace,
+  ScanPrefill, ScanSpeed, ScanWindow, SiteType, Target, TargetBody, TargetPatch,
+  SignInCheck, SignInProfile, Workspace,
 } from '../types'
 import { Card, Icon, Notice } from '../ui'
 import { ApiDefinitionCard, endpointFilterFor, type PickedFile } from './ApiDefinitionCard'
+import { PolicyPicker, policyLabel, usePolicies } from './PolicyPicker'
+import { hostOf, profileFits } from './SignInProfiles'
+import { PersonaFields, type PersonaRow, newPersona, personaBodies, personaProblem } from './PersonaFields'
+import { SpeedFields, speedBody, speedProblem, speedSummary, useScanLimits } from './SpeedFields'
+import { WindowFields, windowSummary } from './WindowFields'
 import {
   DynamicTokenFields, EMPTY_DYNAMIC_TOKEN, WHERE_LABEL, type TokenWhere,
 } from './DynamicTokenFields'
@@ -20,7 +25,7 @@ function prefillFromTarget(t: Target): ScanPrefill {
   return {
     url: t.seed_url, depth: t.max_depth, pages: t.max_pages, active: t.active, dynamic: t.dynamic,
     profile: t.profile, authorized_by: t.authorized_by, workspace_id: t.workspace_id,
-    rate_limit_rps: t.rate_limit_rps, exclude_paths: t.exclude_paths, login: t.login ?? null, target: t,
+    rate_limit_rps: t.rate_limit_rps, speed: t.speed ?? null, window: t.window ?? null, exclude_paths: t.exclude_paths, login: t.login ?? null, target: t,
     additional_origins: t.additional_origins,
   }
 }
@@ -29,7 +34,6 @@ function prefillFromTarget(t: Target): ScanPrefill {
 const ORIGIN = /^https?:\/\/[^\s/?#@*]+\/?$/i
 
 const originOf = (u: string): string => { try { return new URL(u).origin } catch { return '' } }
-
 export function NewScan() {
   const nav = useNavigate()
   const locState = useLocation().state as { prefill?: ScanPrefill; newTarget?: boolean } | null
@@ -44,7 +48,9 @@ export function NewScan() {
   const [pages, setPages] = useState(pre?.pages ?? 50)
   const [active, setActive] = useState(pre?.active ?? true)
   const [dynamic, setDynamic] = useState(pre?.dynamic ?? false)
-  const [profile, setProfile] = useState<'light' | 'deep'>(pre?.profile === 'light' ? 'light' : 'deep')
+  const [profile, setProfile] = useState<string>(pre?.profile || 'deep')
+  const { policies, loaded: policiesLoaded } = usePolicies()
+  const policy = policies.find((p) => p.id === profile)
   const [browserAvailable, setBrowserAvailable] = useState<boolean | null>(null)
 
   // JS/SPA rendering defaults ON wherever the server can actually do it. Off by
@@ -61,7 +67,14 @@ export function NewScan() {
 
   const preLogin = pre?.login ?? null
   const preToken = Boolean(editTarget?.auth_kinds.includes('auth_headers')) && !preLogin
-  const [useLogin, setUseLogin] = useState(Boolean(preLogin) || preToken)
+  const [useLogin, setUseLogin] = useState(Boolean(preLogin) || preToken || Boolean(editTarget?.sign_in_profile_id))
+  // A saved sign-in profile in place of credentials typed here: one SSO or test
+  // account several targets share. Its secrets never reach the browser.
+  const [signInProfiles, setSignInProfiles] = useState<SignInProfile[]>([])
+  const [signInProfileId, setSignInProfileId] = useState(editTarget?.sign_in_profile_id ?? '')
+  useEffect(() => { api.listSignInProfiles().then(setSignInProfiles).catch(() => setSignInProfiles([])) }, [])
+  const viaProfile = useLogin && Boolean(signInProfileId)
+  const pickedProfile = signInProfiles.find((p) => p.id === signInProfileId)
   const [authMode, setAuthMode] = useState<
     'form' | 'cookie' | 'token' | 'digest' | 'oauth' | 'basic'
   >(preToken ? 'token' : (preLogin?.mode as 'form' | 'cookie' | 'digest' | undefined) ?? 'form')
@@ -87,13 +100,10 @@ export function NewScan() {
     token_url: editTarget?.oauth_token_url ?? '', client_id: '', client_secret: '',
     grant: 'client_credentials', scope: '', use_basic_auth: false,
   })
-  // A second, lower-privilege identity. Without it the BOLA/IDOR and privilege
-  // escalation checks cannot run at all — they need two identities to compare.
+  // Other accounts (personas). Without one the BOLA/IDOR and privilege escalation
+  // checks cannot run at all — they need two identities to compare.
   const [useSecondary, setUseSecondary] = useState(false)
-  const [secondary, setSecondary] = useState<LoginConfig>({
-    login_url: '', username_field: 'username', password_field: 'password',
-    username: '', password: '',
-  })
+  const [others, setOthers] = useState<PersonaRow[]>([newPersona('member')])
   const [headerName, setHeaderName] = useState(editTarget?.auth_header_names[0] ?? 'Authorization')
   const [headerValue, setHeaderValue] = useState('')
   const [login, setLogin] = useState<LoginConfig>({
@@ -114,6 +124,9 @@ export function NewScan() {
 
   const [err, setErr] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [signInCheck, setSignInCheck] = useState<SignInCheck | null>(null)
+  // Which button the current error belongs to: the sign-in check shows its own.
+  const [errFrom, setErrFrom] = useState<'scan' | 'check'>('scan')
   const [originsText, setOriginsText] = useState((pre?.additional_origins ?? []).join('\n'))
   const origins = originsText.split(/[\s,]+/).filter(Boolean)
 
@@ -158,8 +171,11 @@ export function NewScan() {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
   const [workspaceId, setWorkspaceId] = useState(pre?.workspace_id ?? '')
   const [rateLimit, setRateLimit] = useState(pre?.rate_limit_rps != null ? String(pre.rate_limit_rps) : '')
+  const [speed, setSpeed] = useState<ScanSpeed>(pre?.speed ?? {})
+  const [scanWindow, setScanWindow] = useState<ScanWindow | null>(pre?.window ?? null)
+  const limits = useScanLimits()
   const [excludeText, setExcludeText] = useState((pre?.exclude_paths ?? []).join('\n'))
-  const advancedPrefilled = Boolean(pre?.workspace_id || pre?.rate_limit_rps != null || pre?.exclude_paths?.length)
+  const advancedPrefilled = Boolean(pre?.workspace_id || pre?.exclude_paths?.length)
   const [verifyDetail, setVerifyDetail] = useState<string | null>(null)
   const [overrideVerification, setOverrideVerification] = useState(false)
   useEffect(() => {
@@ -196,21 +212,26 @@ export function NewScan() {
     saveTarget && !targetName.trim() && 'Name the target',
     needsAttestation && !authBy.trim() && 'Say who authorizes this scan',
     needsAttestation && !confirm && 'Confirm you are authorized to test it',
+    policiesLoaded && !policy && 'Choose a scan policy that exists',
   ].filter((t): t is string => Boolean(t))
   const keepsStored = Boolean(editTarget) && !replaceCreds
   const signIn = keepsStored
-    ? (editTarget!.auth_kinds.length ? 'Stored credentials kept' : null)
+    ? (editTarget!.sign_in_profile_name ? 'Sign-in profile kept'
+      : editTarget!.auth_kinds.length ? 'Stored credentials kept' : null)
     : !useLogin ? null
+      : viaProfile ? 'Sign-in profile'
       : authMode === 'form' ? (browserLogin ? 'Browser login' : 'Form login')
         : authMode === 'cookie' ? 'Saved browser session'
           : authMode === 'token' ? (tokenKind === 'dynamic' ? 'API token, refreshed by the scanner' : 'Fixed API token')
             : authMode === 'digest' ? 'HTTP Digest' : authMode === 'oauth' ? 'OAuth 2.0' : 'HTTP Basic'
-  const signInWho = !keepsStored && useLogin && (authMode === 'form' || authMode === 'digest' || authMode === 'basic')
+  const signInWho = !keepsStored && useLogin && !viaProfile && (authMode === 'form' || authMode === 'digest' || authMode === 'basic')
     ? login.username.trim() : ''
   const signInNote = !signIn ? 'Only pages reachable without a login'
-    : keepsStored ? editTarget!.auth_kinds.join(', ') : signInWho ? `as ${signInWho}` : ''
+    : keepsStored ? (editTarget!.sign_in_profile_name ?? editTarget!.auth_kinds.join(', '))
+      : viaProfile ? (pickedProfile?.name ?? '') : signInWho ? `as ${signInWho}` : ''
 
-  async function start(action: 'scan' | 'save' = 'scan') {
+  async function start(action: 'scan' | 'save' | 'check' = 'scan') {
+    setErrFrom(action === 'check' ? 'check' : 'scan')
     setErr(null)
     if (!/^https?:\/\//i.test(url.trim())) { setErr('Enter a full URL, e.g. https://example.com'); return }
     const badOrigin = origins.find((o) => !ORIGIN.test(o))
@@ -219,11 +240,13 @@ export function NewScan() {
     if (needsAttestation && !authBy.trim()) { setErr('Enter who is authorizing this scan.'); return }
     if (saveTarget && !targetName.trim()) { setErr('Give the target a name — pipelines and schedules refer to it by name.'); return }
     const sendCreds = replaceCreds
-    const tokenMode = useLogin && authMode === 'token'
-    if (sendCreds && useLogin && authMode === 'cookie' && !sessionCookie.trim() && !browserState.trim()) {
+    // Credentials typed on this page; a sign-in profile replaces them.
+    const manual = useLogin && !signInProfileId
+    const tokenMode = manual && authMode === 'token'
+    if (sendCreds && manual && authMode === 'cookie' && !sessionCookie.trim() && !browserState.trim()) {
       setErr('Paste the session cookie, or add the browser session file.'); return
     }
-    if (sendCreds && useLogin && authMode === 'form' && browserLogin && !login.login_url.trim()) {
+    if (sendCreds && manual && authMode === 'form' && browserLogin && !login.login_url.trim()) {
       setErr('Enter the login page URL.'); return
     }
     if (sendCreds && tokenMode && tokenKind === 'fixed' && !headerValue.trim()) {
@@ -232,19 +255,18 @@ export function NewScan() {
     if (sendCreds && tokenMode && tokenKind === 'dynamic' && !dynamicToken.token_url.trim()) {
       setErr('Enter the URL of the service that issues the token.'); return
     }
-    if (sendCreds && useLogin && authMode === 'basic' && !login.username.trim()) {
+    if (sendCreds && manual && authMode === 'basic' && !login.username.trim()) {
       setErr('Enter the username for HTTP Basic authentication.'); return
     }
-    if (sendCreds && useLogin && authMode === 'digest' && !login.login_url.trim()) { setErr('Enter the URL that requires HTTP Digest authentication.'); return }
-    if (sendCreds && useLogin && authMode === 'oauth' && !(oauth.token_url.trim() && oauth.client_id.trim())) {
+    if (sendCreds && manual && authMode === 'digest' && !login.login_url.trim()) { setErr('Enter the URL that requires HTTP Digest authentication.'); return }
+    if (sendCreds && manual && authMode === 'oauth' && !(oauth.token_url.trim() && oauth.client_id.trim())) {
       setErr('Enter the OAuth token endpoint and client ID.'); return
     }
-    if (sendCreds && useSecondary && !(secondary.login_url.trim() && secondary.username.trim())) {
-      setErr('The second identity needs a login URL and a username — or turn it off.'); return
-    }
+    const badPersona = sendCreds && useSecondary ? personaProblem(others) : null
+    if (badPersona) { setErr(badPersona); return }
     // Pre-filled forms never carry the password; submitted blank, the app reports
     // "invalid credentials" a minute later and the real cause is invisible.
-    if (sendCreds && useLogin && authMode === 'form' && login.username.trim() && !login.password) {
+    if (sendCreds && manual && authMode === 'form' && login.username.trim() && !login.password) {
       setErr('Enter the password. It is never pre-filled, so a re-run needs it again.'); return
     }
     let rps: number | undefined
@@ -252,17 +274,19 @@ export function NewScan() {
       rps = Number(rateLimit)
       if (!Number.isFinite(rps) || rps <= 0 || rps > 100) { setErr('Rate limit must be a number above 0 and at most 100 requests/second.'); return }
     }
+    const badSpeed = speedProblem(speed, limits)
+    if (badSpeed) { setErr(badSpeed); return }
     setBusy(true)
     try {
-      const oauthMode = useLogin && authMode === 'oauth'
-      const basicMode = useLogin && authMode === 'basic'
+      const oauthMode = manual && authMode === 'oauth'
+      const basicMode = manual && authMode === 'basic'
       // A fixed token rides wherever the operator said; only the header form gets
       // the automatic "Bearer " prefix, since a query or cookie value is sent raw.
       const fixedToken = tokenMode && tokenKind === 'fixed' && headerValue.trim()
       const creds: Pick<
         QuickScanBody,
         'auth_headers' | 'auth_query' | 'auth_cookies' | 'login' | 'oauth'
-        | 'dynamic_token' | 'secondary_login'
+        | 'dynamic_token' | 'secondary_login' | 'personas'
       > = {
         auth_headers: fixedToken && tokenWhere === 'header' ? authHeader() : null,
         auth_query: fixedToken && tokenWhere === 'query'
@@ -280,19 +304,16 @@ export function NewScan() {
               scope: oauth.scope?.trim() || null,
             }
           : null,
-        secondary_login: useSecondary
-          ? {
-            ...secondary, verify_url: secondary.verify_url || null,
-            // The same app, so the same way in — and the same "Organization" field.
-            browser: authMode === 'form' && browserLogin,
-            extra_fields: authMode === 'form' && browserLogin ? parseKv(extraStr) : undefined,
-          }
+        secondary_login: null,
+        // The same app, so the same way in — and the same "Organization" field.
+        personas: useSecondary
+          ? personaBodies(others, { browser: authMode === 'form' && browserLogin, extra: parseKv(extraStr) })
           : null,
         // Basic is a header computed server-side from these two fields; it has no
         // login step, but the credentials travel in the login block to get there.
         login: basicMode
           ? { ...login, mode: 'basic' as const, login_url: '' }
-          : !useLogin || tokenMode || oauthMode
+          : !manual || tokenMode || oauthMode
           ? null
           : authMode === 'cookie'
             ? {
@@ -325,6 +346,10 @@ export function NewScan() {
                 browser: browserLogin,
               },
       }
+      // With a profile only the second account (another identity) travels beside it.
+      const signInBody = viaProfile
+        ? { sign_in_profile: signInProfileId, personas: creds.personas }
+        : creds
       const endpointFilter = endpointFilterFor(preview, selected)
       const settings = {
         max_depth: depth, max_pages: pages, active, dynamic, profile,
@@ -332,6 +357,8 @@ export function NewScan() {
         ...(endpointFilter.length ? { endpoint_filter: endpointFilter } : {}),
         ...(workspaceId ? { workspace_id: workspaceId } : {}),
         ...(rps !== undefined ? { rate_limit_rps: rps } : {}),
+        ...(speedBody(speed) ? { speed: speedBody(speed) } : {}),
+        ...(scanWindow ? { window: scanWindow } : {}),
         ...(excludePaths.length ? { exclude_paths: excludePaths } : {}),
         // Editing a target replaces its list, so an emptied box clears it.
         ...(origins.length || editTarget ? { additional_origins: origins } : {}),
@@ -339,9 +366,16 @@ export function NewScan() {
       }
       const apiDefinition = definitionBody()
 
+      if (action === 'check') {
+        // The same body a scan would send; the server signs in and compares the views.
+        setSignInCheck(await api.signInCheck({
+          target_url: url.trim(), authorized_by: authBy.trim(), confirm, ...settings, ...signInBody,
+        }))
+        return
+      }
       if (!saveTarget) {
         const body: QuickScanBody = {
-          target_url: url.trim(), authorized_by: authBy.trim(), confirm, ...settings, ...creds,
+          target_url: url.trim(), authorized_by: authBy.trim(), confirm, ...settings, ...signInBody,
           ...(apiDefinition ? { api_definition: apiDefinition } : {}),
         }
         const scan = await api.quickscan(body)
@@ -354,16 +388,20 @@ export function NewScan() {
         const patch: TargetPatch = {
           name: targetName.trim(), seed_url: url.trim(), notes, ...settings,
           ...(needsAttestation ? { authorized_by: authBy.trim(), confirm } : {}),
-          ...(sendCreds ? creds : {}),
+          // Credentials typed here detach the target from its profile.
+          ...(sendCreds ? (viaProfile ? signInBody : { ...creds, sign_in_profile: null }) : {}),
           exclude_paths: excludePaths,
           rate_limit_rps: rps ?? null,
+          // Blank fields return the target to the server's defaults.
+          speed: speedBody(speed),
+          window: scanWindow,
         }
         target = await api.updateTarget(editTarget.id, patch)
         if (apiDefinition) target = await api.putTargetApiDefinition(target.id, apiDefinition)
       } else {
         const body: TargetBody = {
           name: targetName.trim(), seed_url: url.trim(), authorized_by: authBy.trim(), confirm, notes,
-          ...settings, ...creds, ...(apiDefinition ? { api_definition: apiDefinition } : {}),
+          ...settings, ...signInBody, ...(apiDefinition ? { api_definition: apiDefinition } : {}),
         }
         target = await api.createTarget(body)
       }
@@ -442,19 +480,8 @@ export function NewScan() {
           </div>
         </Card>
 
-        <Card title="Depth">
-          <div>
-            <label className="fld">Profile</label>
-            <div className="seg" style={{ display: 'inline-flex' }}>
-              <button type="button" className={profile === 'deep' ? 'on' : ''} onClick={() => setProfile('deep')}>Deep</button>
-              <button type="button" className={profile === 'light' ? 'on' : ''} onClick={() => setProfile('light')}>Light</button>
-            </div>
-            <div className="hint">
-              {profile === 'deep'
-                ? 'Full check catalog: crawl, input discovery, active injection and authorization tests.'
-                : 'Recon, configuration and passive disclosure only — fast and non-intrusive.'}
-            </div>
-          </div>
+        <Card title="Checks and depth">
+          <PolicyPicker id="scan-policy" value={profile} onChange={setProfile} />
 
           <div className="row row-wrap field-gap" style={{ display: siteType === 'api' ? 'none' : undefined }}>
             <div>
@@ -507,7 +534,9 @@ export function NewScan() {
           {editTarget && (
             <label className="check">
               <input type="checkbox" checked={replaceCreds} onChange={(e) => setReplaceCreds(e.target.checked)} />
-              Replace the stored credentials ({editTarget.auth_kinds.length ? editTarget.auth_kinds.join(', ') : 'none stored'})
+              Replace the stored credentials ({editTarget.sign_in_profile_name
+                ? `sign-in profile ${editTarget.sign_in_profile_name}`
+                : editTarget.auth_kinds.length ? editTarget.auth_kinds.join(', ') : 'none stored'})
             </label>
           )}
           {(!editTarget || replaceCreds) && (
@@ -523,6 +552,16 @@ export function NewScan() {
               </p>
             ) : (
               <>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, marginBottom: 12 }}>
+                  <button type="button" className="ghost sm" disabled={busy || keepsStored}
+                    title={keepsStored ? 'Replace the stored credentials to check them here' : 'Sign in now, as the scan would, and compare a signed-in page with a signed-out one'}
+                    onClick={() => { setSignInCheck(null); void start('check') }}>
+                    Check sign-in
+                  </button>
+                  <span className="hint" style={{ margin: 0 }}>Signs in once without starting a scan. Needs the authorization below.</span>
+                </div>
+                {errFrom === 'check' && err && <Notice error={err} />}
+                {signInCheck && <SignInResult check={signInCheck} />}
                 {preLogin && (
                   <div className="notice" style={{ marginTop: 0 }}>
                     Login settings were carried over from the previous scan. For security the{' '}
@@ -530,6 +569,35 @@ export function NewScan() {
                     sent back to the browser — re-enter it below.
                   </div>
                 )}
+                {signInProfiles.length > 0 && (
+                  <div style={{ marginBottom: 14 }}>
+                    <label className="fld" htmlFor="scan-sip">Sign in with</label>
+                    <select id="scan-sip" value={signInProfileId}
+                      onChange={(e) => { setSignInProfileId(e.target.value); setSignInCheck(null) }}>
+                      <option value="">Credentials entered below</option>
+                      {signInProfiles.map((p) => {
+                        const fits = profileFits(p, url)
+                        return (
+                          <option key={p.id} value={p.id} disabled={!fits && p.id !== signInProfileId}>
+                            {p.name}{fits ? '' : ` (not for ${hostOf(url)})`}
+                          </option>
+                        )
+                      })}
+                    </select>
+                    {pickedProfile && (
+                      <p className="hint">
+                        {pickedProfile.summary.username ? <>Signs in as <b>{pickedProfile.summary.username}</b>
+                          {pickedProfile.summary.login_url ? <> at <span className="mono">{pickedProfile.summary.login_url}</span></> : null}</>
+                          : `Sends ${pickedProfile.auth_kinds.join(', ')}`}
+                        {pickedProfile.summary.has_totp ? ', with a one-time code' : ''}. For{' '}
+                        <span className="mono">{pickedProfile.hosts.join(', ')}</span>.
+                        {!profileFits(pickedProfile, url) && <b> Not for {hostOf(url)}: the scan would be refused.</b>}
+                        {' '}<Link to="/sign-in-profiles">Manage profiles</Link>
+                      </p>
+                    )}
+                  </div>
+                )}
+                {!signInProfileId && (<>
                 <div className="seg seg-grid" style={{ marginBottom: 14 }}>
                   <button type="button" className={authMode === 'form' ? 'on' : ''}
                     onClick={() => setAuthMode('form')}>Username &amp; password</button>
@@ -800,7 +868,8 @@ export function NewScan() {
                   </>
                 )}
                 <p className="hint">
-                  If the app asks for a one-time code (MFA) or signs in through SSO, use{' '}
+                  If the app asks for a one-time code, add the test account&apos;s code secret under Advanced.
+                  If it signs in through SSO or shows a CAPTCHA, use{' '}
                   <button type="button" className="linkish" onClick={() => setAuthMode('cookie')}>Browser session</button>{' '}
                   instead.
                 </p>
@@ -830,6 +899,21 @@ export function NewScan() {
                   </div>
                   <label className="fld">Success text (on the verify page)</label>
                   <input type="text" value={login.success_contains || ''} placeholder="Logout" onChange={set('success_contains')} />
+                  <label className="fld">One-time code secret (if the login asks for a code)</label>
+                  <input type="password" autoComplete="off" value={login.totp_secret || ''}
+                    placeholder="base32 secret or otpauth:// link of the test account" onChange={set('totp_secret')} />
+                  <div className="row" style={{ marginTop: 10 }}>
+                    <div><label className="fld">Code field name (optional)</label>
+                      <input type="text" value={login.totp_field || ''} placeholder="found by its label" onChange={set('totp_field')} /></div>
+                  </div>
+                  <div className="row" style={{ marginTop: 10 }}>
+                    <div><label className="fld">Signed out when a page says</label>
+                      <input type="text" value={login.signed_out_contains || ''} placeholder="Your session has expired" onChange={set('signed_out_contains')} /></div>
+                    <div><label className="fld">Signed out when sent to</label>
+                      <input type="text" value={login.signed_out_redirect || ''} placeholder="sso.example.com/authorize" onChange={set('signed_out_redirect')} /></div>
+                  </div>
+                  <p className="hint">Only when the scanner cannot tell on its own: an app that answers a signed-out request
+                    with a normal page, or sends it somewhere not called login.</p>
                   <label className="fld">Pre-login cookies (name=value, comma-sep)</label>
                   <input type="text" value={cookiesStr} placeholder="security=low" onChange={(e) => setCookiesStr(e.target.value)} />
                   {!browserLogin && (
@@ -841,6 +925,7 @@ export function NewScan() {
                 </details>
                   </>
                 )}
+                </>)}
               </>
             )}
           </Card>
@@ -850,36 +935,27 @@ export function NewScan() {
         <Card title={<label className="check" style={{ margin: 0, fontWeight: 600 }}>
           <input type="checkbox" checked={useSecondary}
             onChange={(e) => setUseSecondary(e.target.checked)} />
-          Second account (authorization testing)
-        </label>}>
+          Other accounts (authorization testing)
+        </label>} className="wide">
           {!useSecondary ? (
             <p className="muted" style={{ margin: 0 }}>
               Whether one user can reach another user&apos;s data cannot be judged from a
-              single identity. Give the scanner a second, lower-privilege account and it
-              additionally runs the BOLA/IDOR and privilege-escalation checks — the two
-              findings buyers ask about most. Without it they are skipped.
+              single identity. Give the scanner other accounts (a member, a guest, another
+              customer) and it additionally runs the BOLA/IDOR and privilege-escalation
+              checks, the two findings buyers ask about most. Without one they are skipped.
             </p>
           ) : (
             <>
               <p className="muted" style={{ marginTop: 0 }}>
-                Use a <strong>different</strong> account from the one above, with fewer
-                privileges. The scanner asks whether this account can reach the first
-                account&apos;s objects, and whether it can reach privileged endpoints.
+                Sign the scan in above as the <strong>most privileged</strong> account. Every account
+                here except a &ldquo;same team&rdquo; one is asked for that account&apos;s objects (a
+                teammate may see them); every less-privileged one is also asked for the pages only
+                the main account is offered. Up to five.
               </p>
-              <label className="fld">Login URL</label>
-              <input type="text" value={secondary.login_url} placeholder="https://…/login"
-                onChange={(e) => setSecondary({ ...secondary, login_url: e.target.value })} />
-              <div className="row" style={{ marginTop: 12 }}>
-                <div><label className="fld">Username</label>
-                  <input type="text" value={secondary.username}
-                    onChange={(e) => setSecondary({ ...secondary, username: e.target.value })} /></div>
-                <div><label className="fld">Password</label>
-                  <input type="password" value={secondary.password}
-                    onChange={(e) => setSecondary({ ...secondary, password: e.target.value })} /></div>
-              </div>
+              <PersonaFields rows={others} onChange={setOthers} />
               <p className="hint">
-                Field names are detected from the login page, as above. This account is
-                stored encrypted and is never returned to the browser.
+                Login field names are detected from the login page, as above. These accounts
+                are stored encrypted and never returned to the browser.
               </p>
             </>
           )}
@@ -907,9 +983,26 @@ export function NewScan() {
           )}
         </Card>
 
+        <Card title="Speed and limits" className="wide">
+          <div className="row row-wrap" style={{ alignItems: 'flex-end' }}>
+            <SpeedFields idPrefix="scan-speed" value={speed} onChange={setSpeed} limits={limits} />
+            <div>
+              <label className="fld" htmlFor="scan-rps">Rate limit (requests/second)</label>
+              <input id="scan-rps" type="number" min={0.1} max={100} step="any" value={rateLimit}
+                placeholder="blank = server default" onChange={(e) => setRateLimit(e.target.value)} />
+            </div>
+          </div>
+          <p className="hint">Tests at once changes speed, not what is tested. A time limit or request budget can stop a
+            scan early; the report then lists what was not tested. Use a rate limit or one test at a time for fragile
+            production systems.</p>
+          <div style={{ marginTop: 12 }}>
+            <WindowFields idPrefix="scan-window" value={scanWindow} onChange={setScanWindow} />
+          </div>
+        </Card>
+
         <Card title="Advanced" className="wide">
           <details className="adv" open={advancedPrefilled || undefined}>
-            <summary>Workspace, rate limit and excluded paths</summary>
+            <summary>Workspace and excluded paths</summary>
             {workspaces.length > 0 && (
               <>
                 <label className="fld" htmlFor="scan-workspace">Workspace</label>
@@ -919,9 +1012,6 @@ export function NewScan() {
                 </select>
               </>
             )}
-            <label className="fld" htmlFor="scan-rps">Rate limit (requests/second)</label>
-            <input id="scan-rps" type="number" min={0.1} max={100} step="any" value={rateLimit}
-              placeholder="blank = server default" onChange={(e) => setRateLimit(e.target.value)} style={{ maxWidth: 240 }} />
             <label className="fld" htmlFor="scan-exclude">Exclude paths (one regex per line)</label>
             <textarea id="scan-exclude" rows={3} value={excludeText} placeholder={'^/logout\n^/admin/delete'}
               style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
@@ -952,9 +1042,22 @@ export function NewScan() {
             {siteType === 'api' && !definitionBody() && !editTarget?.api_definition && <small>No definition added yet</small>}
           </dd>
           <dt>Checks</dt>
+          <dd className={policy ? undefined : 'warn'}>
+            {policyLabel(policies, profile)}
+            <small>
+              {!policy ? 'Policy not found'
+                : policy.check_count === 0 && policy.catalog_size > 0 ? 'Crawl only, no checks'
+                  : !active ? 'Passive only, no payloads'
+                    : policy.catalog_size && policy.check_count < policy.catalog_size
+                      ? `${policy.check_count} of ${policy.catalog_size} checks`
+                      : profile === 'light' ? 'Recon and passive checks only' : 'Sends real test payloads'}
+            </small>
+          </dd>
+          <dt>Speed</dt>
           <dd>
-            {profile === 'deep' ? 'Deep profile' : 'Light profile'}
-            <small>{profile === 'light' ? 'Recon and passive checks only' : active ? 'Sends real test payloads' : 'Passive only, no payloads'}</small>
+            {speedSummary(speed, limits) || 'Server defaults'}
+            {rateLimit.trim() && <small>At most {rateLimit.trim()} requests/second</small>}
+            {scanWindow && <small>Window: {windowSummary(scanWindow)}</small>}
           </dd>
           {siteType !== 'api' && (
             <>
@@ -970,9 +1073,9 @@ export function NewScan() {
             {signIn ?? 'None'}
             <small>{signInNote}</small>
           </dd>
-          <dt>2nd account</dt>
+          <dt>Other accounts</dt>
           <dd className={useSecondary ? undefined : 'unset'}>
-            {useSecondary ? (secondary.username.trim() || 'Added') : 'None'}
+            {useSecondary ? others.map((o) => o.label.trim() || 'unnamed').join(', ') : 'None'}
             {!useSecondary && <small>BOLA / IDOR checks are skipped</small>}
           </dd>
           {saveTarget && (
@@ -1023,7 +1126,7 @@ export function NewScan() {
               )}
             </div>
           )}
-          <Notice error={err} />
+          <Notice error={errFrom === 'scan' ? err : null} />
           <div className="brief-actions">
             <button className="lg block" onClick={() => start('scan')} disabled={busy}>
               {busy ? <><span className="spinner" /> Starting…</> : <><Icon.scan /> {saveTarget ? 'Save & scan' : 'Start scan'}</>}
@@ -1038,5 +1141,43 @@ export function NewScan() {
       </aside>
       </div>
     </>
+  )
+}
+
+/** What the pre-scan sign-in check found: the verdict, the two views side by side,
+ *  and what the scan will read as "signed out". */
+function SignInResult({ check }: { check: SignInCheck }) {
+  const good = check.signed_in === true && check.distinguishable
+    && !(check.identities ?? []).some((i) => !i.signed_in)
+  const view = (label: string, v: SignInCheck['signed_in_view']) => (
+    <div>
+      <div className="section-label" style={{ marginTop: 0 }}>{label}</div>
+      {v ? (
+        <p className="mono" style={{ fontSize: 12, margin: '4px 0 0' }}>
+          {v.status}{v.redirect ? ` → ${v.redirect}` : ` · ${v.bytes.toLocaleString()} bytes`}{v.login_form ? ' · login form' : ''}
+          {v.title && <><br />{v.title}</>}
+        </p>
+      ) : <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>not fetched</p>}
+    </div>
+  )
+  return (
+    <div className={`notice ${good ? 'ok' : 'err'}`} style={{ marginBottom: 12, marginTop: 0 }} role="status">
+      <p style={{ margin: '0 0 8px' }}><b>{check.verdict}</b></p>
+      <div className="row row-wrap" style={{ gap: 24 }}>
+        {view('Signed in', check.signed_in_view)}
+        {view('Signed out', check.anonymous_view)}
+      </div>
+      <p className="hint" style={{ margin: '8px 0 0' }}>Check page: <span className="mono">{check.page}</span>.
+        The scan treats as signed out: {check.sign_out_signals.join('; ')}.</p>
+      {check.identities && check.identities.length > 0 && (
+        <ul className="hint" style={{ margin: '8px 0 0', paddingLeft: 18 }}>
+          {check.identities.map((i) => (
+            <li key={i.label}>
+              Other account <b>{i.label}</b>: {i.signed_in ? 'signed in' : <>could not sign in{i.detail ? ` (${i.detail})` : ''}</>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   )
 }

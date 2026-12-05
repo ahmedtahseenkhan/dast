@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Awaitable, Callable, Hashable
+from contextvars import ContextVar
 from typing import Any
 
 from ..passes import PassClock, _chain, out_of_time, yield_pass
@@ -38,9 +39,18 @@ _DEFAULT_CONCURRENCY = 3
 _MAX_CONCURRENCY = 8
 
 
+#: This scan's own setting, set by the scan runner for the run (see
+#: detection/wire.py SCAN_ACTIVE_CONCURRENCY for why a context variable).
+SCAN_BROWSER_CONCURRENCY: ContextVar[int | None] = ContextVar(
+    "scan_browser_concurrency", default=None)
+
+
 def browser_concurrency() -> int:
-    """``DAST_BROWSER_CONCURRENCY`` (1-8), else the default. 1 is the old one-at-a-
-    time behaviour."""
+    """This scan's setting, else ``DAST_BROWSER_CONCURRENCY`` (1-8), else the default.
+    1 is the old one-at-a-time behaviour."""
+    own = SCAN_BROWSER_CONCURRENCY.get()
+    if own is not None:
+        return min(max(int(own), 1), _MAX_CONCURRENCY)
     raw = os.environ.get("DAST_BROWSER_CONCURRENCY", "").strip()
     try:
         value = int(raw) if raw else _DEFAULT_CONCURRENCY

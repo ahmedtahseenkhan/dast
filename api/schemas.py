@@ -6,7 +6,14 @@ import re
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, Field, computed_field, model_validator
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    BaseModel,
+    Field,
+    computed_field,
+    model_validator,
+)
 
 from .origins import parse_origin
 
@@ -28,6 +35,15 @@ _EXCLUDE_DESCRIPTION = (
 )
 # Validated at the edge so an out-of-range value is a 422, not a failed scan.
 _RPS_DESCRIPTION = "Per-scan request-rate ceiling (requests/second, 0 < rps <= 100)."
+_POLICY_DESCRIPTION = (
+    "Scan policy id (GET /policies): which checks the scan runs. 'deep' runs every "
+    "check (the default), 'light' recon, configuration and passive checks; other "
+    "built-ins focus on one class or a compliance framework, and custom policies are "
+    "'custom-…'. Also accepted as 'policy' or 'scan_policy'."
+)
+#: A policy id as a request names it; the route checks that it exists.
+PolicyId = Annotated[str, Field(min_length=1, max_length=32, pattern=r"^[a-z0-9][a-z0-9-]*$")]
+_POLICY_ALIAS = AliasChoices("profile", "policy", "scan_policy")
 
 
 InScopeOrigin = Annotated[str, Field(min_length=1, max_length=300), AfterValidator(parse_origin)]
@@ -125,6 +141,27 @@ class LoginIn(BaseModel):
         "storage before they believe they are signed in.",
     )
     extra_fields: dict[str, str] = Field(default_factory=dict)
+    totp_secret: str | None = Field(
+        default=None, max_length=512,
+        description="For a login that asks for a one-time code after the password: the "
+        "test account's authenticator secret (base32, or the whole otpauth:// link). "
+        "Each sign-in sends the code current at that moment. Stored encrypted, never "
+        "returned.",
+    )
+    totp_field: str | None = Field(
+        default=None, max_length=255,
+        description="Name of the code field, when the page's wording does not say.")
+    totp_digits: int = Field(default=6, ge=6, le=8)
+    totp_period: int = Field(default=30, ge=15, le=120)
+    totp_algorithm: Literal["SHA1", "SHA256", "SHA512"] = "SHA1"
+    signed_out_contains: str | None = Field(
+        default=None, max_length=500,
+        description="Text only a signed-out page shows (or a /regex/), for an app that "
+        "answers 200 when the session has ended.")
+    signed_out_redirect: str | None = Field(
+        default=None, max_length=500,
+        description="A path or URL a signed-out request is redirected to, when it is "
+        "not the login page.")
     prefetch: bool = True
     csrf_field: str | None = Field(
         default=None, description="Hidden CSRF field name on the login form (e.g. user_token)."
@@ -138,6 +175,46 @@ class LoginIn(BaseModel):
     success_contains: str | None = None
     failure_contains: str | None = None
 
+
+
+class PersonaIn(BaseModel):
+    """Another account for the access-control checks (scanner/personas.py). The scan's
+    own sign-in should be the most privileged account; each persona is compared with it."""
+
+    label: str = Field(min_length=1, max_length=40,
+                       description='What the account is, e.g. "member" or "guest".')
+    level: Literal["lower", "peer"] = Field(
+        default="lower",
+        description="lower: less privilege than the main account (IDOR and privilege "
+                    "escalation are tested); peer: another user at the same level "
+                    "(IDOR only).")
+    login: LoginIn | None = Field(default=None, description="A form login or session cookie.")
+    auth_headers: dict[str, str] | None = Field(
+        default=None, description='Fixed headers instead of a login, e.g. {"Authorization": '
+                                  '"Bearer …"}.')
+    shares_data: bool = Field(
+        default=False,
+        description="May see the main account's data (a teammate in the same workspace): "
+                    "not asked for its objects. Only with level lower.")
+
+    @model_validator(mode="after")
+    def _one_way_in(self) -> PersonaIn:
+        if (self.login is None) == (not self.auth_headers):
+            raise ValueError("a persona needs exactly one of login or auth_headers")
+        if self.shares_data and self.level == "peer":
+            raise ValueError("a peer that shares the main account's data has nothing to "
+                             "test: use level lower for a teammate")
+        return self
+
+
+def _unique_labels(personas: list[PersonaIn]) -> list[PersonaIn]:
+    labels = [p.label.strip().lower() for p in personas]
+    if len(set(labels)) != len(labels):
+        raise ValueError("persona labels must be unique")
+    return personas
+
+
+Personas = Annotated[list[PersonaIn], Field(max_length=5), AfterValidator(_unique_labels)]
 
 class OAuthIn(BaseModel):
     """OAuth2 machine-to-machine auth. The token endpoint's host must be in scope and
@@ -344,6 +421,79 @@ class ApiInferOut(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class ScanSpeedIn(BaseModel):
+    """How fast a scan works and how long it may run. Every field is optional:
+    left out, the deployment's default applies. A time limit or request budget cuts
+    a scan short when it is reached, and the report then says what was not tested;
+    the concurrency settings change only how many tests run at once, not which."""
+
+    concurrency: int | None = Field(
+        default=None, ge=1, le=8,
+        description="Active-pass tests in flight at once (1 = one at a time). Timing "
+        "checks still get the wire to themselves.",
+    )
+    browser_concurrency: int | None = Field(
+        default=None, ge=1, le=8, description="Pages the browser checks load at once.")
+    time_limit_minutes: int | None = Field(
+        default=None, ge=5, le=10080,
+        description="Probing time limit; at most the deployment's (GET /scan-limits).",
+    )
+    request_budget: int | None = Field(
+        default=None, ge=100, le=2_000_000,
+        description="Requests the scan may send; at most the deployment's maximum.",
+    )
+
+    def stored(self) -> dict | None:
+        """The fields that were set, or None when none were."""
+        out = {k: v for k, v in self.model_dump().items() if v is not None}
+        return out or None
+
+
+_HHMM = r"^([01]\d|2[0-3]):[0-5]\d$"
+
+
+class ScanWindowIn(BaseModel):
+    """When the target may be scanned (scheduling/window.py). A scan started outside
+    it waits until it opens; one running when it closes stops, and with
+    ``continue_next`` the rest is tested in the next window."""
+
+    days: list[int] = Field(default_factory=lambda: list(range(7)), min_length=1,
+                            max_length=7, description="Days the window opens, 0 = Monday.")
+    start: str = Field(..., pattern=_HHMM, description="Local opening time, HH:MM.")
+    end: str = Field(..., pattern=_HHMM,
+                     description="Local closing time, HH:MM; at or before start = overnight.")
+    timezone: str = Field(default="UTC", max_length=64, description="IANA time zone.")
+    continue_next: bool = Field(
+        default=True, description="Test what was left in the next window, automatically.")
+
+    @model_validator(mode="after")
+    def _check(self) -> ScanWindowIn:
+        from scheduling.window import valid_timezone
+
+        if any(d < 0 or d > 6 for d in self.days):
+            raise ValueError("days are 0 (Monday) to 6 (Sunday)")
+        if not valid_timezone(self.timezone):
+            raise ValueError(f"unknown time zone {self.timezone!r}")
+        if self.start == self.end:
+            raise ValueError("a window needs a start and an end that differ")
+        return self
+
+    def stored(self) -> dict:
+        return {**self.model_dump(), "days": sorted(set(self.days))}
+
+
+class ScanLimitsOut(BaseModel):
+    """This deployment's defaults and ceilings for :class:`ScanSpeedIn`."""
+
+    concurrency_default: int
+    browser_concurrency_default: int
+    concurrency_max: int
+    time_limit_minutes_default: int
+    time_limit_minutes_max: int
+    request_budget_default: int
+    request_budget_max: int
+
+
 class QuickScanIn(BaseModel):
     """One-call scan: derive scope from the URL, record authorization, and start."""
 
@@ -361,10 +511,8 @@ class QuickScanIn(BaseModel):
         description="Enable DESTRUCTIVE checks (default-credential login attempts, "
         "login-lockout bursting). Off by default; audit-logged when enabled.",
     )
-    profile: Literal["light", "deep"] = Field(
-        default="deep",
-        description="Scan profile: 'light' (recon/config/passive, non-intrusive) or "
-        "'deep' (full catalog, default).",
+    profile: PolicyId = Field(
+        default="deep", validation_alias=_POLICY_ALIAS, description=_POLICY_DESCRIPTION,
     )
     auth_headers: dict[str, str] | None = Field(
         default=None,
@@ -397,6 +545,9 @@ class QuickScanIn(BaseModel):
         description="A second, lower-privilege identity (form login) — enables the "
         "IDOR/BOLA and privilege-escalation checks.",
     )
+    personas: Personas | None = Field(
+        default=None, description="Other accounts (up to 5) the IDOR/BOLA and "
+        "privilege-escalation checks compare with the main sign-in.")
     api_definition: ApiDefinitionIn | None = None
     site_type: SiteType = Field(default="web", description=_SITE_TYPE_DESCRIPTION)
     endpoint_filter: list[EndpointSelector] = Field(
@@ -408,6 +559,12 @@ class QuickScanIn(BaseModel):
     rate_limit_rps: float | None = Field(
         default=None, gt=0, le=100, description=_RPS_DESCRIPTION
     )
+    speed: ScanSpeedIn | None = None
+    window: ScanWindowIn | None = None
+    sign_in_profile: str | None = Field(
+        default=None, max_length=64,
+        description="Sign in with this sign-in profile (GET /sign-in-profiles) instead of "
+        "credentials given here.")
     exclude_paths: list[ExcludePattern] = Field(
         default_factory=list, max_length=50, description=_EXCLUDE_DESCRIPTION
     )
@@ -438,10 +595,8 @@ class ScanStartIn(BaseModel):
         description="Enable DESTRUCTIVE checks (default-credential login attempts, "
         "login-lockout bursting). Off by default; audit-logged when enabled.",
     )
-    profile: str = Field(
-        default="deep",
-        description="Scan profile: 'light' (recon/config/passive, non-intrusive) or "
-        "'deep' (full catalog, default).",
+    profile: PolicyId = Field(
+        default="deep", validation_alias=_POLICY_ALIAS, description=_POLICY_DESCRIPTION,
     )
     auth_headers: dict[str, str] | None = Field(
         default=None,
@@ -462,6 +617,7 @@ class ScanStartIn(BaseModel):
     oauth: OAuthIn | None = None
     dynamic_token: DynamicTokenIn | None = None
     secondary_login: LoginIn | None = None
+    personas: Personas | None = None
     api_definition: ApiDefinitionIn | None = None
     site_type: SiteType = Field(default="web", description=_SITE_TYPE_DESCRIPTION)
     endpoint_filter: list[EndpointSelector] = Field(
@@ -473,6 +629,8 @@ class ScanStartIn(BaseModel):
     rate_limit_rps: float | None = Field(
         default=None, gt=0, le=100, description=_RPS_DESCRIPTION
     )
+    speed: ScanSpeedIn | None = None
+    window: ScanWindowIn | None = None
     exclude_paths: list[ExcludePattern] = Field(
         default_factory=list, max_length=50, description=_EXCLUDE_DESCRIPTION
     )
@@ -514,10 +672,14 @@ class ScheduleIn(BaseModel):
         default=False,
         description="Run DESTRUCTIVE checks on every fired scan. Audit-logged.",
     )
-    profile: Literal["light", "deep"] = "deep"
+    profile: PolicyId = Field(
+        default="deep", validation_alias=_POLICY_ALIAS, description=_POLICY_DESCRIPTION,
+    )
     rate_limit_rps: float | None = Field(
         default=None, gt=0, le=100, description=_RPS_DESCRIPTION
     )
+    speed: ScanSpeedIn | None = None
+    window: ScanWindowIn | None = None
     exclude_paths: list[ExcludePattern] = Field(
         default_factory=list, max_length=50, description=_EXCLUDE_DESCRIPTION
     )
@@ -540,9 +702,13 @@ class SchedulePatchIn(BaseModel):
     max_pages: int | None = Field(default=None, ge=1, le=2000)
     active: bool | None = None
     dynamic: bool | None = None
-    profile: Literal["light", "deep"] | None = None
+    profile: PolicyId | None = Field(
+        default=None, validation_alias=_POLICY_ALIAS, description=_POLICY_DESCRIPTION,
+    )
     allow_destructive: bool | None = None
     rate_limit_rps: float | None = Field(default=None, gt=0, le=100)
+    speed: ScanSpeedIn | None = None
+    window: ScanWindowIn | None = None
     exclude_paths: list[ExcludePattern] | None = Field(default=None, max_length=50)
     workspace_id: str | None = None
 
@@ -561,8 +727,14 @@ class ScheduleOut(BaseModel):
     active: bool = True
     dynamic: bool = False
     profile: str = "deep"
+    #: The policy's display name (a deleted custom policy shows its id).
+    policy_name: str | None = None
     allow_destructive: bool = False
     rate_limit_rps: float | None = None
+    #: Speed and limit settings that were set (ScanSpeedIn fields).
+    speed: dict | None = None
+    #: When the target may be scanned (ScanWindowIn fields), or None.
+    window: dict | None = None
     exclude_paths: list[str] = Field(default_factory=list)
     authorized_by: str = ""
     owner: str | None = None
@@ -590,6 +762,11 @@ class LoginSummaryOut(BaseModel):
     browser: bool = False
     # A saved browser session is stored; like the cookie itself, never sent back.
     has_browser_state: bool = False
+    # A one-time-code secret is stored; never sent back.
+    has_totp: bool = False
+    totp_field: str | None = None
+    signed_out_contains: str | None = None
+    signed_out_redirect: str | None = None
     username_field: str = "username"
     password_field: str = "password"
     csrf_field: str | None = None
@@ -610,6 +787,8 @@ class ScanOut(BaseModel):
     dynamic: bool = False
     allow_destructive: bool = False
     profile: str = "deep"
+    #: The policy's display name (a deleted custom policy shows its id).
+    policy_name: str | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
     result: dict | None = None
@@ -620,6 +799,14 @@ class ScanOut(BaseModel):
     workspace_id: str | None = None
     asset_id: str | None = None
     rate_limit_rps: float | None = None
+    #: Speed and limit settings that were set (ScanSpeedIn fields).
+    speed: dict | None = None
+    #: When the target may be scanned (ScanWindowIn fields), or None.
+    window: dict | None = None
+    #: For a retest: the scan whose open findings it re-ran.
+    retest_of: str | None = None
+    #: For a continuation: the stopped scan whose untested work it carries on.
+    continues: str | None = None
     exclude_paths: list[str] = Field(default_factory=list)
     saved_target_id: str | None = None
     # Summary of the imported API definition: format, filename, endpoints, inputs.
@@ -663,9 +850,17 @@ class TargetIn(BaseModel):
     max_pages: int = Field(default=50, ge=1, le=2000)
     active: bool = True
     dynamic: bool = False
-    profile: Literal["light", "deep"] = "deep"
+    profile: PolicyId = Field(
+        default="deep", validation_alias=_POLICY_ALIAS, description=_POLICY_DESCRIPTION,
+    )
     allow_destructive: bool = False
     rate_limit_rps: float | None = Field(default=None, gt=0, le=100)
+    speed: ScanSpeedIn | None = None
+    window: ScanWindowIn | None = None
+    sign_in_profile: str | None = Field(
+        default=None, max_length=64,
+        description="Sign in with this sign-in profile (GET /sign-in-profiles) instead of "
+        "credentials given here.")
     exclude_paths: list[ExcludePattern] = Field(default_factory=list, max_length=50)
     auth_headers: dict[str, str] | None = None
     auth_query: dict[str, str] | None = None
@@ -674,6 +869,7 @@ class TargetIn(BaseModel):
     oauth: OAuthIn | None = None
     dynamic_token: DynamicTokenIn | None = None
     secondary_login: LoginIn | None = None
+    personas: Personas | None = None
     api_definition: ApiDefinitionIn | None = None
     site_type: SiteType = Field(default="web", description=_SITE_TYPE_DESCRIPTION)
     endpoint_filter: list[EndpointSelector] = Field(
@@ -700,9 +896,17 @@ class TargetPatchIn(BaseModel):
     max_pages: int | None = Field(default=None, ge=1, le=2000)
     active: bool | None = None
     dynamic: bool | None = None
-    profile: Literal["light", "deep"] | None = None
+    profile: PolicyId | None = Field(
+        default=None, validation_alias=_POLICY_ALIAS, description=_POLICY_DESCRIPTION,
+    )
     allow_destructive: bool | None = None
     rate_limit_rps: float | None = Field(default=None, gt=0, le=100)
+    speed: ScanSpeedIn | None = None
+    window: ScanWindowIn | None = None
+    sign_in_profile: str | None = Field(
+        default=None, max_length=64,
+        description="Sign in with this sign-in profile (GET /sign-in-profiles) instead of "
+        "credentials given here.")
     exclude_paths: list[ExcludePattern] | None = Field(default=None, max_length=50)
     site_type: SiteType | None = Field(default=None, description=_SITE_TYPE_DESCRIPTION)
     endpoint_filter: list[EndpointSelector] | None = Field(
@@ -715,6 +919,7 @@ class TargetPatchIn(BaseModel):
     oauth: OAuthIn | None = None
     dynamic_token: DynamicTokenIn | None = None
     secondary_login: LoginIn | None = None
+    personas: Personas | None = None
     workspace_id: str | None = None
     additional_origins: list[InScopeOrigin] | None = Field(
         default=None, max_length=10,
@@ -752,8 +957,17 @@ class TargetOut(BaseModel):
     active: bool = True
     dynamic: bool = False
     profile: str = "deep"
+    #: The policy's display name (a deleted custom policy shows its id).
+    policy_name: str | None = None
     allow_destructive: bool = False
     rate_limit_rps: float | None = None
+    #: Speed and limit settings that were set (ScanSpeedIn fields).
+    speed: dict | None = None
+    #: When the target may be scanned (ScanWindowIn fields), or None.
+    window: dict | None = None
+    #: The sign-in profile it signs in with, if any.
+    sign_in_profile_id: str | None = None
+    sign_in_profile_name: str | None = None
     exclude_paths: list[str] = Field(default_factory=list)
     # Which credentials are stored (login, auth_headers, oauth, secondary_login) —
     # never the secrets themselves.
@@ -783,12 +997,16 @@ class TargetScanIn(BaseModel):
     endpoint_filter: list[EndpointSelector] | None = Field(
         default=None, max_length=5000, description=_ENDPOINT_FILTER_DESCRIPTION
     )
-    profile: Literal["light", "deep"] | None = None
+    profile: PolicyId | None = Field(
+        default=None, validation_alias=_POLICY_ALIAS, description=_POLICY_DESCRIPTION,
+    )
     max_depth: int | None = Field(default=None, ge=0, le=10)
     max_pages: int | None = Field(default=None, ge=1, le=2000)
     active: bool | None = None
     dynamic: bool | None = None
     rate_limit_rps: float | None = Field(default=None, gt=0, le=100)
+    speed: ScanSpeedIn | None = None
+    window: ScanWindowIn | None = None
     override_verification: bool = False
 
 
@@ -996,6 +1214,45 @@ class HistoryEntryOut(BaseModel):
     scan_id: str | None = None
 
 
+class SignInViewOut(BaseModel):
+    status: int
+    title: str = ""
+    bytes: int = 0
+    login_form: bool = False
+    #: Where a redirect sends the visitor (a dashboard sends a signed-in one onward).
+    redirect: str | None = None
+
+
+class SignInCheckOut(BaseModel):
+    """What signing in as a scan would gave (POST /sign-in-check)."""
+
+    signed_in: bool | None
+    detail: str | None = None
+    page: str
+    signed_in_view: SignInViewOut | None = None
+    anonymous_view: SignInViewOut | None = None
+    #: Whether a signed-in page can be told from a signed-out one: what the scan needs
+    #: to notice that its session ended.
+    distinguishable: bool = False
+    similarity: float | None = None
+    sign_out_signals: list[str] = Field(default_factory=list)
+    verdict: str
+    #: How each other account (personas) signed in: label, level, signed_in, detail.
+    identities: list[dict] = Field(default_factory=list)
+
+
+class RetestScanIn(BaseModel):
+    """Options for retesting a scan's open findings (POST /scans/{id}/retest)."""
+
+    allow_destructive: bool = Field(
+        default=False,
+        description="Re-run destructive checks (logins, lockout) for findings that need "
+        "them. Off: those findings are left as they were. Audit-logged.",
+    )
+    speed: ScanSpeedIn | None = None
+    window: ScanWindowIn | None = None
+
+
 class RetestOut(BaseModel):
     fingerprint: str
     retested: bool
@@ -1121,9 +1378,18 @@ class CampaignIn(BaseModel):
     active: bool = True
     dynamic: bool = False
     allow_destructive: bool = False
+    profile: PolicyId = Field(
+        default="deep", validation_alias=_POLICY_ALIAS, description=_POLICY_DESCRIPTION,
+    )
     login: LoginIn | None = None
     workspace_id: str | None = None
     rate_limit_rps: float | None = Field(default=None, gt=0, le=100)
+    speed: ScanSpeedIn | None = None
+    window: ScanWindowIn | None = None
+    sign_in_profile: str | None = Field(
+        default=None, max_length=64,
+        description="Sign in with this sign-in profile (GET /sign-in-profiles) instead of "
+        "credentials given here.")
     override_verification: bool = False
 
 
@@ -1722,3 +1988,133 @@ class LibraryCdnSettingOut(BaseModel):
     enabled: bool
     source: Literal["settings", "env", "default"]
     hosts: list[str]
+
+
+# ------------------------------------------------------------------ scan policies
+class CheckOut(BaseModel):
+    """One entry of the check catalog (detection/catalog.py)."""
+
+    id: str
+    name: str
+    stages: list[str]
+    risk: str
+    owasp: str
+    owasp_category: str
+    cwes: list[str]
+    severity: str
+    kind: str
+    needs: list[str]
+    site_types: list[str]
+    summary: str = ""
+
+
+class PolicyUsageOut(BaseModel):
+    targets: list[dict] = Field(default_factory=list)
+    schedules: list[dict] = Field(default_factory=list)
+
+
+class PolicyOut(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    group: Literal["general", "focused", "compliance", "custom"]
+    builtin: bool
+    checks: list[str]
+    check_count: int
+    catalog_size: int
+    base: str | None = None
+    include_new: bool = False
+    attack: dict | None = None
+    created_by: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    #: Saved targets and schedules that run this policy (custom policies only).
+    used_by: PolicyUsageOut | None = None
+
+
+class AttackSettingsIn(BaseModel):
+    """Which discovered inputs the active pass attacks (detection/attack.py). Every
+    field left out keeps full coverage (or the deployment default)."""
+
+    locations: list[Literal["query", "body", "header", "cookie", "path", "json_pointer",
+                            "file", "xml_element"]] | None = Field(
+        default=None, min_length=1,
+        description="Input locations to attack; left out, every location.")
+    max_inputs_per_page: int | None = Field(
+        default=None, ge=1, le=1000, description="At most this many inputs per page.")
+    route_samples: int | None = Field(
+        default=None, ge=0, le=100,
+        description="Instances of one route to test (0 = every one).")
+    header_endpoints: int | None = Field(
+        default=None, ge=0, le=1000,
+        description="Endpoints whose header inputs are tested (0 = none).")
+
+    def stored(self) -> dict | None:
+        out = {k: v for k, v in self.model_dump().items() if v is not None}
+        return out or None
+
+
+class PolicyIn(BaseModel):
+    """A custom policy. ``base`` clones a policy's checks when ``checks`` is omitted;
+    with both, ``checks`` wins and ``base`` is recorded as where it came from."""
+
+    name: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=2000)
+    base: str | None = Field(default=None, max_length=32)
+    checks: list[str] | None = Field(default=None, max_length=500)
+    include_new: bool = Field(
+        default=True,
+        description="Enable checks added in later releases automatically.",
+    )
+    attack: AttackSettingsIn | None = None
+
+
+class PolicyPatchIn(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=2000)
+    checks: list[str] | None = Field(default=None, max_length=500)
+    include_new: bool | None = None
+    #: An explicit null returns to attacking every input.
+    attack: AttackSettingsIn | None = None
+
+
+
+# --------------------------------------------------------------- sign-in profiles
+class SignInProfileIn(BaseModel):
+    """A login shared by several targets. ``hosts`` are the host patterns it may be
+    used for (``app.example.com``, ``*.example.com``); it is never applied anywhere
+    else. Give one credential kind: a login, a fixed header, OAuth 2.0 or a dynamic
+    token."""
+
+    name: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=2000)
+    hosts: list[str] = Field(..., min_length=1, max_length=100)
+    login: LoginIn | None = None
+    auth_headers: dict[str, str] | None = None
+    oauth: OAuthIn | None = None
+    dynamic_token: DynamicTokenIn | None = None
+
+
+class SignInProfilePatchIn(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=2000)
+    hosts: list[str] | None = Field(default=None, min_length=1, max_length=100)
+    #: Any of these replaces the stored credentials; none keeps them.
+    login: LoginIn | None = None
+    auth_headers: dict[str, str] | None = None
+    oauth: OAuthIn | None = None
+    dynamic_token: DynamicTokenIn | None = None
+
+
+class SignInProfileOut(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    hosts: list[str]
+    auth_kinds: list[str]
+    #: The login's non-secret parts; secrets are never returned.
+    summary: dict = Field(default_factory=dict)
+    created_by: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    used_by: list[dict] = Field(default_factory=list)

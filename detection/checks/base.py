@@ -29,6 +29,15 @@ class PassiveCheck(ABC):
     check_id: str
     name: str
     cwe: str
+    #: Every other CWE this check can put on a finding (a cookie flag, a second
+    #: finding id it emits). Scan policies and compliance coverage read ``cwe`` plus
+    #: these to know what a check tests; tests/test_check_catalog.py reads the source
+    #: so a check cannot emit a CWE it does not declare.
+    also_cwes: tuple[str, ...] = ()
+    #: Finding ids this check reports besides its own ``check_id`` (a cookie flag,
+    #: a CSP directive). A retest re-runs the check that can report a finding, and a
+    #: diff asks whether that check ran; both look the id up here.
+    also_emits: tuple[str, ...] = ()
     owasp: str = ""
     severity: Severity = Severity.LOW
     risk_class: RiskClass = RiskClass.PASSIVE
@@ -49,6 +58,8 @@ class ActiveCheck(ABC):
     check_id: str
     name: str
     cwe: str
+    also_cwes: tuple[str, ...] = ()  # see PassiveCheck
+    also_emits: tuple[str, ...] = ()  # see PassiveCheck
     owasp: str = ""
     severity: Severity = Severity.MEDIUM
     risk_class: RiskClass = RiskClass.INTRUSIVE
@@ -80,6 +91,8 @@ class FlowCheck(ABC):
     check_id: str
     name: str
     cwe: str
+    also_cwes: tuple[str, ...] = ()  # see PassiveCheck
+    also_emits: tuple[str, ...] = ()  # see PassiveCheck
     owasp: str = ""
     severity: Severity = Severity.HIGH
     risk_class: RiskClass = RiskClass.INTRUSIVE
@@ -103,6 +116,8 @@ class SiteCheck(ABC):
     check_id: str
     name: str
     cwe: str
+    also_cwes: tuple[str, ...] = ()  # see PassiveCheck
+    also_emits: tuple[str, ...] = ()  # see PassiveCheck
     owasp: str = ""
     severity: Severity = Severity.MEDIUM
     risk_class: RiskClass = RiskClass.INTRUSIVE

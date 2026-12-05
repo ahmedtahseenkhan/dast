@@ -43,6 +43,7 @@ from cli.main import (
     _print_findings,
     _scope_from_target,
     add_connection_args,
+    speed_from_opts,
 )
 
 TERMINAL_STATUSES = frozenset({"completed", "failed", "refused", "stopped", "cancelled"})
@@ -267,6 +268,7 @@ _TARGET_OWNED = {
     "bearer": "--bearer", "basic": "--basic",
     "auth_header": "--auth-header", "login_url": "--login-url",
     "idor_username": "--idor-username", "oauth_token_url": "--oauth-token-url",
+    "persona": "--persona", "persona_token": "--persona-token",
     "workspace": "--workspace", "exclude_path": "--exclude-path",
     "allow_destructive": "--allow-destructive",
 }
@@ -344,6 +346,9 @@ def build_target_scan_payload(opts: argparse.Namespace) -> dict:
         payload["dynamic"] = True
     if opts.rate_limit is not None:
         payload["rate_limit_rps"] = opts.rate_limit
+    speed = speed_from_opts(opts)
+    if speed:
+        payload["speed"] = speed
     if opts.override_verification:
         payload["override_verification"] = True
     definition = api_definition_from_opts(opts)
@@ -397,6 +402,9 @@ def build_quickscan_payload(opts: argparse.Namespace) -> dict:
         payload["workspace_id"] = opts.workspace
     if opts.rate_limit is not None:
         payload["rate_limit_rps"] = opts.rate_limit
+    speed = speed_from_opts(opts)
+    if speed:
+        payload["speed"] = speed
     if opts.exclude_path:
         payload["exclude_paths"] = list(opts.exclude_path)
     if opts.override_verification:
@@ -412,10 +420,36 @@ def build_quickscan_payload(opts: argparse.Namespace) -> dict:
         payload["secondary_login"] = {
             **payload["login"], "username": opts.idor_username, "password": opts.idor_password,
         }
+    personas = _personas_payload(opts, payload.get("login"))
+    if personas:
+        payload["personas"] = personas
     definition = api_definition_from_opts(opts)
     if definition is not None:
         payload["api_definition"] = definition
     return payload
+
+
+def _personas_payload(opts: argparse.Namespace, login: dict | None) -> list[dict]:
+    """--persona / --persona-token as the API's ``personas`` (the server checks the
+    rest: unique labels, at most five)."""
+    from scanner.personas import level_and_sharing, parse_option
+
+    out: list[dict] = []
+    for raw in getattr(opts, "persona", None) or []:
+        if login is None:
+            raise ValueError("--persona signs in on the main login page: it needs "
+                             "--login-url ... (or use --persona-token)")
+        label, level, user, password = parse_option(raw, token=False)
+        level, shares = level_and_sharing(level)
+        out.append({"label": label, "level": level, "shares_data": shares,
+                    "login": {**login, "username": user, "password": password}})
+    for raw in getattr(opts, "persona_token", None) or []:
+        label, level, _, token = parse_option(raw, token=True)
+        level, shares = level_and_sharing(level)
+        value = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+        out.append({"label": label, "level": level, "shares_data": shares,
+                    "auth_headers": {"Authorization": value}})
+    return out
 
 
 def planned_downloads(opts: argparse.Namespace) -> list[tuple[str, str, dict | None]]:

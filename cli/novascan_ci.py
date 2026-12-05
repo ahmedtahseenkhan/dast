@@ -195,11 +195,21 @@ def build_parser() -> argparse.ArgumentParser:
                                "wsdl", "raml", "wadl"],
                       default="auto")
     scan.add_argument("--postman-env", metavar="PATH", help="Postman environment export.")
-    scan.add_argument("--profile", choices=["light", "deep"],
-                      help="'light' is quick and non-intrusive; 'deep' runs every check.")
+    scan.add_argument("--scan-policy", "--profile", dest="profile", metavar="ID",
+                      help="Scan policy id: 'deep' runs every check, 'light' is quick and "
+                           "non-intrusive; 'xss', 'sqli', 'pci-dss', a custom-… policy "
+                           "and the rest are listed by GET /policies.")
     scan.add_argument("--max-depth", type=int)
     scan.add_argument("--max-pages", type=int)
     scan.add_argument("--passive", action="store_true", help="No attack payloads.")
+    scan.add_argument("--concurrency", type=int, metavar="N",
+                      help="Active-pass tests run at once, 1-8 (speed only, not coverage).")
+    scan.add_argument("--browser-concurrency", type=int, metavar="N",
+                      help="Pages the browser checks load at once, 1-8.")
+    scan.add_argument("--time-limit", type=int, metavar="MINUTES",
+                      help="Probing time limit (at least 5, at most the server's).")
+    scan.add_argument("--request-budget", type=int, metavar="N",
+                      help="Requests the scan may send (at least 100).")
     scan.add_argument("--dynamic", action="store_true", help="Render JavaScript (SPAs).")
     scan.add_argument("--auth-header-env", action="append", default=[], metavar="NAME=VAR",
                       help="With --target-url: send header NAME with the value of environment "
@@ -401,6 +411,12 @@ def build_request(opts: argparse.Namespace) -> tuple[str, dict]:
         body["active"] = False
     if opts.dynamic:
         body["dynamic"] = True
+    speed = {field: getattr(opts, dest) for dest, field in (
+        ("concurrency", "concurrency"), ("browser_concurrency", "browser_concurrency"),
+        ("time_limit", "time_limit_minutes"), ("request_budget", "request_budget"),
+    ) if getattr(opts, dest, None) is not None}
+    if speed:
+        body["speed"] = speed  # the server checks ranges and its own ceilings (422)
     if opts.site_type:
         body["site_type"] = opts.site_type
     if opts.endpoint_filter:

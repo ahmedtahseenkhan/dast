@@ -69,6 +69,9 @@ def _invocation(report: ScanReport) -> dict[str, Any]:
     if notes:
         inv["toolExecutionNotifications"] = notes
     props = {k: stats[k] for k in ("profile", "requests_sent", "authenticated") if k in stats}
+    policy = stats.get("policy") if isinstance(stats.get("policy"), dict) else {}
+    if policy.get("name"):
+        props["policy"] = policy["name"]
     if props:
         inv["properties"] = props
     return inv

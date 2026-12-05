@@ -126,6 +126,7 @@ class JwtFlawsCheck(PassiveCheck):
     check_id = "jwt-weakness"
     name = "Weak JSON Web Token (JWT)"
     cwe = "CWE-347"
+    also_cwes = ("CWE-613",)
     owasp = "A02:2021 Cryptographic Failures"
     severity = Severity.HIGH
     cvss = CONDITIONAL_TAKEOVER

@@ -27,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
@@ -37,6 +37,7 @@ from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint, r
 from scanner.transport import Prober, ProbeRequest, ScanStopped
 
 from .aggregation import normalize
+from .attack import current as current_attack
 from .checks import (
     ActiveCheck,
     ActiveDeserializationCheck,
@@ -201,28 +202,63 @@ def _route_input_samples() -> int:
     return value if value >= 0 else _DEFAULT_ROUTE_INPUT_SAMPLES
 
 
-def _budget(
-    inputs: list[InjectableInput],
-) -> tuple[list[InjectableInput], int, int]:
-    """``(kept, over_header_limit, route_repeats)``.
+#: Left-out inputs recorded by key for the diff (reports/comparability.py); a site with
+#: more is reported by count, and the diff then trusts no input-level "fixed" past it.
+_MAX_LEFT_OUT_KEYS = 5000
 
-    Two limits, each counted so the report can say what was left out and why:
 
+@dataclass
+class InputPlan:
+    """What the active pass attacks of the discovered inputs, and what it left out and
+    why — each count reported in the scan's result."""
+
+    kept: list[InjectableInput]
+    over_header: int = 0
+    route_repeats: int = 0
+    location_skipped: int = 0
+    page_capped: int = 0
+    #: (canonical endpoint, location, name) of every input left out, up to a cap.
+    left_out: list[tuple[str, str, str]] = field(default_factory=list)
+    left_out_overflow: bool = False
+
+    def skip(self, inp: InjectableInput) -> None:
+        if len(self.left_out) < _MAX_LEFT_OUT_KEYS:
+            self.left_out.append((canonical_endpoint(inp.url), str(inp.location), inp.name))
+        else:
+            self.left_out_overflow = True
+
+
+def _plan_inputs(inputs: list[InjectableInput]) -> InputPlan:
+    """The inputs the active pass attacks.
+
+    Four limits, each counted so the report can say what was left out and why. The
+    scan policy's attack settings (detection/attack.py) set them; without those, only
+    the deployment's header budget applies, as before:
+
+    * locations — inputs of a location the policy does not attack are skipped;
     * HEADER inputs are kept only for the first N distinct endpoints that carry them,
       in canonical order (shallow paths first, so the same N on every run of the same
-      site, whatever order the browser saw them in). N is
-      :func:`_max_header_input_endpoints`.
-    * When ``DAST_ROUTE_INPUT_SAMPLES`` is set, every other input is kept for the
-      first that many instances of its route; by default all are kept. Thirty author
-      pages of one news site are one handler; testing each sent the whole payload
-      set to the same code thirty times, and on a site that rate-limits that is
-      hours (client engagement, 2026-11-30) — but the same shape *could* dispatch
-      to different code, so the cut is the operator's call, not the default.
+      site, whatever order the browser saw them in). N is the policy's
+      ``header_endpoints``, else :func:`_max_header_input_endpoints`;
+    * route sampling — when set (the policy's ``route_samples``, else
+      ``DAST_ROUTE_INPUT_SAMPLES``), every other input is kept for the first that many
+      instances of its route. Thirty author pages of one news site are one handler;
+      testing each sent the whole payload set to the same code thirty times, and on a
+      site that rate-limits that is hours (client engagement, 2026-11-30) — but the
+      same shape *could* dispatch to different code, so the cut is the operator's
+      call, not the default;
+    * per page — at most ``max_inputs_per_page`` inputs of one method and endpoint, in
+      the order the crawl found them.
 
     The single source of truth the active pass and
     :meth:`LocalDetectionEngine.work_units` both apply, so the progress total always
     matches the work actually done."""
-    budget = _max_header_input_endpoints()
+    attack = current_attack()
+    plan = InputPlan(kept=[])
+    wanted = attack.locations if attack is not None else None
+
+    budget = (attack.header_endpoints if attack is not None and attack.header_endpoints
+              is not None else _max_header_input_endpoints())
     header_endpoints: list[str] = []
     for inp in inputs:
         if inp.location == InputLocation.HEADER:
@@ -231,7 +267,8 @@ def _budget(
                 header_endpoints.append(endpoint)
     allowed = set(sorted(header_endpoints, key=endpoint_order_key)[:budget])
 
-    samples = _route_input_samples()
+    samples = (attack.route_samples if attack is not None and attack.route_samples
+               is not None else _route_input_samples())
     chosen: set[int] = set()
     if samples:
         by_route: dict[tuple[str, str, str, str], list[int]] = {}
@@ -243,19 +280,39 @@ def _budget(
             ordered = sorted(indexes, key=lambda i: (endpoint_order_key(inputs[i].url), i))
             chosen.update(ordered[:samples])
 
-    kept: list[InjectableInput] = []
-    over_header = repeats = 0
+    per_page_limit = attack.max_inputs_per_page if attack is not None else None
+    per_page: dict[tuple[str, str], int] = {}
     for index, inp in enumerate(inputs):
+        if wanted is not None and str(inp.location) not in wanted:
+            plan.location_skipped += 1
+            plan.skip(inp)
+            continue
         if inp.location == InputLocation.HEADER:
-            if canonical_endpoint(inp.url) in allowed:
-                kept.append(inp)
-            else:
-                over_header += 1
-        elif not samples or index in chosen:
-            kept.append(inp)
-        else:
-            repeats += 1
-    return kept, over_header, repeats
+            if canonical_endpoint(inp.url) not in allowed:
+                plan.over_header += 1
+                plan.skip(inp)
+                continue
+        elif samples and index not in chosen:
+            plan.route_repeats += 1
+            plan.skip(inp)
+            continue
+        if per_page_limit is not None:
+            page = (inp.method.upper(), canonical_endpoint(inp.url))
+            if per_page.get(page, 0) >= per_page_limit:
+                plan.page_capped += 1
+                plan.skip(inp)
+                continue
+            per_page[page] = per_page.get(page, 0) + 1
+        plan.kept.append(inp)
+    return plan
+
+
+def _budget(
+    inputs: list[InjectableInput],
+) -> tuple[list[InjectableInput], int, int]:
+    """``(kept, over_header_limit, route_repeats)`` of :func:`_plan_inputs`."""
+    plan = _plan_inputs(inputs)
+    return plan.kept, plan.over_header, plan.route_repeats
 
 
 def _budgeted_inputs(inputs: list[InjectableInput]) -> list[InjectableInput]:
@@ -337,14 +394,17 @@ _API_ONLY_CHECK_IDS: frozenset[str] = frozenset({
 
 
 def _for_profile(
-    engine: LocalDetectionEngine, profile: str, site_type: str = "web"
+    engine: LocalDetectionEngine, profile: str, site_type: str = "web",
+    policy_checks: frozenset[str] | None = None,
 ) -> LocalDetectionEngine:
     """Narrow the catalog to what this scan should run.
 
     Two independent axes, applied in order:
 
-    * ``profile`` — "light" keeps only the cheap, non-intrusive allowlist; "deep"
-      keeps everything.
+    * ``policy_checks`` — the check ids the scan's policy enables (api/policies.py),
+      when given. Otherwise ``profile``: "light" keeps only the cheap, non-intrusive
+      allowlist; "deep" keeps everything. A policy only narrows: a check it names
+      still needs its collaborator (OAST, browser, destructive opt-in) to be built.
     * ``site_type`` — "api" additionally drops the checks that only make sense
       against HTML, and is the only thing that enables the API-only checks. This is
       what ZAP means by a scan "tuned for APIs": the point is not that XSS is
@@ -353,13 +413,14 @@ def _for_profile(
 
     They compose: a light API scan is the light allowlist minus the HTML-only checks.
     """
-    light = profile == "light"
+    light = profile == "light" and policy_checks is None
     api = site_type == "api"
 
     def keep(checks):  # type: ignore[no-untyped-def]
         return [
             c for c in checks
-            if (not light or c.check_id in _LIGHT_CHECK_IDS)
+            if (policy_checks is None or c.check_id in policy_checks)
+            and (not light or c.check_id in _LIGHT_CHECK_IDS)
             and (not api or c.check_id not in _API_EXCLUDED_CHECK_IDS)
             and (api or c.check_id not in _API_ONLY_CHECK_IDS)
         ]
@@ -423,6 +484,7 @@ class LocalDetectionEngine:
         self._input_last_unit: list[int] = []
         self._inputs_capped = 0
         self._inputs_route_repeats = 0
+        self._input_plan: InputPlan | None = None
         #: Findings the end-of-scan OOB sweep attributed (late callbacks).
         self.late_callbacks = 0
 
@@ -561,13 +623,34 @@ class LocalDetectionEngine:
         """The last ``run``'s pass report and input counts, for the scan's result."""
         passes = self.pass_report()
         active = next((p for p in passes if p["pass"] == ACTIVE), None)
+        plan = self._input_plan
         return {
             "passes": passes,
             "inputs_tested": active["done"] if active else 0,
             "inputs_total": active["total"] if active else 0,
             "inputs_capped": self._inputs_capped,
             "inputs_route_repeats": self._inputs_route_repeats,
+            # The scan policy's attack settings (detection/attack.py): what they left
+            # out, by reason and by key, so a diff never calls those inputs fixed.
+            "inputs_location_skipped": plan.location_skipped if plan else 0,
+            "inputs_page_capped": plan.page_capped if plan else 0,
+            "inputs_left_out": [list(k) for k in plan.left_out] if plan else [],
+            "inputs_left_out_overflow": bool(plan.left_out_overflow) if plan else False,
+            # The active pass's unfinished inputs, by key (a continuation scan's work).
+            "inputs_untested": [
+                [canonical_endpoint(i.url), str(i.location), i.name]
+                for i in self.untested_inputs()[:_MAX_LEFT_OUT_KEYS]],
             "late_callbacks": self.late_callbacks,
+            # What the access-control checks had to test once another account signed
+            # in: None when a check did not run, 0 when it found nothing to ask about.
+            "access_tested": {
+                key: getattr(check, attr)
+                for check in self._flow
+                for cid, key, attr in (("idor-bola", "objects", "objects_tested"),
+                                       ("vertical-privilege-escalation", "privileged_pages",
+                                        "pages_tested"))
+                if check.check_id == cid and getattr(check, attr, None) is not None
+            },
         }
 
     async def _turn(
@@ -699,18 +782,30 @@ class LocalDetectionEngine:
         if stop is not None:
             raise stop
 
-    def _inputs_tested(self, record: PassRecord) -> int:
-        """Inputs on which every applicable check has finished: those before the
-        pass's front edge, plus those whose units all finished early while an
-        earlier unit was still running (``PassRecord.early``)."""
-        tested = 0
+    def _input_done(self, record: PassRecord) -> list[bool]:
+        """Per input with checks, in pass order: has every applicable check finished?
+        Those before the pass's front edge, plus those whose units all finished early
+        while an earlier unit was still running (``PassRecord.early``)."""
+        done: list[bool] = []
         first = 0
         for last in self._input_last_unit:
-            if last < record.done or all(
-                    i < record.done or i in record.early for i in range(first, last + 1)):
-                tested += 1
+            done.append(last < record.done or all(
+                i < record.done or i in record.early for i in range(first, last + 1)))
             first = last + 1
-        return tested
+        return done
+
+    def _inputs_tested(self, record: PassRecord) -> int:
+        return sum(self._input_done(record))
+
+    def untested_inputs(self) -> list[InjectableInput]:
+        """Inputs the last ``run``'s active pass did not finish (a time limit, a
+        closing scan window): what a continuation scan picks up."""
+        record = self._records.get(ACTIVE)
+        if record is None:
+            return []
+        inputs = getattr(self, "_unit_inputs", [])
+        return [inp for inp, ok in zip(inputs, self._input_done(record), strict=False)
+                if not ok]
 
     def _split_site(self) -> tuple[list[SiteCheck], list[SiteCheck]]:
         """Site checks that may run any time, and the account pass: checks that send
@@ -753,8 +848,12 @@ class LocalDetectionEngine:
         for check in self._flow:
             units[FLOW].append(partial(self._flow_unit, check, inputs, endpoints,
                                        self._prober_for(check, retrying)))
-        budgeted, self._inputs_capped, self._inputs_route_repeats = _budget(inputs)
+        plan = _plan_inputs(inputs)
+        budgeted = plan.kept
+        self._inputs_capped, self._inputs_route_repeats = plan.over_header, plan.route_repeats
+        self._input_plan = plan
         self._input_last_unit = []
+        self._unit_inputs: list[InjectableInput] = []
         # Active units run side by side; their probes share one gate, which a check
         # that reads response times holds exclusively (detection/wire.py).
         gate = WireGate()
@@ -766,6 +865,7 @@ class LocalDetectionEngine:
                 units[ACTIVE].append(partial(self._active_unit, check, inp, prober))
             if applicable:
                 self._input_last_unit.append(len(units[ACTIVE]) - 1)
+                self._unit_inputs.append(inp)
         return units
 
     def _prober_for(self, check, retrying: Prober) -> Prober:  # type: ignore[no-untyped-def]
@@ -856,12 +956,19 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     resolve_cname=None,
     idor_anonymous: Prober | None = None,
     advisory_lookup=None,
+    policy_checks: frozenset[str] | None = None,
+    identities: list | None = None,
 ) -> LocalDetectionEngine:
     """The default check catalog.
 
+    ``policy_checks`` — the ids the scan's policy enables; ``None`` falls back to
+    ``profile`` ("deep" everything, "light" the allowlist). See ``_for_profile``.
+
     ``oast`` enables the out-of-band checks (SSRF, blind cmdi, blind SQLi, blind XXE).
     ``idor_secondary`` — a prober authenticated as a *second* identity — enables the
-    IDOR/BOLA differential; ``idor_anonymous`` — a prober with no credentials — lets it
+    IDOR/BOLA differential; ``identities`` (detection/identities.py) — the scan's
+    personas, each a labelled prober at level ``lower`` or ``peer`` — replaces it with
+    several; ``idor_anonymous`` — a prober with no credentials — lets it
     rule out objects anyone may read (a public catalogue is not BOLA). ``dom_renderer``
     — a browser renderer — enables DOM XSS.
     Each is omitted when its collaborator is absent.
@@ -959,9 +1066,9 @@ def build_default_engine(  # type: ignore[no-untyped-def]
     flow_checks: list[FlowCheck] = [
         StoredXssCheck(),
         XxeCheck(oast),
-        IdorCheck(idor_secondary, idor_anonymous),
+        IdorCheck(idor_secondary, idor_anonymous, identities=identities),
         AuthorizationBypassCheck(),
-        VerticalPrivEscCheck(idor_secondary, api_operations),
+        VerticalPrivEscCheck(idor_secondary, api_operations, identities=identities),
         DomXssCheck(dom_renderer),
         ClientStorageCheck(dom_renderer),
         PostMessageCheck(dom_renderer),
@@ -1010,4 +1117,4 @@ def build_default_engine(  # type: ignore[no-untyped-def]
         site_checks=site_checks,
         flow_checks=flow_checks,
     )
-    return _for_profile(engine, profile, site_type)
+    return _for_profile(engine, profile, site_type, policy_checks)

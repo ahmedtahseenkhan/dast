@@ -42,7 +42,7 @@ inputs:
     required: false
     default: ""
   profile:
-    description: "'light' (fast, non-intrusive) or 'deep' (every check). Empty keeps the target's setting."
+    description: "Scan policy id: 'deep' (every check), 'light' (fast, non-intrusive), a focused or compliance policy such as 'xss', 'sqli' or 'pci-dss', or a custom-… policy (GET /policies lists them). Empty keeps the target's setting."
     required: false
     default: ""
   fail-on:

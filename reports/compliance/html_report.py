@@ -371,7 +371,9 @@ def _coverage_panel(report: ComplianceReport) -> str:
     ):
         if value is not None:
             flags.append(f"<div><span>{label}</span><b>{'yes' if value else 'no'}</b></div>")
-    if cov.profile:
+    if cov.policy_name:
+        flags.append(f"<div><span>Scan policy</span><b>{escape(cov.policy_name)}</b></div>")
+    elif cov.profile:
         flags.append(f"<div><span>Profile</span><b>{escape(cov.profile)}</b></div>")
     if not flags and not cov.warnings:
         return ""

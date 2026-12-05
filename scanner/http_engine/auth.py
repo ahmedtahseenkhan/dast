@@ -22,7 +22,7 @@ import json
 import re
 import secrets
 from dataclasses import dataclass, field
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
@@ -206,6 +206,28 @@ class FormLoginConfig:
     # copied from the console), reused like ``session_cookie`` but carrying the
     # browser storage an app may check before it believes it is signed in.
     browser_state: str | None = None
+    # A login that asks for a one-time code after the password: the test account's
+    # authenticator secret (scanner.http_engine.otp). Each sign-in, re-logins
+    # included, submits the code current at that moment. ``totp_field`` names the
+    # code field when the page's own wording does not make it clear.
+    totp_secret: str | None = None
+    totp_field: str | None = None
+    totp_digits: int = 6
+    totp_period: int = 30
+    totp_algorithm: str = "SHA1"
+    # How this app says a session ended, when the scanner cannot tell on its own (it
+    # answers 200 with a "please sign in" page, or redirects somewhere not named
+    # login). Text only a signed-out page shows (a /regex/ between slashes), and a
+    # path or URL a signed-out request is redirected to. The session keeper reads
+    # them besides its own signals (scanner.http_engine.session).
+    signed_out_contains: str | None = None
+    signed_out_redirect: str | None = None
+
+    def current_code(self) -> str:
+        from .otp import totp
+
+        return totp(self.totp_secret or "", digits=self.totp_digits,
+                    period=self.totp_period, algorithm=self.totp_algorithm)
 
 
 def _same_host(a: str, b: str) -> bool:
@@ -401,6 +423,12 @@ class FormLoginAuthenticator:
                 f"the login request to {origin} was blocked by scope, so the password "
                 f"was not sent: {how_to_allow([origin], cfg.login_url)}",
             )
+        if cfg.totp_secret:
+            # The password was the first step; the code page comes next.
+            otp_resp, otp_problem = await self._submit_code(engine, resp)
+            if otp_resp is None:
+                return self._record(engine, False, None, otp_problem or "")
+            resp = otp_resp
 
         after = [c.name for c in engine.cookies.jar]
         new_cookies = [c for c in after if c not in before]
@@ -529,6 +557,56 @@ class FormLoginAuthenticator:
             success=success, status_code=status, cookies_captured=[], detail=detail
         )
 
+    async def _submit_code(self, engine: GuardedHttpEngine, resp):  # type: ignore[no-untyped-def]
+        """After the password: find the form that asks for the one-time code on the
+        page the login led to, and send it with the current code. Returns the response
+        and None, or None and why not (stated for the operator)."""
+        from .otp import names_otp_field
+
+        cfg = self._config
+        page = resp
+        for _ in range(3):  # the code page is usually one redirect away
+            location = (page.headers.get("location")
+                        if page.status_code in {301, 302, 303, 307, 308} else None)
+            if not location:
+                break
+            page = await engine.get(urljoin(str(page.url), location))
+        soup = BeautifulSoup(page.text or "", "html.parser")
+        skip = {"submit", "button", "image", "checkbox", "radio", "password", "hidden"}
+        for form in soup.find_all("form"):
+            inputs = [i for i in form.find_all("input") if i.get("name")]
+            code_field = None
+            for inp in inputs:
+                kind = str(inp.get("type") or "text").lower()
+                if kind in skip:
+                    continue
+                said = " ".join(str(inp.get(a) or "") for a in
+                                ("name", "id", "placeholder", "aria-label", "autocomplete"))
+                if (cfg.totp_field and inp.get("name") == cfg.totp_field) or (
+                        not cfg.totp_field and (str(inp.get("autocomplete") or "").lower()
+                                                == "one-time-code" or names_otp_field(said))):
+                    code_field = str(inp["name"])
+                    break
+            if code_field is None:
+                continue
+            data = {str(i["name"]): str(i.get("value") or "") for i in inputs
+                    if str(i.get("type") or "text").lower() not in
+                    {"submit", "button", "image", "checkbox", "radio"}}
+            try:
+                data[code_field] = cfg.current_code()
+            except ValueError as exc:
+                return None, str(exc)
+            action = urljoin(str(page.url), str(form.get("action") or "") or str(page.url))
+            if str(form.get("method") or "post").lower() == "get":
+                return await engine.get(f"{action}?{urlencode(data)}"), None
+            return await engine.post(action, data=data), None
+        return None, (
+            "a one-time-code secret was given, but the page after the password has no "
+            "form asking for a code"
+            + (f" with a field named '{cfg.totp_field}'" if cfg.totp_field else "")
+            + " — name the code field, or use 'Log in with a real browser'"
+        )
+
     async def _authenticate_with_browser(self, engine: GuardedHttpEngine) -> AuthResult:
         """Log in the way a person does, in Chromium, and keep everything it stored."""
         from scanner.crawler.browser_login import browser_login
@@ -547,6 +625,8 @@ class FormLoginAuthenticator:
             cookies=cfg.cookies,
             success_contains=cfg.success_contains,
             failure_contains=cfg.failure_contains,
+            otp_code=cfg.current_code if cfg.totp_secret else None,
+            otp_field=cfg.totp_field,
         )
         if session is not None:
             session.install(engine)

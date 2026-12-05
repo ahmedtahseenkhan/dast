@@ -1342,7 +1342,13 @@ def _metadata_panel(report: ScanReport) -> str:
         ("Finished", _iso(report.finished_at)),
         ("Generated", _iso(report.generated_at)),
     ]
-    if stats.get("profile"):
+    policy = stats.get("policy") if isinstance(stats.get("policy"), dict) else {}
+    if policy.get("name"):
+        checks = policy.get("checks")
+        ran = (f" ({len(checks)} of {policy.get('catalog_size') or len(checks)} checks)"
+               if isinstance(checks, list) and not policy.get("full") else "")
+        cells.append(("Scan policy", escape(f"{policy['name']}{ran}")))
+    elif stats.get("profile"):
         cells.append(("Scan profile", escape(str(stats["profile"]))))
     if "authenticated" in stats:
         cells.append(("Authenticated", _yes_no(stats.get("authenticated"))))

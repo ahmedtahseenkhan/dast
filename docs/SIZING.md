@@ -98,6 +98,19 @@ scans during the day. Scale `worker` up if the queue backs up (scans sit in
   time never did (a target answering in ~1 s ran at two tests a minute). Set it to 1
   for a target that must see one request at a time. A check that reads response times
   always has the wire to itself, whatever the setting.
+- **Per-target speed and limits.** The environment values above are defaults. A scan,
+  saved target, schedule or group scan can set its own tests at once, browser pages at
+  once, time limit (up to `DAST_SCAN_TIMEOUT_SECONDS`) and request budget (up to
+  `DAST_SCAN_REQUEST_BUDGET_MAX`) in **Speed and limits** on the New scan page, the
+  API's `speed` object, or the CLI's `--concurrency`, `--time-limit` and
+  `--request-budget`. A fragile production target can run one test at a time while a
+  staging target runs eight, on the same deployment.
+- **Use a focused scan policy for re-tests and CI gates.** A policy that runs only the
+  checks that matter (Cross-site scripting, SQL injection, a compliance framework, or
+  your own) sends far fewer requests. On DVWA the Cross-site scripting policy took
+  56 seconds and 132 requests against 11 minutes and 4,931 for a full scan, and found
+  every XSS the full scan found; the SQL injection policy took 5.5 minutes and found
+  every SQL injection it found.
 - **Reserve dynamic (JS) rendering** for apps that actually need it. It is the biggest
   per-scan cost; most server-rendered apps and all API-definition scans don't use it.
 - **Raise the scan/job timeouts together** (`DAST_SCAN_TIMEOUT_SECONDS` /

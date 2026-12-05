@@ -69,6 +69,9 @@ class FormLoginReauthenticator:
     def __init__(self, login: FormLoginConfig, refresh_after: float | None = None) -> None:
         self._login = login
         self.login_path = urlsplit(login.login_url).path or "/"
+        # The operator's own sign-out signals (FormLoginConfig), read by the keeper.
+        self.signed_out_contains = login.signed_out_contains
+        self.signed_out_redirect = login.signed_out_redirect
         reusable = not (login.session_cookie or login.browser_state)
         self._refresh_after = refresh_after if refresh_after and reusable else None
         self._last = time.monotonic()  # the scan logged in just before this was built
@@ -81,6 +84,25 @@ class FormLoginReauthenticator:
         result = await FormLoginAuthenticator(self._login).authenticate(engine)
         self._last = time.monotonic()
         return result.success
+
+
+def _matches(pattern: str, text: str) -> bool:
+    """Case-insensitive text, or a regex written between slashes (``/sign.?in/``)."""
+    if len(pattern) > 2 and pattern.startswith("/") and pattern.endswith("/"):
+        try:
+            return re.search(pattern[1:-1], text, re.IGNORECASE) is not None
+        except re.error:
+            return False
+    return pattern.lower() in text.lower()
+
+
+def signed_out_by_pattern(tx, contains: str | None, redirect: str | None) -> bool:  # type: ignore[no-untyped-def]
+    """Whether a response matches the operator's sign-out signals: a redirect whose
+    target contains ``redirect``, or a body that shows ``contains``."""
+    if redirect and tx.status_code in _REDIRECT:
+        if redirect.lower() in (tx.response_headers.get("location", "") or "").lower():
+            return True
+    return bool(contains) and _matches(contains or "", tx.text or "")
 
 
 #: How many sign-outs are kept to name in the report.
@@ -317,6 +339,14 @@ class SessionKeeper:
         if any(is_session_cookie(name) for name in probe.cookies) or any(
                 name.lower() in ("authorization", "cookie") for name in probe.headers):
             return False
+
+        # The operator's own description of a sign-out comes first: an app that answers
+        # 200 with a "please sign in" page, or redirects somewhere not named login.
+        if signed_out_by_pattern(
+            tx, getattr(self._reauth, "signed_out_contains", None),
+            getattr(self._reauth, "signed_out_redirect", None),
+        ):
+            return True
 
         # Redirect back to the login page — the cookie-web-app case.
         if tx.status_code in _REDIRECT:

@@ -338,3 +338,25 @@ async def test_a_shell_with_a_per_request_nonce_is_not_another_version(
     async with GuardedHttpEngine(manager) as engine:
         assert await ApiVersionSiblingCheck().scan(
             "https://api.example.com/api/v2", [], Executor(engine)) == []
+
+
+# ------------------------------------------------- a check page that redirects
+def _redirect(to: str) -> HttpTransaction:
+    return HttpTransaction("GET", f"https://{HOST}/dashboard", 307, {"location": to}, "", 1.0)
+
+
+def test_a_dashboard_that_sends_a_signed_in_visitor_on_is_told_apart_by_where() -> None:
+    """/dashboard sends a signed-in visitor to /clients and a signed-out one to /login:
+    two empty redirects, told apart only by where they go. Read as "the same", the sign-in
+    check warned the scan could not notice a sign-out, and the logout check never ran."""
+    signed, anon = _redirect("/clients"), _redirect("/login?callbackUrl=%2Fdashboard")
+    assert views_differ(signed, anon)
+    assert not views_differ(signed, _redirect("/clients?x=1"))  # the same place
+    login_page = HttpTransaction("GET", f"https://{HOST}/dashboard", 200, {}, _LOGIN_HTML, 1.0)
+    assert views_differ(signed, login_page)
+    # A replayed session still sent to /clients is signed in, not "a redirect, so out".
+    assert signed_in_view(_redirect("/clients"), signed_in=signed, anonymous=anon) is True
+    assert signed_in_view(_redirect("/login"), signed_in=signed, anonymous=anon) is False
+    refused = HttpTransaction("GET", f"https://{HOST}/dashboard", 401, {}, "", 1.0)
+    assert signed_in_view(refused, signed_in=signed, anonymous=anon) is False
+    assert signed_in_view(_redirect("/elsewhere"), signed_in=signed, anonymous=anon) is None

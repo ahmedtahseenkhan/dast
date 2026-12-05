@@ -40,6 +40,8 @@ def to_compliance_json(report: ComplianceReport) -> dict[str, Any]:
             "authenticated": cov.authenticated,
             "dynamic": cov.dynamic,
             "profile": cov.profile,
+            "policy": cov.policy_name or None,
+            "policy_checks": sorted(cov.policy_checks) if cov.policy_checks is not None else None,
             "warnings": list(cov.warnings),
             "incomplete": cov.incomplete or None,
         },

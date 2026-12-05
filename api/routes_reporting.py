@@ -312,7 +312,11 @@ def latest_scan_for(st: Any, row: Mapping) -> dict | None:
         asset = st.repo.get_asset(row["asset_id"])
         if asset is not None:
             hosts.add(str(asset["host"]).lower())
-    best, best_at = None, None
+    from api.policies import full_catalog_scan
+
+    # The newest full scan when there is one: a report schedule mails "the latest
+    # report", and a focused scan or a retest is not the whole of it.
+    best, best_at, best_full = None, None, False
     for s in st.repo.list_scans():
         if s.get("status") not in _FINISHED:
             continue
@@ -324,8 +328,10 @@ def latest_scan_for(st: Any, row: Mapping) -> dict | None:
         if not _visible_to(st, caller, s.get("owner"), s.get("workspace_id")):
             continue
         at = _aware(s.get("finished_at") or s.get("created_at"))
-        if best is None or (at is not None and (best_at is None or at > best_at)):
-            best, best_at = s, at
+        full = full_catalog_scan(s)
+        newer = best is None or (at is not None and (best_at is None or at > best_at))
+        if (full and not best_full) or (full == best_full and newer):
+            best, best_at, best_full = s, at, full
     return best
 
 
@@ -554,11 +560,20 @@ async def technologies(request: Request, workspace_id: str | None = None) -> lis
     scans = m._visible_scan_rows(caller)
     if workspace_id is not None:
         scans = [d for d in scans if d.get("workspace_id") == workspace_id]
-    # Oldest first, so the last finished scan of a host is its newest.
+    from api.policies import full_catalog_scan
+
+    # Oldest first, so the last finished scan of a host is its newest. A host's newest
+    # full scan is preferred: a focused scan or a retest says nothing about the checks
+    # it left out (an outdated component the dependency check would have reported).
     newest: dict[str, dict] = {}
+    newest_full: dict[str, dict] = {}
     for d in scans:
         if d.get("status") in _FINISHED:
-            newest[host_of(d.get("seed_url") or "") or d.get("seed_url") or d["id"]] = d
+            key = host_of(d.get("seed_url") or "") or d.get("seed_url") or d["id"]
+            newest[key] = d
+            if full_catalog_scan(d):
+                newest_full[key] = d
+    newest = {**newest, **newest_full}
     issues = m.state.list_issues(list(newest.values()))
     open_fps = {i["fingerprint"] for i in issues if str(i["status"]).lower() in OPEN_STATUSES}
     by_host: dict[str, dict[str, int]] = {}

@@ -21,18 +21,41 @@ export interface FixSnippet {
 
 export interface ScanResult {
   phase?: string
+  /** The scan policy as it ran: which catalog checks it enabled and which it left out. */
+  policy?: {
+    id: string; name: string; group: string; builtin: boolean; full: boolean
+    checks: string[]; excluded: string[]; catalog_size: number
+  } | null
   /** Technologies detected from the scan's own responses. */
   stack?: StackTech[]
   // Sub-phase progress within `phase`. The crawl and the active pass each run for
   // most of a scan, so without these the bar has nothing to move on.
   phase_done?: number
   phase_total?: number
+  /** A waiting scan: when its window opens (ISO), and the window in words. */
+  not_before?: string
+  window?: string
+  /** Seconds left in the phase, extrapolated and never past the deadline. */
+  eta_seconds?: number
+  /** When the scan's probing time limit falls (ISO). */
+  deadline_at?: string
+  /** The speed and limits the scan ran with; `set` holds the ones it was given. */
+  speed?: {
+    concurrency: number; browser_concurrency: number; time_limit_seconds: number
+    request_budget: number; rate_limit_rps: number | null; set: ScanSpeed
+  }
   authenticated?: boolean | null
+  /** How each other account (personas) signed in for the access-control checks. */
+  identities?: IdentityOutcome[]
   pages_crawled?: number
   /** Inputs the crawl found. */
   injectable_inputs?: number
   /** Inputs the active pass tested, of those it set out to test (after the cap). */
   inputs_tested?: number
+  /** Inputs the active pass did not finish, as [endpoint, location, name]. */
+  inputs_untested?: [string, string, string][]
+  /** How far each detection pass got. */
+  passes?: { pass: string; state: string; unit: string; done: number; total: number }[]
   inputs_total?: number
   skipped_out_of_scope?: number
   findings?: number
@@ -84,6 +107,8 @@ export interface Scan {
   dynamic?: boolean
   allow_destructive?: boolean
   profile?: string
+  /** The scan policy's display name. */
+  policy_name?: string | null
   started_at: string | null
   finished_at: string | null
   result: ScanResult | null
@@ -94,6 +119,12 @@ export interface Scan {
   workspace_id?: string | null
   asset_id?: string | null
   rate_limit_rps?: number | null
+  speed?: ScanSpeed | null
+  window?: ScanWindow | null
+  /** For a retest: the scan whose open findings it re-ran. */
+  retest_of?: string | null
+  /** For a continuation: the stopped scan whose untested work it carries on. */
+  continues?: string | null
   exclude_paths?: string[]
   /** The saved target this scan was started from, if any. */
   saved_target_id?: string | null
@@ -275,8 +306,12 @@ export interface Target {
   active: boolean
   dynamic: boolean
   profile: string
+  /** The scan policy's display name. */
+  policy_name?: string | null
   allow_destructive: boolean
   rate_limit_rps?: number | null
+  speed?: ScanSpeed | null
+  window?: ScanWindow | null
   exclude_paths: string[]
   /** Which credentials are stored — never the secrets. */
   auth_kinds: string[]
@@ -302,6 +337,8 @@ export interface Target {
   additional_origins?: string[]
   created_at: string | null
   updated_at: string | null
+  sign_in_profile_id?: string | null
+  sign_in_profile_name?: string | null
 }
 
 export interface TargetBody {
@@ -316,8 +353,10 @@ export interface TargetBody {
   max_pages: number
   active: boolean
   dynamic: boolean
-  profile: 'light' | 'deep'
+  profile: string
   rate_limit_rps?: number
+  speed?: ScanSpeed | null
+  window?: ScanWindow | null
   exclude_paths?: string[]
   auth_headers?: Record<string, string> | null
   /** A fixed credential carried in the URL or a cookie instead of a header. */
@@ -329,11 +368,15 @@ export interface TargetBody {
   /** A second, lower-privilege identity: enables the BOLA/IDOR and privilege
    *  escalation checks, which cannot be judged from one identity. */
   secondary_login?: LoginConfig | null
+  /** Other accounts for the access-control checks (never returned by the API). */
+  personas?: PersonaBody[] | null
   api_definition?: ApiDefinitionBody | null
   site_type?: SiteType
   endpoint_filter?: EndpointSelector[]
   workspace_id?: string
   override_verification?: boolean
+  /** Sign in with this sign-in profile instead of credentials given here. */
+  sign_in_profile?: string | null
 }
 
 /** Partial update. A credential key that is present replaces it (null removes it). */
@@ -341,13 +384,15 @@ export type TargetPatch = Partial<Omit<TargetBody, 'api_definition' | 'confirm' 
   confirm?: boolean
   /** null clears the target's rate limit. */
   rate_limit_rps?: number | null
+  speed?: ScanSpeed | null
+  window?: ScanWindow | null
 }
 
 export interface TargetScanBody {
   api_definition?: ApiDefinitionBody
   /** Narrow (or, as [], widen back to all) the operations for this one scan. */
   endpoint_filter?: EndpointSelector[]
-  profile?: 'light' | 'deep'
+  profile?: string
   override_verification?: boolean
 }
 
@@ -378,6 +423,8 @@ export interface ScanPrefill {
   authorized_by?: string
   workspace_id?: string | null
   rate_limit_rps?: number | null
+  speed?: ScanSpeed | null
+  window?: ScanWindow | null
   exclude_paths?: string[]
   /** Origins to fill in. The authorization tick is still the operator's. */
   additional_origins?: string[]
@@ -898,8 +945,12 @@ export interface Schedule {
   active: boolean
   dynamic: boolean
   profile: string
+  /** The scan policy's display name. */
+  policy_name?: string | null
   allow_destructive?: boolean
   rate_limit_rps?: number | null
+  speed?: ScanSpeed | null
+  window?: ScanWindow | null
   exclude_paths?: string[]
   authorized_by: string
   owner: string | null
@@ -921,17 +972,38 @@ export interface ScheduleBody {
   max_pages?: number
   active?: boolean
   dynamic?: boolean
-  profile?: 'light' | 'deep'
+  profile?: string
   workspace_id?: string
   allow_destructive?: boolean
   rate_limit_rps?: number
+  speed?: ScanSpeed | null
+  window?: ScanWindow | null
   exclude_paths?: string[]
 }
 
 export type SchedulePatch = Partial<Pick<Schedule,
   'enabled' | 'cron' | 'interval_seconds' | 'max_depth' | 'max_pages' | 'active' | 'dynamic' | 'workspace_id'
-  | 'allow_destructive' | 'rate_limit_rps' | 'exclude_paths'>> & {
-  profile?: 'light' | 'deep'
+  | 'allow_destructive' | 'rate_limit_rps' | 'exclude_paths' | 'speed'>> & {
+  profile?: string
+}
+
+/** Another account the IDOR and privilege-escalation checks compare with the main one. */
+export interface PersonaBody {
+  label: string
+  /** lower: less privilege than the main account; peer: another user at its level. */
+  level: 'lower' | 'peer'
+  login?: LoginConfig | null
+  auth_headers?: Record<string, string> | null
+  /** May see the main account's data (a teammate): not asked for its objects. */
+  shares_data?: boolean
+}
+
+/** How each other account signed in during a scan (result.identities). */
+export interface IdentityOutcome {
+  label: string
+  level: 'lower' | 'peer'
+  signed_in: boolean
+  detail: string
 }
 
 export interface LoginConfig {
@@ -957,6 +1029,13 @@ export interface LoginConfig {
   /** A browser session a person logged into: a session file, or localStorage copied
    *  from the console. A live credential — never returned by the API. */
   browser_state?: string | null
+  /** Authenticator secret for a login that asks for a one-time code (never returned). */
+  totp_secret?: string | null
+  totp_field?: string | null
+  /** Text only a signed-out page shows, or a /regex/. */
+  signed_out_contains?: string | null
+  /** A path or URL a signed-out request is redirected to. */
+  signed_out_redirect?: string | null
 }
 
 export interface ComplianceControl {
@@ -1024,17 +1103,23 @@ export interface QuickScanBody {
   auth_query?: Record<string, string> | null
   auth_cookies?: Record<string, string> | null
   login?: LoginConfig | null
-  profile?: 'light' | 'deep'
+  profile?: string
   workspace_id?: string
   rate_limit_rps?: number
+  speed?: ScanSpeed | null
+  window?: ScanWindow | null
   override_verification?: boolean
   exclude_paths?: string[]
   oauth?: OAuthConfig | null
   dynamic_token?: DynamicTokenConfig | null
   secondary_login?: LoginConfig | null
+  /** Other accounts for the access-control checks (never returned by the API). */
+  personas?: PersonaBody[] | null
   api_definition?: ApiDefinitionBody | null
   site_type?: SiteType
   endpoint_filter?: EndpointSelector[]
+  /** Sign in with this sign-in profile instead of credentials given here. */
+  sign_in_profile?: string | null
 }
 
 export const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'] as const
@@ -1403,6 +1488,215 @@ export interface CampaignBody {
   max_pages?: number
   active?: boolean
   dynamic?: boolean
+  /** Scan policy id for every scan in the group. */
+  profile?: string
   rate_limit_rps?: number | null
+  speed?: ScanSpeed | null
+  window?: ScanWindow | null
   workspace_id?: string | null
+  /** Sign in with this sign-in profile instead of credentials given here. */
+  sign_in_profile?: string | null
+}
+
+
+// ---- scan policies: which checks a scan runs (GET /checks, /policies)
+export type PolicyGroup = 'general' | 'focused' | 'compliance' | 'custom'
+
+export interface CheckEntry {
+  id: string
+  name: string
+  /** passive | site | flow | active | post-scan */
+  stages: string[]
+  /** passive | safe | intrusive | destructive */
+  risk: string
+  owasp: string
+  owasp_category: string
+  cwes: string[]
+  severity: string
+  /** vulnerability | hardening | note */
+  kind: string
+  /** destructive | oast | browser | second-identity | login | api-definition */
+  needs: string[]
+  site_types: string[]
+  summary: string
+}
+
+/** Which discovered inputs the active pass attacks; null fields keep full coverage. */
+export interface AttackSettings {
+  locations?: string[] | null
+  max_inputs_per_page?: number | null
+  route_samples?: number | null
+  header_endpoints?: number | null
+}
+
+export interface PolicyUsage {
+  targets: { id: string; name: string }[]
+  schedules: { id: string; seed_url: string }[]
+}
+
+export interface ScanPolicy {
+  id: string
+  name: string
+  description: string
+  group: PolicyGroup
+  builtin: boolean
+  checks: string[]
+  check_count: number
+  catalog_size: number
+  base: string | null
+  include_new: boolean
+  attack: AttackSettings | null
+  created_by: string | null
+  created_at: string | null
+  updated_at: string | null
+  used_by: PolicyUsage | null
+}
+
+export interface PolicyBody {
+  name: string
+  description?: string
+  base?: string | null
+  checks?: string[]
+  include_new?: boolean
+  attack?: AttackSettings | null
+}
+
+export type PolicyPatch = Partial<Pick<PolicyBody, 'name' | 'description' | 'checks' | 'include_new' | 'attack'>>
+
+
+// ---- speed and limits: how fast a scan works and how long it may run
+export interface ScanSpeed {
+  /** Active-pass tests run at once (1-8). */
+  concurrency?: number
+  /** Pages the browser checks load at once (1-8). */
+  browser_concurrency?: number
+  time_limit_minutes?: number
+  request_budget?: number
+}
+
+export interface ScanLimits {
+  concurrency_default: number
+  browser_concurrency_default: number
+  concurrency_max: number
+  time_limit_minutes_default: number
+  time_limit_minutes_max: number
+  request_budget_default: number
+  request_budget_max: number
+}
+
+// ---- the pre-scan sign-in check (POST /sign-in-check)
+export interface SignInView {
+  status: number; title: string; bytes: number; login_form: boolean
+  /** Where a redirect sends the visitor. */
+  redirect?: string | null
+}
+export interface SignInCheck {
+  signed_in: boolean | null
+  detail: string | null
+  page: string
+  signed_in_view: SignInView | null
+  anonymous_view: SignInView | null
+  distinguishable: boolean
+  similarity: number | null
+  sign_out_signals: string[]
+  verdict: string
+  /** How each other account signed in. */
+  identities?: IdentityOutcome[]
+}
+
+/** When a target may be scanned (days 0 = Monday; HH:MM local; end <= start = overnight). */
+export interface ScanWindow {
+  days: number[]
+  start: string
+  end: string
+  timezone: string
+  continue_next: boolean
+}
+
+// ---- the discovery workspace (GET /discovery)
+export interface DiscoveredHost {
+  host: string
+  root: string
+  sources: string[]
+  addresses: string[]
+  cname: string[]
+  first_seen: string | null
+  last_seen: string | null
+  status: 'new' | 'ignored'
+  note: string
+  score: number
+  band: 'high' | 'medium' | 'low'
+  reasons: string[]
+  is_target: boolean
+  last_scanned: string | null
+  /** What its home page showed when discovery fetched it: only ever an authorized host. */
+  answer: DiscoveryAnswer | null
+}
+
+export interface DiscoveryAnswer {
+  answered: boolean
+  checked_at: string
+  url: string
+  status?: number
+  title?: string
+  server?: string
+  sign_in_form?: boolean
+  default_page?: boolean
+  listing?: boolean
+  plain_http_only?: boolean
+  error?: string
+}
+
+export interface DiscoverySettings {
+  seeds: string[]
+  exclusions: string[]
+  include_targets: boolean
+  /** Fetch the home page of hosts already authorized for scanning, once per run. */
+  check_authorized: boolean
+  updated_by?: string | null
+  updated_at?: string | null
+}
+
+export interface DiscoveryRun {
+  state: 'running' | 'done' | 'interrupted'
+  started_at: string
+  finished_at?: string
+  roots: string[]
+  certificate_logs: boolean
+  hosts: number
+  new_hosts: number
+  /** Authorized hosts whose home page was fetched. */
+  checked?: number
+  errors: string[]
+}
+
+export interface DiscoveryView {
+  settings: DiscoverySettings
+  certificate_logs: boolean
+  roots: string[]
+  run: DiscoveryRun | null
+  hosts: DiscoveredHost[]
+}
+
+// ---- sign-in profiles: one login for several targets (GET /sign-in-profiles)
+export interface SignInProfile {
+  id: string
+  name: string
+  description: string
+  hosts: string[]
+  auth_kinds: string[]
+  summary: { kinds?: string[]; login_url?: string; username?: string; browser?: boolean
+    mode?: string; has_totp?: boolean; header_names?: string[]; token_url?: string }
+  created_by: string | null
+  created_at: string | null
+  updated_at: string | null
+  used_by: { id: string; name: string }[]
+}
+
+export interface SignInProfileBody {
+  name: string
+  description?: string
+  hosts: string[]
+  login?: LoginConfig | null
+  auth_headers?: Record<string, string> | null
 }
