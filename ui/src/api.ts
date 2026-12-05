@@ -309,6 +309,8 @@ export const api = {
   rerunScan: (id: string) => req<Scan>(`/scans/${id}/rerun`, { method: 'POST' }),
   /** Carry on a stopped scan: the inputs it did not reach, on the pages it found. */
   continueScan: (id: string) => req<Scan>(`/scans/${id}/continue`, { method: 'POST' }),
+  /** Crawl everything again, attack only pages new or changed since this scan. */
+  incrementalScan: (id: string) => req<Scan>(`/scans/${id}/incremental`, { method: 'POST' }),
   /** Re-run only the checks of this scan's open findings, on their pages and inputs. */
   retestScan: (id: string, body: { allow_destructive?: boolean; speed?: ScanSpeed | null } = {}) =>
     req<Scan>(`/scans/${id}/retest`, json('POST', body)),

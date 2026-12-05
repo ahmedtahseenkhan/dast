@@ -21,7 +21,7 @@ Legend: ✅ done · 🔨 in progress · ⬜ not started · ⏸ needs a decision
 | 5 | Authentication: verify, TOTP, personas, shared profiles | ✅ | Check sign-in, TOTP, sign-out signals, shared sign-in profiles, personas (up to five other accounts) |
 | 6 | Scan time window | ✅ | Waits for the window, stops at close, continues in the next |
 | 7 | Discovery workspace plus exposure score | ✅ | Passive for every host; one home-page request for hosts already authorized (decided 2026-12-05) |
-| 8 | Changed-pages incremental scan | ⬜ | Later |
+| 8 | Changed-pages incremental scan | ✅ | Opt-in "Scan changed pages": full crawl and passive checks, active pass on new or changed pages only; carried findings never called fixed |
 
 ---
 
@@ -319,9 +319,14 @@ client's own timeout decides how long the job waits.
       scanned, open issues from scans the caller can see. Deterministic and passive.
 - [x] Discovery page: settings, runs, ranked table with the reasons on click, Scan (opens
       New scan pre-filled, with its own attestation), Ignore and Restore, CSV.
-- [ ] Certificate organisation-name and reverse-IP sources: not built. Both find hosts
-      outside the seed domains, which raises the same question as below about whose
-      hosts they are.
+- [x] Certificate organisation names (2026-12-05): with certificate logs on, the
+      organisation names in the settings are searched for in crt.sh (certificates whose
+      subject names the organisation), finding hosts under its other domains. Off with the
+      switch: the name never leaves.
+- [x] Reverse DNS (2026-12-05): the PTR names of every address found, DNS only, kept only
+      under domains discovery already knows. No third-party reverse-IP service: it would
+      be sent the organisation's addresses and mostly answers with strangers on shared
+      hosting. Tests stub reverse DNS like the other lookups (no live DNS in the suite).
 - [x] **Light request, authorized hosts only** (decided 2026-12-05: of keeping it
       passive, requesting only attested hosts, or bulk attestation, the middle one).
       A host already authorized for scanning, on a scheme its scope rules allow, gets one
@@ -346,8 +351,26 @@ falls back to HTTP where scope allows; what a page showed scores with its reason
 
 ## 8. Changed-pages incremental scan
 
-- [ ] Fingerprint pages against the previous scan; test new or changed inputs only.
-- [ ] Inherited verdicts labelled as inherited.
+- [x] (2026-12-05) "Scan changed pages" on a finished whole scan (`POST /scans/{id}/incremental`,
+      `scans.incremental_of`, migration `7c4f2a9e1b38`). The whole site is crawled and
+      passively and site-checked as usual; the active pass leaves out the inputs of pages
+      whose input signature (the method, location and name of each input on the page) is
+      the same as in the scan compared with. Left-out inputs are counted
+      (`inputs_unchanged`) and recorded, so the diff never calls a finding there fixed.
+- [x] Carried findings: the compared scan's open findings on unchanged pages are listed as
+      carried, not re-tested, on the scan page and in the coverage notes.
+- [x] Like a retest: compared with the scan it carries on, never a later scan's baseline,
+      never a host's "newest full scan" (continuations were also missing from that rule;
+      fixed in the same change).
+- [x] Stated limit, in every such scan's coverage notes: code that changed behind the same
+      inputs is not re-tested, so full scans still need to run.
+- [x] Proof on a local app that changes between scans (v1: two reflected inputs; v2: a new
+      page and a changed one): v1 full found 2; v2 changed-pages found the new page's and
+      the changed page's, carried the third, called nothing fixed, 7 inputs attacked and
+      17 requests; v2 full found the same 3 with 14 inputs and 26 requests.
+
+Tests: `tests/test_incremental_scan.py` (3, one a whole baseline, changed-pages and later
+scan sequence).
 
 Personas on a real target, Juice Shop, 2026-12-05: an API scan (access-control policy) of
 `GET /rest/basket/{id}` signed in as admin, with Juice Shop's user jim as a peer persona and

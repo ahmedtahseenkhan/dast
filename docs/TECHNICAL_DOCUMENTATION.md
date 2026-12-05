@@ -346,7 +346,10 @@ page per run (`check_authorized` in `PUT /discovery/settings`, on by default;
 first then plain HTTP, no redirects followed. What it showed (status, title, Server
 header, a sign-in form, a default server page, a directory listing, plain HTTP only) is
 kept on the host (`discovered_hosts.answer`) and adds reasons to the score. Every other
-host is never sent anything. `POST /discovery/authorize` (hosts, scheme, `authorized_by`,
+host is never sent anything. With certificate logs on, the settings' `organisations` (subject organisation names) are
+searched for in crt.sh, finding hosts under other domains the organisation owns; the
+addresses of hosts found are looked up in reverse DNS (DNS only), keeping names under known
+domains. `POST /discovery/authorize` (hosts, scheme, `authorized_by`,
 `confirm`) authorizes hosts on the list for scanning, each through the same function as
 creating a target (scope rule, attestation, egress policy, ownership verification) and
 each with its own outcome; newly authorized hosts get their home page fetched at once.
@@ -431,6 +434,16 @@ page that answers 4xx/5xx to a signed-in visitor and suggests the page the login
 on. A one-time-code field is recognised by whole words (`otp`, `mfa`, `2fa`, `totp` as
 tokens after camelCase is split, `scanner/http_engine/otp.py`), never by letters inside a
 word, and a neighbouring form control is never read as a field's label.
+
+**Changed pages only.** `POST /scans/{id}/incremental` starts a scan with the same target,
+settings, login and window (`scans.incremental_of`). Its crawl and its passive, site and
+flow checks run as usual; after the crawl, each page's input signature (a hash of the
+method, location and name of its inputs, `AppState.page_signatures`) is compared with the
+compared scan's saved inputs, and the active pass leaves out the inputs of unchanged pages
+(`detection.attack.SCAN_UNCHANGED`; counted as `inputs_unchanged`, recorded in
+`inputs_left_out`). `result.incremental` lists new, changed and gone pages and the open
+findings carried from unchanged pages. Like a retest it is judged against the scan it
+carries on and is never another scan's baseline or a host's newest full scan.
 
 **Speed and limits.** A scan, saved target, schedule or group scan may carry a
 `speed` object: `concurrency` (active-pass tests in flight, 1-8), `browser_concurrency`

@@ -22,6 +22,7 @@ from difflib import SequenceMatcher
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..attack import limited
 from ..cvss import FULL_COMPROMISE
 from ..engine import Finding, Severity
 from ..payloads.sqli import (
@@ -206,7 +207,7 @@ class SqlInjectionCheck(ActiveCheck):
         marker_a = "dqa" + uuid.uuid4().hex[:6]
         marker_b = "dqb" + uuid.uuid4().hex[:6]
         needle = marker_a + marker_b  # only forms if the DB concatenated the markers
-        payloads = union_payloads(marker_a, marker_b)
+        payloads = limited(union_payloads(marker_a, marker_b))
         filtered = False
         for payload in payloads:
             r = await prober.send(mutate(inp, payload, marker=needle))
@@ -232,7 +233,7 @@ class SqlInjectionCheck(ActiveCheck):
         delay = TIME_DELAY_SECONDS
         threshold = base_ms + delay * 1000 * 0.7
         fast_ceiling = base_ms + delay * 1000 * 0.5
-        for index, payload in enumerate(time_payloads(delay)):
+        for index, payload in enumerate(limited(time_payloads(delay))):
             r = await prober.send(mutate(inp, payload))
             if not r.ok or r.transaction is None or r.transaction.elapsed_ms < threshold:
                 continue
@@ -309,7 +310,7 @@ class SqlInjectionCheck(ActiveCheck):
 
     async def _boolean_based(self, inp, prober, base_value, base_text):  # type: ignore[no-untyped-def]
         base_norm = _norm(base_text, base_value)
-        for true_suffix, false_suffix in BOOLEAN_PAIRS:
+        for true_suffix, false_suffix in limited(BOOLEAN_PAIRS):
             diff, evidence, _ = await self._differential(
                 inp, prober, base_norm, base_value, true_suffix, false_suffix
             )

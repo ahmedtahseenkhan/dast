@@ -43,6 +43,10 @@ class DiscoverySettingsIn(BaseModel):
                                   description="Hosts or patterns to skip, e.g. *.dev.example.com.")
     include_targets: bool = Field(
         default=True, description="Also look up the domains of saved targets and scanned hosts.")
+    organisations: list[str] = Field(
+        default_factory=list, max_length=20,
+        description="Organisation names as certificates state them (e.g. Example Ltd), "
+                    "searched for in public certificate logs while that switch is on.")
     check_authorized: bool = Field(
         default=True, description="Fetch the home page of each discovered host already "
                                   "authorized for scanning, once per run, to rank it. "
@@ -93,6 +97,7 @@ async def put_discovery_settings(payload: DiscoverySettingsIn, request: Request)
     return discovery.save_settings(m.state, seeds=payload.seeds, exclusions=payload.exclusions,
                                    include_targets=payload.include_targets,
                                    check_authorized=payload.check_authorized,
+                                   organisations=payload.organisations,
                                    actor=caller["id"])
 
 

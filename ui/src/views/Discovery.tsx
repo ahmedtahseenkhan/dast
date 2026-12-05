@@ -25,6 +25,7 @@ export function Discovery() {
   const [exclusions, setExclusions] = useState('')
   const [includeTargets, setIncludeTargets] = useState(true)
   const [checkAuthorized, setCheckAuthorized] = useState(true)
+  const [orgs, setOrgs] = useState('')
   const [q, setQ] = useState('')
   const [band, setBand] = useState('')
   const [showIgnored, setShowIgnored] = useState(false)
@@ -49,6 +50,7 @@ export function Discovery() {
         setExclusions(v.settings.exclusions.join('\n'))
         setIncludeTargets(v.settings.include_targets)
         setCheckAuthorized(v.settings.check_authorized)
+        setOrgs((v.settings.organisations ?? []).join('\n'))
       }
     } catch (e) { setErr(errText(e)) }
   }
@@ -71,7 +73,7 @@ export function Discovery() {
     try {
       await api.saveDiscoverySettings({ seeds: seeds.split(/[\s,]+/).filter(Boolean),
         exclusions: exclusions.split(/[\s,]+/).filter(Boolean), include_targets: includeTargets,
-        check_authorized: checkAuthorized })
+        check_authorized: checkAuthorized, organisations: orgs.split('\n').map((o) => o.trim()).filter(Boolean) })
       await load(true)
       setOk('Saved.')
     } catch (e) { setErr(errText(e)) } finally { setBusy(false) }
@@ -126,6 +128,11 @@ export function Discovery() {
                 style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }} onChange={(e) => setSeeds(e.target.value)} />
             </div>
             <div style={{ flex: '1 1 220px' }}>
+              <label className="fld" htmlFor="disc-orgs">Organisation names (on certificates)</label>
+              <textarea id="disc-orgs" rows={4} value={orgs} disabled={!canEdit} placeholder={'Example Ltd\nExample Holdings Inc'}
+                onChange={(e) => setOrgs(e.target.value)} />
+            </div>
+            <div style={{ flex: '1 1 220px' }}>
               <label className="fld" htmlFor="disc-excl">Skip</label>
               <textarea id="disc-excl" rows={4} value={exclusions} disabled={!canEdit} placeholder={'*.dev.example.com\nlegacy.example.com'}
                 style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }} onChange={(e) => setExclusions(e.target.value)} />
@@ -139,6 +146,9 @@ export function Discovery() {
             <input type="checkbox" checked={checkAuthorized} disabled={!canEdit} onChange={(e) => setCheckAuthorized(e.target.checked)} />
             Fetch the home page of hosts already authorized for scanning (one request each per run)
           </label>
+          <p className="hint" style={{ margin: '6px 0 0' }}>Organisation names find hosts under your other domains, from certificates that
+            name you; they are sent to public certificate logs only while that lookup is on. The addresses of hosts found are also
+            looked up in reverse DNS, keeping names under your domains.</p>
           {canEdit && <div style={{ marginTop: 12 }}><button type="button" className="ghost sm" disabled={busy} onClick={save}>Save</button></div>}
         </Card>
         <Card title="Runs" right={canEdit && (

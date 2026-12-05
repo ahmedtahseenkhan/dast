@@ -9,6 +9,11 @@ names with no address and no CNAME are not recorded.
 Sending the domain to the certificate logs is governed by the same switch as the
 report's related-hosts lookup (api/related_hosts.py): with it off, only DNS is used.
 
+With certificate logs on, ``organisations`` (subject organisation names, e.g. "Example
+Ltd") are also searched for in them: certificates naming the organisation find hosts
+under other domains it owns. And the addresses of every host found are looked up in
+reverse DNS (DNS only), keeping the names under domains discovery already knows.
+
 A discovered host someone has already authorized for scanning (and whose scope rules
 allow its home page) gets one GET of that page per run, when ``check_authorized`` is on
 (the default): what it shows feeds the exposure score (reports/exposure.py). Every
@@ -34,6 +39,9 @@ ROOT_TIMEOUT_S = 90.0
 _CNAME_CONCURRENCY = 20
 #: Home pages of authorized hosts fetched at once during a run.
 _CHECK_CONCURRENCY = 5
+#: Hosts kept from one organisation search, and addresses looked up in reverse DNS.
+_MAX_ORG_HOSTS = 500
+_MAX_REVERSE = 200
 
 
 def settings(st: Any) -> dict[str, Any]:
@@ -44,14 +52,18 @@ def settings(st: Any) -> dict[str, Any]:
         "exclusions": list(value.get("exclusions") or []),
         "include_targets": bool(value.get("include_targets", True)),
         "check_authorized": bool(value.get("check_authorized", True)),
+        "organisations": list(value.get("organisations") or []),
         "updated_by": row.get("updated_by"), "updated_at": row.get("updated_at"),
     }
 
 
 def save_settings(st: Any, *, seeds: list[str], exclusions: list[str],
                   include_targets: bool, actor: str,
-                  check_authorized: bool = True) -> dict[str, Any]:
+                  check_authorized: bool = True,
+                  organisations: list[str] | None = None) -> dict[str, Any]:
     st.repo.set_setting(SETTING_KEY, {
+        "organisations": sorted({" ".join(o.split()) for o in organisations or []
+                                 if o.strip()}),
         "seeds": sorted({s.strip().lower().strip(".") for s in seeds if s.strip()}),
         "exclusions": sorted({e.strip().lower() for e in exclusions if e.strip()}),
         "include_targets": include_targets,
@@ -90,6 +102,9 @@ async def run(
     discover: Callable[..., Awaitable[Any]] | None = None,
     resolve_cname: Callable[[str], Awaitable[list[str] | None]] | None = None,
     fetch_home: Callable[[str], Awaitable[dict | None]] | None = None,
+    org_lookup: Callable[[str], Awaitable[list[str]]] | None = None,
+    reverse_lookup: Callable[[str], Awaitable[list[str]]] | None = None,
+    resolve_addresses: Callable[[str], Awaitable[tuple[str, ...]]] | None = None,
     actor: str | None = None,
 ) -> dict[str, Any]:
     """One discovery run over every root; records hosts and the run's outcome.
@@ -107,6 +122,12 @@ async def run(
     started = _dt.now(UTC)
     if fetch_home is None:
         fetch_home = st.fetch_discovered_home
+    if org_lookup is None:
+        from recon.discovery import fetch_crtsh_organisation as org_lookup
+    if reverse_lookup is None:
+        from recon.discovery import reverse_names as reverse_lookup
+    if resolve_addresses is None:
+        from recon.discovery import resolve_host as resolve_addresses
     status: dict[str, Any] = {"started_at": started.isoformat(), "state": "running",
                               "roots": roots(st), "certificate_logs": ct, "errors": [],
                               "hosts": 0, "new_hosts": 0, "checked": 0, "actor": actor}
@@ -145,6 +166,45 @@ async def run(
             status["new_hosts"] += found.host not in known
             known.add(found.host)
             seen.append(found.host)
+    async def record(hosts: list[str], root_of: Callable[[str], str], source: str) -> None:
+        hosts = [h for h in dict.fromkeys(hosts)
+                 if h not in seen and not excluded(h, cfg["exclusions"])]
+        addresses = await asyncio.gather(*(resolve_addresses(h) for h in hosts))
+        chains = await asyncio.gather(*(cname_of(h) for h in hosts))
+        for host, found, chain in zip(hosts, addresses, chains, strict=True):
+            if not found and not chain:
+                continue
+            st.repo.upsert_discovered(host, root=root_of(host), source=source,
+                                      addresses=list(found), cname=chain)
+            status["hosts"] += 1
+            status["new_hosts"] += host not in known
+            known.add(host)
+            seen.append(host)
+
+    from recon.psl import registrable_domain
+
+    if ct:
+        for org in cfg["organisations"]:
+            try:
+                names = await asyncio.wait_for(org_lookup(org), timeout=ROOT_TIMEOUT_S)
+            except TimeoutError:
+                status["errors"].append(f"organisation {org!r}: no answer within "
+                                        f"{int(ROOT_TIMEOUT_S)}s")
+                continue
+            except Exception as exc:  # noqa: BLE001 — one search must not stop the run
+                status["errors"].append(f"organisation {org!r}: {type(exc).__name__}")
+                continue
+            await record(list(names)[:_MAX_ORG_HOSTS], registrable_domain,
+                         f"certificate organisation ({org})")
+
+    # Reverse DNS of every address found: names under domains discovery already knows.
+    domains = {registrable_domain(h) for h in seen} | set(status["roots"])
+    addresses = list(dict.fromkeys(
+        a for h in st.repo.list_discovered() if h["host"] in seen for a in h["addresses"]))
+    ptr = await asyncio.gather(*(reverse_lookup(a) for a in addresses[:_MAX_REVERSE]))
+    named = [n for names in ptr for n in names if registrable_domain(n) in domains]
+    await record(named, registrable_domain, "reverse DNS")
+
     if cfg["check_authorized"]:
         status["checked"] = await check_homes(st, seen, fetch_home)
     status.update(state="done", finished_at=_dt.now(UTC).isoformat())

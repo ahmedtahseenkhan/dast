@@ -138,6 +138,12 @@ export function ScanDetail() {
               only their checks, pages and inputs, with that scan's settings and login.
             </p>
           )}
+          {scan.incremental_of && (
+            <p className="hint" style={{ marginTop: 2 }}>
+              Changed pages only, compared with <Link to={`/scans/${scan.incremental_of}`}>an earlier scan</Link>:
+              the whole site crawled and passively checked; only new or changed pages attacked.
+            </p>
+          )}
           {(scan.api_definition || scan.saved_target_id) && (
             <p className="hint" style={{ marginTop: 2 }}>
               {scan.api_definition && <>API definition: {definitionLabel(scan.api_definition)}
@@ -182,6 +188,14 @@ export function ScanDetail() {
                 <button className="ghost sm" title="Test what this scan did not reach, with the same settings and login"
                   onClick={() => api.continueScan(id).then((n) => nav(`/scans/${n.id}`)).catch(fail)}>
                   <Icon.rerun /> Continue
+                </button>
+              )}
+              {!scan.retest_of && !scan.continues && ['completed', 'stopped'].includes(scan.status)
+                && (r?.pages_crawled ?? 0) > 0 && (
+                <button className="ghost sm"
+                  title="Crawl the whole site again but attack only pages that are new or whose inputs changed since this scan. Findings on unchanged pages are carried, not re-tested."
+                  onClick={() => api.incrementalScan(id).then((n) => nav(`/scans/${n.id}`)).catch(fail)}>
+                  <Icon.rerun /> Scan changed pages
                 </button>
               )}
               {!scan.retest_of && (
@@ -280,6 +294,7 @@ export function ScanDetail() {
       )}
 
       {!running && <CoveragePanel scan={scan} />}
+      {!running && scan.result?.incremental && <IncrementalPanel inc={scan.result.incremental} />}
       {!running && <RelatedHostsPanel scan={scan} />}
 
       {!running && (
@@ -1500,3 +1515,44 @@ function FindingLinks({ f }: { f: Finding }) {
     </div>
   )
 }
+
+
+/** What a changed-pages-only scan found changed, and the earlier findings it carried. */
+function IncrementalPanel({ inc }: { inc: NonNullable<NonNullable<Scan['result']>['incremental']> }) {
+  const path = (u: string) => { try { return new URL(u).pathname } catch { return u } }
+  const list = (label: string, pages: string[], count: number) => (
+    <div>
+      <div className="section-label" style={{ marginTop: 0 }}>{label} ({count})</div>
+      {pages.length ? (
+        <ul className="mono" style={{ margin: '4px 0 0', paddingLeft: 16, fontSize: 12 }}>
+          {pages.slice(0, 10).map((p) => <li key={p}>{path(p)}</li>)}
+          {count > 10 && <li className="muted">and {count - 10} more</li>}
+        </ul>
+      ) : <p className="muted" style={{ margin: '4px 0 0', fontSize: 12.5 }}>none</p>}
+    </div>
+  )
+  return (
+    <Card title={<>Changed since <Link to={`/scans/${inc.of}`}>the scan compared with</Link></>} right={
+      <span className="count">{inc.unchanged_pages} of {inc.pages} pages unchanged</span>
+    }>
+      <div className="row row-wrap" style={{ gap: 28, alignItems: 'flex-start' }}>
+        {list('Attacked: new pages', inc.new_pages, inc.counts.new)}
+        {list('Attacked: changed pages', inc.changed_pages, inc.counts.changed)}
+        {list('Gone', inc.gone_pages, inc.counts.gone)}
+      </div>
+      {inc.carried_findings.length > 0 && (
+        <>
+          <div className="section-label">Carried, not re-tested ({inc.carried_findings.length})</div>
+          <p className="hint" style={{ marginTop: 2 }}>Open findings of the scan compared with, on pages that did not change.
+            This scan did not attack them, so it never calls them fixed.</p>
+          <ul style={{ margin: '4px 0 0', paddingLeft: 16, fontSize: 13 }}>
+            {inc.carried_findings.slice(0, 20).map((f) => (
+              <li key={f.fingerprint}>{f.title} <span className="mono muted" style={{ fontSize: 12 }}>{path(f.url)} · {f.param}</span></li>
+            ))}
+          </ul>
+        </>
+      )}
+    </Card>
+  )
+}
+

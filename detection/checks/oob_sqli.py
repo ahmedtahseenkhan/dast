@@ -25,6 +25,7 @@ from oast import Oast
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..attack import limited
 from ..cvss import FULL_COMPROMISE
 from ..engine import Severity
 from ..payloads.sqli import oob_payloads
@@ -70,7 +71,7 @@ class OobSqlInjectionCheck(ActiveCheck):
         token, url = self._oast.new_probe()
         base = url.rsplit("/", 1)[0]
         host = urlsplit(url).netloc
-        for payload in oob_payloads(base, token, host):
+        for payload in limited(oob_payloads(base, token, host)):
             await prober.send(mutate(inp, payload))
 
         interactions = await await_callback(

@@ -37,6 +37,7 @@ from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint, r
 from scanner.transport import Prober, ProbeRequest, ScanStopped
 
 from .aggregation import normalize
+from .attack import SCAN_UNCHANGED
 from .attack import current as current_attack
 from .checks import (
     ActiveCheck,
@@ -217,6 +218,8 @@ class InputPlan:
     route_repeats: int = 0
     location_skipped: int = 0
     page_capped: int = 0
+    #: Inputs on pages a changed-pages-only scan found unchanged (detection/attack.py).
+    unchanged: int = 0
     #: (canonical endpoint, location, name) of every input left out, up to a cap.
     left_out: list[tuple[str, str, str]] = field(default_factory=list)
     left_out_overflow: bool = False
@@ -255,6 +258,7 @@ def _plan_inputs(inputs: list[InjectableInput]) -> InputPlan:
     matches the work actually done."""
     attack = current_attack()
     plan = InputPlan(kept=[])
+    unchanged = SCAN_UNCHANGED.get()
     wanted = attack.locations if attack is not None else None
 
     budget = (attack.header_endpoints if attack is not None and attack.header_endpoints
@@ -283,6 +287,10 @@ def _plan_inputs(inputs: list[InjectableInput]) -> InputPlan:
     per_page_limit = attack.max_inputs_per_page if attack is not None else None
     per_page: dict[tuple[str, str], int] = {}
     for index, inp in enumerate(inputs):
+        if unchanged and canonical_endpoint(inp.url) in unchanged:
+            plan.unchanged += 1
+            plan.skip(inp)
+            continue
         if wanted is not None and str(inp.location) not in wanted:
             plan.location_skipped += 1
             plan.skip(inp)
@@ -634,6 +642,7 @@ class LocalDetectionEngine:
             # out, by reason and by key, so a diff never calls those inputs fixed.
             "inputs_location_skipped": plan.location_skipped if plan else 0,
             "inputs_page_capped": plan.page_capped if plan else 0,
+            "inputs_unchanged": plan.unchanged if plan else 0,
             "inputs_left_out": [list(k) for k in plan.left_out] if plan else [],
             "inputs_left_out_overflow": bool(plan.left_out_overflow) if plan else False,
             # The active pass's unfinished inputs, by key (a continuation scan's work).

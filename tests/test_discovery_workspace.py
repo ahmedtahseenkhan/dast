@@ -271,3 +271,53 @@ def test_ownership_verification_still_applies_host_by_host(client: TestClient,
     result = resp.json()["results"][0]
     assert result["authorized"] is False and "verif" in result["reason"]
     assert not st.scope.is_authorized("app.example.com")
+
+
+# ----------------------------------------- organisation certificates and reverse DNS
+async def test_organisation_certificates_and_reverse_dns_add_hosts(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    state = AppState(audit_path=None)
+    discovery.save_settings(state, seeds=["example.com"], exclusions=["*.skip.example.org"],
+                            include_targets=False, check_authorized=False,
+                            organisations=["  Example   Ltd "], actor="t")
+    assert discovery.settings(state)["organisations"] == ["Example Ltd"]
+    monkeypatch.setattr(discovery.related_hosts, "lookup_setting",
+                        lambda st: {"enabled": True})  # certificate logs on
+    asked: list[str] = []
+
+    async def orgs(name: str) -> list[str]:
+        asked.append(name)
+        return ["shop.example.org", "a.skip.example.org"]
+
+    async def ptr(address: str) -> list[str]:
+        return {"93.184.216.34": ["mail.example.com", "edge.cdn-provider.net"]}.get(address, [])
+
+    async def addresses(host: str) -> tuple[str, ...]:
+        return ("93.184.216.99",)
+
+    found = {"example.com": [("www.example.com", ("93.184.216.34",))]}
+    status = await discovery.run(state, discover=_fake_discover(found, []),
+                                 resolve_cname=_no_cname, org_lookup=orgs,
+                                 reverse_lookup=ptr, resolve_addresses=addresses)
+    hosts = {h["host"]: h for h in state.repo.list_discovered()}
+    assert asked == ["Example Ltd"]
+    assert hosts["shop.example.org"]["root"] == "example.org"  # another domain it owns
+    assert "a.skip.example.org" not in hosts  # exclusions still apply
+    assert "certificate organisation (Example Ltd)" in hosts["shop.example.org"]["sources"]
+    assert "reverse DNS" in hosts["mail.example.com"]["sources"]  # under a known domain
+    assert "edge.cdn-provider.net" not in hosts  # a stranger's name is not kept
+    assert status["hosts"] == 3
+
+
+async def test_without_certificate_logs_no_organisation_is_sent(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    state = AppState(audit_path=None)
+    discovery.save_settings(state, seeds=["example.com"], exclusions=[], include_targets=False,
+                            check_authorized=False, organisations=["Example Ltd"], actor="t")
+    asked: list[str] = []
+
+    async def orgs(name: str) -> list[str]:
+        asked.append(name)
+        return []
+
+    await discovery.run(state, discover=_fake_discover({}, []), resolve_cname=_no_cname,
+                        org_lookup=orgs)
+    assert asked == []  # the switch is off in tests: the name never leaves
