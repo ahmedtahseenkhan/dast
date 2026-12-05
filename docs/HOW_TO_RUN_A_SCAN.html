@@ -335,10 +335,15 @@
     each other account give a label (<code>member</code>, <code>guest</code>), its login or
     token, and how it compares:</p>
     <ul>
-      <li><b>Less privilege</b> — asked for the main account’s objects and for the pages the
-      app offers only the main account.</li>
-      <li><b>Same level, another user</b> — asked for the main account’s objects only.</li>
+      <li><b>Less privilege, must not see its data</b> — asked for the main account’s objects
+      and for the pages the app offers only the main account.</li>
+      <li><b>Less privilege, same team</b> — a teammate who may see the data: asked only for
+      the admin pages.</li>
+      <li><b>Another customer or tenant</b> — asked for the main account’s objects only.</li>
     </ul>
+    <p>Objects include pages the crawl found with an id in the path, such as
+    <code>/posts/&lt;id&gt;</code>. Only the object’s own text is compared, never the menus or
+    banners around it.</p>
     <p>A finding names every account that got through. An account that cannot sign in is
     named in the coverage notes with the reason, and the scan carries on with the others.</p>
 

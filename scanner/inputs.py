@@ -56,6 +56,25 @@ def canonical_url(url: str) -> str:
     return urlunsplit((scheme, host, parts.path or "/", parts.query, ""))
 
 
+#: A path segment that is an object's identifier: a number, a UUID, a cuid, a Mongo
+#: ObjectId or a ULID.
+ID_SEGMENT = re.compile(
+    r"^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|c[a-z0-9]{24}"
+    r"|[0-9a-f]{24}|[0-9A-HJKMNP-TV-Z]{26})$", re.IGNORECASE)
+
+
+def id_path(url: str) -> tuple[str, int] | None:
+    """(template, index) for a URL whose path holds exactly one identifier segment:
+    ("/posts/{id}", 2) for /posts/cm…. None for any other path, including one with
+    several identifiers, where which one names the object is a guess."""
+    parts = urlsplit(url).path.split("/")
+    found = [k for k, part in enumerate(parts) if part and ID_SEGMENT.match(part)]
+    if len(found) != 1:
+        return None
+    k = found[0]
+    return "/".join([*parts[:k], "{id}", *parts[k + 1:]]), k
+
+
 def canonical_endpoint(url: str) -> str:
     """scheme://host[:port]/path with query and fragment stripped.
 

@@ -1,8 +1,8 @@
 """The other signed-in identities the access-control checks compare with the scan's.
 
 Built by the scan runner from its personas (scanner/personas.py), each with its own
-engine and session. Read by the IDOR/BOLA check (every identity) and the vertical
-privilege-escalation check (``lower`` identities only).
+engine and session. Read by the IDOR/BOLA check (every identity that does not share the
+main account's data) and the vertical privilege-escalation check (``lower`` ones).
 """
 
 from __future__ import annotations
@@ -20,6 +20,8 @@ class Identity:
     label: str
     level: str
     prober: Prober
+    #: May see the main account's data (a teammate): IDOR does not ask it for objects.
+    shares_data: bool = False
 
 
 def joined(labels: list[str]) -> str:

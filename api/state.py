@@ -558,22 +558,16 @@ def _passive_only() -> list:
     return [SecurityHeadersCheck()]
 
 
-#: A path segment that is an object's identifier: a number, a UUID, a cuid, a Mongo
-#: ObjectId or a ULID.
-_ID_SEGMENT = re.compile(
-    r"^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|c[a-z0-9]{24}"
-    r"|[0-9a-f]{24}|[0-9A-HJKMNP-TV-Z]{26})$", re.IGNORECASE)
-
-
 def _id_paths(urls: list[str]) -> list[str]:
-    """The page paths with an identifier in them, as templates ("/posts/<id>"), first
-    seen first: the object pages the IDOR check does not ask other accounts for."""
+    """The page paths with an identifier in them, as templates ("/posts/{id}"), first
+    seen first: the object pages the IDOR check asks other accounts for."""
+    from scanner.inputs import ID_SEGMENT
+
     out: dict[str, None] = {}
     for url in urls:
-        path = urlsplit(str(url)).path
-        parts = path.split("/")
-        if any(_ID_SEGMENT.match(p) for p in parts if p):
-            out["/".join("<id>" if p and _ID_SEGMENT.match(p) else p for p in parts)] = None
+        parts = urlsplit(str(url)).path.split("/")
+        if any(ID_SEGMENT.match(p) for p in parts if p):
+            out["/".join("{id}" if p and ID_SEGMENT.match(p) else p for p in parts)] = None
     return list(out)
 
 
@@ -2851,16 +2845,21 @@ class AppState(IdentityMixin):
         access_checks = ("idor-bola", "vertical-privilege-escalation")
         tested = record.access_tested or {}
         signed_in = [o for o in record.identity_outcomes or [] if o.get("signed_in")]
-        if signed_in and tested.get("objects") == 0 and self._policy_includes(
-                record, ids=("idor-bola",)):
-            in_paths = list(tested.get("id_paths") or [])
+        includes_idor = self._policy_includes(record, ids=("idor-bola",))
+        if signed_in and includes_idor and all(o.get("shares_data") for o in signed_in):
+            warnings.append(
+                "Every other account is marked as sharing the main account's data, so the "
+                "IDOR/BOLA check asked none of them for its objects. Add an account that "
+                "should not see them (another customer or tenant) to test it.")
+        elif signed_in and tested.get("objects") == 0 and includes_idor:
+            several = [p for p in tested.get("id_paths") or [] if p.count("{id}") > 1]
             warnings.append(
                 "Other accounts signed in, but the IDOR/BOLA check found no object "
                 "reference to ask them for: none in a query string, a form or JSON field, "
-                "or an API definition's path."
-                + (f" Ids inside page paths ({', '.join(in_paths[:3])}) are not tested by "
-                   "it; check those by hand, or import an API definition that names them."
-                   if in_paths else ""))
+                "an API definition's path, or a page path with one identifier in it."
+                + (f" Pages with several identifiers in their path ({', '.join(several[:3])})"
+                   " are not tested: which one names the object is a guess."
+                   if several else ""))
         if any(o.get("level") == "lower" for o in signed_in) and tested.get(
                 "privileged_pages") == 0 and self._policy_includes(
                 record, ids=("vertical-privilege-escalation",)):
@@ -3605,7 +3604,7 @@ class AppState(IdentityMixin):
         outcomes: list[dict] = []
         for persona in personas:
             outcome = {"label": persona.label, "level": persona.level,
-                       "signed_in": False, "detail": ""}
+                       "shares_data": persona.shares_data, "signed_in": False, "detail": ""}
             outcomes.append(outcome)
             try:
                 if persona.login is not None:
@@ -3631,7 +3630,7 @@ class AppState(IdentityMixin):
                 outcome["detail"] = f"{type(exc).__name__}: {exc}"[:200]
                 continue
             outcome["signed_in"] = True
-            out.append(Identity(persona.label, persona.level, prober))
+            out.append(Identity(persona.label, persona.level, prober, persona.shares_data))
         record.identity_outcomes = outcomes
         return out
 
@@ -5214,7 +5213,7 @@ class AppState(IdentityMixin):
                         Identity(i.label, i.level, RetryingProber(
                             i.prober, throttle,
                             "second-identity" if i.label == SECOND_IDENTITY
-                            else f"identity:{i.label}"))
+                            else f"identity:{i.label}"), i.shares_data)
                         for i in identities
                     ]
                     if anonymous_prober is not None:

@@ -317,10 +317,118 @@ def test_signed_in_accounts_with_nothing_to_test_are_noted() -> None:
     record.identity_outcomes = [{"label": "member", "level": "lower", "signed_in": True,
                                  "detail": ""}]
     record.access_tested = {"objects": 0, "privileged_pages": 0,
-                            "id_paths": ["/posts/<id>"]}
+                            "id_paths": ["/orgs/{id}/users/{id}"]}
     warnings = state.coverage_warnings(record)
     idor = next(w for w in warnings if "IDOR/BOLA check found no object" in w)
-    assert "/posts/<id>" in idor
+    assert "/orgs/{id}/users/{id}" in idor  # several ids: not tested, and said so
     assert any("found no page the app offers the main account" in w for w in warnings)
     record.access_tested = {"objects": 3, "privileged_pages": 2, "id_paths": []}
     assert not any("found no" in w for w in state.coverage_warnings(record))
+    # Every account marked as sharing the data: IDOR asked nobody, and says why.
+    record.identity_outcomes = [{"label": "member", "level": "lower", "signed_in": True,
+                                 "shares_data": True, "detail": ""}]
+    record.access_tested = {"privileged_pages": 2, "id_paths": []}
+    assert any("marked as sharing the main account's data" in w
+               for w in state.coverage_warnings(record))
+
+
+
+# ------------------------------------------------------------- object pages
+_POST = "https://app.example.com/posts/ckq3x9v2a0000abcd1234efgh"
+_POST_TEXT = "Spring launch notes for the new product line, second draft."
+
+
+_MENU = "".join(f"<li>{item}</li>" for item in (
+    "Workspaces", "Calendar", "Posts", "Compose", "Bulk import", "Library", "Analytics",
+    "Reports", "Notifications", "Branding", "Team", "Billing", "API keys", "Webhooks"))
+
+
+def _page(role: str, body: str) -> str:
+    # The app's layout: a banner, a long menu and the signed-in name around the object,
+    # as a real dashboard draws it; a script payload that is not text a person reads.
+    return ("<html><div>Your free trial has ended. Drafts are safe, but scheduling is paused "
+            f"until you choose a plan.</div><nav><ul>{_MENU}</ul>Signed in as {role}</nav>"
+            f"<main>{body}</main><footer><p>Help centre</p><p>Privacy policy</p>"
+            "<p>Terms of service</p><p>Demo Agency, all rights reserved</p></footer>"
+            f"<script>self.__next_f.push([1, 'payload {role}'])</script></html>")
+
+
+def _post_app(viewer: str, *, may_read: bool, other_post: bool = False):  # type: ignore[no-untyped-def]
+    """The object page in the app's layout; the list page in the same layout; and, as
+    such apps do, a bare "not found" page without the layout for an absent id."""
+    class App:
+        async def send(self, probe):  # type: ignore[no-untyped-def]
+            def ok(body: str) -> ProbeResult:
+                return ProbeResult(probe, HttpTransaction("GET", probe.url, 200, {},
+                                                          _page(viewer, body), 1.0))
+            if probe.url == _POST and may_read:
+                return ok(f"<h1>Post</h1><p>{_POST_TEXT}</p><p>Author: Ada Admin</p>")
+            if probe.url == _POST and other_post:
+                return ok("<h1>Post</h1><p>Hello from another workspace entirely, friends.</p>"
+                          "<p>Author: Ada Admin</p>")
+            if probe.url == "https://app.example.com/posts":
+                return ok("<h1>Posts</h1><p>Author: Ada Admin</p>")
+            return ProbeResult(probe, HttpTransaction(
+                "GET", probe.url, 404, {}, "<h1>This page could not be found.</h1>", 1.0))
+    return App()
+
+
+_ENDPOINTS = [_POST, "https://app.example.com/posts", "https://app.example.com/posts/new"]
+
+
+async def test_an_object_page_another_account_reads_is_reported() -> None:
+    check = IdorCheck(
+        anonymous=_post_app("anonymous", may_read=False),
+        identities=[Identity("reviewer", LOWER, _post_app("reviewer", may_read=True)),
+                    Identity("outsider", PEER, _post_app("outsider", may_read=False))])
+    findings = await check.run([], _ENDPOINTS, _post_app("owner", may_read=True))
+    assert len(findings) == 1 and check.objects_tested == 1
+    f = findings[0]
+    assert f.title == "IDOR / BOLA — reviewer read another user's object"
+    assert f.target_url == _POST and f.location == "path"
+    assert f.evidence["object_page"] == "/posts/{id}"
+    assert f.evidence["control_url"].endswith("/posts/ckq3x9v2a0000abcd0dast404")
+    assert any("Spring launch notes" in line for line in f.evidence["object_text"])
+    # The layout (menu, signed-in name, author shown on every post) is not the object.
+    assert not any("trial" in line or "Author" in line for line in f.evidence["object_text"])
+
+
+async def test_the_layout_around_a_different_object_is_not_a_read() -> None:
+    """The other account gets the same layout around a different post. Counted as the
+    object's text, the menus and banner alone passed for "read the object"."""
+    check = IdorCheck(identities=[Identity("reviewer", LOWER, _post_app(
+        "reviewer", may_read=False, other_post=True))])
+    assert await check.run([], _ENDPOINTS, _post_app("owner", may_read=True)) == []
+
+
+async def test_without_a_page_in_the_same_layout_nothing_is_concluded() -> None:
+    check = IdorCheck(identities=[Identity("reviewer", LOWER, _post_app("reviewer",
+                                                                         may_read=True))])
+    assert await check.run([], [_POST], _post_app("owner", may_read=True)) == []
+
+
+async def test_a_teammate_is_not_asked_and_a_public_page_is_not_reported() -> None:
+    teammate = Identity("member", LOWER, _post_app("member", may_read=True), shares_data=True)
+    check = IdorCheck(identities=[teammate])
+    assert await check.run([], _ENDPOINTS, _post_app("owner", may_read=True)) == []
+    assert check.objects_tested is None  # nobody to ask
+    public = IdorCheck(anonymous=_post_app("anonymous", may_read=True),
+                       identities=[Identity("reviewer", LOWER, _post_app("reviewer",
+                                                                         may_read=True))])
+    assert await public.run([], _ENDPOINTS, _post_app("owner", may_read=True)) == []
+
+
+def test_a_teammate_must_be_lower_and_rides_through_the_api(client: TestClient) -> None:
+    teammate = {**_MEMBER, "shares_data": True}
+    resp = _quick(client, personas=[teammate])
+    assert resp.status_code == 201, resp.text
+    assert apimain.state.load_scan_for_run(resp.json()["id"]).personas[0].shares_data
+    assert _quick(client, personas=[{**_GUEST, "shares_data": True}]).status_code == 422
+
+
+def test_same_shape_absent_ids() -> None:
+    from detection.checks.idor import _alt_value
+
+    assert _alt_value("ckq3x9v2a0000abcd1234efgh") == "ckq3x9v2a0000abcd0dast404"
+    assert _alt_value("507f1f77bcf86cd799439011") == "507f1f77bcf86cd799000000"
+    assert len(_alt_value("01ARZ3NDEKTSV4RRFFQ69G5FAV")) == 26

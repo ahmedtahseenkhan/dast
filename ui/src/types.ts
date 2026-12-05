@@ -994,6 +994,8 @@ export interface PersonaBody {
   level: 'lower' | 'peer'
   login?: LoginConfig | null
   auth_headers?: Record<string, string> | null
+  /** May see the main account's data (a teammate): not asked for its objects. */
+  shares_data?: boolean
 }
 
 /** How each other account signed in during a scan (result.identities). */

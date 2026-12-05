@@ -7,7 +7,8 @@ import type { PersonaBody } from '../types'
 
 export interface PersonaRow {
   label: string
-  level: 'lower' | 'peer'
+  /** team: less privilege, and may see the main account's data (a teammate). */
+  level: 'lower' | 'team' | 'peer'
   kind: 'login' | 'token'
   login_url: string
   username: string
@@ -38,14 +39,15 @@ export function personaProblem(rows: PersonaRow[]): string | null {
 /** The rows as the API takes them. A login row signs in the way the main login does. */
 export function personaBodies(rows: PersonaRow[], how: { browser: boolean; extra?: Record<string, string> }): PersonaBody[] {
   return rows.map((r) => {
+    const who = { label: r.label.trim(), level: r.level === 'team' ? 'lower' as const : r.level, shares_data: r.level === 'team' }
     if (r.kind === 'token') {
       const name = r.header.trim() || 'Authorization'
       let value = r.token.trim()
       if (name.toLowerCase() === 'authorization' && !/^(bearer|basic|token|digest)\s/i.test(value)) value = `Bearer ${value}`
-      return { label: r.label.trim(), level: r.level, auth_headers: { [name]: value } }
+      return { ...who, auth_headers: { [name]: value } }
     }
     return {
-      label: r.label.trim(), level: r.level,
+      ...who,
       login: {
         login_url: r.login_url.trim(), username: r.username.trim(), password: r.password,
         username_field: 'username', password_field: 'password',
@@ -68,8 +70,9 @@ export function PersonaFields({ rows, onChange }: { rows: PersonaRow[]; onChange
                 onChange={(e) => set(i, { label: e.target.value })} /></div>
             <div><label className="fld" htmlFor={`pa-level-${i}`}>Compared with the main account</label>
               <select id={`pa-level-${i}`} value={r.level} onChange={(e) => set(i, { level: e.target.value as PersonaRow['level'] })}>
-                <option value="lower">Less privilege (object access and admin pages)</option>
-                <option value="peer">Same level, another user (object access)</option>
+                <option value="lower">Less privilege, must not see its data</option>
+                <option value="team">Less privilege, same team</option>
+                <option value="peer">Another customer or tenant</option>
               </select></div>
             <div className="seg" role="group" aria-label="How it signs in">
               <button type="button" className={r.kind === 'login' ? 'on' : ''} onClick={() => set(i, { kind: 'login' })}>Login</button>

@@ -267,7 +267,7 @@ it, and an earlier finding there is not called fixed).
       as re-tested only when the accounts that found it signed in again (any account
       for a finding from before personas; a lower one for privilege escalation).
 
-Tests: `tests/test_personas.py` (11), `tests/test_sign_in.py` (14),
+Tests: `tests/test_personas.py` (19), `tests/test_sign_in.py` (14),
 `tests/test_sign_in_profiles.py` (9: secret never
 returned, host rules, quick scan, group scan checked before anything is recorded, saved
 target follows a rotated password and blocks delete, login host authorized at use, sign-in
@@ -380,8 +380,33 @@ By hand: member and reviewer are refused the owner's settings pages (no escalati
 reviewer, assigned to one client, can read and is offered to comment on another client's
 posts by URL; the app's own role table grants reviewers `post:read` agency-wide and scopes
 only approval, so this is the app's design, not a scanner miss. Flagged to the user as a
-product question. Not built: testing ids in crawled page paths. It would also need a way
-to say which accounts may legitimately share the main account's objects (an agency
-member reads every client's posts by design), or every same-team persona is a false
-positive.
+product question.
+
+**Object pages and teammates (2026-12-05, the next task after the above):**
+
+- [x] A persona can be marked `shares_data` ("Less privilege, same team"; CLI level `team`):
+      a teammate who may see the main account's data is never asked for its objects, only
+      for the admin pages. A peer that shares data is refused (nothing to test). Without
+      this, an agency member reading the team's posts would be a false IDOR finding.
+- [x] IDOR tests crawled object pages: a path with exactly one identifier (number, UUID,
+      cuid, ObjectId, ULID), up to 3 per template and 20 per scan, one finding per template.
+      Absent ids keep the id's shape (a cuid stays a cuid) so the control is "no such
+      object", not "malformed id".
+- [x] Object text, not whole pages: what the main account's page shows that neither the
+      absent-id page nor a sibling page in the same layout shows. The sibling was added
+      after the first real run: the app's 404 page has no layout, so its banner and 14-item
+      menu counted as "the object's text" (36 lines for a 3-line post), and an account
+      shown the layout around a different post would have passed the 80% bar. With no
+      sibling page, nothing is concluded. A test with a realistic layout fails the old rule
+      (0.84 shown) and passes the new one (0.06).
+- [x] Coverage notes: when every other account shares the data, IDOR says it asked
+      nobody; paths with several ids are named as not tested.
+- [x] UI: three choices per account (must not see its data / same team / another customer
+      or tenant); docs.
+
+Real run on the same app: owner main, member as same team (not asked), reviewer as "must
+not see": one IDOR finding on a post page naming the reviewer, object text = the post's
+caption and its "No comments yet." line, shown 100% to the reviewer, anonymous visitor
+redirected to login. Accurate per the by-hand check; whether the reviewer may read it is
+the app's policy question above.
 

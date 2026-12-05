@@ -947,9 +947,10 @@ export function NewScan() {
           ) : (
             <>
               <p className="muted" style={{ marginTop: 0 }}>
-                Sign the scan in above as the <strong>most privileged</strong> account. Each
-                account here is asked for that account&apos;s objects; one with less privilege
-                is also asked for the pages only the main account is offered. Up to five.
+                Sign the scan in above as the <strong>most privileged</strong> account. Every account
+                here except a &ldquo;same team&rdquo; one is asked for that account&apos;s objects (a
+                teammate may see them); every less-privileged one is also asked for the pages only
+                the main account is offered. Up to five.
               </p>
               <PersonaFields rows={others} onChange={setOthers} />
               <p className="hint">

@@ -410,8 +410,15 @@ finding as re-tested only when the accounts that found it signed in again.
 The two checks count what they had to test (`result.access_tested`: `objects`,
 `privileged_pages`, and the id-bearing page paths seen); when other accounts signed in and
 a check had nothing to ask them about, the coverage notes say so. Ids inside crawled page
-paths (`/posts/<id>`) are not tested by the IDOR check; import an API definition that
-names them as path parameters.
+paths are tested too: a crawled page whose path holds exactly one identifier (number,
+UUID, cuid, ObjectId, ULID) is an object page, up to three per template and twenty per
+scan. Its object text is the visible text the main account's page shows that neither the
+page of an absent id of the same shape nor a sibling page in the same layout (another
+object of the template, else the crawled page above it) shows; with no sibling, nothing is
+concluded. Another identity reads the object when its page shows at least 80% of that
+text; an anonymous visitor who sees it makes the page public. A persona marked
+`shares_data` (a teammate; only with level `lower`; CLI level `team`) is never asked for
+objects.
 
 **Signed in or out.** Signed-in and signed-out views are compared by body, by a success
 marker, or, when the check page redirects a signed-in visitor (a dashboard to its default

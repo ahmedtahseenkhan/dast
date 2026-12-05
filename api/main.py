@@ -1178,7 +1178,8 @@ def _personas_from(personas_in):  # type: ignore[no-untyped-def]
 
     return [Persona(label=p.label.strip(), level=p.level,
                     login=_secondary_login_from(p.login) if p.login is not None else None,
-                    headers=dict(p.auth_headers) if p.auth_headers else None)
+                    headers=dict(p.auth_headers) if p.auth_headers else None,
+                    shares_data=p.shares_data)
             for p in personas_in]
 
 

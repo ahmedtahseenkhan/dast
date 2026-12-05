@@ -432,7 +432,7 @@ def build_quickscan_payload(opts: argparse.Namespace) -> dict:
 def _personas_payload(opts: argparse.Namespace, login: dict | None) -> list[dict]:
     """--persona / --persona-token as the API's ``personas`` (the server checks the
     rest: unique labels, at most five)."""
-    from scanner.personas import parse_option
+    from scanner.personas import level_and_sharing, parse_option
 
     out: list[dict] = []
     for raw in getattr(opts, "persona", None) or []:
@@ -440,12 +440,15 @@ def _personas_payload(opts: argparse.Namespace, login: dict | None) -> list[dict
             raise ValueError("--persona signs in on the main login page: it needs "
                              "--login-url ... (or use --persona-token)")
         label, level, user, password = parse_option(raw, token=False)
-        out.append({"label": label, "level": level,
+        level, shares = level_and_sharing(level)
+        out.append({"label": label, "level": level, "shares_data": shares,
                     "login": {**login, "username": user, "password": password}})
     for raw in getattr(opts, "persona_token", None) or []:
         label, level, _, token = parse_option(raw, token=True)
+        level, shares = level_and_sharing(level)
         value = token if token.lower().startswith("bearer ") else f"Bearer {token}"
-        out.append({"label": label, "level": level, "auth_headers": {"Authorization": value}})
+        out.append({"label": label, "level": level, "shares_data": shares,
+                    "auth_headers": {"Authorization": value}})
     return out
 
 

@@ -192,11 +192,18 @@ class PersonaIn(BaseModel):
     auth_headers: dict[str, str] | None = Field(
         default=None, description='Fixed headers instead of a login, e.g. {"Authorization": '
                                   '"Bearer …"}.')
+    shares_data: bool = Field(
+        default=False,
+        description="May see the main account's data (a teammate in the same workspace): "
+                    "not asked for its objects. Only with level lower.")
 
     @model_validator(mode="after")
     def _one_way_in(self) -> PersonaIn:
         if (self.login is None) == (not self.auth_headers):
             raise ValueError("a persona needs exactly one of login or auth_headers")
+        if self.shares_data and self.level == "peer":
+            raise ValueError("a peer that shares the main account's data has nothing to "
+                             "test: use level lower for a teammate")
         return self
 
 

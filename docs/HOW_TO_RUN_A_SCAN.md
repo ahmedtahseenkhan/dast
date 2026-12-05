@@ -506,10 +506,17 @@ from one account. Turn on **Other accounts (authorization testing)** and add up 
   admin. The scan crawls as that account and finds its objects and pages.
 - For each other account give a **label** (`member`, `guest`, `customer-b`), how it
   compares with the main account, and its login or token:
-  - **Less privilege**: asked for the main account's objects (IDOR/BOLA) *and* for the
-    pages the app offers only the main account (privilege escalation).
-  - **Same level, another user**: asked for the main account's objects only. Two users
-    at one level share their menus, so admin-page testing would be noise.
+  - **Less privilege, must not see its data**: asked for the main account's objects
+    (IDOR/BOLA) *and* for the pages the app offers only the main account (privilege
+    escalation).
+  - **Less privilege, same team**: a teammate who may see the main account's data, so it
+    is asked only for the admin pages. Without this choice, every teammate reading the
+    team's posts would be reported.
+  - **Another customer or tenant**: asked for the main account's objects only.
+- Objects are looked for in query strings, form and JSON fields, API definitions, and
+  pages the crawl found with an id in the path (`/posts/<id>`). For those pages the scan
+  compares only the object's own text (what that page shows and a page in the same layout
+  does not), so menus, banners and the signed-in name never count as the object.
 - A finding names every account that got through, e.g. "IDOR / BOLA — member and
   guest read another user's object".
 - **Check sign-in** signs these accounts in too and lists how each did, so a wrong

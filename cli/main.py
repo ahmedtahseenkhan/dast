@@ -42,7 +42,7 @@ from reports.compliance import (
     standard_keys as _compliance_keys,
 )
 from scanner.http_engine import FormLoginConfig, basic_auth_header, bearer_auth_header
-from scanner.personas import MAX_PERSONAS, Persona
+from scanner.personas import MAX_PERSONAS, Persona, level_and_sharing
 from scanner.personas import parse_option as parse_persona
 from scanner.scope import ScopeConfig, ScopeRule
 
@@ -177,7 +177,8 @@ def build_parser() -> argparse.ArgumentParser:
                       metavar="LABEL:LEVEL:USER:PASSWORD",
                       help="Another account for the IDOR/BOLA and privilege-escalation "
                            "checks, signing in on the main login page. LEVEL is lower "
-                           "(less privilege) or peer (another user at the same level). "
+                           "(less privilege), peer (another user at the same level) or "
+                           "team (less privilege, may see the main account's data). "
                            "Repeatable, up to 5; sign the scan in as the most privileged "
                            "account.")
     auth.add_argument("--persona-token", action="append", default=[],
@@ -290,11 +291,15 @@ def _personas_from_opts(
             raise ValueError("--persona signs in on the main login page: it needs "
                              "--login-url ... (or use --persona-token)")
         label, level, user, password = parse_persona(raw, token=False)
+        level, shares = level_and_sharing(level)
         out.append(Persona(label, level, login=replace(primary, username=user,
-                                                       password=password)))
+                                                       password=password),
+                           shares_data=shares))
     for raw in getattr(opts, "persona_token", None) or []:
         label, level, _, token = parse_persona(raw, token=True)
-        out.append(Persona(label, level, headers={"Authorization": bearer_auth_header(token)}))
+        level, shares = level_and_sharing(level)
+        out.append(Persona(label, level, headers={"Authorization": bearer_auth_header(token)},
+                           shares_data=shares))
     labels = [p.label.lower() for p in out]
     if len(set(labels)) != len(labels):
         raise ValueError("each --persona needs its own label")

@@ -45,7 +45,7 @@ def test_the_brute_force_check_still_finds_run_together_names() -> None:
 # The page an owner lands on after signing in, as it tripped the check.
 _WORKSPACE_PAGE = """
 <form><label>New workspace name
-<input name="client-name" placeholder="e.g. Acme Coffee Co."></label>
+<input name="client-name" placeholder="e.g. Example Store"></label>
 <div><select><option>INSTAGRAM</option><option>FACEBOOK</option><option>LINKEDIN</option></select>
 <input placeholder="@handle or page name"><span>Display name</span></div></form>"""
 _CODE_PAGE = """
