@@ -296,3 +296,31 @@ async def test_the_sign_in_check_signs_the_other_accounts_in(respx_mock) -> None
     result = await state.check_sign_in(record)
     by_label = {i["label"]: i for i in result["identities"]}
     assert by_label["guest"]["signed_in"] and not by_label["member"]["signed_in"]
+
+
+# ------------------------------------------------- nothing to test is said, not silent
+async def test_the_checks_count_what_they_had_to_test() -> None:
+    idor = IdorCheck(identities=[Identity("member", LOWER, _ObjectApp())])
+    assert idor.objects_tested is None
+    text_only = InjectableInput(url="https://app/search", method="GET",
+                                location=InputLocation.QUERY, name="q", example_value="shoes")
+    await idor.run([text_only], [], _ObjectApp())
+    assert idor.objects_tested == 0
+    await idor.run([ID_INPUT], [], _ObjectApp())
+    assert idor.objects_tested == 1
+
+
+def test_signed_in_accounts_with_nothing_to_test_are_noted() -> None:
+    state = AppState(audit_path=None)
+    record = state.create_scan("https://app.example.com/", personas=[
+        Persona("member", LOWER, headers={"Authorization": "Bearer m"})])
+    record.identity_outcomes = [{"label": "member", "level": "lower", "signed_in": True,
+                                 "detail": ""}]
+    record.access_tested = {"objects": 0, "privileged_pages": 0,
+                            "id_paths": ["/posts/<id>"]}
+    warnings = state.coverage_warnings(record)
+    idor = next(w for w in warnings if "IDOR/BOLA check found no object" in w)
+    assert "/posts/<id>" in idor
+    assert any("found no page the app offers the main account" in w for w in warnings)
+    record.access_tested = {"objects": 3, "privileged_pages": 2, "id_paths": []}
+    assert not any("found no" in w for w in state.coverage_warnings(record))

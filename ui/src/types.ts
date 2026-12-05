@@ -1583,7 +1583,11 @@ export interface ScanLimits {
 }
 
 // ---- the pre-scan sign-in check (POST /sign-in-check)
-export interface SignInView { status: number; title: string; bytes: number; login_form: boolean }
+export interface SignInView {
+  status: number; title: string; bytes: number; login_form: boolean
+  /** Where a redirect sends the visitor. */
+  redirect?: string | null
+}
 export interface SignInCheck {
   signed_in: boolean | null
   detail: string | null

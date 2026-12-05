@@ -34,11 +34,14 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
-#: Values never invented, whatever the field says about itself.
+from scanner.http_engine.otp import OTP_TOKEN, words
+
+#: Values never invented, whatever the field says about itself. The one-time-code words
+#: match as whole tokens only (scanner/http_engine/otp.py): "footprint" is not "otp".
 _NEVER = re.compile(
-    r"(?i)(card|ccnum|cc[-_]?number|cvv|cvc|csc|iban|account[-_]?number|routing|otp|"
-    r"one[-_]?time|2fa|totp|mfa|captcha|recaptcha|verification[-_]?code|pin\b|ssn|"
-    r"national[-_]?id|passport)"
+    r"(?i)(card|ccnum|cc[-_\s]?number|cvv|cvc|csc|iban|account[-_\s]?number|routing|"
+    + OTP_TOKEN + r"|one[-_\s]?time|captcha|recaptcha|verification[-_\s]?code|pin\b|ssn|"
+    r"national[-_\s]?id|passport)"
 )
 
 #: Types whose value the page owns or the browser decides.
@@ -232,7 +235,7 @@ def value_for(field: Mapping[str, Any]) -> str:
         return default or "on"
     if default:
         return default
-    hint = " ".join(_attr(field, k) for k in ("name", "id", "placeholder", "label"))
+    hint = words(" ".join(_attr(field, k) for k in ("name", "id", "placeholder", "label")))
     if _NEVER.search(hint) or _NEVER.search(_attr(field, "autocomplete")):
         return default
 

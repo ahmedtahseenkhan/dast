@@ -641,6 +641,16 @@ class LocalDetectionEngine:
                 [canonical_endpoint(i.url), str(i.location), i.name]
                 for i in self.untested_inputs()[:_MAX_LEFT_OUT_KEYS]],
             "late_callbacks": self.late_callbacks,
+            # What the access-control checks had to test once another account signed
+            # in: None when a check did not run, 0 when it found nothing to ask about.
+            "access_tested": {
+                key: getattr(check, attr)
+                for check in self._flow
+                for cid, key, attr in (("idor-bola", "objects", "objects_tested"),
+                                       ("vertical-privilege-escalation", "privileged_pages",
+                                        "pages_tested"))
+                if check.check_id == cid and getattr(check, attr, None) is not None
+            },
         }
 
     async def _turn(

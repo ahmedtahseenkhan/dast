@@ -18,12 +18,31 @@ from urllib.parse import parse_qs, urlsplit
 
 _ALGORITHMS = {"SHA1": hashlib.sha1, "SHA256": hashlib.sha256, "SHA512": hashlib.sha512}
 
-#: Names, ids and labels of a one-time-code field (the browser login reads the same).
+#: The short words a one-time-code field uses, as whole tokens only: "otp", "mfa_code",
+#: "2fa-token" and (after ``words``) "otpCode" are; "INSTAGRAMFACEBOOK" (a dropdown's
+#: options run together, which read as "MFA" and failed a working login as two-factor),
+#: "footprint" and "hotpink" are not. The browser login's script uses the same rule.
+OTP_TOKEN = r"(?<![a-z])(?:otp|mfa|2fa|totp)(?![a-z])"
+
+#: Names, ids and labels of a one-time-code field. Read through ``words``.
 OTP_FIELD = re.compile(
-    r"otp|one.?time|verification.?code|authentication.?code|security.?code|passcode|"
-    r"mfa|2fa|totp|authenticator|two.?factor|\bcode\b",
+    OTP_TOKEN + r"|one.?time|verification.?code|authentication.?code|security.?code|"
+    r"passcode|authenticator|two.?factor|\bcode\b",
     re.IGNORECASE,
 )
+
+
+def words(text: str) -> str:
+    """``text`` with camelCase split ("otpCode" → "otp Code", "MFACode" → "MFA Code"),
+    so a whole-token match finds the words a developer ran together. An all-capitals
+    run stays one word."""
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    return re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", text)
+
+
+def names_otp_field(text: str) -> bool:
+    """Whether a field's name, id, placeholder or label says it takes a one-time code."""
+    return bool(OTP_FIELD.search(words(text)))
 
 
 def normalize_secret(raw: str) -> str:

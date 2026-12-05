@@ -15,6 +15,7 @@ per-user content), the answer is "can't tell", never "signed in".
 from __future__ import annotations
 
 import re
+from urllib.parse import urljoin, urlsplit
 
 from scanner.transport import HttpTransaction
 
@@ -92,12 +93,40 @@ def _signed_out_answer(tx: HttpTransaction) -> bool:
     return tx.status_code in (401, 403) or 300 <= tx.status_code < 400
 
 
+def _redirect_target(tx: HttpTransaction | None) -> str | None:
+    """The path a redirect sends the visitor to, or None for any other answer."""
+    if tx is None or not 300 <= tx.status_code < 400:
+        return None
+    location = next((v for k, v in (tx.response_headers or {}).items()
+                     if k.lower() == "location"), "")
+    if not location:
+        return None
+    return urlsplit(urljoin(tx.url or "", location)).path or "/"
+
+
+def _redirect_views_differ(signed_to: str, anonymous: HttpTransaction | None) -> bool:
+    """A page that sends a signed-in visitor on (a dashboard to its default view) is
+    told apart by what it does with a signed-out one: sends it somewhere else, refuses
+    it, or shows it a login form."""
+    if anonymous is None or not is_application(anonymous):
+        return False
+    anon_to = _redirect_target(anonymous)
+    if anon_to is not None:
+        return anon_to != signed_to
+    return anonymous.status_code in (401, 403) or shows_login_form(anonymous)
+
+
 def views_differ(
     signed_in: HttpTransaction, anonymous: HttpTransaction | None, marker: str = ""
 ) -> bool:
     """Whether a signed-in and an anonymous fetch of the same page can be told apart.
     Without this, nothing about a later response says which of the two it is."""
-    if not is_application(signed_in) or not 200 <= signed_in.status_code < 300:
+    if not is_application(signed_in):
+        return False
+    signed_to = _redirect_target(signed_in)
+    if signed_to is not None:
+        return _redirect_views_differ(signed_to, anonymous)
+    if not 200 <= signed_in.status_code < 300:
         return False
     if shows_login_form(signed_in):
         return False
@@ -127,6 +156,22 @@ def signed_in_view(
     it is trusted only if the anonymous page lacks it.
     """
     if not is_application(candidate):
+        return None
+    signed_to = _redirect_target(signed_in)
+    if signed_to is not None:
+        # The check page redirects a signed-in visitor: where the candidate is sent says
+        # which view it is. A redirect is not "signed out" here: read that way, a replayed
+        # session still sent to the dashboard counted as invalidated.
+        if not _redirect_views_differ(signed_to, anonymous):
+            return None
+        sent_to = _redirect_target(candidate)
+        if sent_to == signed_to:
+            return True
+        if sent_to is not None and sent_to == _redirect_target(anonymous):
+            return False
+        if sent_to is None and (candidate.status_code in (401, 403)
+                                or shows_login_form(candidate)):
+            return False
         return None
     if _signed_out_answer(candidate) or shows_login_form(candidate):
         return False

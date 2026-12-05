@@ -1153,7 +1153,7 @@ function SignInResult({ check }: { check: SignInCheck }) {
       <div className="section-label" style={{ marginTop: 0 }}>{label}</div>
       {v ? (
         <p className="mono" style={{ fontSize: 12, margin: '4px 0 0' }}>
-          {v.status} · {v.bytes.toLocaleString()} bytes{v.login_form ? ' · login form' : ''}
+          {v.status}{v.redirect ? ` → ${v.redirect}` : ` · ${v.bytes.toLocaleString()} bytes`}{v.login_form ? ' · login form' : ''}
           {v.title && <><br />{v.title}</>}
         </p>
       ) : <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>not fetched</p>}

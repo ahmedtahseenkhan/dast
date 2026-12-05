@@ -1212,6 +1212,8 @@ class SignInViewOut(BaseModel):
     title: str = ""
     bytes: int = 0
     login_form: bool = False
+    #: Where a redirect sends the visitor (a dashboard sends a signed-in one onward).
+    redirect: str | None = None
 
 
 class SignInCheckOut(BaseModel):

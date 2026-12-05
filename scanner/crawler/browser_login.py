@@ -189,16 +189,25 @@ _OUTCOME_JS = r"""
   const text = (n) => ((n && n.textContent) || '').replace(/\s+/g, ' ').trim();
   const fields = Array.from(document.querySelectorAll('input')).filter(shown);
   const password = fields.some((f) => (f.type || '').toLowerCase() === 'password');
-  const OTP = new RegExp('otp|one.?time|verification code|authentication code|security code'
-    + '|passcode|mfa|2fa|totp|authenticator', 'i');
-  const otp = !password && fields.some((f) => {
-    if ((f.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code') return true;
+  // Whether a field says it takes a one-time code (scanner/http_engine/otp.py has the
+  // same rule). Short words match as whole tokens after camelCase is split, so "otpCode"
+  // does and "INSTAGRAMFACEBOOK" (a dropdown's options run together) does not; and a
+  // neighbouring form control is not a label.
+  const words = (v) => v.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+  const OTP = new RegExp('(?<![a-z])(?:otp|mfa|2fa|totp)(?![a-z])|one.?time|verification.?code'
+    + '|authentication.?code|security.?code|passcode|authenticator|two.?factor|\\bcode\\b', 'i');
+  const asksForCode = (f) => {
     const prev = f.previousElementSibling;
-    const said = [f.name, f.id, f.placeholder, f.getAttribute('aria-label'),
-                  prev ? text(prev) : '',
-                  f.closest('label') ? text(f.closest('label')) : ''].join(' ');
-    return OTP.test(said);
-  });
+    const control = prev && prev.matches('input, select, textarea, button, option');
+    const label = prev && !control ? text(prev) : '';
+    const wrap = f.closest('label');
+    const said = [f.name, f.id, f.placeholder, f.getAttribute('aria-label'), label,
+                  wrap && !wrap.querySelector('select') ? text(wrap) : ''].join(' ');
+    return OTP.test(words(said));
+  };
+  const otp = !password && fields.some((f) =>
+    (f.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code' || asksForCode(f));
   const alert = Array.from(document.querySelectorAll(
     '[role=alert], [aria-live=assertive], .error, .alert, .alert-danger, .invalid-feedback, ' +
     '.error-message, .text-danger, .text-destructive, [data-error]'))
@@ -219,20 +228,29 @@ _TAG_OTP_JS = r"""
     return s.visibility !== 'hidden' && s.display !== 'none';
   };
   const text = (n) => ((n && n.textContent) || '').replace(/\s+/g, ' ').trim();
-  const OTP = new RegExp('otp|one.?time|verification code|authentication code|security code'
-    + '|passcode|mfa|2fa|totp|authenticator|two.?factor|\\bcode\\b', 'i');
+  // Whether a field says it takes a one-time code (scanner/http_engine/otp.py has the
+  // same rule). Short words match as whole tokens after camelCase is split, so "otpCode"
+  // does and "INSTAGRAMFACEBOOK" (a dropdown's options run together) does not; and a
+  // neighbouring form control is not a label.
+  const words = (v) => v.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+  const OTP = new RegExp('(?<![a-z])(?:otp|mfa|2fa|totp)(?![a-z])|one.?time|verification.?code'
+    + '|authentication.?code|security.?code|passcode|authenticator|two.?factor|\\bcode\\b', 'i');
+  const asksForCode = (f) => {
+    const prev = f.previousElementSibling;
+    const control = prev && prev.matches('input, select, textarea, button, option');
+    const label = prev && !control ? text(prev) : '';
+    const wrap = f.closest('label');
+    const said = [f.name, f.id, f.placeholder, f.getAttribute('aria-label'), label,
+                  wrap && !wrap.querySelector('select') ? text(wrap) : ''].join(' ');
+    return OTP.test(words(said));
+  };
   const fields = Array.from(document.querySelectorAll('input')).filter(shown)
     .filter((f) => !['hidden', 'submit', 'button', 'checkbox', 'radio', 'password']
       .includes((f.type || '').toLowerCase()));
   const field = fields.find((f) => hint && (f.name === hint || f.id === hint))
     || fields.find((f) => (f.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code')
-    || fields.find((f) => {
-      const prev = f.previousElementSibling;
-      const said = [f.name, f.id, f.placeholder, f.getAttribute('aria-label'),
-                    prev ? text(prev) : '',
-                    f.closest('label') ? text(f.closest('label')) : ''].join(' ');
-      return OTP.test(said);
-    });
+    || fields.find(asksForCode);
   if (!field) return { field: false, submit: false };
   field.setAttribute('data-novascan', 'otp');
   const scope = field.form || document;

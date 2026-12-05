@@ -561,7 +561,7 @@ class FormLoginAuthenticator:
         """After the password: find the form that asks for the one-time code on the
         page the login led to, and send it with the current code. Returns the response
         and None, or None and why not (stated for the operator)."""
-        from .otp import OTP_FIELD
+        from .otp import names_otp_field
 
         cfg = self._config
         page = resp
@@ -584,7 +584,7 @@ class FormLoginAuthenticator:
                                 ("name", "id", "placeholder", "aria-label", "autocomplete"))
                 if (cfg.totp_field and inp.get("name") == cfg.totp_field) or (
                         not cfg.totp_field and (str(inp.get("autocomplete") or "").lower()
-                                                == "one-time-code" or OTP_FIELD.search(said))):
+                                                == "one-time-code" or names_otp_field(said))):
                     code_field = str(inp["name"])
                     break
             if code_field is None:

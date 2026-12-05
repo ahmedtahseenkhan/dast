@@ -251,6 +251,16 @@ it, and an earlier finding there is not called fixed).
       `--persona-token LABEL:LEVEL:TOKEN`, repeatable, for local and `--server` scans.
 - [x] Check sign-in signs the other accounts in too and lists how each did, so a bad
       password shows before the scan.
+- [x] Found on a Next.js + Auth.js SaaS app (2026-12-05): the browser login failed the owner's
+      working sign-in as "asked for a one-time code (MFA)". The page the owner lands on
+      has a dropdown whose options run together as "INSTAGRAMFACEBOOKLINKEDIN" next to a
+      text field, and "MFA" sat inside it. The same unanchored words ("otp", "mfa", "2fa",
+      "totp") were in five places: the browser login's outcome check and code-field
+      tagger, the HTTP login's code-field finder, the form filler's never-fill list, and
+      the OTP brute-force check ("footprint" holds "otp"). All now match whole tokens
+      after camelCase is split, and a form control is never read as a field's label
+      (`tests/test_otp_field_words.py`, 17, one in a real browser; the old script fails
+      it). The 2026-11-17 note that this app's owner "has MFA" was the same misreading.
 - [x] Found while building it (older than personas): "since last scan" could call an
       IDOR or privilege-escalation finding fixed when the later scan had no other
       account signed in, since the check ran and found nothing to compare. It now counts
@@ -345,4 +355,33 @@ before being authorized; the same class also blocked saving a profile whose iden
 provider was not yet authorized). Fixed, and the 18 files that touch those endpoints
 re-run on the snapshot: 294 passed. Committed as 8085515 on branch
 scan-policies-and-sign-in (not pushed).
+
+Personas on a multi-role Next.js + Auth.js SaaS app (the user's own), 2026-12-05:
+main sign-in owner (browser), member and reviewer as lower personas, access-control policy.
+It found four NovaScan defects, all fixed:
+
+1. The owner's working browser sign-in failed as "asked for a one-time code (MFA)":
+   "MFA" inside a dropdown's run-together options (see item 5). Also explains the old note
+   that this app's owner "has MFA".
+2. Check sign-in said a check page "looks the same signed out" when it answered 404 to a
+   signed-in visitor; it now names the status and suggests the page the login landed on.
+3. A check page that redirects signed-in visitors (a dashboard to its default view) could
+   not be told from the signed-out redirect to the login page, so the sign-in check warned
+   and the logout check skipped; signed-in and signed-out views now compare where each is
+   sent (`detection/signed_in.py`), and a replayed session still sent to the signed-in
+   target counts as signed in, not out.
+4. With the other accounts signed in, IDOR had no object reference to test (the ids are in
+   page paths, /posts/<id>) and privilege escalation found no page hidden from them; both
+   were silent, so "no findings" read as "tested". The checks now count what they tested
+   (`result.access_tested`) and the coverage notes say when it was nothing, naming the
+   id-bearing page paths.
+
+By hand: member and reviewer are refused the owner's settings pages (no escalation). The
+reviewer, assigned to one client, can read and is offered to comment on another client's
+posts by URL; the app's own role table grants reviewers `post:read` agency-wide and scopes
+only approval, so this is the app's design, not a scanner miss. Flagged to the user as a
+product question. Not built: testing ids in crawled page paths. It would also need a way
+to say which accounts may legitimately share the main account's objects (an agency
+member reads every client's posts by design), or every same-team persona is a false
+positive.
 

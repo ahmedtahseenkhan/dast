@@ -164,6 +164,44 @@ def test_the_check_says_when_signed_in_and_out_look_the_same(client: TestClient)
     assert "looks the same signed out" in out["verdict"]
 
 
+@respx.mock
+def test_a_check_page_that_is_missing_is_named_not_called_alike(client: TestClient) -> None:
+    """A check page that answers 404 when signed in shows nothing either way. Reported as
+    "looks the same signed out", the operator went looking for the wrong problem."""
+    respx.get(f"{HOST}/login").mock(return_value=httpx.Response(200, text=(
+        '<form method="post" action="/login"><input name="username">'
+        '<input type="password" name="password"></form>')))
+    respx.post(f"{HOST}/login").mock(return_value=httpx.Response(
+        302, headers={"location": "/home", "set-cookie": "session=ok; Path=/"}))
+    # No verify page: the check page is the target, which a signed-in visitor gets 404 on.
+    respx.get(f"{HOST}/").mock(side_effect=lambda r: httpx.Response(
+        404, text="not found") if "session=ok" in r.headers.get("cookie", "") else
+        httpx.Response(307, headers={"location": "/login"}))
+    resp = client.post("/sign-in-check", json={
+        "target_url": f"{HOST}/", "authorized_by": "t", "confirm": True,
+        "login": {"login_url": f"{HOST}/login", "username": "alice", "password": "pw"}})
+    out = resp.json()
+    assert out["signed_in"] is True and out["distinguishable"] is False, out
+    assert "answers 404 to a signed-in visitor" in out["verdict"]
+
+
+@respx.mock
+def test_a_check_page_that_redirects_both_ways_is_told_apart_by_where(
+    client: TestClient,
+) -> None:
+    respx.get(f"{HOST}/login").mock(return_value=httpx.Response(200, text=(
+        '<form method="post" action="/login"><input name="username">'
+        '<input type="password" name="password"></form>')))
+    respx.post(f"{HOST}/login").mock(return_value=httpx.Response(
+        302, headers={"location": "/home", "set-cookie": "session=ok; Path=/"}))
+    respx.get(f"{HOST}/dashboard").mock(side_effect=lambda r: httpx.Response(
+        307, headers={"location": "/clients"}) if "session=ok" in r.headers.get("cookie", "")
+        else httpx.Response(307, headers={"location": "/login?next=%2Fdashboard"}))
+    out = _check(client)
+    assert out["distinguishable"] is True
+    assert out["signed_in_view"]["redirect"] == "/clients"
+
+
 def test_a_bad_secret_is_refused(client: TestClient) -> None:
     resp = client.post("/sign-in-check", json={
         "target_url": f"{HOST}/", "authorized_by": "t", "confirm": True,

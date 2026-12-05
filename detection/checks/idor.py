@@ -151,12 +151,16 @@ class IdorCheck(FlowCheck):
         # document — and two identities reading it alike is the design, not a missing
         # authorization (benchmark case ``precision-idor-public-catalogue``).
         self._anonymous = anonymous
+        #: Object references this check asked the other identities for in its last run,
+        #: or None before it ran: zero says the scan had none to test (coverage notes).
+        self.objects_tested: int | None = None
 
     async def run(
         self, inputs: list[InjectableInput], endpoints: list[str], prober: Prober
     ) -> list[Finding]:
         if not self._others:
             return []
+        self.objects_tested = 0
         findings: list[Finding] = []
         seen: set[tuple[str, str, str, str]] = set()
         for inp in inputs:
@@ -165,6 +169,7 @@ class IdorCheck(FlowCheck):
             seen.add(inp.key)
             if len(seen) > _MAX_INPUTS:
                 break
+            self.objects_tested += 1
             finding = await self._probe(inp, prober)
             if finding is not None:
                 findings.append(finding)

@@ -407,6 +407,19 @@ On the command line (local and `--server` scans): `--persona LABEL:LEVEL:USER:PA
 signs in on the main `--login-url` page, `--persona-token LABEL:LEVEL:TOKEN` sends a
 bearer token; both repeatable. "Since last scan" counts an IDOR or privilege-escalation
 finding as re-tested only when the accounts that found it signed in again.
+The two checks count what they had to test (`result.access_tested`: `objects`,
+`privileged_pages`, and the id-bearing page paths seen); when other accounts signed in and
+a check had nothing to ask them about, the coverage notes say so. Ids inside crawled page
+paths (`/posts/<id>`) are not tested by the IDOR check; import an API definition that
+names them as path parameters.
+
+**Signed in or out.** Signed-in and signed-out views are compared by body, by a success
+marker, or, when the check page redirects a signed-in visitor (a dashboard to its default
+view), by where each is sent (`detection/signed_in.py`). The sign-in check names a check
+page that answers 4xx/5xx to a signed-in visitor and suggests the page the login landed
+on. A one-time-code field is recognised by whole words (`otp`, `mfa`, `2fa`, `totp` as
+tokens after camelCase is split, `scanner/http_engine/otp.py`), never by letters inside a
+word, and a neighbouring form control is never read as a field's label.
 
 **Speed and limits.** A scan, saved target, schedule or group scan may carry a
 `speed` object: `concurrency` (active-pass tests in flight, 1-8), `browser_concurrency`

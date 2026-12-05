@@ -209,6 +209,9 @@ class VerticalPrivEscCheck(FlowCheck):
         if secondary is not None and not others:
             others = [Identity(SECOND_IDENTITY, LOWER, secondary)]
         self._lower = [i for i in others if i.level == LOWER]
+        #: Privileged pages asked of a lower identity in the last run, or None before it
+        #: ran: zero says no page was offered to the main account only (coverage notes).
+        self.pages_tested: int | None = None
         # An API definition's own tags say what a route is *for*, which its path
         # frequently does not: /v2/tenants/{id}/billing tagged "admin" looks
         # unremarkable to a path regex and is exactly what this check exists to test.
@@ -226,6 +229,7 @@ class VerticalPrivEscCheck(FlowCheck):
         del inputs
         if not self._lower:
             return []
+        self.pages_tested = 0
         self._catch_all_cache: dict = {}
         mine = await self._links(endpoints, prober)
         # What the app offers the primary and not each lower identity.
@@ -255,6 +259,7 @@ class VerticalPrivEscCheck(FlowCheck):
             seen.add(canon)
             if len(seen) > _MAX_ENDPOINTS:
                 break
+            self.pages_tested += 1
             finding = await self._probe(url, prober, candidates)
             if finding is not None:
                 findings.append(finding)

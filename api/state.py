@@ -558,6 +558,25 @@ def _passive_only() -> list:
     return [SecurityHeadersCheck()]
 
 
+#: A path segment that is an object's identifier: a number, a UUID, a cuid, a Mongo
+#: ObjectId or a ULID.
+_ID_SEGMENT = re.compile(
+    r"^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|c[a-z0-9]{24}"
+    r"|[0-9a-f]{24}|[0-9A-HJKMNP-TV-Z]{26})$", re.IGNORECASE)
+
+
+def _id_paths(urls: list[str]) -> list[str]:
+    """The page paths with an identifier in them, as templates ("/posts/<id>"), first
+    seen first: the object pages the IDOR check does not ask other accounts for."""
+    out: dict[str, None] = {}
+    for url in urls:
+        path = urlsplit(str(url)).path
+        parts = path.split("/")
+        if any(_ID_SEGMENT.match(p) for p in parts if p):
+            out["/".join("<id>" if p and _ID_SEGMENT.match(p) else p for p in parts)] = None
+    return list(out)
+
+
 def _as_tx(resp: Any, url: str) -> HttpTransaction:
     """An engine response as a transaction the shared response judgements read. The
     request headers are left out: they carry the session cookie."""
@@ -685,6 +704,9 @@ class ScanRecord:
     personas: list[Persona] | None = None
     # How each of them signed in: [{"label", "level", "signed_in", "detail"}].
     identity_outcomes: list[dict] | None = None
+    # What the access-control checks found to test with them (orchestrator
+    # ``access_tested``): {"objects": n, "privileged_pages": n}.
+    access_tested: dict | None = None
     oauth: OAuth2Config | None = None  # OAuth2 machine-to-machine auth (fetched token)
     # A token minted from a bespoke endpoint and refreshed on an interval — the
     # non-OAuth case, which is most real APIs.
@@ -2827,6 +2849,26 @@ class AppState(IdentityMixin):
                 "reached. Provide a login or auth token to scan authenticated surface."
             )
         access_checks = ("idor-bola", "vertical-privilege-escalation")
+        tested = record.access_tested or {}
+        signed_in = [o for o in record.identity_outcomes or [] if o.get("signed_in")]
+        if signed_in and tested.get("objects") == 0 and self._policy_includes(
+                record, ids=("idor-bola",)):
+            in_paths = list(tested.get("id_paths") or [])
+            warnings.append(
+                "Other accounts signed in, but the IDOR/BOLA check found no object "
+                "reference to ask them for: none in a query string, a form or JSON field, "
+                "or an API definition's path."
+                + (f" Ids inside page paths ({', '.join(in_paths[:3])}) are not tested by "
+                   "it; check those by hand, or import an API definition that names them."
+                   if in_paths else ""))
+        if any(o.get("level") == "lower" for o in signed_in) and tested.get(
+                "privileged_pages") == 0 and self._policy_includes(
+                record, ids=("vertical-privilege-escalation",)):
+            warnings.append(
+                "The privilege-escalation check found no page the app offers the main "
+                "account and hides from the less-privileged accounts, so it asked them "
+                "for none. If they see the same menus and are refused inside the page, "
+                "that refusal was not tested.")
         failed = [o for o in record.identity_outcomes or [] if not o.get("signed_in")]
         if failed and self._policy_includes(record, ids=access_checks):
             from detection.identities import joined
@@ -4706,9 +4748,12 @@ class AppState(IdentityMixin):
             if tx is None:
                 return None
             title = re.search(r"<title[^>]*>(.*?)</title>", tx.text or "", re.I | re.S)
+            location = next((v for k, v in (tx.response_headers or {}).items()
+                             if k.lower() == "location"), None)
             return {"status": tx.status_code,
                     "title": " ".join(title.group(1).split())[:120] if title else "",
-                    "bytes": len(tx.text or ""), "login_form": shows_login_form(tx)}
+                    "bytes": len(tx.text or ""), "login_form": shows_login_form(tx),
+                    "redirect": location if 300 <= tx.status_code < 400 else None}
 
         differ = bool(signed_tx is not None and views_differ(signed_tx, anon_tx, marker))
         signals = []
@@ -4744,6 +4789,14 @@ class AppState(IdentityMixin):
         elif differ:
             verdict = ("Signed in. The check page looks different signed in and signed "
                        "out, so the scan will notice if the session ends and sign in again.")
+        elif signed_tx is not None and not 200 <= signed_tx.status_code < 400:
+            # A missing or refused check page, not two views alike: say which.
+            landed = re.search(r"landed on (\S+?)\)?$", signed.detail or "")
+            verdict = (f"Signed in, but the check page {page} answers {signed_tx.status_code} "
+                       "to a signed-in visitor, so it cannot show whether the scan is still "
+                       "signed in. Set a check page signed-in users can open"
+                       + (f", such as {landed.group(1)}, where the login landed."
+                          if landed else "."))
         else:
             verdict = ("Signed in, but the check page looks the same signed out. Set a check "
                        "page only signed-in users see, or text only it shows, or the scan "
@@ -5242,6 +5295,8 @@ class AppState(IdentityMixin):
                         governed.stopped_reason = "time limit reached (hard stop)"
                     engine_stop = engine_det.stopped_reason
                     coverage = engine_det.coverage_report()
+                    record.access_tested = {**(coverage.get("access_tested") or {}),
+                                            "id_paths": _id_paths(scan_endpoints)}
                     record.inputs_left_out = {
                         key: int(coverage.get(key) or 0) for key in (
                             "inputs_location_skipped", "inputs_page_capped",
