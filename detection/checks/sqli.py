@@ -62,6 +62,28 @@ def _ratio(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b).ratio()
 
 
+#: The UNION control misspells ``SELECT`` as this. No SQL dialect accepts it after
+#: ``UNION``, so a database can only answer the control with an error, never with rows.
+_UNRUNNABLE_SELECT = "SELEKT"
+_SELECT = re.compile("select", re.IGNORECASE)
+
+
+def _union_markers() -> tuple[str, str]:
+    return "dqa" + uuid.uuid4().hex[:6], "dqb" + uuid.uuid4().hex[:6]
+
+
+def _unrunnable(payload: str, markers: tuple[str, str], fresh: tuple[str, str]) -> str | None:
+    """``payload`` with fresh markers and ``SELECT`` misspelt: the same characters in
+    the same places, except a few letters that make it SQL no database will run. A page
+    that strips punctuation from an echo of the input treats it exactly as it treats
+    the real payload; a database does not. ``None`` if there is no keyword to break."""
+    control = payload
+    for old, new in zip(markers, fresh, strict=True):
+        control = re.sub(re.escape(old), new, control, flags=re.IGNORECASE)
+    broken = _SELECT.sub(_UNRUNNABLE_SELECT, control)
+    return broken if broken != control else None
+
+
 class SqlInjectionCheck(ActiveCheck):
     check_id = "sql-injection"
     name = "SQL Injection"
@@ -161,8 +183,9 @@ class SqlInjectionCheck(ActiveCheck):
 
     async def _union_based(self, inp, prober, base_tx):  # type: ignore[no-untyped-def]
         """Inject UNION SELECT with a unique token; if the token surfaces in the
-        response (and our raw SQL did not merely reflect), attacker-chosen data
-        reached the output. Verified with a second, independent token.
+        response, and more often than a copy of the payload no database can run makes
+        it surface (``_beyond_echo``), attacker-chosen data reached the output.
+        Verified with a second, independent token.
 
         If every canonical payload is blocked by an input filter, a bounded pass of
         equivalent spellings (mixed case, comment-spaced keywords) is tried — the
@@ -172,16 +195,26 @@ class SqlInjectionCheck(ActiveCheck):
         hit = await self._union_probe(inp, prober, base_tx)
         if hit is None:
             return None
-        payload1, token1, _, technique1 = hit
+        payload1, token1, _, technique1, _ = hit
         verify = await self._union_probe(inp, prober, base_tx)
         if verify is None:
             return None
+        control = verify[4]
         evidence = {
             "technique": "union-based",
             "payload": payload1,
             "surfaced_token": token1,
             "verification_payload": verify[0],
-            "note": "UNION-selected token surfaced in the response, twice, unreflected.",
+            # The token the saved (verification) response carries: what a replay of
+            # that request must show (verify.py). The detection token is not in it.
+            "verification_proof": verify[1],
+            "control_payload": control["payload"],
+            "note": (
+                "UNION-selected token surfaced in the response, twice. The same payload "
+                f"with SELECT misspelt, which no database can run, surfaced its token "
+                f"{control['reflected']} time(s) against {control['shown']}, so the "
+                "database put it there, not an echo of the input."
+            ),
         }
         if technique1 is not None:
             # The canonical UNION was filtered; an equivalent spelling reached the DB.
@@ -204,17 +237,19 @@ class SqlInjectionCheck(ActiveCheck):
         )
 
     async def _union_probe(self, inp, prober, base_tx):  # type: ignore[no-untyped-def]
-        marker_a = "dqa" + uuid.uuid4().hex[:6]
-        marker_b = "dqb" + uuid.uuid4().hex[:6]
-        needle = marker_a + marker_b  # only forms if the DB concatenated the markers
-        payloads = limited(union_payloads(marker_a, marker_b))
+        markers = _union_markers()
+        needle = "".join(markers)  # forms when the DB concatenates the markers
+        payloads = limited(union_payloads(*markers))
         filtered = False
         for payload in payloads:
             r = await prober.send(mutate(inp, payload, marker=needle))
             if not r.ok or r.transaction is None:
                 continue
             if needle in r.transaction.text:
-                return payload, needle, r.transaction, None
+                control = await self._beyond_echo(inp, prober, payload, markers, r.transaction)
+                if control is not None:
+                    return payload, needle, r.transaction, None, control
+                continue  # an echo assembled it; other column counts may still run
             if not filtered and looks_filtered(base_tx, r.transaction):
                 filtered = True
         if not filtered:
@@ -223,8 +258,40 @@ class SqlInjectionCheck(ActiveCheck):
         for variant in variants_for(payloads[0], "sql"):
             vr = await prober.send(mutate(inp, variant.payload, marker=needle))
             if vr.ok and vr.transaction is not None and needle in vr.transaction.text:
-                return variant.payload, needle, vr.transaction, variant.technique
+                control = await self._beyond_echo(
+                    inp, prober, variant.payload, markers, vr.transaction
+                )
+                if control is not None:
+                    return variant.payload, needle, vr.transaction, variant.technique, control
         return None
+
+    async def _beyond_echo(self, inp, prober, payload, markers, tx):  # type: ignore[no-untyped-def]
+        """Did a database put the token in ``tx``, or did an echo of the input?
+
+        The token is the two markers joined, and the payload always separates them
+        with SQL (``'a'||'b'``, ``'a'+'b'``, ``CONCAT('a','b')``). A page that echoes
+        the input after stripping quotes, pipes, plus signs or brackets — a redirect
+        or "go back" link run through a URL sanitiser is the common one — joins the
+        markers itself, with no database involved. So the same payload goes again
+        with fresh markers and ``SELECT`` misspelt: an echo joins those markers just
+        the same, a database cannot run the statement at all. The UNION counts only if
+        the real payload shows its token more often than the control shows its own —
+        which still holds for a real injection on a page that also echoes the input.
+
+        Returns the control's numbers, or ``None`` when the token is no more than the
+        echo explains, or when the control was not answered by the application."""
+        fresh = _union_markers()
+        control = _unrunnable(payload, markers, fresh)
+        if control is None:
+            return None
+        cr = await prober.send(mutate(inp, control, marker="".join(fresh)))
+        if not cr.ok or cr.transaction is None or not is_application(cr.transaction):
+            return None
+        shown = tx.text.count("".join(markers))
+        reflected = cr.transaction.text.count("".join(fresh))
+        if shown <= reflected:
+            return None
+        return {"payload": control, "shown": shown, "reflected": reflected}
 
     async def _time_based(self, inp, prober, base_value, base_ms):  # type: ignore[no-untyped-def]
         """A payload that sleeps only when injected must delay the response by ~the

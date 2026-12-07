@@ -37,7 +37,7 @@ resending it only doubles the wait (680 such re-sends in one scan of that app).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from scanner.transport import RATE_LIMIT_STATUSES, Prober, ProbeRequest, ProbeResult
 
@@ -106,6 +106,25 @@ _NO_ANSWER = frozenset({
 })
 
 
+#: How long the resend of an unanswered probe may wait for its answer. The first send
+#: had the engine's own limit (15 s). A target that runs one session's requests one at
+#: a time — PHP holds a session's lock for the whole of each request — answers a fast
+#: probe only after the slow ones queued ahead of it: one page that shelled out to
+#: ``ping`` with a hostname-like payload took 16 s, and every probe behind it timed out
+#: twice, under the same 15 s, until a command injection the check would have proven
+#: in 0.03 s went unreported. Patience on the resend costs time only for probes that
+#: already got nothing.
+UNANSWERED_RESEND_TIMEOUT_S = 60.0
+
+
+def patient(probe: ProbeRequest) -> ProbeRequest:
+    """``probe``, allowed :data:`UNANSWERED_RESEND_TIMEOUT_S` (or its own longer limit)
+    to be answered. The executor passes ``meta["timeout"]`` to the HTTP client."""
+    current = probe.meta.get("timeout") or 0
+    return replace(probe, meta={**probe.meta,
+                                "timeout": max(float(current), UNANSWERED_RESEND_TIMEOUT_S)})
+
+
 def is_unanswered(result: ProbeResult) -> bool:
     """No response came back because the target did not answer (see ``_NO_ANSWER``)."""
     if getattr(result, "transaction", None) is not None:
@@ -159,9 +178,10 @@ class RetryingProber:
         return again
 
     async def _resend_unanswered(self, probe: ProbeRequest, first: ProbeResult) -> ProbeResult:
-        """Send a probe that got no answer once more; count it if it still gets none."""
+        """Send a probe that got no answer once more, with a longer wait
+        (:func:`patient`); count it if it still gets none."""
         self.stats.unanswered_retried += 1
-        again = await self._inner.send(probe)
+        again = await self._inner.send(patient(probe))
         if is_unanswered(again):
             self.stats.unanswered_lost += 1
             key = self.label or "other"

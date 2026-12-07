@@ -473,3 +473,47 @@ caption and its "No comments yet." line, shown 100% to the reviewer, anonymous v
 redirected to login. Accurate per the by-hand check; whether the reviewer may read it is
 the app's policy question above.
 
+
+## Verification before review (2026-12-06)
+
+Precision suite (7 clean apps) and recall suite (DVWA 14, Juice Shop 7) on the PR #3 head.
+Recall passed; precision failed on one app, and the fixes below came out of it.
+
+- [x] **UNION SQL injection read an echo as the database** (older than these PRs; this run
+      reached the form because it got further before its time limit). A stock CMS's
+      expired-form page links back to the hidden "referer" field after URL sanitising,
+      which drops quotes, pipes and spaces: `'dqa…'||'dqb…'` came back as the joined
+      token. Medium finding on a clean app. A token now counts only if it surfaces more
+      often than in a copy of the same payload with `SELECT` misspelt, which no database
+      runs (`_beyond_echo`, `detection/checks/sqli.py`). Comparing counts keeps a real
+      injection on a page that also echoes the input. On the live field: old code reports
+      it (24 requests), new code does not (54).
+- [x] **Replay could never confirm a UNION or CRLF finding.** Both saved the verification
+      request but stored the detection probe's token/header as the replay proof, so a real
+      finding always came back "did not reproduce" and was held at Medium. They now store
+      `verification_proof` / `verification_header` (`detection/verify.py` reads them first).
+      Every other proof-storing check was checked and already paired correctly.
+- [x] **Out-of-band SQL injection, same class:** the Oracle payloads joined `'{base}/'` and
+      `'{token}'`, which a page that strips punctuation before fetching a URL would join
+      itself. The token now sits in `TRIM(…)`: letters a filter cannot strip stand between.
+      PostgreSQL (`echo`) and OOB command injection (User-Agent nonce) were already safe.
+- [x] **A probe queued behind a slow page lost its verdict.** DVWA's exec page pings its
+      input; with the host's DNS slow, a hostname-like payload held PHP's session lock for
+      16 s (limit 15), every probe behind it timed out, and the one resend had the same 15 s:
+      the OS command injection was missed (27 probes lost). The resend of an unanswered
+      probe now waits up to 60 s (`detection/retry.py`, executor passes `meta["timeout"]`).
+      Measured with the container's DNS made to hang 16 s per lookup: old code missed command
+      injection and file inclusion (99 of 102 resends lost); new code found both (34 of 73
+      recovered) but reached the 30-minute limit at 28 of 58 inputs, which it reports. The
+      target's work is the same either way; the old code finished sooner only by abandoning
+      requests the server still processed. Coverage over speed: kept.
+
+Tests: `tests/test_sqli_union_time.py` (stripping echo, injectable page that also echoes),
+`tests/test_replay_proof_pairing.py` (UNION and CRLF replay), `tests/test_oob_xxe_graphql_cve.py`
+(stripping fetchers, every OOB SQL payload through five sanitisers),
+`tests/test_throttle_retry.py` (a one-request-at-a-time target, executor timeout). The new
+tests fail on the old code.
+
+Final run on the fixed tree: precision 7 of 7 pass (WordPress 45 inputs, no Medium+);
+recall DVWA 14/14 (15 unanswered probes, all 15 answered on the longer resend, 58/58 inputs,
+11 min) and Juice Shop 7/7; full suite 3514 passed, 2 skipped.

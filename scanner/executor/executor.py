@@ -101,6 +101,10 @@ class Executor:
             kwargs["files"] = probe.files
         if probe.content is not None:
             kwargs["content"] = probe.content
+        if probe.meta.get("timeout"):
+            # A longer wait than the engine's default, for the resend of a probe that
+            # got no answer the first time (detection/retry.py).
+            kwargs["timeout"] = float(probe.meta["timeout"])
 
         # A probe that sends its own cookie or credential must not change the scan's
         # session. Its response carries whatever the server gives a caller with that

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
 from detection.checks import (
     GraphqlIntrospectionCheck,
     KnownComponentsCheck,
     OobSqlInjectionCheck,
     XxeCheck,
 )
+from detection.payloads.sqli import oob_payloads
 from oast import InMemoryCollaborator
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import HttpTransaction, ProbeResult
@@ -39,9 +42,11 @@ class _OobDb:
         self._c = collab
 
     async def send(self, probe) -> ProbeResult:
-        # SQL `||` joins adjacent string literals; the assembled URL only exists after
-        # this step. A database executing the payload does it; the raw value does not.
-        assembled = re.sub(r"'\s*\|\|\s*'", "", _probe_value(probe))
+        # SQL evaluates TRIM('x') to 'x', then `||` joins adjacent string literals; the
+        # assembled URL only exists after this step. A database executing the payload
+        # does it; the raw value does not.
+        evaluated = re.sub(r"TRIM\('([^']*)'\)", r"'\1'", _probe_value(probe))
+        assembled = re.sub(r"'\s*\|\|\s*'", "", evaluated)
         m = re.search(re.escape(BASE) + r"/(\w+)", assembled)
         if m:
             self._c.record(m.group(1), remote_addr="203.0.113.9")
@@ -87,6 +92,50 @@ async def test_a_url_fetcher_is_not_read_as_blind_sqli() -> None:
                           location=InputLocation.QUERY, name="id", example_value="1")
     findings = await OobSqlInjectionCheck(collab, poll_delay=0).run(inp, _UrlScraper(collab))
     assert findings == []
+
+
+class _StrippingUrlFetcher:
+    """A server-side fetcher that first runs the value through a sanitiser dropping
+    quotes, pipes, spaces and backticks (``keep_parens`` False: brackets too), then
+    fetches the first URL left in it. Never executes SQL."""
+
+    def __init__(self, collab: InMemoryCollaborator, keep_parens: bool) -> None:
+        self._c, self._drop = collab, r"['|` ]" if keep_parens else r"['|` ()]"
+
+    async def send(self, probe) -> ProbeResult:
+        cleaned = re.sub(self._drop, "", _probe_value(probe))
+        m = re.search(r"http://[^\s\"'<>()]+", cleaned)
+        if m:
+            tok = re.search(re.escape(BASE) + r"/([^/?#]+)", m.group(0))
+            if tok:
+                self._c.record(tok.group(1), remote_addr="203.0.113.9")
+        return ProbeResult(probe, _tx())
+
+
+@pytest.mark.parametrize("keep_parens", [True, False], ids=["keeps-brackets", "drops-brackets"])
+async def test_a_fetcher_that_strips_punctuation_is_not_read_as_blind_sqli(
+    keep_parens: bool,
+) -> None:
+    # The class the in-band UNION check fell into (precision suite, 2026-12-06): a
+    # sanitiser that drops the quotes and ``||`` between '{base}/' and '{token}' joins
+    # the callback URL itself. With the token inside TRIM(), the letters stay between.
+    collab = InMemoryCollaborator(BASE)
+    inp = InjectableInput(url="https://app/item", method="GET",
+                          location=InputLocation.QUERY, name="id", example_value="1")
+    fetcher = _StrippingUrlFetcher(collab, keep_parens)
+    assert await OobSqlInjectionCheck(collab, poll_delay=0).run(inp, fetcher) == []
+
+
+@pytest.mark.parametrize("drop", [r"['|]", r"['| ]", r"['|` ]", r"['|` ()]", r"[^\w:/.\-]"])
+def test_no_oob_sql_payload_becomes_the_callback_url_when_punctuation_is_stripped(
+    drop: str,
+) -> None:
+    # Property of every payload, not one sanitiser: whatever punctuation a filter
+    # drops, the token never ends up as the path segment straight after the base.
+    token = "c0ffee00c0ffee00"
+    callback = re.compile(re.escape(BASE) + "/" + token + r"(?!\w)")
+    for payload in oob_payloads(BASE, token, "collab.test"):
+        assert callback.search(re.sub(drop, "", payload)) is None, payload
 
 
 async def test_oob_sqli_quiet_without_callback() -> None:

@@ -29,15 +29,58 @@ _CONCAT = re.compile(
 )
 
 
+#: A statement a database will run: UNION followed by SELECT, spelt right.
+_RUNNABLE = re.compile(r"UNION(?:\s|/\*\*/)+SELECT\b", re.IGNORECASE)
+
+
+def _executed(value: str) -> str:
+    """What a database returns for ``value``: the joined markers when the UNION is
+    runnable SQL, nothing when it is not (``SELEKT`` is a syntax error everywhere)."""
+    m = _CONCAT.search(value) if _RUNNABLE.search(value) else None
+    if not m:
+        return ""
+    halves = [g for g in m.groups() if g is not None]
+    return f"<td>{halves[0]}{halves[1]}</td>"
+
+
+def _sanitised(value: str) -> str:
+    """A URL sanitiser of the kind a "go back" link runs its target through: spaces
+    encoded, then every character outside a URL-safe set dropped — quotes, pipes and
+    plus signs included."""
+    return re.sub(r"[^A-Za-z0-9\-~_.?#=&;,/:%!*\[\]()@]", "", value.replace(" ", "%20"))
+
+
 class _UnionServer:
     """Executes the UNION: concatenates the two markers like a real DB would."""
 
     async def send(self, probe) -> ProbeResult:
-        m = _CONCAT.search(_value(probe))
-        if m:
-            halves = [g for g in m.groups() if g is not None]
-            return ProbeResult(probe, _tx(probe.url, f"<td>{halves[0]}{halves[1]}</td>"))
-        return ProbeResult(probe, _tx(probe.url))
+        return ProbeResult(probe, _tx(probe.url, _executed(_value(probe)) or "clean page"))
+
+
+class _StrippingEchoServer:
+    """A SAFE page (no database behind the input) that echoes the value in a link
+    after URL sanitising. Stripping the quotes and the ``||``/``+`` between the
+    markers joins them, so the token surfaces with no database involved."""
+
+    async def send(self, probe) -> ProbeResult:
+        link = f'<a href="/account/{_sanitised(_value(probe))}">Please try again</a>'
+        return ProbeResult(probe, _tx(probe.url, link))
+
+
+_PIPES = re.compile(r"'([^']+)'\|\|'([^']+)'")
+
+
+class _InjectableAndEchoingServer:
+    """A real UNION injection on a page that ALSO echoes the value through the same
+    sanitiser. Its database joins strings only with ``||`` — the form the sanitiser
+    also joins — so the token appears once from the echo and once from the database."""
+
+    async def send(self, probe) -> ProbeResult:
+        value = _value(probe)
+        m = _PIPES.search(value) if _RUNNABLE.search(value) else None
+        rows = f"<td>{m.group(1)}{m.group(2)}</td>" if m else ""
+        link = f'<a href="/account/{_sanitised(value)}">back</a>'
+        return ProbeResult(probe, _tx(probe.url, rows + link))
 
 
 class _ReflectingServer:
@@ -100,6 +143,25 @@ async def test_union_based_detected() -> None:
 async def test_union_not_flagged_on_reflecting_safe_app() -> None:
     # The concatenated needle never appears unless the DB executes the UNION.
     assert await SqlInjectionCheck().run(INP, _ReflectingServer()) == []
+
+
+async def test_union_not_flagged_when_a_stripping_echo_joins_the_markers() -> None:
+    # Regression (precision suite, stock CMS, 2026-12-06): an expired-form error page
+    # echoed a hidden "referer" field in a link after URL sanitising, which dropped
+    # the quotes and ``||`` and printed the joined token. Reported as UNION-based SQL
+    # injection, held at Medium. A copy of the payload no database can run surfaces
+    # its token just the same, so the echo, not a database, put it there.
+    findings = await SqlInjectionCheck().run(INP, _StrippingEchoServer())
+    assert not [f for f in findings if f.title == "SQL injection (UNION-based)"]
+
+
+async def test_union_found_on_a_page_that_also_echoes_the_input() -> None:
+    # The control must not cost a real injection its finding: the database adds one
+    # occurrence of the token beyond what the echo accounts for.
+    (f,) = await SqlInjectionCheck().run(INP, _InjectableAndEchoingServer())
+    assert f.title == "SQL injection (UNION-based)"
+    assert "SELEKT" in f.evidence["control_payload"]
+    assert "1 time(s) against 2" in f.evidence["note"]
 
 
 async def test_time_based_detected() -> None:

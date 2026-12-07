@@ -274,6 +274,7 @@ Verification techniques by class:
 |---|---|
 | Differential response analysis | SQLi (boolean), IDOR/BOLA, auth coverage, mass assignment |
 | Deterministic marker reflection | XSS, SSTI, command injection (e.g. `DAST$((7*7))END` → `49`) |
+| Joined token with an unrunnable control | SQLi (UNION) — the database must join two markers the payload keeps apart with SQL (`'a'\|\|'b'`), and the same payload with `SELECT` misspelt must not surface its own token as often: a page that strips punctuation from an echo of the input joins the markers too, a database cannot run the misspelt copy |
 | Time-based inference | Blind SQLi, request smuggling |
 | Out-of-band callback receipt | SSRF, blind command injection, blind SQLi, RFI, OOB XXE — **near-certain proof**, since the callback can only originate from the target executing our payload |
 | Live-sink error confirmation | Active deserialization |
@@ -436,7 +437,10 @@ tokens after camelCase is split, `scanner/http_engine/otp.py`), never by letters
 word, and a neighbouring form control is never read as a field's label.
 
 **Probes with no answer.** A probe that gets no response at all (a time-out, a dropped or
-refused connection) is sent once more, as a rate-limited one is (`detection/retry.py`); one
+refused connection) is sent once more, as a rate-limited one is (`detection/retry.py`), and
+this time allowed 60 seconds instead of the engine's 15: a target that serves one session's
+requests one at a time (PHP locks the session for each request) answers a fast probe only
+after the slow ones queued ahead of it, so a resend under the same limit times out again. One
 still unanswered is counted against its check (`throttled_probes.unanswered_by_check`) and
 the coverage notes name those checks. A probe the scope gate refused is never re-sent, nor
 is one marked `expecting_delay` (time-based and out-of-band payloads, which often get no

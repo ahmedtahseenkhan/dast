@@ -51,7 +51,7 @@ from detection.login_required import mark_login_required, needs_login
 from detection.orchestrator import LocalDetectionEngine, build_default_engine
 from detection.provenance import gate_by_evidence
 from detection.responder import CATCH_ALL_PROBE_PATH, is_application, same_page
-from detection.retry import RetryingProber, ThrottleStats
+from detection.retry import UNANSWERED_RESEND_TIMEOUT_S, RetryingProber, ThrottleStats
 from detection.signed_in import signed_in_view, views_differ
 from detection.wire import SCAN_ACTIVE_CONCURRENCY, active_concurrency
 from integrations import NotificationRule, Notifier, finding_to_dict
@@ -2641,8 +2641,9 @@ class AppState(IdentityMixin):
             named = ", ".join(f"{name} ({n})" for name, n in worst[:6])
             more = f" and {len(worst) - 6} more" if len(worst) > 6 else ""
             warnings.append(
-                f"{unanswered} probe(s) got no answer even when sent again (time-outs, "
-                f"dropped or refused connections), so the tests they belonged to ended "
+                f"{unanswered} probe(s) got no answer even when sent again with a "
+                f"{UNANSWERED_RESEND_TIMEOUT_S:.0f}-second wait (time-outs, dropped or "
+                f"refused connections), so the tests they belonged to ended "
                 f"without a verdict. Lost by: {named}{more}. The target may be slow or "
                 "overloaded: lower the scan's tests at once or rate limit and re-run; until "
                 "then, no finding from these checks means 'not tested', not 'secure'.")

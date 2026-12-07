@@ -76,6 +76,11 @@ class CrlfInjectionCheck(ActiveCheck):
                 evidence={
                     "payload": payload,
                     "injected_header": header,
+                    "verification_payload": verified[0],
+                    # The header the saved (verification) response carries — what a
+                    # replay of that request must show (verify.py). The detection
+                    # probe's header has a different name and is not in it.
+                    "verification_header": verified[1],
                     "note": "The injected header appeared in the response headers — the "
                     "response can be split.",
                 },
