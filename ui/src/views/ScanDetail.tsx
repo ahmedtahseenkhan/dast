@@ -190,7 +190,8 @@ export function ScanDetail() {
                   <Icon.rerun /> Continue
                 </button>
               )}
-              {!scan.retest_of && !scan.continues && ['completed', 'stopped'].includes(scan.status)
+              {!scan.retest_of && !scan.continues && !scan.incremental_of
+                && ['completed', 'stopped'].includes(scan.status)
                 && (r?.pages_crawled ?? 0) > 0 && (
                 <button className="ghost sm"
                   title="Crawl the whole site again but attack only pages that are new or whose inputs changed since this scan. Findings on unchanged pages are carried, not re-tested."

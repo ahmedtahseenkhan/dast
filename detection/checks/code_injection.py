@@ -29,6 +29,7 @@ _REMEDIATION = (
 class _ArithmeticCodeInjection(ActiveCheck):
     """Shared detect+verify logic; subclasses supply the language and templates."""
 
+    payload_limited = True  # tries only the policy's first N payloads (attack.limited)
     cwe = "CWE-94"
     owasp = "A03:2021 Injection"
     severity = Severity.CRITICAL

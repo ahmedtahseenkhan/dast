@@ -57,6 +57,7 @@ def _payloads(url: str, nonce: str) -> list[str]:
 
 class OobCommandInjectionCheck(ActiveCheck):
     check_id = "command-injection-oob"
+    payload_limited = True  # tries only the policy's first N payloads (attack.limited)
     name = "OS Command Injection (out-of-band / blind)"
     cwe = "CWE-78"
     owasp = "A03:2021 Injection"

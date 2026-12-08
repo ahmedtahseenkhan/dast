@@ -218,8 +218,14 @@ class InputPlan:
     route_repeats: int = 0
     location_skipped: int = 0
     page_capped: int = 0
-    #: Inputs on pages a changed-pages-only scan found unchanged (detection/attack.py).
+    #: Inputs on pages a changed-pages-only scan found unchanged (detection/attack.py),
+    #: and those pages. Recorded by page, not by input key: nearly every input of a
+    #: large site can be one, and the key list below is capped.
     unchanged: int = 0
+    unchanged_pages: set[str] = field(default_factory=set)
+    #: Inputs on unchanged pages attacked all the same: the compared scan never tested
+    #: them (``Unchanged.attack_anyway``) and nothing else left them out.
+    unchanged_untested: int = 0
     #: (canonical endpoint, location, name) of every input left out, up to a cap.
     left_out: list[tuple[str, str, str]] = field(default_factory=list)
     left_out_overflow: bool = False
@@ -287,10 +293,13 @@ def _plan_inputs(inputs: list[InjectableInput]) -> InputPlan:
     per_page_limit = attack.max_inputs_per_page if attack is not None else None
     per_page: dict[tuple[str, str], int] = {}
     for index, inp in enumerate(inputs):
-        if unchanged and canonical_endpoint(inp.url) in unchanged:
-            plan.unchanged += 1
-            plan.skip(inp)
-            continue
+        on_unchanged_page = False
+        if unchanged is not None:
+            if unchanged.skips(inp):
+                plan.unchanged += 1
+                plan.unchanged_pages.add(canonical_endpoint(inp.url))
+                continue
+            on_unchanged_page = canonical_endpoint(inp.url) in unchanged.pages
         if wanted is not None and str(inp.location) not in wanted:
             plan.location_skipped += 1
             plan.skip(inp)
@@ -312,6 +321,7 @@ def _plan_inputs(inputs: list[InjectableInput]) -> InputPlan:
                 continue
             per_page[page] = per_page.get(page, 0) + 1
         plan.kept.append(inp)
+        plan.unchanged_untested += on_unchanged_page
     return plan
 
 
@@ -632,6 +642,7 @@ class LocalDetectionEngine:
         passes = self.pass_report()
         active = next((p for p in passes if p["pass"] == ACTIVE), None)
         plan = self._input_plan
+        untested = self.untested_inputs()
         return {
             "passes": passes,
             "inputs_tested": active["done"] if active else 0,
@@ -643,12 +654,17 @@ class LocalDetectionEngine:
             "inputs_location_skipped": plan.location_skipped if plan else 0,
             "inputs_page_capped": plan.page_capped if plan else 0,
             "inputs_unchanged": plan.unchanged if plan else 0,
+            # The pages whose inputs a changed-pages-only scan did not attack: a diff
+            # never calls a finding with a parameter there fixed.
+            "inputs_unchanged_pages": sorted(plan.unchanged_pages) if plan else [],
+            "inputs_unchanged_untested": plan.unchanged_untested if plan else 0,
             "inputs_left_out": [list(k) for k in plan.left_out] if plan else [],
             "inputs_left_out_overflow": bool(plan.left_out_overflow) if plan else False,
             # The active pass's unfinished inputs, by key (a continuation scan's work).
             "inputs_untested": [
                 [canonical_endpoint(i.url), str(i.location), i.name]
-                for i in self.untested_inputs()[:_MAX_LEFT_OUT_KEYS]],
+                for i in untested[:_MAX_LEFT_OUT_KEYS]],
+            "inputs_untested_overflow": len(untested) > _MAX_LEFT_OUT_KEYS,
             "late_callbacks": self.late_callbacks,
             # What the access-control checks had to test once another account signed
             # in: None when a check did not run, 0 when it found nothing to ask about.

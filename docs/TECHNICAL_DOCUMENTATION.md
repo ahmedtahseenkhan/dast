@@ -353,7 +353,9 @@ addresses of hosts found are looked up in reverse DNS (DNS only), keeping names 
 domains. `POST /discovery/authorize` (hosts, scheme, `authorized_by`,
 `confirm`) authorizes hosts on the list for scanning, each through the same function as
 creating a target (scope rule, attestation, egress policy, ownership verification) and
-each with its own outcome; newly authorized hosts get their home page fetched at once.
+each with its own outcome; newly authorized hosts get their home page fetched at once
+(the answer waits up to 60 s; fetches still running then carry on in the background and
+the answer says so with `checked: -1`).
 Hosts can be ignored and restored; `GET /discovery.csv`
 exports the list with the answer; scanning one goes through the usual target creation
 and attestation.
@@ -443,20 +445,35 @@ requests one at a time (PHP locks the session for each request) answers a fast p
 after the slow ones queued ahead of it, so a resend under the same limit times out again. One
 still unanswered is counted against its check (`throttled_probes.unanswered_by_check`) and
 the coverage notes name those checks. A probe the scope gate refused is never re-sent, nor
-is one marked `expecting_delay` (time-based and out-of-band payloads, which often get no
-answer by design). A
+is one marked `expecting_delay`: time-based payloads, including the shorter sleep that
+confirms one, and every probe that makes the target fetch the collaborator (out-of-band SQL
+and command injection, SSRF, remote file inclusion, XXE), which often get no answer by
+design. After 5 resends in a row that also got no answer (`UNANSWERED_GIVE_UP_AFTER`), the
+target is taken to have stopped answering and unanswered probes are counted without a
+resend (`unanswered_not_resent`) until one gets an answer again. A resend refused by a rate
+limiter goes through the 429/503 retry like any other refusal. A
 policy's `payload_limit` (attack settings) caps each injection technique at its first N
-payloads; a scan that used it calls no injection finding fixed.
+payloads; a scan that used it calls no finding of a check that honours the limit fixed
+(`payload_limited` on the check and its catalog entry; checks that try every payload anyway
+are judged as usual).
 
 **Changed pages only.** `POST /scans/{id}/incremental` starts a scan with the same target,
 settings, login and window (`scans.incremental_of`). Its crawl and its passive, site and
 flow checks run as usual; after the crawl, each page's input signature (a hash of the
 method, location and name of its inputs, `AppState.page_signatures`) is compared with the
 compared scan's saved inputs, and the active pass leaves out the inputs of unchanged pages
-(`detection.attack.SCAN_UNCHANGED`; counted as `inputs_unchanged`, recorded in
-`inputs_left_out`). `result.incremental` lists new, changed and gone pages and the open
-findings carried from unchanged pages. Like a retest it is judged against the scan it
-carries on and is never another scan's baseline or a host's newest full scan.
+that the compared scan attacked (`detection.attack.Unchanged`; counted as
+`inputs_unchanged`, the pages recorded as `inputs_unchanged_pages`). An input that scan
+never attacked (its active pass stopped first, `inputs_untested`, or its policy left it out,
+`inputs_left_out`) is attacked now even on an unchanged page; when that scan cannot say
+which inputs it attacked (its lists overflowed, or it was itself a changed-pages scan),
+every page is attacked. `result.incremental` lists new, changed and gone pages, the inputs
+on unchanged pages that scan never tested (`untested_before`; those attacked now are counted
+as `inputs_unchanged_untested`) and the open findings carried from unchanged pages; a
+diff never calls a finding with a parameter on an unchanged page fixed. It is compared only
+with a whole scan (not a retest, continuation or changed-pages scan), does not carry the
+destructive opt-in over, and, like a retest, is judged against the scan it carries on and
+is never another scan's baseline or a host's newest full scan.
 
 **Speed and limits.** A scan, saved target, schedule or group scan may carry a
 `speed` object: `concurrency` (active-pass tests in flight, 1-8), `browser_concurrency`

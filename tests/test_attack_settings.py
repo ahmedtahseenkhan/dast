@@ -196,13 +196,38 @@ async def test_a_check_sends_fewer_payloads_under_the_limit() -> None:
 
 
 def test_under_a_payload_limit_no_injection_finding_is_called_fixed() -> None:
-    current = {"result": {"policy": {"checks": ["reflected-xss", "security-headers"],
+    current = {"result": {"policy": {"checks": ["sql-injection", "reflected-xss",
+                                                "security-headers"],
                                      "full": False, "attack": {"payload_limit": 2}}}}
     retest = Retest.of(current, [], [])
+    sqli = Finding(check_id="sql-injection", title="s", severity=Severity.HIGH,
+                   confidence=0.9, cwe="CWE-89", target_url=f"{HOST}/s", param="q",
+                   location="query")
     xss = Finding(check_id="reflected-xss", title="x", severity=Severity.HIGH,
                   confidence=0.9, cwe="CWE-79", target_url=f"{HOST}/s", param="q",
                   location="query")
     headers = Finding(check_id="security-headers", title="h", severity=Severity.LOW,
                       confidence=0.9, cwe="CWE-693", target_url=f"{HOST}/")
-    assert not retest.reached(xss)  # fewer payloads tried: not a fix
+    assert not retest.reached(sqli)  # fewer payloads tried: not a fix
+    # Review of PR #4: every active finding was held back, so a fixed XSS under a
+    # limited policy stayed "not re-tested" for good; its check ignores the limit.
+    assert retest.reached(xss)
     assert retest.reached(headers)  # a passive check is unaffected
+
+
+def test_every_check_that_cuts_its_payloads_says_so() -> None:
+    """The catalog flag is what the diff trusts, so it must match the code: a check
+    whose module calls ``limited()`` (itself or through ``_arith``) is flagged, and no
+    other check is."""
+    import inspect
+    import re
+    import sys
+
+    from detection.catalog import _build
+
+    calls = re.compile(r"\blimited\(|from \._arith import")
+    for check_id, placements in _build().items():
+        for _, check in placements:
+            source = inspect.getsource(sys.modules[type(check).__module__])
+            uses = bool(calls.search(source))
+            assert bool(getattr(check, "payload_limited", False)) == uses, check_id

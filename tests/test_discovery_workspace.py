@@ -273,6 +273,35 @@ def test_ownership_verification_still_applies_host_by_host(client: TestClient,
     assert not st.scope.is_authorized("app.example.com")
 
 
+async def test_home_page_fetches_carry_on_after_the_answer(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Review of PR #4: past the wait the remaining fetches were cancelled, though the
+    answer said they were still going, and the UI showed nothing."""
+    import asyncio
+
+    from api import routes_discovery
+
+    apimain.state = st = AppState(audit_path=None)
+    st.repo.upsert_discovered("app.example.com", root="example.com", source="dns-wordlist",
+                              addresses=["93.184.216.34"], cname=[])
+    discovery.save_settings(st, seeds=["example.com"], exclusions=[], include_targets=False,
+                            check_authorized=True, actor="t")
+
+    async def slow_home(host: str) -> dict:
+        await asyncio.sleep(0.3)
+        return {"answered": True, "status": 200, "title": "Home"}
+
+    monkeypatch.setattr(st, "fetch_discovered_home", slow_home)
+    monkeypatch.setattr(routes_discovery, "_CHECK_WAIT_S", 0.05)
+    transport = httpx.ASGITransport(app=apimain.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://api.test") as ac:
+        resp = await ac.post("/discovery/authorize", json={
+            "hosts": ["app.example.com"], "authorized_by": "t", "confirm": True})
+    assert resp.status_code == 200 and resp.json()["checked"] == -1
+    await asyncio.wait_for(asyncio.gather(*routes_discovery._CHECKS_RUNNING), timeout=5)
+    host = next(h for h in st.repo.list_discovered() if h["host"] == "app.example.com")
+    assert (host.get("answer") or {}).get("title") == "Home"
+
+
 # ----------------------------------------- organisation certificates and reverse DNS
 async def test_organisation_certificates_and_reverse_dns_add_hosts(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     state = AppState(audit_path=None)

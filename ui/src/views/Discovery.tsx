@@ -99,7 +99,8 @@ export function Discovery() {
       const no = out.results.filter((r) => !r.authorized)
       setRefused(no)
       setAuthOk(`Authorized ${out.authorized} of ${out.results.length} for scanning.`
-        + (out.checked > 0 ? ` Fetched ${out.checked} home page${out.checked === 1 ? '' : 's'}.` : ''))
+        + (out.checked > 0 ? ` Fetched ${out.checked} home page${out.checked === 1 ? '' : 's'}.` : '')
+        + (out.checked < 0 ? ' Still fetching their home pages; reload the list in a minute to see them.' : ''))
       // The authorized hosts stay picked, ready to scan as a group.
       setPicked(new Set(out.results.filter((r) => r.authorized).map((r) => r.host)))
       setAuthOpen(false); setAuthConfirm(false)

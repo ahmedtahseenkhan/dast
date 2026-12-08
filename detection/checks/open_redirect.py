@@ -38,6 +38,7 @@ def _redirects_to_marker(status: int, location: str) -> bool:
 
 class OpenRedirectCheck(ActiveCheck):
     check_id = "open-redirect"
+    payload_limited = True  # tries only the policy's first N payloads (attack.limited)
     name = "Open Redirect"
     cwe = "CWE-601"
     owasp = "A01:2021 Broken Access Control"

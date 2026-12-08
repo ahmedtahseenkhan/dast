@@ -31,6 +31,7 @@ _REMEDIATION = (
 
 class CommandInjectionCheck(ActiveCheck):
     check_id = "command-injection"
+    payload_limited = True  # tries only the policy's first N payloads (attack.limited)
     name = "OS Command Injection"
     cwe = "CWE-78"
     owasp = "A03:2021 Injection"

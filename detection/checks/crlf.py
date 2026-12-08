@@ -40,6 +40,7 @@ def _payloads(header: str) -> list[str]:
 
 class CrlfInjectionCheck(ActiveCheck):
     check_id = "crlf-injection"
+    payload_limited = True  # tries only the policy's first N payloads (attack.limited)
     name = "CRLF Injection / HTTP Response Splitting"
     cwe = "CWE-113"
     owasp = "A03:2021 Injection"

@@ -2,7 +2,7 @@
 
 Every app here is built correctly on its framework's defaults; any finding at Medium or above is a false positive. A scan must also sign in and reach the app, or its clean result means nothing.
 
-_Generated 2026-12-06._
+_Generated 2026-12-08._
 
 | App | Framework | Pages | Inputs | Medium+ | Low/info | Result |
 |---|---|--:|--:|--:|--:|---|
@@ -12,7 +12,7 @@ _Generated 2026-12-06._
 | nextjs | Next.js 15 App Router + Auth.js v5 | 11 | 51 | 0 | 12 | pass |
 | express | Express 4 (express-session, helmet, EJS) | 11 | 40 | 0 | 6 | pass |
 | rails | Rails 8 (the built-in authentication generator) | 11 | 49 | 0 | 6 | pass |
-| wordpress | WordPress 7.1 (official image, stock install) | 60 | 45 | 0 | 20 | pass |
+| wordpress | WordPress 7.1 (official image, stock install) | 26 | 10 | 0 | 18 | pass |
 
 ## fastapi
 - No false finding at Medium or above.
@@ -91,8 +91,6 @@ _Generated 2026-12-06._
 - low: `insecure-transport` — Access using insecure protocol
 - low: `server-version-disclosure` — Server version disclosure
 - low: `admin-interface-exposure` — Administrative login interface exposed
-- low: `internal-ip-disclosure` — IP address disclosure
-- low: `internal-ip-disclosure` — IP address disclosure
 - low: `missing-csrf-token` — Form submits state-changing request without an anti-CSRF token
 - low: `missing-csrf-token` — Form submits state-changing request without an anti-CSRF token
 - low: `missing-csrf-token` — Form submits state-changing request without an anti-CSRF token

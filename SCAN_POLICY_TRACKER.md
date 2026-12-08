@@ -517,3 +517,70 @@ tests fail on the old code.
 Final run on the fixed tree: precision 7 of 7 pass (WordPress 45 inputs, no Medium+);
 recall DVWA 14/14 (15 unanswered probes, all 15 answered on the longer resend, 58/58 inputs,
 11 min) and Juice Shop 7/7; full suite 3514 passed, 2 skipped.
+
+
+## Code review of PR #4 (2026-12-08)
+
+PR #3 had merged into PR #2's branch after #2 reached `main`, so its commits never did;
+PR #4 carries them to `main` with the verification fixes. An independent review of PR #4
+reported 10 issues; each was checked against the code. 9 are fixed below; 1 is kept as is.
+
+- [x] **A stopped scan made a poor "compare with".** The changed-pages scan took every page
+      of the compared scan as tested, including pages its active pass never reached (it
+      stopped, or ran out of time) and inputs its policy left out: neither scan attacked
+      them. Now an unchanged page's input is skipped only if that scan attacked it; the rest
+      go to the active pass like any input, and those attacked are counted
+      (`inputs_unchanged_untested`) and named in the note. If that scan cannot say what it attacked
+      (its lists overflowed, it was itself a changed-pages scan, it recorded no active
+      pass), every page is attacked and the note says why (`AppState._unattacked`).
+- [x] **A large site could see findings on unchanged pages called fixed.** Unchanged
+      inputs went into the left-out key list, capped at 5,000, and the diff ignored the
+      overflow flag. Unchanged pages are now recorded by page
+      (`inputs_unchanged_pages`), a parameter finding there is never fixed, and past the
+      cap no parameter finding is. A parameter finding on the site root no longer skips the
+      input check through the host-wide shortcut.
+- [x] **Destructive checks were carried over** into a changed-pages scan with no new
+      opt-in, unlike a rerun or retest. Not carried now.
+- [x] **A changed-pages scan could be compared with another one,** losing the first scan's
+      carried findings. Refused (409); the button is hidden on such scans.
+- [x] **A target that stopped answering cost every probe 75 s** (15 s + the 60 s resend).
+      After 5 resends in a row that also go unanswered, probes are counted without a resend
+      until the target answers again (`UNANSWERED_GIVE_UP_AFTER`); the note says how many.
+- [x] **Out-of-band probes were not marked as expected to hang:** SSRF, remote file
+      inclusion and XXE (and SQL injection's shorter confirming sleep). A target that hangs
+      fetching the collaborator got each resent with 60 s and fetched twice. Marked; a test
+      now holds every probe that carries the collaborator's address or a sleep to it.
+- [x] **Under a payload limit, every active finding was held back,** including checks that
+      ignore the limit (reflected XSS, IDOR), so those were never called fixed. Only checks
+      flagged `payload_limited` are held back; a test matches the flag to the code.
+- [x] **Home-page fetches after bulk authorization were cancelled at 60 s** while the
+      answer said they were still going. They now carry on in the background; the UI says
+      so.
+- [x] **A resend refused by the rate limiter** went back to the check as the answer. It now
+      goes through the 429/503 retry and its counts.
+- [ ] **Kept: a timed-out POST is still resent once.** The reviewer noted a request that
+      timed out may already have been processed, so a resend can submit a form twice. The
+      resend repeats one probe the scan already chose to send, among hundreds per form; the
+      case it exists for is a POST (DVWA's command-injection form, queued behind PHP's
+      session lock), so limiting resends to GET would bring that miss back. Revisit if a
+      real target shows harm.
+
+Tests: `tests/test_incremental_scan.py` (stopped baseline, unattacked inputs, plan by page,
+diff on unchanged pages and past the cap, API refusals, destructive opt-in),
+`tests/test_throttle_retry.py` (target goes dark, intermittent answers, 429 on the resend,
+note), `tests/test_expecting_delay_class.py` (every collaborator or sleep probe marked),
+`tests/test_attack_settings.py` (payload-limit flag matches the code),
+`tests/test_discovery_workspace.py` (fetches carry on). The stopped-baseline and
+left-out-cap tests were run against the code before these fixes and fail there.
+
+Full suite on the fixed tree: 3534 passed, 2 skipped. Recall and precision suites re-run on
+the fixed tree (2026-12-08, fresh containers): recall DVWA 14/14 and Juice Shop 7/7; precision
+7/7 apps with no finding at Medium or above. The resend breaker never tripped (0 probes not
+resent in 9 scans); DVWA's 35 unanswered probes were all answered on the resend.
+
+- [ ] Found by that run, not caused by these fixes: WordPress's active pass was cut by the
+      30-minute limit at 10 of 169 inputs (also 10 and 13 on 2026-11-23 and 11-28). Its
+      comment form answers 429 to a second comment within 15 seconds (core comment-flood
+      check); the engine treats that as a host-wide rate limit, so each comment payload
+      costs a ~16 s back-off plus a resend, and the serial active pass spent 16 minutes on
+      that one input. An endpoint's own throttle should not stall the rest of the host.

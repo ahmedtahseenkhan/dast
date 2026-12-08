@@ -41,6 +41,7 @@ _REMEDIATION = (
 
 class OobSqlInjectionCheck(ActiveCheck):
     check_id = "sql-injection-oob"
+    payload_limited = True  # tries only the policy's first N payloads (attack.limited)
     name = "SQL Injection (out-of-band / blind)"
     cwe = "CWE-89"
     owasp = "A03:2021 Injection"

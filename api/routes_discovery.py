@@ -129,8 +129,17 @@ async def set_host_status(host: str, payload: HostStatusIn, request: Request) ->
     return row
 
 
-#: How long bulk authorization waits for the newly authorized hosts' home pages.
+#: How long bulk authorization waits for the newly authorized hosts' home pages before
+#: answering; the fetches still running then carry on in the background.
 _CHECK_WAIT_S = 60.0
+#: Those background fetches, held so the event loop does not drop them unfinished.
+_CHECKS_RUNNING: set[asyncio.Task] = set()
+
+
+def _settled(task: asyncio.Task) -> None:
+    _CHECKS_RUNNING.discard(task)
+    if not task.cancelled():
+        task.exception()  # retrieved: check_homes already keeps one host's error to itself
 
 
 @router.post("/discovery/authorize")
@@ -164,11 +173,16 @@ async def authorize_hosts(payload: AuthorizeHostsIn, request: Request) -> dict[s
                          authorized_by=payload.authorized_by)
     checked = 0
     if authorized and discovery.settings(m.state)["check_authorized"]:
+        task = asyncio.create_task(discovery.check_homes(
+            m.state, authorized, m.state.fetch_discovered_home))
+        _CHECKS_RUNNING.add(task)
+        task.add_done_callback(_settled)
         try:
-            checked = await asyncio.wait_for(discovery.check_homes(
-                m.state, authorized, m.state.fetch_discovered_home), timeout=_CHECK_WAIT_S)
+            # Shielded: a timeout ends the wait, not the fetches (each host's answer is
+            # saved as it comes in).
+            checked = await asyncio.wait_for(asyncio.shield(task), timeout=_CHECK_WAIT_S)
         except TimeoutError:
-            checked = -1  # still going; the next run fetches the rest
+            checked = -1  # still fetching in the background
     return {"results": results, "authorized": len(authorized), "checked": checked}
 
 

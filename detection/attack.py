@@ -5,8 +5,8 @@ some input locations, at most so many inputs per page, a few instances of each r
 header inputs on fewer endpoints, or the first so many payloads of each technique.
 Each is the operator's explicit choice, the engine counts what it left out
 (``LocalDetectionEngine.coverage_report``), the scan's coverage warnings say so, and a
-diff never calls a finding on a left-out input fixed (nor, under a payload limit, any
-injection finding: fewer payloads tried is not a fix).
+diff never calls a finding on a left-out input fixed (nor, under a payload limit, a
+finding of a check that honours it: fewer payloads tried is not a fix).
 
 The settings travel with the scan's policy and are applied for one run through a
 context variable, like the scan's concurrency (detection/wire.py), so concurrent scans
@@ -20,7 +20,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from scanner.inputs import InputLocation
+from scanner.inputs import InjectableInput, InputLocation, canonical_endpoint
 
 T = TypeVar("T")
 
@@ -96,9 +96,28 @@ def limited(payloads: Iterable[T]) -> tuple[T, ...]:
     return items[: attack.payload_limit]
 
 
-#: The pages a changed-pages-only scan leaves out of the active pass, by canonical
-#: endpoint: their inputs are the same as in the scan it compares with
-#: (api/state.py ``_incremental_plan``). None for every other scan.
-SCAN_UNCHANGED: ContextVar[frozenset[str] | None] = ContextVar("scan_unchanged",
-                                                               default=None)
+#: (canonical endpoint, location, name): one input, as scans record it.
+InputKey = tuple[str, str, str]
+
+
+@dataclass(frozen=True)
+class Unchanged:
+    """What a changed-pages-only scan leaves out of its active pass: the inputs on
+    ``pages``, whose inputs are the same as in the scan it compares with
+    (api/state.py ``_unchanged_pages``) — except ``attack_anyway``, the inputs that
+    scan never attacked (its active pass did not reach them, or its policy left them
+    out). Those are attacked now like any input on a changed page: "unchanged" means
+    "tested last time and the same since", never just "the same"."""
+
+    pages: frozenset[str] = frozenset()
+    attack_anyway: frozenset[InputKey] = frozenset()
+
+    def skips(self, inp: InjectableInput) -> bool:
+        endpoint = canonical_endpoint(inp.url)
+        return (endpoint in self.pages
+                and (endpoint, str(inp.location), inp.name) not in self.attack_anyway)
+
+
+#: The changed-pages-only scan's :class:`Unchanged`; None for every other scan.
+SCAN_UNCHANGED: ContextVar[Unchanged | None] = ContextVar("scan_unchanged", default=None)
 

@@ -27,6 +27,7 @@ _REMEDIATION = (
 
 class SstiCheck(ActiveCheck):
     check_id = "ssti"
+    payload_limited = True  # tries only the policy's first N payloads (attack.limited)
     name = "Server-Side Template Injection"
     cwe = "CWE-1336"
     owasp = "A03:2021 Injection"

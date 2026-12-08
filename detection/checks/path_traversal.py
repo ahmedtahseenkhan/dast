@@ -26,6 +26,7 @@ _REMEDIATION = (
 
 class PathTraversalCheck(ActiveCheck):
     check_id = "path-traversal"
+    payload_limited = True  # tries only the policy's first N payloads (attack.limited)
     name = "Path Traversal / Local File Inclusion"
     cwe = "CWE-22"
     owasp = "A01:2021 Broken Access Control"

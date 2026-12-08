@@ -86,6 +86,7 @@ def _unrunnable(payload: str, markers: tuple[str, str], fresh: tuple[str, str]) 
 
 class SqlInjectionCheck(ActiveCheck):
     check_id = "sql-injection"
+    payload_limited = True  # tries only the policy's first N payloads (attack.limited)
     name = "SQL Injection"
     cwe = "CWE-89"
     owasp = "A03:2021 Injection"
@@ -366,7 +367,7 @@ class SqlInjectionCheck(ActiveCheck):
         The confirmation sleep is the same payload at a different delay, so it exercises
         the identical injection point."""
         payload = time_payloads(CONFIRM_DELAY_SECONDS)[index]
-        r = await prober.send(mutate(inp, payload))
+        r = await prober.send(expecting_delay(mutate(inp, payload)))
         if not r.ok or r.transaction is None or not is_application(r.transaction):
             return None
         t = r.transaction.elapsed_ms

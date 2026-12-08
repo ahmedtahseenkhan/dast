@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from oast import Oast
 from scanner.inputs import InjectableInput, InputLocation
-from scanner.transport import Prober, mutate
+from scanner.transport import Prober, expecting_delay, mutate
 
 from ..cvss import SSRF
 from ..engine import Severity
@@ -57,7 +57,9 @@ class SsrfCheck(ActiveCheck):
 
     async def run(self, inp: InjectableInput, prober: Prober) -> list[Finding]:
         token, url = self._oast.new_probe()
-        await prober.send(mutate(inp, url))
+        # The server may hang fetching our URL: no answer is expected, the callback is
+        # the verdict (scanner/transport.py).
+        await prober.send(expecting_delay(mutate(inp, url)))
 
         interactions = await await_callback(
             self._oast, token, attempts=self._attempts, delay=self._delay

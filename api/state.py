@@ -30,7 +30,7 @@ from detection.aggregation import find_fingerprint, normalize
 from detection.api_coverage import API_COVERAGE_LABELS, ApiCoverage
 from detection.api_coverage import measure as measure_api_coverage
 from detection.attack import LOCATIONS as _LOCATIONS
-from detection.attack import SCAN_ATTACK, SCAN_UNCHANGED
+from detection.attack import SCAN_ATTACK, SCAN_UNCHANGED, Unchanged
 from detection.attribution import attribute
 from detection.catalog import ACTIVE as ACTIVE_STAGE
 from detection.catalog import (
@@ -51,7 +51,12 @@ from detection.login_required import mark_login_required, needs_login
 from detection.orchestrator import LocalDetectionEngine, build_default_engine
 from detection.provenance import gate_by_evidence
 from detection.responder import CATCH_ALL_PROBE_PATH, is_application, same_page
-from detection.retry import UNANSWERED_RESEND_TIMEOUT_S, RetryingProber, ThrottleStats
+from detection.retry import (
+    UNANSWERED_GIVE_UP_AFTER,
+    UNANSWERED_RESEND_TIMEOUT_S,
+    RetryingProber,
+    ThrottleStats,
+)
 from detection.signed_in import signed_in_view, views_differ
 from detection.wire import SCAN_ACTIVE_CONCURRENCY, active_concurrency
 from integrations import NotificationRule, Notifier, finding_to_dict
@@ -688,6 +693,10 @@ class ScanRecord:
     incremental_of: str | None = None
     incremental_baseline: dict[str, str] | None = None
     incremental_summary: dict | None = None
+    #: Runtime only: the inputs the compared scan found but never attacked (attacked
+    #: now even on an unchanged page), or why it cannot say (then no page is unchanged).
+    incremental_unattacked: frozenset[tuple[str, str, str]] = frozenset()
+    incremental_untrusted: str = ""
     #: Runtime only: when the window this run started in closes (it bounds the
     #: deadline), whether the run was cut by it, and what a continuation set out to do.
     window_closes_at: datetime | None = None
@@ -2640,13 +2649,21 @@ class AppState(IdentityMixin):
             worst = sorted(by_check.items(), key=lambda kv: (-int(kv[1]), kv[0]))
             named = ", ".join(f"{name} ({n})" for name, n in worst[:6])
             more = f" and {len(worst) - 6} more" if len(worst) > 6 else ""
+            not_resent = int(throttle.get("unanswered_not_resent") or 0)
+            gave_up = (
+                f" {not_resent} of them were not sent again: after "
+                f"{UNANSWERED_GIVE_UP_AFTER} resends in a row got no answer either, the "
+                "target looked to have stopped answering (a firewall dropping the "
+                "scanner's traffic, or the site down); re-sending resumed once it "
+                "answered again." if not_resent else "")
             warnings.append(
                 f"{unanswered} probe(s) got no answer even when sent again with a "
                 f"{UNANSWERED_RESEND_TIMEOUT_S:.0f}-second wait (time-outs, dropped or "
                 f"refused connections), so the tests they belonged to ended "
-                f"without a verdict. Lost by: {named}{more}. The target may be slow or "
-                "overloaded: lower the scan's tests at once or rate limit and re-run; until "
-                "then, no finding from these checks means 'not tested', not 'secure'.")
+                f"without a verdict. Lost by: {named}{more}.{gave_up} The target may be "
+                "slow or overloaded: lower the scan's tests at once or rate limit and "
+                "re-run; until then, no finding from these checks means 'not tested', not "
+                "'secure'.")
         edge_errors = sum(int(n) for n in (record.edge_error_events or {}).values())
         if edge_errors:
             warnings.append(
@@ -2876,16 +2893,27 @@ class AppState(IdentityMixin):
             counts = inc.get("counts") or {}
             left = int((record.inputs_left_out or {}).get("inputs_unchanged") or 0)
             carried = len(inc.get("carried_findings") or [])
-            warnings.append(
-                f"Changed pages only, compared with scan {inc.get('of')}: "
-                f"{counts.get('new', 0)} new and {counts.get('changed', 0)} changed page(s) "
-                f"were attacked; {inc.get('unchanged_pages', 0)} unchanged page(s) were "
-                f"crawled and passively checked but their {left} input(s) were not attacked."
-                + (f" {carried} open finding(s) of scan {inc.get('of')} on those pages are "
-                   "carried, not re-tested, and are never called fixed by this scan."
-                   if carried else "")
-                + " A page counts as unchanged when its inputs are: code that changed behind "
-                "the same inputs is not re-tested, so run a full scan regularly.")
+            again = int((record.inputs_left_out or {}).get("inputs_unchanged_untested") or 0)
+            if inc.get("untrusted"):
+                warnings.append(
+                    f"Changed pages only, compared with scan {inc.get('of')}: every page "
+                    f"was attacked, because {inc['untrusted']}, so it cannot say which of "
+                    "its pages' inputs it tested.")
+            else:
+                warnings.append(
+                    f"Changed pages only, compared with scan {inc.get('of')}: "
+                    f"{counts.get('new', 0)} new and {counts.get('changed', 0)} changed "
+                    f"page(s) were attacked; {inc.get('unchanged_pages', 0)} unchanged "
+                    f"page(s) were crawled and passively checked but their {left} input(s) "
+                    "were not attacked."
+                    + (f" {again} input(s) on unchanged pages were attacked anyway: scan "
+                       f"{inc.get('of')} never tested them (it stopped first, or its policy "
+                       "left them out)." if again else "")
+                    + (f" {carried} open finding(s) of scan {inc.get('of')} on those pages "
+                       "are carried, not re-tested, and are never called fixed by this scan."
+                       if carried else "")
+                    + " A page counts as unchanged when its inputs are: code that changed "
+                    "behind the same inputs is not re-tested, so run a full scan regularly.")
         access_checks = ("idor-bola", "vertical-privilege-escalation")
         tested = record.access_tested or {}
         signed_in = [o for o in record.identity_outcomes or [] if o.get("signed_in")]
@@ -3304,40 +3332,84 @@ class AppState(IdentityMixin):
                 for page, keys in by_page.items()}
 
     def _incremental_plan(self, record: ScanRecord) -> bool:
-        """Load the page signatures of the scan a changed-pages-only scan compares with.
-        False when it recorded no pages (stopped before its crawl, or a retest)."""
+        """Load the page signatures of the scan a changed-pages-only scan compares with,
+        and the inputs that scan never attacked. False when it recorded no pages
+        (stopped before its crawl, or a retest)."""
         source_id = record.incremental_of or ""
         source = self.repo.get_scan(source_id) or {}
-        endpoints = (source.get("result") or {}).get("endpoints_tested") or []
+        result = source.get("result") or {}
+        endpoints = result.get("endpoints_tested") or []
         if not endpoints:
             return False
         record.incremental_baseline = self.page_signatures(
             endpoints, self.repo.get_inputs(source_id))
+        record.incremental_unattacked, record.incremental_untrusted = (
+            self._unattacked(source) if record.active else (frozenset(), ""))
         return True
 
+    @staticmethod
+    def _unattacked(source: dict) -> tuple[frozenset[tuple[str, str, str]], str]:
+        """The inputs ``source`` found but did not attack: the ones its active pass did
+        not reach (it was stopped, or ran out of time) and the ones its policy left out.
+        A page whose inputs are the same is still not "unchanged" for these: nothing
+        tested them. Returns ``(keys, "")``, or ``(∅, reason)`` when the scan cannot
+        say which inputs it attacked — then every page is attacked again."""
+        result = source.get("result") or {}
+        if source.get("incremental_of") or result.get("inputs_unchanged_pages"):
+            return frozenset(), "it was itself a changed-pages scan"
+        if result.get("inputs_left_out_overflow"):
+            return frozenset(), "it left out more inputs than it recorded"
+        if result.get("inputs_untested_overflow"):
+            return frozenset(), "it stopped with more inputs untested than it recorded"
+
+        def keys(name: str) -> set[tuple[str, str, str]]:
+            return {(str(k[0]), str(k[1]), str(k[2])) for k in result.get(name) or []
+                    if isinstance(k, list | tuple) and len(k) == 3}
+
+        untested = keys("inputs_untested")
+        active = next((p for p in result.get("passes") or []
+                       if isinstance(p, dict) and p.get("pass") == "active"), None)
+        if active is None:
+            return frozenset(), "it recorded no active pass"
+        if active.get("state") != "done" and not untested:
+            return frozenset(), "its active pass did not finish and recorded no untested inputs"
+        return frozenset(untested | keys("inputs_left_out")), ""
+
     def _unchanged_pages(self, record: ScanRecord, inputs: list[InjectableInput],
-                         endpoints: list[str]) -> frozenset[str]:
-        """The pages whose inputs are the same as in the scan this one compares with;
-        records what changed and which open findings are carried, not re-tested."""
+                         endpoints: list[str]) -> Unchanged:
+        """The pages whose inputs are the same as in the scan this one compares with,
+        less the inputs that scan never attacked (``_unattacked``); records what changed
+        and which open findings are carried, not re-tested."""
         base = record.incremental_baseline or {}
         now = self.page_signatures(endpoints, inputs)
-        unchanged = frozenset(p for p, sig in now.items() if base.get(p) == sig)
+        same = frozenset(p for p, sig in now.items() if base.get(p) == sig)
+        unchanged = frozenset() if record.incremental_untrusted else same
+        unattacked = record.incremental_unattacked
+        again = [i for i in inputs if canonical_endpoint(i.url) in unchanged
+                 and (canonical_endpoint(i.url), str(i.location), i.name) in unattacked]
         changed = sorted(p for p, sig in now.items() if p in base and base[p] != sig)
         new = sorted(p for p in now if p not in base)
         gone = sorted(p for p in base if p not in now)
         source_id = record.incremental_of or ""
         carried = [f for f in self.open_findings(source_id)
-                   if f.param and canonical_endpoint(f.target_url) in unchanged]
+                   if f.param and canonical_endpoint(f.target_url) in unchanged
+                   and (canonical_endpoint(f.target_url), str(f.location or ""), f.param)
+                   not in unattacked]
         record.incremental_summary = {
             "of": source_id, "pages": len(now), "unchanged_pages": len(unchanged),
             "counts": {"changed": len(changed), "new": len(new), "gone": len(gone)},
             "changed_pages": changed[:50], "new_pages": new[:50], "gone_pages": gone[:50],
+            # Inputs on unchanged pages that the compared scan never attacked, so this
+            # one did; and, when it could not tell, why every page was attacked.
+            "untested_before": {"inputs": len(again),
+                                "pages": len({canonical_endpoint(i.url) for i in again})},
+            "untrusted": record.incremental_untrusted,
             "carried_findings": [
                 {"fingerprint": f.fingerprint, "check_id": f.check_id, "title": f.title,
                  "severity": str(f.severity), "url": f.target_url, "param": f.param}
                 for f in carried[:200]],
         }
-        return unchanged
+        return Unchanged(pages=unchanged, attack_anyway=unattacked)
 
     # --------------------------------------------------------------- retests
     def open_findings(self, scan_id: str) -> list[Finding]:
@@ -5409,7 +5481,8 @@ class AppState(IdentityMixin):
                     record.inputs_left_out = {
                         key: int(coverage.get(key) or 0) for key in (
                             "inputs_location_skipped", "inputs_page_capped",
-                            "inputs_route_repeats", "inputs_capped", "inputs_unchanged")}
+                            "inputs_route_repeats", "inputs_capped", "inputs_unchanged",
+                            "inputs_unchanged_untested")}
                     run_stats = getattr(engine_det, "throttle_stats", None)
                     if isinstance(run_stats, ThrottleStats):
                         throttle.merge(run_stats)

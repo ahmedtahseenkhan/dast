@@ -2007,20 +2007,21 @@ async def incremental_scan(scan_id: str, request: Request) -> ScanOut:
     crawled and passively checked, and the active pass tests only pages that are new or
     whose inputs differ. Unchanged pages' inputs are left out, counted, and never let a
     finding there be called fixed. Same target, settings, login and window; opt-in, never
-    the default."""
+    the default. Destructive checks are not carried over, as for a rerun: opt in on a
+    new scan. Compared only with a whole scan: a changed-pages scan's findings leave out
+    what it carried, so comparing with one would drop those."""
     caller, old = _load_for_rerun(scan_id, request, "incremental")
     row = state.repo.get_scan(scan_id) or {}
-    if old.retest_of or old.continues:
-        raise HTTPException(status_code=409, detail="compare with a whole scan, not a retest "
-                                                    "or a continuation of one")
+    if old.retest_of or old.continues or old.incremental_of:
+        raise HTTPException(status_code=409, detail="compare with a whole scan, not a retest, "
+                                                    "a continuation or a changed-pages scan")
     if row.get("status") not in {"completed", "stopped"}:
         raise HTTPException(status_code=409, detail="the scan to compare with has not finished")
     if not (row.get("result") or {}).get("endpoints_tested"):
         raise HTTPException(status_code=409, detail="that scan recorded no pages to compare "
                                                     "with; run a full scan first")
     kwargs = state.same_scan_kwargs(old, caller["id"])
-    record = _create_scan_or_422(old.seed_url, **kwargs, incremental_of=scan_id,
-                                 allow_destructive=old.allow_destructive)
+    record = _create_scan_or_422(old.seed_url, **kwargs, incremental_of=scan_id)
     state.audit.record("scan.incremental", scan_id=record.id, incremental_of=scan_id,
                        target=record.target, actor=caller["id"])
     await _dispatch(record, old.login)
