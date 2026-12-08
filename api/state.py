@@ -12,11 +12,12 @@ reads and to hold references to running tasks; it is populated from the DB at bo
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
@@ -29,7 +30,7 @@ from detection.aggregation import find_fingerprint, normalize
 from detection.api_coverage import API_COVERAGE_LABELS, ApiCoverage
 from detection.api_coverage import measure as measure_api_coverage
 from detection.attack import LOCATIONS as _LOCATIONS
-from detection.attack import SCAN_ATTACK
+from detection.attack import SCAN_ATTACK, SCAN_UNCHANGED, Unchanged
 from detection.attribution import attribute
 from detection.catalog import ACTIVE as ACTIVE_STAGE
 from detection.catalog import (
@@ -50,7 +51,12 @@ from detection.login_required import mark_login_required, needs_login
 from detection.orchestrator import LocalDetectionEngine, build_default_engine
 from detection.provenance import gate_by_evidence
 from detection.responder import CATCH_ALL_PROBE_PATH, is_application, same_page
-from detection.retry import RetryingProber, ThrottleStats
+from detection.retry import (
+    UNANSWERED_GIVE_UP_AFTER,
+    UNANSWERED_RESEND_TIMEOUT_S,
+    RetryingProber,
+    ThrottleStats,
+)
 from detection.signed_in import signed_in_view, views_differ
 from detection.wire import SCAN_ACTIVE_CONCURRENCY, active_concurrency
 from integrations import NotificationRule, Notifier, finding_to_dict
@@ -682,6 +688,15 @@ class ScanRecord:
     window: dict | None = None
     #: A continuation: the stopped scan whose untested work this one carries on.
     continues: str | None = None
+    #: A changed-pages-only scan: the scan whose pages it compares with
+    #: (``_incremental_plan``); its page signatures, and what the comparison found.
+    incremental_of: str | None = None
+    incremental_baseline: dict[str, str] | None = None
+    incremental_summary: dict | None = None
+    #: Runtime only: the inputs the compared scan found but never attacked (attacked
+    #: now even on an unchanged page), or why it cannot say (then no page is unchanged).
+    incremental_unattacked: frozenset[tuple[str, str, str]] = frozenset()
+    incremental_untrusted: str = ""
     #: Runtime only: when the window this run started in closes (it bounds the
     #: deadline), whether the run was cut by it, and what a continuation set out to do.
     window_closes_at: datetime | None = None
@@ -1111,6 +1126,7 @@ class AppState(IdentityMixin):
             retest_of=d.get("retest_of"),
             window=d.get("window") or None,
             continues=d.get("continues"),
+            incremental_of=d.get("incremental_of"),
             owner=d.get("owner"),
             workspace_id=d.get("workspace_id"),
             asset_id=d.get("asset_id"),
@@ -1294,6 +1310,7 @@ class AppState(IdentityMixin):
         retest_of: str | None = None,
         window: dict | None = None,
         continues: str | None = None,
+        incremental_of: str | None = None,
     ) -> ScanRecord:
         """Create (and persist) a queued scan.
 
@@ -1372,6 +1389,7 @@ class AppState(IdentityMixin):
             retest_of=retest_of,
             window=dict(window) if window else None,
             continues=continues,
+            incremental_of=incremental_of,
             saved_target_id=saved_target_id,
             api_definition=api_definition,
             api_summary=api_summary,
@@ -1403,6 +1421,7 @@ class AppState(IdentityMixin):
                 "retest_of": record.retest_of,
                 "window": record.window,
                 "continues": record.continues,
+                "incremental_of": record.incremental_of,
                 "saved_target_id": saved_target_id,
                 "api_definition": api_summary,
                 "site_type": site_type,
@@ -2624,6 +2643,27 @@ class AppState(IdentityMixin):
                     "look for them."
                 )
             )
+        unanswered = int(throttle.get("unanswered_lost") or 0)
+        if unanswered:
+            by_check = throttle.get("unanswered_by_check") or {}
+            worst = sorted(by_check.items(), key=lambda kv: (-int(kv[1]), kv[0]))
+            named = ", ".join(f"{name} ({n})" for name, n in worst[:6])
+            more = f" and {len(worst) - 6} more" if len(worst) > 6 else ""
+            not_resent = int(throttle.get("unanswered_not_resent") or 0)
+            gave_up = (
+                f" {not_resent} of them were not sent again: after "
+                f"{UNANSWERED_GIVE_UP_AFTER} resends in a row got no answer either, the "
+                "target looked to have stopped answering (a firewall dropping the "
+                "scanner's traffic, or the site down); re-sending resumed once it "
+                "answered again." if not_resent else "")
+            warnings.append(
+                f"{unanswered} probe(s) got no answer even when sent again with a "
+                f"{UNANSWERED_RESEND_TIMEOUT_S:.0f}-second wait (time-outs, dropped or "
+                f"refused connections), so the tests they belonged to ended "
+                f"without a verdict. Lost by: {named}{more}.{gave_up} The target may be "
+                "slow or overloaded: lower the scan's tests at once or rate limit and "
+                "re-run; until then, no finding from these checks means 'not tested', not "
+                "'secure'.")
         edge_errors = sum(int(n) for n in (record.edge_error_events or {}).values())
         if edge_errors:
             warnings.append(
@@ -2668,6 +2708,12 @@ class AppState(IdentityMixin):
                     "found: " + "; ".join(parts) + ". Those inputs were not tested, so a "
                     "clean result says nothing about them."
                 )
+            if attack.payload_limit:
+                warnings.append(
+                    f"The scan policy “{policy.name}” tries only the first "
+                    f"{attack.payload_limit} payload(s) of each injection technique on an "
+                    "input. Injection that only a later payload reaches was not tested, and "
+                    "this scan calls no earlier injection finding fixed.")
         if not record.active:
             warnings.append(
                 "Passive scan only — no payloads were sent, so injection classes "
@@ -2842,6 +2888,32 @@ class AppState(IdentityMixin):
                 "coverage comparison was skipped, and anything behind a login was not "
                 "reached. Provide a login or auth token to scan authenticated surface."
             )
+        inc = record.incremental_summary
+        if inc:
+            counts = inc.get("counts") or {}
+            left = int((record.inputs_left_out or {}).get("inputs_unchanged") or 0)
+            carried = len(inc.get("carried_findings") or [])
+            again = int((record.inputs_left_out or {}).get("inputs_unchanged_untested") or 0)
+            if inc.get("untrusted"):
+                warnings.append(
+                    f"Changed pages only, compared with scan {inc.get('of')}: every page "
+                    f"was attacked, because {inc['untrusted']}, so it cannot say which of "
+                    "its pages' inputs it tested.")
+            else:
+                warnings.append(
+                    f"Changed pages only, compared with scan {inc.get('of')}: "
+                    f"{counts.get('new', 0)} new and {counts.get('changed', 0)} changed "
+                    f"page(s) were attacked; {inc.get('unchanged_pages', 0)} unchanged "
+                    f"page(s) were crawled and passively checked but their {left} input(s) "
+                    "were not attacked."
+                    + (f" {again} input(s) on unchanged pages were attacked anyway: scan "
+                       f"{inc.get('of')} never tested them (it stopped first, or its policy "
+                       "left them out)." if again else "")
+                    + (f" {carried} open finding(s) of scan {inc.get('of')} on those pages "
+                       "are carried, not re-tested, and are never called fixed by this scan."
+                       if carried else "")
+                    + " A page counts as unchanged when its inputs are: code that changed "
+                    "behind the same inputs is not re-tested, so run a full scan regularly.")
         access_checks = ("idor-bola", "vertical-privilege-escalation")
         tested = record.access_tested or {}
         signed_in = [o for o in record.identity_outcomes or [] if o.get("signed_in")]
@@ -2984,9 +3056,12 @@ class AppState(IdentityMixin):
         if current is None:
             return None
         baseline_partial = False
-        if baseline_id is None and (current.get("retest_of") or current.get("continues")):
-            # A retest or a continuation is judged against the scan it carries on.
-            baseline_id = current.get("retest_of") or current["continues"]
+        carried_on = (current.get("retest_of") or current.get("continues")
+                      or current.get("incremental_of"))
+        if baseline_id is None and carried_on:
+            # A retest, a continuation or a changed-pages-only scan is judged against
+            # the scan it carries on.
+            baseline_id = carried_on
         if baseline_id is None:
             baseline_id = self._auto_baseline(current)
             if baseline_id is None:
@@ -3101,7 +3176,7 @@ class AppState(IdentityMixin):
         for s in self.repo.list_scans():
             if s["id"] == cur_id or s.get("target") != target or s.get("status") not in statuses:
                 continue
-            if s.get("retest_of") or s.get("continues"):
+            if s.get("retest_of") or s.get("continues") or s.get("incremental_of"):
                 continue  # it re-ran part of a scan: no baseline for a whole one
             t = s.get("finished_at") or s.get("created_at")
             if cur_time is not None and t is not None and t >= cur_time:
@@ -3240,6 +3315,101 @@ class AppState(IdentityMixin):
         record.continue_summary = {"of": source_id, "mode": "rest", "inputs": len(inputs),
                                    "pages": len(endpoints), "unfinished_passes": unfinished}
         return True
+
+    # ------------------------------------------------- changed pages only
+    @staticmethod
+    def page_signatures(endpoints: Iterable[str],
+                        inputs: Iterable[InjectableInput]) -> dict[str, str]:
+        """Each page's input signature: a hash of the (method, location, name) of the
+        inputs found on it, by canonical endpoint. Two scans' signatures differing is
+        what "this page changed" means to a changed-pages-only scan. A page whose code
+        changed behind the same inputs keeps its signature: the report says so."""
+        by_page: dict[str, set[str]] = {canonical_endpoint(str(u)): set() for u in endpoints}
+        for inp in inputs:
+            by_page.setdefault(canonical_endpoint(inp.url), set()).add(
+                f"{(inp.method or 'GET').upper()}|{inp.location}|{inp.name}")
+        return {page: hashlib.sha256("\n".join(sorted(keys)).encode()).hexdigest()[:16]
+                for page, keys in by_page.items()}
+
+    def _incremental_plan(self, record: ScanRecord) -> bool:
+        """Load the page signatures of the scan a changed-pages-only scan compares with,
+        and the inputs that scan never attacked. False when it recorded no pages
+        (stopped before its crawl, or a retest)."""
+        source_id = record.incremental_of or ""
+        source = self.repo.get_scan(source_id) or {}
+        result = source.get("result") or {}
+        endpoints = result.get("endpoints_tested") or []
+        if not endpoints:
+            return False
+        record.incremental_baseline = self.page_signatures(
+            endpoints, self.repo.get_inputs(source_id))
+        record.incremental_unattacked, record.incremental_untrusted = (
+            self._unattacked(source) if record.active else (frozenset(), ""))
+        return True
+
+    @staticmethod
+    def _unattacked(source: dict) -> tuple[frozenset[tuple[str, str, str]], str]:
+        """The inputs ``source`` found but did not attack: the ones its active pass did
+        not reach (it was stopped, or ran out of time) and the ones its policy left out.
+        A page whose inputs are the same is still not "unchanged" for these: nothing
+        tested them. Returns ``(keys, "")``, or ``(∅, reason)`` when the scan cannot
+        say which inputs it attacked — then every page is attacked again."""
+        result = source.get("result") or {}
+        if source.get("incremental_of") or result.get("inputs_unchanged_pages"):
+            return frozenset(), "it was itself a changed-pages scan"
+        if result.get("inputs_left_out_overflow"):
+            return frozenset(), "it left out more inputs than it recorded"
+        if result.get("inputs_untested_overflow"):
+            return frozenset(), "it stopped with more inputs untested than it recorded"
+
+        def keys(name: str) -> set[tuple[str, str, str]]:
+            return {(str(k[0]), str(k[1]), str(k[2])) for k in result.get(name) or []
+                    if isinstance(k, list | tuple) and len(k) == 3}
+
+        untested = keys("inputs_untested")
+        active = next((p for p in result.get("passes") or []
+                       if isinstance(p, dict) and p.get("pass") == "active"), None)
+        if active is None:
+            return frozenset(), "it recorded no active pass"
+        if active.get("state") != "done" and not untested:
+            return frozenset(), "its active pass did not finish and recorded no untested inputs"
+        return frozenset(untested | keys("inputs_left_out")), ""
+
+    def _unchanged_pages(self, record: ScanRecord, inputs: list[InjectableInput],
+                         endpoints: list[str]) -> Unchanged:
+        """The pages whose inputs are the same as in the scan this one compares with,
+        less the inputs that scan never attacked (``_unattacked``); records what changed
+        and which open findings are carried, not re-tested."""
+        base = record.incremental_baseline or {}
+        now = self.page_signatures(endpoints, inputs)
+        same = frozenset(p for p, sig in now.items() if base.get(p) == sig)
+        unchanged = frozenset() if record.incremental_untrusted else same
+        unattacked = record.incremental_unattacked
+        again = [i for i in inputs if canonical_endpoint(i.url) in unchanged
+                 and (canonical_endpoint(i.url), str(i.location), i.name) in unattacked]
+        changed = sorted(p for p, sig in now.items() if p in base and base[p] != sig)
+        new = sorted(p for p in now if p not in base)
+        gone = sorted(p for p in base if p not in now)
+        source_id = record.incremental_of or ""
+        carried = [f for f in self.open_findings(source_id)
+                   if f.param and canonical_endpoint(f.target_url) in unchanged
+                   and (canonical_endpoint(f.target_url), str(f.location or ""), f.param)
+                   not in unattacked]
+        record.incremental_summary = {
+            "of": source_id, "pages": len(now), "unchanged_pages": len(unchanged),
+            "counts": {"changed": len(changed), "new": len(new), "gone": len(gone)},
+            "changed_pages": changed[:50], "new_pages": new[:50], "gone_pages": gone[:50],
+            # Inputs on unchanged pages that the compared scan never attacked, so this
+            # one did; and, when it could not tell, why every page was attacked.
+            "untested_before": {"inputs": len(again),
+                                "pages": len({canonical_endpoint(i.url) for i in again})},
+            "untrusted": record.incremental_untrusted,
+            "carried_findings": [
+                {"fingerprint": f.fingerprint, "check_id": f.check_id, "title": f.title,
+                 "severity": str(f.severity), "url": f.target_url, "param": f.param}
+                for f in carried[:200]],
+        }
+        return Unchanged(pages=unchanged, attack_anyway=unattacked)
 
     # --------------------------------------------------------------- retests
     def open_findings(self, scan_id: str) -> list[Finding]:
@@ -4890,9 +5060,11 @@ class AppState(IdentityMixin):
         active_token = SCAN_ACTIVE_CONCURRENCY.set(speed.get("concurrency"))
         browser_token = SCAN_BROWSER_CONCURRENCY.set(speed.get("browser_concurrency"))
         attack_token = SCAN_ATTACK.set(None)  # _run_scan sets it once the policy is known
+        unchanged_token = SCAN_UNCHANGED.set(None)  # set after the crawl, if incremental
         try:
             await self._run_scan(record)
         finally:
+            SCAN_UNCHANGED.reset(unchanged_token)
             SCAN_ATTACK.reset(attack_token)
             SCAN_BROWSER_CONCURRENCY.reset(browser_token)
             SCAN_ACTIVE_CONCURRENCY.reset(active_token)
@@ -4947,6 +5119,11 @@ class AppState(IdentityMixin):
             if record.continues and not self._continue_plan(record):
                 record.status = "failed"
                 record.error = (f"scan {record.continues} has nothing left to continue")
+                return
+            if record.incremental_of and not self._incremental_plan(record):
+                record.status = "failed"
+                record.error = (f"scan {record.incremental_of} recorded no pages to compare "
+                                "with; run a full scan first")
                 return
             if record.retest_of and not self._retest_plan(record):
                 record.status = "failed"
@@ -5272,6 +5449,11 @@ class AppState(IdentityMixin):
                                 if self._policy_runs(record, c.check_id)]
                         )
                     )
+                    if record.incremental_of:
+                        # Changed pages only: the active pass leaves the unchanged ones
+                        # out, counted and recorded (reset in run_scan's finally).
+                        SCAN_UNCHANGED.set(
+                            self._unchanged_pages(record, scan_inputs, scan_endpoints))
                     live["engine"] = engine_det
                     try:
                         # Hard wall-clock backstop in case a single request hangs
@@ -5299,7 +5481,8 @@ class AppState(IdentityMixin):
                     record.inputs_left_out = {
                         key: int(coverage.get(key) or 0) for key in (
                             "inputs_location_skipped", "inputs_page_capped",
-                            "inputs_route_repeats", "inputs_capped")}
+                            "inputs_route_repeats", "inputs_capped", "inputs_unchanged",
+                            "inputs_unchanged_untested")}
                     run_stats = getattr(engine_det, "throttle_stats", None)
                     if isinstance(run_stats, ThrottleStats):
                         throttle.merge(run_stats)
@@ -5450,6 +5633,7 @@ class AppState(IdentityMixin):
                            if record.policy is not None else None),
                 "retest": record.retest_summary,
                 "continuation": record.continue_summary,
+                "incremental": record.incremental_summary,
                 # The speed and limits it ran with, and which were its own settings.
                 "speed": {
                     "concurrency": active_concurrency(),

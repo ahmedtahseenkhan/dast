@@ -11,6 +11,7 @@ from __future__ import annotations
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..attack import limited
 from ..cvss import REMOTE_FILE_READ
 from ..engine import Severity
 from ..payloads.traversal import PASSWD_SIG, TRAVERSALS
@@ -25,6 +26,7 @@ _REMEDIATION = (
 
 class PathTraversalCheck(ActiveCheck):
     check_id = "path-traversal"
+    payload_limited = True  # tries only the policy's first N payloads (attack.limited)
     name = "Path Traversal / Local File Inclusion"
     cwe = "CWE-22"
     owasp = "A01:2021 Broken Access Control"
@@ -50,7 +52,7 @@ class PathTraversalCheck(ActiveCheck):
             return []  # already leaking → can't attribute to our payload
 
         hits: list[str] = []
-        for payload in TRAVERSALS:
+        for payload in limited(TRAVERSALS):
             r = await prober.send(mutate(inp, payload))
             if r.ok and r.transaction and PASSWD_SIG.search(r.transaction.text):
                 hits.append(payload)

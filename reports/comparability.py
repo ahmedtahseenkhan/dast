@@ -150,6 +150,16 @@ class Retest:
     #: The other accounts (personas) that signed in this time, as (label, level); None
     #: for a scan from before they were recorded, which is judged as it always was.
     identities: frozenset[tuple[str, str]] | None = None
+    #: The current scan's policy tried only the first N payloads of each technique:
+    #: a finding of a check that honours the limit, not seen again, is not re-tested,
+    #: not fixed. Checks that try every payload anyway are judged as usual.
+    payload_limited: bool = False
+    #: Pages whose inputs a changed-pages-only scan did not attack (unchanged since the
+    #: scan it compares with): a finding with a parameter there was not re-tested.
+    unchanged_pages: frozenset[str] = frozenset()
+    #: False when the scan left out more inputs than it recorded by key: past the
+    #: list, a parameter's absence from it proves nothing, so no such finding is fixed.
+    left_out_complete: bool = True
 
     @classmethod
     def of(cls, current: Mapping, current_inputs: Iterable[InjectableInput],
@@ -179,10 +189,16 @@ class Retest:
                                 for i in raw_identities
                                 if isinstance(i, Mapping) and i.get("signed_in"))
                       if isinstance(raw_identities, list) else None)
+        attack = policy.get("attack") if isinstance(policy, Mapping) else None
+        payload_limited = bool(isinstance(attack, Mapping) and attack.get("payload_limit"))
+        unchanged = frozenset(canonical_endpoint(str(u))
+                              for u in result.get("inputs_unchanged_pages") or [])
         return cls(endpoints, inputs, _input_keys(baseline_inputs), frozenset(failed),
                    checks_run, per_finding=recorded,
                    destructive=bool(current.get("allow_destructive")),
-                   identities=identities)
+                   identities=identities, payload_limited=payload_limited,
+                   unchanged_pages=unchanged,
+                   left_out_complete=not result.get("inputs_left_out_overflow"))
 
     def _accounts_back(self, f: Finding) -> bool:
         """For an access-control finding: did the accounts that found it sign in this
@@ -212,15 +228,22 @@ class Retest:
                 return False  # its policy left the check out: not re-tested
             if NEEDS_DESTRUCTIVE in entry.needs and not self.destructive:
                 return False  # the check needs the destructive opt-in this scan lacked
+        if self.payload_limited:
+            entry = entry_for_finding(f.check_id)
+            if entry is None or entry.payload_limited:
+                return False  # fewer payloads tried: a missing injection is not a fix
         if not self._accounts_back(f):
             entry = entry_for_finding(f.check_id)
             if entry is not None and NEEDS_SECOND_IDENTITY in entry.needs:
                 return False  # the accounts that found it did not sign in this time
         if self.endpoints is None:
             return True
+        if f.param and (not self.left_out_complete
+                        or canonical_endpoint(f.target_url) in self.unchanged_pages):
+            return False  # its input was not attacked, or may not have been
         parts = urlsplit(f.target_url or "")
         host_root = f"{parts.scheme}://{parts.netloc}/"
-        if (parts.path or "/") == "/":
+        if (parts.path or "/") == "/" and not f.param:
             # Host-wide (headers, TLS, mail DNS) or the root page: anything on the host.
             return any(e.startswith(host_root) for e in self.endpoints)
         endpoint = canonical_endpoint(f.target_url)

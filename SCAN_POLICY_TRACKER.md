@@ -21,7 +21,7 @@ Legend: ✅ done · 🔨 in progress · ⬜ not started · ⏸ needs a decision
 | 5 | Authentication: verify, TOTP, personas, shared profiles | ✅ | Check sign-in, TOTP, sign-out signals, shared sign-in profiles, personas (up to five other accounts) |
 | 6 | Scan time window | ✅ | Waits for the window, stops at close, continues in the next |
 | 7 | Discovery workspace plus exposure score | ✅ | Passive for every host; one home-page request for hosts already authorized (decided 2026-12-05) |
-| 8 | Changed-pages incremental scan | ⬜ | Later |
+| 8 | Changed-pages incremental scan | ✅ | Opt-in "Scan changed pages": full crawl and passive checks, active pass on new or changed pages only; carried findings never called fixed |
 
 ---
 
@@ -199,9 +199,43 @@ destructive finding without the opt-in is left alone). Docs: how-to and technica
       and a coverage warning that names them. The diff treats a left-out input as not
       tested, so a finding on it is never called fixed.
 - [x] UI: "Inputs to attack" in the policy editor; the summary line on every policy.
-- [ ] Payload scale: not built. No check splits its payloads by cost, so a "fast
-      payloads" setting would be a new cut per check, each needing recall proof first
-      (the coverage-over-speed rule). Revisit check by check if asked.
+- [x] Payloads per technique (2026-12-05): an opt-in attack setting; each injection
+      check (SQLi UNION/boolean/time, command separators, path traversal, open redirect,
+      CRLF, RFI, template injection, the two out-of-band checks) tries only its first N
+      payloads of each technique. Reported in the coverage notes; a scan that used it
+      calls no injection finding fixed (`Retest.payload_limited`). Default: every
+      payload. Measured on DVWA against the recall suite (14 hand-verified issues), each
+      run from a freshly reset database:
+
+      | Payloads per technique | Found | Requests | Time |
+      |---|---|---|---|
+      | all | 13 of 14 * | 4,858 | 15 min |
+      | 3 | 12 of 14 (file inclusion and *) | 2,557 | 8 min |
+      | 1 | 13 of 14 (file inclusion missed) | 1,614 | 6 min |
+
+      The real cost of the limit is the file inclusion, whose working traversal is not
+      among the first three. * The command injection those runs missed had nothing to do
+      with the limit (one payload is enough, and the limit-1 run found it): see the next
+      item.
+- [x] Found while measuring: a probe that got **no answer** (time-out, dropped
+      connection) was neither retried nor counted, so a check read it as "no proof". The
+      full DVWA scan missed its OS command injection in 2 of 4 runs, both while the
+      machine was under load (a test suite running alongside, scans 50% slower), and
+      found it in 3 of 3 runs of the check alone and 4 of 4 full scans unloaded. The
+      retry layer now sends an unanswered probe once more (never a scope refusal) and
+      counts one still unanswered against its check; the coverage notes name them
+      (`detection/retry.py`, `tests/test_throttle_retry.py`). The first version also
+      re-sent probes that are slow by design: the time-based SQL injection probes that
+      make DVWA's database sleep past the time-out, plus the out-of-band ones. Those are
+      now marked `expecting_delay` and left alone. And only real network failures count
+      as "no answer" (time-outs, refused or dropped connections): logging the rest showed
+      600 per scan were the HTTP client refusing to *send* a header value, which led to
+      the next item.
+- [x] Found the same way, older than this branch: SQL-injection UNION payloads start with
+      a space, and written into an empty header input (`Referer: " UNION SELECT …"`) the
+      HTTP client refused to send them, 60 probes per DVWA page, silently. Header values
+      are now trimmed of surrounding whitespace, which is all a server ever receives
+      (RFC 9110), so those probes are sent.
 
 Tests: `tests/test_attack_settings.py` (6, one a whole scan: XSS on a query input is not
 attacked under a body-only policy, the input is recorded as left out, the warning names
@@ -319,9 +353,14 @@ client's own timeout decides how long the job waits.
       scanned, open issues from scans the caller can see. Deterministic and passive.
 - [x] Discovery page: settings, runs, ranked table with the reasons on click, Scan (opens
       New scan pre-filled, with its own attestation), Ignore and Restore, CSV.
-- [ ] Certificate organisation-name and reverse-IP sources: not built. Both find hosts
-      outside the seed domains, which raises the same question as below about whose
-      hosts they are.
+- [x] Certificate organisation names (2026-12-05): with certificate logs on, the
+      organisation names in the settings are searched for in crt.sh (certificates whose
+      subject names the organisation), finding hosts under its other domains. Off with the
+      switch: the name never leaves.
+- [x] Reverse DNS (2026-12-05): the PTR names of every address found, DNS only, kept only
+      under domains discovery already knows. No third-party reverse-IP service: it would
+      be sent the organisation's addresses and mostly answers with strangers on shared
+      hosting. Tests stub reverse DNS like the other lookups (no live DNS in the suite).
 - [x] **Light request, authorized hosts only** (decided 2026-12-05: of keeping it
       passive, requesting only attested hosts, or bulk attestation, the middle one).
       A host already authorized for scanning, on a scheme its scope rules allow, gets one
@@ -331,8 +370,14 @@ client's own timeout decides how long the job waits.
       header +5, plain HTTP only +10; no answer is noted, not scored. Every other host is
       still sent nothing. Stored on the host (migration `5d1e0c7f3a92`), shown in a "Home
       page" column and the CSV.
-- [ ] Bulk attestation from the discovery list: not built (it would let the list grant
-      authorization, which today only target creation does).
+- [x] Bulk authorization from the discovery list (2026-12-05): pick hosts, "Authorize
+      for scanning" with who authorized it, the scheme and the confirmation. Each host goes
+      through the same function as creating a target (`_scope_and_authorize`: scope rule,
+      attestation, egress policy, ownership verification), reports its own outcome, and one
+      refusal does not stop the rest. Only hosts on the discovery list are accepted.
+      Newly authorized hosts get their home page fetched at once (setting permitting).
+      "Group scan" hands the picked hosts to a new group scan. `POST /discovery/authorize`;
+      tests in `tests/test_discovery_workspace.py` (12).
 
 Tests: `tests/test_discovery_workspace.py` (10: an authorized and an unauthorized host
 in one run, only the first is requested; the switch off sends nothing; HTTPS failing
@@ -340,8 +385,26 @@ falls back to HTTP where scope allows; what a page showed scores with its reason
 
 ## 8. Changed-pages incremental scan
 
-- [ ] Fingerprint pages against the previous scan; test new or changed inputs only.
-- [ ] Inherited verdicts labelled as inherited.
+- [x] (2026-12-05) "Scan changed pages" on a finished whole scan (`POST /scans/{id}/incremental`,
+      `scans.incremental_of`, migration `7c4f2a9e1b38`). The whole site is crawled and
+      passively and site-checked as usual; the active pass leaves out the inputs of pages
+      whose input signature (the method, location and name of each input on the page) is
+      the same as in the scan compared with. Left-out inputs are counted
+      (`inputs_unchanged`) and recorded, so the diff never calls a finding there fixed.
+- [x] Carried findings: the compared scan's open findings on unchanged pages are listed as
+      carried, not re-tested, on the scan page and in the coverage notes.
+- [x] Like a retest: compared with the scan it carries on, never a later scan's baseline,
+      never a host's "newest full scan" (continuations were also missing from that rule;
+      fixed in the same change).
+- [x] Stated limit, in every such scan's coverage notes: code that changed behind the same
+      inputs is not re-tested, so full scans still need to run.
+- [x] Proof on a local app that changes between scans (v1: two reflected inputs; v2: a new
+      page and a changed one): v1 full found 2; v2 changed-pages found the new page's and
+      the changed page's, carried the third, called nothing fixed, 7 inputs attacked and
+      17 requests; v2 full found the same 3 with 14 inputs and 26 requests.
+
+Tests: `tests/test_incremental_scan.py` (3, one a whole baseline, changed-pages and later
+scan sequence).
 
 Personas on a real target, Juice Shop, 2026-12-05: an API scan (access-control policy) of
 `GET /rest/basket/{id}` signed in as admin, with Juice Shop's user jim as a peer persona and
@@ -410,3 +473,114 @@ caption and its "No comments yet." line, shown 100% to the reviewer, anonymous v
 redirected to login. Accurate per the by-hand check; whether the reviewer may read it is
 the app's policy question above.
 
+
+## Verification before review (2026-12-06)
+
+Precision suite (7 clean apps) and recall suite (DVWA 14, Juice Shop 7) on the PR #3 head.
+Recall passed; precision failed on one app, and the fixes below came out of it.
+
+- [x] **UNION SQL injection read an echo as the database** (older than these PRs; this run
+      reached the form because it got further before its time limit). A stock CMS's
+      expired-form page links back to the hidden "referer" field after URL sanitising,
+      which drops quotes, pipes and spaces: `'dqa…'||'dqb…'` came back as the joined
+      token. Medium finding on a clean app. A token now counts only if it surfaces more
+      often than in a copy of the same payload with `SELECT` misspelt, which no database
+      runs (`_beyond_echo`, `detection/checks/sqli.py`). Comparing counts keeps a real
+      injection on a page that also echoes the input. On the live field: old code reports
+      it (24 requests), new code does not (54).
+- [x] **Replay could never confirm a UNION or CRLF finding.** Both saved the verification
+      request but stored the detection probe's token/header as the replay proof, so a real
+      finding always came back "did not reproduce" and was held at Medium. They now store
+      `verification_proof` / `verification_header` (`detection/verify.py` reads them first).
+      Every other proof-storing check was checked and already paired correctly.
+- [x] **Out-of-band SQL injection, same class:** the Oracle payloads joined `'{base}/'` and
+      `'{token}'`, which a page that strips punctuation before fetching a URL would join
+      itself. The token now sits in `TRIM(…)`: letters a filter cannot strip stand between.
+      PostgreSQL (`echo`) and OOB command injection (User-Agent nonce) were already safe.
+- [x] **A probe queued behind a slow page lost its verdict.** DVWA's exec page pings its
+      input; with the host's DNS slow, a hostname-like payload held PHP's session lock for
+      16 s (limit 15), every probe behind it timed out, and the one resend had the same 15 s:
+      the OS command injection was missed (27 probes lost). The resend of an unanswered
+      probe now waits up to 60 s (`detection/retry.py`, executor passes `meta["timeout"]`).
+      Measured with the container's DNS made to hang 16 s per lookup: old code missed command
+      injection and file inclusion (99 of 102 resends lost); new code found both (34 of 73
+      recovered) but reached the 30-minute limit at 28 of 58 inputs, which it reports. The
+      target's work is the same either way; the old code finished sooner only by abandoning
+      requests the server still processed. Coverage over speed: kept.
+
+Tests: `tests/test_sqli_union_time.py` (stripping echo, injectable page that also echoes),
+`tests/test_replay_proof_pairing.py` (UNION and CRLF replay), `tests/test_oob_xxe_graphql_cve.py`
+(stripping fetchers, every OOB SQL payload through five sanitisers),
+`tests/test_throttle_retry.py` (a one-request-at-a-time target, executor timeout). The new
+tests fail on the old code.
+
+Final run on the fixed tree: precision 7 of 7 pass (WordPress 45 inputs, no Medium+);
+recall DVWA 14/14 (15 unanswered probes, all 15 answered on the longer resend, 58/58 inputs,
+11 min) and Juice Shop 7/7; full suite 3514 passed, 2 skipped.
+
+
+## Code review of PR #4 (2026-12-08)
+
+PR #3 had merged into PR #2's branch after #2 reached `main`, so its commits never did;
+PR #4 carries them to `main` with the verification fixes. An independent review of PR #4
+reported 10 issues; each was checked against the code. 9 are fixed below; 1 is kept as is.
+
+- [x] **A stopped scan made a poor "compare with".** The changed-pages scan took every page
+      of the compared scan as tested, including pages its active pass never reached (it
+      stopped, or ran out of time) and inputs its policy left out: neither scan attacked
+      them. Now an unchanged page's input is skipped only if that scan attacked it; the rest
+      go to the active pass like any input, and those attacked are counted
+      (`inputs_unchanged_untested`) and named in the note. If that scan cannot say what it attacked
+      (its lists overflowed, it was itself a changed-pages scan, it recorded no active
+      pass), every page is attacked and the note says why (`AppState._unattacked`).
+- [x] **A large site could see findings on unchanged pages called fixed.** Unchanged
+      inputs went into the left-out key list, capped at 5,000, and the diff ignored the
+      overflow flag. Unchanged pages are now recorded by page
+      (`inputs_unchanged_pages`), a parameter finding there is never fixed, and past the
+      cap no parameter finding is. A parameter finding on the site root no longer skips the
+      input check through the host-wide shortcut.
+- [x] **Destructive checks were carried over** into a changed-pages scan with no new
+      opt-in, unlike a rerun or retest. Not carried now.
+- [x] **A changed-pages scan could be compared with another one,** losing the first scan's
+      carried findings. Refused (409); the button is hidden on such scans.
+- [x] **A target that stopped answering cost every probe 75 s** (15 s + the 60 s resend).
+      After 5 resends in a row that also go unanswered, probes are counted without a resend
+      until the target answers again (`UNANSWERED_GIVE_UP_AFTER`); the note says how many.
+- [x] **Out-of-band probes were not marked as expected to hang:** SSRF, remote file
+      inclusion and XXE (and SQL injection's shorter confirming sleep). A target that hangs
+      fetching the collaborator got each resent with 60 s and fetched twice. Marked; a test
+      now holds every probe that carries the collaborator's address or a sleep to it.
+- [x] **Under a payload limit, every active finding was held back,** including checks that
+      ignore the limit (reflected XSS, IDOR), so those were never called fixed. Only checks
+      flagged `payload_limited` are held back; a test matches the flag to the code.
+- [x] **Home-page fetches after bulk authorization were cancelled at 60 s** while the
+      answer said they were still going. They now carry on in the background; the UI says
+      so.
+- [x] **A resend refused by the rate limiter** went back to the check as the answer. It now
+      goes through the 429/503 retry and its counts.
+- [ ] **Kept: a timed-out POST is still resent once.** The reviewer noted a request that
+      timed out may already have been processed, so a resend can submit a form twice. The
+      resend repeats one probe the scan already chose to send, among hundreds per form; the
+      case it exists for is a POST (DVWA's command-injection form, queued behind PHP's
+      session lock), so limiting resends to GET would bring that miss back. Revisit if a
+      real target shows harm.
+
+Tests: `tests/test_incremental_scan.py` (stopped baseline, unattacked inputs, plan by page,
+diff on unchanged pages and past the cap, API refusals, destructive opt-in),
+`tests/test_throttle_retry.py` (target goes dark, intermittent answers, 429 on the resend,
+note), `tests/test_expecting_delay_class.py` (every collaborator or sleep probe marked),
+`tests/test_attack_settings.py` (payload-limit flag matches the code),
+`tests/test_discovery_workspace.py` (fetches carry on). The stopped-baseline and
+left-out-cap tests were run against the code before these fixes and fail there.
+
+Full suite on the fixed tree: 3534 passed, 2 skipped. Recall and precision suites re-run on
+the fixed tree (2026-12-08, fresh containers): recall DVWA 14/14 and Juice Shop 7/7; precision
+7/7 apps with no finding at Medium or above. The resend breaker never tripped (0 probes not
+resent in 9 scans); DVWA's 35 unanswered probes were all answered on the resend.
+
+- [ ] Found by that run, not caused by these fixes: WordPress's active pass was cut by the
+      30-minute limit at 10 of 169 inputs (also 10 and 13 on 2026-11-23 and 11-28). Its
+      comment form answers 429 to a second comment within 15 seconds (core comment-flood
+      check); the engine treats that as a host-wide rate limit, so each comment payload
+      costs a ~16 s back-off plus a resend, and the serial active pass spent 16 minutes on
+      that one input. An endpoint's own throttle should not stall the rest of the host.

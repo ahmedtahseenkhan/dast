@@ -21,8 +21,9 @@ from __future__ import annotations
 
 from oast import Oast
 from scanner.inputs import InjectableInput, InputLocation
-from scanner.transport import Prober, mutate
+from scanner.transport import Prober, expecting_delay, mutate
 
+from ..attack import limited
 from ..cvss import FULL_COMPROMISE
 from ..engine import Finding, Severity
 from ._oob import PROOF_BARE_FETCH, LateCallbacks, await_callback
@@ -37,6 +38,7 @@ _REMEDIATION = (
 
 class RemoteFileInclusionCheck(ActiveCheck):
     check_id = "remote-file-inclusion"
+    payload_limited = True  # tries only the policy's first N payloads (attack.limited)
     name = "Remote File Inclusion (out-of-band)"
     cwe = "CWE-98"
     owasp = "A03:2021 Injection"
@@ -69,8 +71,10 @@ class RemoteFileInclusionCheck(ActiveCheck):
         token, url = self._oast.new_probe()
         # Include-style payloads: bare URL, and a couple of wrappers a permissive PHP
         # include honours. All target our own collaborator.
-        for payload in (url, f"{url}/shell.php", f"{url}?.php"):
-            await prober.send(mutate(inp, payload))
+        for payload in limited((url, f"{url}/shell.php", f"{url}?.php")):
+            # An include of our URL can hang while the server fetches it: no answer is
+            # expected, the callback is the verdict (scanner/transport.py).
+            await prober.send(expecting_delay(mutate(inp, payload)))
 
         interactions = await await_callback(
             self._oast, token, attempts=self._attempts, delay=self._delay

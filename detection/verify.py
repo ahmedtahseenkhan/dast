@@ -87,9 +87,10 @@ def proof_for(finding: Finding) -> _Proof | None:
     evidence carries no replayable marker.
 
     Reads the evidence keys the checks store their proof under — see
-    ``reflected_xss`` (``verification_proof``), ``sqli`` (``surfaced_token`` /
-    ``error_signature``), ``command_injection`` / ``ssti`` / ``code_injection``
-    (``verification_proof``), ``crlf`` (``injected_header``),
+    ``reflected_xss`` (``verification_proof``), ``sqli`` (``verification_proof`` /
+    ``surfaced_token`` / ``error_signature``), ``command_injection`` / ``ssti`` /
+    ``code_injection`` (``verification_proof``), ``crlf`` (``verification_header`` /
+    ``injected_header``),
     ``deserialization_active`` (``error_marker``) and ``path_traversal`` (the
     ``/etc/passwd`` signature).
     """
@@ -106,9 +107,10 @@ def proof_for(finding: Finding) -> _Proof | None:
         sig = ev.get(key)
         if isinstance(sig, str) and sig:
             return _contains(sig, fold=True)
-    header = ev.get("injected_header")
-    if isinstance(header, str) and header:
-        return _header_present(header)
+    for key in ("verification_header", "injected_header"):
+        header = ev.get(key)
+        if isinstance(header, str) and header:
+            return _header_present(header)
     return None
 
 

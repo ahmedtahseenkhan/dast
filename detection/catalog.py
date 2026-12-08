@@ -85,6 +85,9 @@ class CatalogEntry:
     emits: tuple[str, ...] = ()
     #: Post-scan steps only: the step's name as the scan runner records it.
     step: str = ""
+    #: Its check tries only the scan policy's first N payloads per technique when the
+    #: policy sets a payload limit (``payload_limited`` on the check; attack.limited).
+    payload_limited: bool = False
 
     @property
     def owasp_category(self) -> str:
@@ -274,6 +277,7 @@ def catalog() -> dict[str, CatalogEntry]:
             site_types=_site_types(placements),
             summary=next((s for s in (_summary(type(c)) for c in checks) if s), ""),
             emits=tuple(emits),
+            payload_limited=any(getattr(c, "payload_limited", False) for c in checks),
         )
     for entry in POST_SCAN_ENTRIES:
         entries[entry.id] = entry

@@ -2,17 +2,17 @@
 
 Every app here is built correctly on its framework's defaults; any finding at Medium or above is a false positive. A scan must also sign in and reach the app, or its clean result means nothing.
 
-_Generated 2026-11-28._
+_Generated 2026-12-08._
 
 | App | Framework | Pages | Inputs | Medium+ | Low/info | Result |
 |---|---|--:|--:|--:|--:|---|
 | fastapi | FastAPI 0.115 (Starlette sessions, Jinja2) | 11 | 55 | 0 | 7 | pass |
 | django | Django 5.1 (contrib.auth, CSRF middleware) | 10 | 47 | 0 | 6 | pass |
 | laravel | Laravel 13 + Breeze (Blade) | 11 | 66 | 0 | 9 | pass |
-| nextjs | Next.js 15 App Router + Auth.js v5 | 11 | 52 | 0 | 12 | pass |
+| nextjs | Next.js 15 App Router + Auth.js v5 | 11 | 51 | 0 | 12 | pass |
 | express | Express 4 (express-session, helmet, EJS) | 11 | 40 | 0 | 6 | pass |
 | rails | Rails 8 (the built-in authentication generator) | 11 | 49 | 0 | 6 | pass |
-| wordpress | WordPress 7.1 (official image, stock install) | 60 | 13 | 0 | 18 | pass |
+| wordpress | WordPress 7.1 (official image, stock install) | 26 | 10 | 0 | 18 | pass |
 
 ## fastapi
 - No false finding at Medium or above.

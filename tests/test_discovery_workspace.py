@@ -228,3 +228,125 @@ async def test_no_https_answer_falls_back_to_plain_http_when_scope_allows(respx_
     assert answer is not None and answer["answered"] and answer["listing"]
     assert answer["plain_http_only"] and answer["url"] == "http://old.example.com/"
     assert await state.fetch_discovered_home("unknown.example.com") is None
+
+
+# --------------------------------------------- authorizing hosts from the list
+def _listed(st, *hosts: str) -> None:  # type: ignore[no-untyped-def]
+    for host in hosts:
+        st.repo.upsert_discovered(host, root="example.com", source="dns-wordlist",
+                                  addresses=["93.184.216.34"], cname=[])
+    # Keep the tests offline: no home-page fetch after authorizing.
+    discovery.save_settings(st, seeds=["example.com"], exclusions=[], include_targets=False,
+                            check_authorized=False, actor="t")
+
+
+def test_hosts_on_the_list_are_authorized_with_an_attestation(client: TestClient) -> None:
+    st = apimain.state
+    _listed(st, "app.example.com", "old.example.com")
+    unattested = client.post("/discovery/authorize", json={"hosts": ["app.example.com"]})
+    assert unattested.status_code == 400 and not st.scope.is_authorized("app.example.com")
+    resp = client.post("/discovery/authorize", json={
+        "hosts": ["app.example.com", "OLD.example.com", "elsewhere.test"],
+        "authorized_by": "t", "confirm": True})
+    assert resp.status_code == 200, resp.text
+    outcome = {r["host"]: r for r in resp.json()["results"]}
+    assert outcome["app.example.com"]["authorized"] and outcome["old.example.com"]["authorized"]
+    assert not outcome["elsewhere.test"]["authorized"]  # only hosts on the list
+    assert "discovery list" in outcome["elsewhere.test"]["reason"]
+    assert st.scope.is_authorized("app.example.com")
+    assert not st.scope.is_authorized("elsewhere.test")
+    assert st.scope.evaluate("https://app.example.com/a").allowed
+    assert not st.scope.evaluate("http://app.example.com/a").allowed  # the scheme chosen
+    listed = {h["host"]: h for h in client.get("/discovery").json()["hosts"]}
+    assert listed["app.example.com"]["authorized"]
+
+
+def test_ownership_verification_still_applies_host_by_host(client: TestClient,
+                                                            monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    monkeypatch.setenv("DAST_REQUIRE_TARGET_VERIFICATION", "1")
+    st = apimain.state
+    _listed(st, "app.example.com")
+    resp = client.post("/discovery/authorize", json={
+        "hosts": ["app.example.com"], "authorized_by": "t", "confirm": True})
+    result = resp.json()["results"][0]
+    assert result["authorized"] is False and "verif" in result["reason"]
+    assert not st.scope.is_authorized("app.example.com")
+
+
+async def test_home_page_fetches_carry_on_after_the_answer(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Review of PR #4: past the wait the remaining fetches were cancelled, though the
+    answer said they were still going, and the UI showed nothing."""
+    import asyncio
+
+    from api import routes_discovery
+
+    apimain.state = st = AppState(audit_path=None)
+    st.repo.upsert_discovered("app.example.com", root="example.com", source="dns-wordlist",
+                              addresses=["93.184.216.34"], cname=[])
+    discovery.save_settings(st, seeds=["example.com"], exclusions=[], include_targets=False,
+                            check_authorized=True, actor="t")
+
+    async def slow_home(host: str) -> dict:
+        await asyncio.sleep(0.3)
+        return {"answered": True, "status": 200, "title": "Home"}
+
+    monkeypatch.setattr(st, "fetch_discovered_home", slow_home)
+    monkeypatch.setattr(routes_discovery, "_CHECK_WAIT_S", 0.05)
+    transport = httpx.ASGITransport(app=apimain.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://api.test") as ac:
+        resp = await ac.post("/discovery/authorize", json={
+            "hosts": ["app.example.com"], "authorized_by": "t", "confirm": True})
+    assert resp.status_code == 200 and resp.json()["checked"] == -1
+    await asyncio.wait_for(asyncio.gather(*routes_discovery._CHECKS_RUNNING), timeout=5)
+    host = next(h for h in st.repo.list_discovered() if h["host"] == "app.example.com")
+    assert (host.get("answer") or {}).get("title") == "Home"
+
+
+# ----------------------------------------- organisation certificates and reverse DNS
+async def test_organisation_certificates_and_reverse_dns_add_hosts(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    state = AppState(audit_path=None)
+    discovery.save_settings(state, seeds=["example.com"], exclusions=["*.skip.example.org"],
+                            include_targets=False, check_authorized=False,
+                            organisations=["  Example   Ltd "], actor="t")
+    assert discovery.settings(state)["organisations"] == ["Example Ltd"]
+    monkeypatch.setattr(discovery.related_hosts, "lookup_setting",
+                        lambda st: {"enabled": True})  # certificate logs on
+    asked: list[str] = []
+
+    async def orgs(name: str) -> list[str]:
+        asked.append(name)
+        return ["shop.example.org", "a.skip.example.org"]
+
+    async def ptr(address: str) -> list[str]:
+        return {"93.184.216.34": ["mail.example.com", "edge.cdn-provider.net"]}.get(address, [])
+
+    async def addresses(host: str) -> tuple[str, ...]:
+        return ("93.184.216.99",)
+
+    found = {"example.com": [("www.example.com", ("93.184.216.34",))]}
+    status = await discovery.run(state, discover=_fake_discover(found, []),
+                                 resolve_cname=_no_cname, org_lookup=orgs,
+                                 reverse_lookup=ptr, resolve_addresses=addresses)
+    hosts = {h["host"]: h for h in state.repo.list_discovered()}
+    assert asked == ["Example Ltd"]
+    assert hosts["shop.example.org"]["root"] == "example.org"  # another domain it owns
+    assert "a.skip.example.org" not in hosts  # exclusions still apply
+    assert "certificate organisation (Example Ltd)" in hosts["shop.example.org"]["sources"]
+    assert "reverse DNS" in hosts["mail.example.com"]["sources"]  # under a known domain
+    assert "edge.cdn-provider.net" not in hosts  # a stranger's name is not kept
+    assert status["hosts"] == 3
+
+
+async def test_without_certificate_logs_no_organisation_is_sent(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    state = AppState(audit_path=None)
+    discovery.save_settings(state, seeds=["example.com"], exclusions=[], include_targets=False,
+                            check_authorized=False, organisations=["Example Ltd"], actor="t")
+    asked: list[str] = []
+
+    async def orgs(name: str) -> list[str]:
+        asked.append(name)
+        return []
+
+    await discovery.run(state, discover=_fake_discover({}, []), resolve_cname=_no_cname,
+                        org_lookup=orgs)
+    assert asked == []  # the switch is off in tests: the name never leaves

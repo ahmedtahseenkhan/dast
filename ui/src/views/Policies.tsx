@@ -45,7 +45,7 @@ const LOCATIONS: { key: string; label: string }[] = [
 function attackBody(a: AttackSettings): AttackSettings | null {
   const out: AttackSettings = {}
   if (a.locations && a.locations.length < LOCATIONS.length) out.locations = a.locations
-  for (const k of ['max_inputs_per_page', 'route_samples', 'header_endpoints'] as const) {
+  for (const k of ['max_inputs_per_page', 'route_samples', 'header_endpoints', 'payload_limit'] as const) {
     if (a[k] != null && Number.isFinite(a[k])) out[k] = a[k]
   }
   return Object.keys(out).length ? out : null
@@ -58,6 +58,7 @@ function attackSummary(a: AttackSettings | null): string {
   if (a.max_inputs_per_page != null) parts.push(`at most ${a.max_inputs_per_page} inputs per page`)
   if (a.route_samples) parts.push(`${a.route_samples} of each route`)
   if (a.header_endpoints != null) parts.push(`headers on ${a.header_endpoints} endpoints`)
+  if (a.payload_limit != null) parts.push(`the first ${a.payload_limit} payload${a.payload_limit === 1 ? '' : 's'} of each technique`)
   return parts.length ? `Attacks ${parts.join('; ')}. The report lists what it left out.` : 'Attacks every input the crawl finds.'
 }
 
@@ -283,10 +284,12 @@ export function Policies() {
                         ['max_inputs_per_page', 'Inputs per page', 'all'],
                         ['route_samples', 'Instances of each route', 'all'],
                         ['header_endpoints', 'Endpoints with header inputs', 'server default'],
+                        ['payload_limit', 'Payloads per technique', 'all'],
                       ] as const).map(([k, label, ph]) => (
                         <div key={k}>
                           <label className="fld" htmlFor={`pol-${k}`}>{label}</label>
-                          <input id={`pol-${k}`} type="number" min={k === 'max_inputs_per_page' ? 1 : 0}
+                          <input id={`pol-${k}`} type="number" min={k === 'max_inputs_per_page' || k === 'payload_limit' ? 1 : 0}
+                            max={k === 'payload_limit' ? 50 : undefined}
                             value={draft.attack[k] ?? ''} placeholder={ph}
                             onChange={(e) => setDraft({ ...draft, attack: { ...draft.attack,
                               [k]: e.target.value.trim() === '' ? null : Number(e.target.value) } })} />
@@ -294,7 +297,9 @@ export function Policies() {
                       ))}
                     </div>
                     <p className="hint" style={{ margin: '6px 0 0' }}>Blank attacks every input. Anything you narrow here is left
-                      untested, and the report says how many inputs and why.</p>
+                      untested, and the report says how many inputs and why. Fewer payloads per technique is faster but
+                      misses injection only a later payload reaches; a scan that used it never calls an injection
+                      finding fixed.</p>
                   </fieldset>
                   {draft.id === null && (
                     <p className="hint full" style={{ margin: 0 }}>Cloned from {policy.name}. Nothing is saved until you save it.</p>

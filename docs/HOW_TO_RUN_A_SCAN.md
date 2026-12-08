@@ -528,6 +528,15 @@ These accounts are stored encrypted and never shown again. A saved target keeps 
 
 ---
 
+### Scan changed pages
+
+On a finished scan's page, **Scan changed pages** crawls the whole site again but sends
+attacks only to pages that are new, or whose inputs (form fields, query parameters)
+changed since that scan. Unchanged pages are still crawled and get the passive and
+site-wide checks. Their earlier findings are listed as **carried, not re-tested**, and
+the next comparison never calls them fixed. A page whose code changed behind the same
+inputs counts as unchanged, so keep running full scans on a schedule.
+
 ## Start scan
 Click it. The scan runs and opens a live results page. First runs on a big site can
 take a few minutes.

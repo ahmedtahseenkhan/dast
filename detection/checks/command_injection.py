@@ -16,6 +16,7 @@ import uuid
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..attack import limited
 from ..cvss import FULL_COMPROMISE
 from ..engine import Severity
 from ..payloads.cmdi import CMDI_SEPARATORS
@@ -30,6 +31,7 @@ _REMEDIATION = (
 
 class CommandInjectionCheck(ActiveCheck):
     check_id = "command-injection"
+    payload_limited = True  # tries only the policy's first N payloads (attack.limited)
     name = "OS Command Injection"
     cwe = "CWE-78"
     owasp = "A03:2021 Injection"
@@ -83,7 +85,7 @@ class CommandInjectionCheck(ActiveCheck):
         left = "DAST" + uuid.uuid4().hex[:6]
         right = uuid.uuid4().hex[:6] + "END"
         expected = f"{left}{product}{right}"
-        for sep in CMDI_SEPARATORS:
+        for sep in limited(CMDI_SEPARATORS):
             payload = f"{sep}echo {left}$(({a}*{b})){right}"
             r = await prober.send(mutate(inp, payload))
             if r.ok and r.transaction and expected in r.transaction.text:

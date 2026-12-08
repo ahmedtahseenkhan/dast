@@ -10,7 +10,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from urllib.parse import urlsplit
 
+import httpx
 import pytest
+import respx
 
 from detection.api_coverage import REFUSED, TESTED
 from detection.api_coverage import measure as measure_api_coverage
@@ -23,7 +25,12 @@ from detection.checks.weak_lockout import WeakLockoutCheck
 from detection.engine import Finding, Severity
 from detection.orchestrator import LocalDetectionEngine
 from detection.passes import PassClock
-from detection.retry import GIVE_UP_AFTER, RetryingProber, ThrottleStats
+from detection.retry import (
+    GIVE_UP_AFTER,
+    UNANSWERED_GIVE_UP_AFTER,
+    RetryingProber,
+    ThrottleStats,
+)
 from detection.verify import reverify
 from scanner.importers import Operation
 from scanner.inputs import InjectableInput, InputLocation
@@ -396,3 +403,262 @@ async def test_weak_lockout_still_sees_a_counting_down_lockout() -> None:
         return _ok(_login_page("a1b2c3d4e5f60718", f"Invalid password. {10 - n} tries to go."))
 
     assert await WeakLockoutCheck().scan("https://a.test/login", [], _Scripted(answer)) == []
+
+
+# ------------------------------------------------- probes that got no answer at all
+class _Flaky:
+    """Answers like a shell-injectable page, but drops the first ``drop`` requests
+    (no response: a time-out under load)."""
+
+    def __init__(self, drop: int) -> None:
+        self.drop = drop
+        self.sent = 0
+
+    async def send(self, probe: ProbeRequest) -> ProbeResult:
+        self.sent += 1
+        if self.sent <= self.drop:
+            return ProbeResult(probe, None, error="ReadTimeout: timed out")
+        value = next(iter((probe.data or probe.params or {}).values()), "")
+        import re
+
+        m = re.search(r"echo (\w+)\$\(\((\d+)\*(\d+)\)\)(\w+)", value)
+        body = f"{m.group(1)}{int(m.group(2)) * int(m.group(3))}{m.group(4)}" if m else "pong"
+        return ProbeResult(probe, _tx(probe.url, 200, f"<pre>{body}</pre>"))
+
+
+async def test_a_probe_that_got_no_answer_is_sent_again() -> None:
+    """Under load a time-out ended the command-injection test with 'no proof', and a
+    full scan missed a real one in two of four runs."""
+    from detection.checks.command_injection import CommandInjectionCheck
+
+    inp = InjectableInput(url="https://app.example.com/exec", method="POST",
+                          location=InputLocation.BODY, name="ip", example_value="1.1.1.1")
+    stats = ThrottleStats()
+    findings = await CommandInjectionCheck().run(inp, RetryingProber(_Flaky(1), stats,
+                                                                     "command-injection"))
+    assert findings and stats.unanswered_retried == 1 and stats.unanswered_recovered == 1
+    assert stats.unanswered_lost == 0
+
+
+async def test_a_probe_still_unanswered_is_counted_against_its_check() -> None:
+    stats = ThrottleStats()
+    prober = RetryingProber(_Flaky(10), stats, "command-injection")
+    result = await prober.send(ProbeRequest("GET", "https://app.example.com/"))
+    assert not result.ok
+    assert stats.unanswered_lost == 1
+    assert stats.to_dict()["unanswered_by_check"] == {"command-injection": 1}
+
+
+class _GoesDark:
+    """Answers until ``dark_after`` requests, then drops everything (a firewall that
+    started dropping the scanner's packets); answers again from ``back_at`` on."""
+
+    def __init__(self, dark_after: int, back_at: int | None = None) -> None:
+        self.dark_after, self.back_at = dark_after, back_at
+        self.sent = 0
+
+    async def send(self, probe: ProbeRequest) -> ProbeResult:
+        self.sent += 1
+        dark = self.sent > self.dark_after and (self.back_at is None or self.sent < self.back_at)
+        if dark:
+            return ProbeResult(probe, None, error="ReadTimeout: timed out")
+        return ProbeResult(probe, _tx(probe.url, 200, "<p>ok</p>"))
+
+
+async def test_resending_stops_when_the_target_goes_dark_and_rearms() -> None:
+    """Review of PR #4: with no breaker, a target that stopped answering cost every
+    probe the first wait plus the 60 s patient one, to the end of the scan."""
+    server = _GoesDark(dark_after=0)
+    stats = ThrottleStats()
+    prober = RetryingProber(server, stats, "xss")
+    for _ in range(UNANSWERED_GIVE_UP_AFTER + 4):
+        await prober.send(ProbeRequest("GET", "https://a.test/"))
+    # Each of the first N is sent twice; the 4 after the breaker trips go once.
+    assert server.sent == UNANSWERED_GIVE_UP_AFTER * 2 + 4
+    assert stats.unanswered_retried == UNANSWERED_GIVE_UP_AFTER
+    assert stats.unanswered_not_resent == 4
+    assert stats.unanswered_lost == UNANSWERED_GIVE_UP_AFTER + 4
+    # It answers again: the breaker re-arms, and the next lost probe is resent.
+    server.back_at = server.sent + 1
+    assert (await prober.send(ProbeRequest("GET", "https://a.test/"))).ok
+    server.back_at, server.dark_after = None, server.sent
+    await prober.send(ProbeRequest("GET", "https://a.test/"))
+    assert stats.unanswered_retried == UNANSWERED_GIVE_UP_AFTER + 1
+
+
+async def test_an_answer_between_lost_probes_keeps_the_resend() -> None:
+    """A slow page now and then (the queued-session case) never trips the breaker:
+    only resends that go unanswered back to back count."""
+    answers = iter([None, None, "ok"] * (UNANSWERED_GIVE_UP_AFTER + 2))
+
+    class _Intermittent:
+        async def send(self, probe: ProbeRequest) -> ProbeResult:
+            if next(answers) is None:
+                return ProbeResult(probe, None, error="ReadTimeout: timed out")
+            return ProbeResult(probe, _tx(probe.url, 200, "<p>ok</p>"))
+
+    stats = ThrottleStats()
+    prober = RetryingProber(_Intermittent(), stats, "xss")
+    for _ in range(UNANSWERED_GIVE_UP_AFTER + 2):
+        await prober.send(ProbeRequest("GET", "https://a.test/"))  # lost, resend lost
+        await prober.send(ProbeRequest("GET", "https://a.test/"))  # answered
+    assert stats.unanswered_not_resent == 0
+
+
+async def test_a_resend_refused_by_the_rate_limiter_is_retried_and_counted() -> None:
+    """Review of PR #4: the resend's 429 went straight back to the check, which read
+    the limiter's page as the application's answer, and no count recorded it."""
+    def answer(probe: ProbeRequest, n: int) -> tuple:
+        return _429 if n == 2 else _ok()
+
+    calls = {"n": 0}
+
+    class _TimeoutThenScripted(_Scripted):
+        async def send(self, probe: ProbeRequest) -> ProbeResult:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                self.sent.append(probe)
+                return ProbeResult(probe, None, error="ReadTimeout: timed out")
+            return await super().send(probe)
+
+    server = _TimeoutThenScripted(answer)
+    stats = ThrottleStats()
+    result = await RetryingProber(server, stats, "sql-injection").send(
+        ProbeRequest("GET", "https://a.test/"))
+    assert result.transaction is not None and result.transaction.status_code == 200
+    assert len(server.sent) == 3  # timed out, resent (429), retried (200)
+    assert (stats.unanswered_recovered, stats.retried, stats.recovered) == (1, 1, 1)
+
+
+class _OneAtATime:
+    """A target that serves one session's requests one at a time (PHP's session lock)
+    behind a page that hangs on a DNS lookup: a probe is answered only if it may wait
+    ``queue_s`` for its turn. The command-injection proof itself takes no time."""
+
+    def __init__(self, queue_s: float) -> None:
+        self.queue_s = queue_s
+        self.waits: list[float | None] = []
+
+    async def send(self, probe: ProbeRequest) -> ProbeResult:
+        wait = probe.meta.get("timeout")
+        self.waits.append(wait)
+        if (wait or 15.0) < self.queue_s:
+            return ProbeResult(probe, None, error="ReadTimeout: timed out")
+        return await _Flaky(0).send(probe)
+
+
+async def test_a_probe_queued_behind_a_slow_request_is_resent_with_a_longer_wait() -> None:
+    """Regression (recall suite, 2026-12-06): a shell page that pinged a hostname-like
+    payload held the session for 16 s, past the 15 s limit. Probes queued behind it
+    timed out, their resend had the same 15 s, and a command injection was missed."""
+    from detection.checks.command_injection import CommandInjectionCheck
+    from detection.retry import UNANSWERED_RESEND_TIMEOUT_S
+
+    inp = InjectableInput(url="https://app.example.com/exec", method="POST",
+                          location=InputLocation.BODY, name="ip", example_value="1.1.1.1")
+    target = _OneAtATime(queue_s=20.0)
+    stats = ThrottleStats()
+    findings = await CommandInjectionCheck().run(
+        inp, RetryingProber(target, stats, "command-injection"))
+    assert findings and stats.unanswered_lost == 0
+    assert target.waits[0] is None  # the first send keeps the engine's own limit
+    assert UNANSWERED_RESEND_TIMEOUT_S in target.waits
+
+
+@respx.mock
+async def test_the_executor_gives_a_probe_its_own_longer_wait(manager) -> None:  # type: ignore[no-untyped-def]
+    from scanner.executor import Executor
+    from scanner.http_engine import GuardedHttpEngine
+
+    manager.authorize("app.example.com", authorized_by="t")
+    seen: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.extensions["timeout"]["read"])
+        return httpx.Response(200, text="ok")
+
+    respx.route(host="app.example.com").mock(side_effect=handler)
+    async with GuardedHttpEngine(manager) as engine:
+        executor = Executor(engine)
+        await executor.send(ProbeRequest("GET", "https://app.example.com/a"))
+        await executor.send(ProbeRequest("GET", "https://app.example.com/a",
+                                         meta={"timeout": 60.0}))
+    assert seen == [15.0, 60.0]
+
+
+async def test_a_scope_refusal_is_never_sent_again() -> None:
+    class Refusing:
+        sent = 0
+
+        async def send(self, probe: ProbeRequest) -> ProbeResult:
+            Refusing.sent += 1
+            return ProbeResult(probe, None, error="OutOfScopeError: host_not_in_scope")
+
+    stats = ThrottleStats()
+    await RetryingProber(Refusing(), stats, "x").send(ProbeRequest("GET", "https://x.test/"))
+    assert Refusing.sent == 1 and stats.unanswered_retried == 0
+
+
+def test_unanswered_probes_are_named_in_the_coverage_notes() -> None:
+    from api.state import AppState
+
+    state = AppState(audit_path=None)
+    record = state.create_scan("https://app.example.com/")
+    record.throttle_stats = {"lost": 0, "recovered": 0, "unanswered_lost": 3,
+                             "unanswered_by_check": {"command-injection": 2, "sql-injection": 1}}
+    note = next(w for w in state.coverage_warnings(record) if "got no answer" in w)
+    assert "command-injection (2)" in note and "'not tested', not 'secure'" in note
+    assert "60-second wait" in note
+    assert "were not sent again" not in note
+
+
+def test_the_coverage_note_says_when_resending_stopped() -> None:
+    from api.state import AppState
+
+    state = AppState(audit_path=None)
+    record = state.create_scan("https://app.example.com/")
+    record.throttle_stats = {"unanswered_lost": 9, "unanswered_not_resent": 4,
+                             "unanswered_by_check": {"xss": 9}}
+    note = next(w for w in state.coverage_warnings(record) if "got no answer" in w)
+    assert (f"4 of them were not sent again: after {UNANSWERED_GIVE_UP_AFTER} resends in a "
+            "row") in note
+
+
+async def test_a_probe_meant_to_be_slow_is_not_sent_again() -> None:
+    """A time-based payload that makes the database sleep past the time-out gets no
+    answer by design; resending it doubled the wait (680 re-sends in one scan)."""
+    from scanner.transport import expecting_delay
+
+    flaky = _Flaky(10)
+    stats = ThrottleStats()
+    await RetryingProber(flaky, stats, "sql-injection").send(
+        expecting_delay(ProbeRequest("GET", "https://app.example.com/?id=1")))
+    assert flaky.sent == 1 and stats.unanswered_retried == 0 and stats.unanswered_lost == 0
+
+
+async def test_an_error_raised_before_sending_is_not_sent_again() -> None:
+    """An illegal header value never reaches the target: re-sending changes nothing."""
+    class Refused:
+        sent = 0
+
+        async def send(self, probe: ProbeRequest) -> ProbeResult:
+            Refused.sent += 1
+            return ProbeResult(probe, None, error="LocalProtocolError: Illegal header value")
+
+    stats = ThrottleStats()
+    await RetryingProber(Refused(), stats, "x").send(ProbeRequest("GET", "https://x.test/"))
+    assert Refused.sent == 1 and stats.unanswered_retried == 0
+
+
+def test_an_injected_header_value_is_sent_without_surrounding_whitespace() -> None:
+    """" UNION SELECT …" into an empty Referer was refused by the HTTP client and
+    never sent: sixty SQL-injection probes per page."""
+    import httpx
+
+    from scanner.transport import mutate
+
+    inp = InjectableInput(url="https://app.example.com/", method="GET",
+                          location=InputLocation.HEADER, name="Referer", example_value="")
+    probe = mutate(inp, " UNION SELECT CONCAT('a','b')-- -")
+    assert probe.headers == {"Referer": "UNION SELECT CONCAT('a','b')-- -"}
+    httpx.Request("GET", probe.url, headers=probe.headers)  # a legal header value

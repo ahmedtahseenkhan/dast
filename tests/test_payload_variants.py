@@ -170,7 +170,7 @@ class _WafUnionServer:
         if "UNION SELECT" in value:          # the canonical keyword form → blocked
             return ProbeResult(probe, _tx(403, "<h1>Request Rejected</h1> mod_security"))
         m = _CONCAT.search(value)            # executes only if CONCAT survived intact
-        if m:
+        if m and "SELECT" in value:          # …in a statement it can run (not SELEKT)
             return ProbeResult(probe, _tx(200, f"<td>{m.group(1)}{m.group(2)}</td>"))
         return ProbeResult(probe, _tx(200, "clean page"))
 

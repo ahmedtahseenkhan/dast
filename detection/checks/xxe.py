@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from oast import Oast
 from scanner.inputs import InjectableInput, canonical_endpoint
-from scanner.transport import Prober, ProbeRequest
+from scanner.transport import Prober, ProbeRequest, expecting_delay
 
 from ..cvss import XXE
 from ..engine import Finding, Severity
@@ -91,9 +91,11 @@ class XxeCheck(FlowCheck):
             return None
         token, oob = self._oast.new_probe()
         for make in (oob_external_entity, oob_parameter_entity):
-            await prober.send(
+            # Resolving the entity can hang on the fetch: no answer is expected, the
+            # callback is the verdict (scanner/transport.py).
+            await prober.send(expecting_delay(
                 ProbeRequest("POST", url, headers=_XML_HEADERS, content=make(oob))
-            )
+            ))
         interactions = await await_callback(
             self._oast, token, attempts=self._attempts, delay=self._delay
         )

@@ -18,6 +18,7 @@ import uuid
 from scanner.inputs import InjectableInput, InputLocation
 from scanner.transport import Prober, mutate
 
+from ..attack import limited
 from ..cvss import RESPONSE_SPLITTING
 from ..engine import Finding, Severity
 from .base import ActiveCheck, finding_for_input
@@ -39,6 +40,7 @@ def _payloads(header: str) -> list[str]:
 
 class CrlfInjectionCheck(ActiveCheck):
     check_id = "crlf-injection"
+    payload_limited = True  # tries only the policy's first N payloads (attack.limited)
     name = "CRLF Injection / HTTP Response Splitting"
     cwe = "CWE-113"
     owasp = "A03:2021 Injection"
@@ -75,6 +77,11 @@ class CrlfInjectionCheck(ActiveCheck):
                 evidence={
                     "payload": payload,
                     "injected_header": header,
+                    "verification_payload": verified[0],
+                    # The header the saved (verification) response carries — what a
+                    # replay of that request must show (verify.py). The detection
+                    # probe's header has a different name and is not in it.
+                    "verification_header": verified[1],
                     "note": "The injected header appeared in the response headers — the "
                     "response can be split.",
                 },
@@ -87,7 +94,7 @@ class CrlfInjectionCheck(ActiveCheck):
 
     async def _inject(self, inp: InjectableInput, prober: Prober):  # type: ignore[no-untyped-def]
         header = f"x-dast-{uuid.uuid4().hex[:8]}"
-        for payload in _payloads(header):
+        for payload in limited(_payloads(header)):
             r = await prober.send(mutate(inp, payload, marker=header))
             if r.ok and r.transaction is not None and header in r.transaction.response_headers:
                 return payload, header, r.transaction

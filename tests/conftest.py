@@ -87,8 +87,13 @@ def _no_live_dns(request, monkeypatch):  # type: ignore[no-untyped-def]
         del host, timeout
         return []  # the suite's hosts resolve directly; no third-party CNAME
 
+    async def _no_ptr(address: str, *, timeout: float = 5.0) -> list[str]:
+        del address, timeout
+        return []  # discovery's reverse DNS: no names behind the suite's addresses
+
     monkeypatch.setattr("recon.email_security._resolve_txt", _strong)
     monkeypatch.setattr("api.state.resolve_cname_chain", _no_cname)
+    monkeypatch.setattr("recon.discovery.reverse_names", _no_ptr)
 
 
 @pytest.fixture(autouse=True)

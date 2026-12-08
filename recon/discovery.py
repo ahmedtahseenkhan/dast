@@ -16,6 +16,12 @@ Sources
   the highest-yield passive source and requires no API key.
 * **DNS resolution** — confirms which candidates currently resolve, and to what, so a
   long-decommissioned name is not carried into the scan list.
+* **Certificate organisation** (``fetch_crtsh_organisation``) — certificates whose
+  subject names the organisation (OV/EV certificates carry it). Finds hosts under
+  *other* domains the organisation owns, which a per-domain search never sees.
+* **Reverse DNS** (``reverse_names``) — the PTR names of a discovered host's addresses.
+  DNS only: no third-party "reverse IP" service is asked, since it would be sent the
+  organisation's addresses and mostly answers with strangers on shared hosting.
 """
 
 from __future__ import annotations
@@ -254,3 +260,44 @@ async def discover(
 
     result.hosts = list(await asyncio.gather(*(_one(h) for h in ordered)))
     return result
+
+
+async def fetch_crtsh_organisation(organisation: str, *, timeout: float = 30.0) -> list[str]:
+    """Names on certificates whose subject organisation is ``organisation`` (crt.sh's
+    ``O=`` search). Wildcards and malformed names are dropped; any domain is kept."""
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.get(
+            _CRTSH_URL,
+            params={"O": organisation, "output": "json"},
+            headers={"user-agent": "NovaScan-recon"},
+        )
+        resp.raise_for_status()
+        entries = resp.json() or []
+    out: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        for key in ("name_value", "common_name"):
+            for raw in str(entry.get(key) or "").splitlines():
+                host = _WILDCARD.sub("", raw.strip().lower()).rstrip(".")
+                if host and "." in host and _VALID_HOST.match(host):
+                    out.add(host)
+    return sorted(out)
+
+
+async def reverse_names(address: str, *, timeout: float = 5.0) -> list[str]:
+    """The PTR names of ``address``, lower-case, without the trailing dot. ``[]`` when
+    there are none or the lookup failed. DNS only. Never raises."""
+    try:
+        import dns.asyncresolver  # lazy: soft dependency
+        import dns.reversename
+    except ImportError:
+        return []
+    try:
+        resolver = dns.asyncresolver.Resolver()
+        resolver.lifetime = timeout
+        answer = await resolver.resolve(dns.reversename.from_address(address), "PTR")
+    except Exception:  # noqa: BLE001 — no PTR, timeout, a malformed address: nothing known
+        return []
+    return sorted({str(r.target).rstrip(".").lower() for r in answer})
+
